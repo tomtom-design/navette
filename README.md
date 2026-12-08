@@ -199,7 +199,7 @@ The demo backend still reads Local's data (read-only) when you import from Local
 
 ### Packaged app
 
-Download `Navette-<version>-arm64.dmg` from the latest
+Download `Navette-<version>-mac-apple-silicon.dmg` from the latest
 [GitHub Release](https://github.com/tomtom-design/navette/releases), open it and drag Navette to Applications.
 Release builds are signed with a Developer ID and notarized by Apple, so they open without a Gatekeeper warning.
 
@@ -360,7 +360,7 @@ pnpm --filter desktop e2e            # smoke tests and every screenshot scene
 pnpm --filter desktop e2e:packaged   # builds the unsigned release, then checks it: fuses, no debugging port, invisible start
 ```
 
-Release builds go to `apps/desktop/release/`: `Navette-<version>-arm64.dmg` and `.zip`, their `.blockmap` files,
+Release builds go to `apps/desktop/release/`: `Navette-<version>-mac-apple-silicon.dmg` and `.zip`, their `.blockmap` files,
 `latest-mac.yml` and `mac-arm64/Navette.app`. Every packaged build has the same Electron fuses (no running as
 Node, no `NODE_OPTIONS`, no inspector, app code only from an integrity-checked `app.asar`, encrypted cookies) and
 refuses remote debugging switches.

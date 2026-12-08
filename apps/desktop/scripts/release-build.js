@@ -6,7 +6,7 @@
  *
  * Builds the app (install-electron, electron-vite build), then electron-builder (API, publish never)
  * with electron-builder.config.js's 'unsigned' or 'signed' mode, into apps/desktop/release/:
- * Navette-<v>-arm64.dmg/.zip, their .blockmap files, latest-mac.yml and mac-arm64/Navette.app.
+ * Navette-<v>-mac-apple-silicon.dmg/.zip, their .blockmap files, latest-mac.yml and mac-arm64/Navette.app.
  * Exit 0 iff every one of them exists and latest-mac.yml names the zip and the dmg.
  *
  * --unsigned: ad hoc seal, no notarization, no Keychain access (identity null,
@@ -54,7 +54,7 @@ function bin(pkg, name) {
 
 /** Contract artifacts for `version`, relative to release/. */
 function releaseArtifacts(version) {
-  const stem = `Navette-${version}-arm64`;
+  const stem = `Navette-${version}-mac-apple-silicon`;
   return [`${stem}.dmg`, `${stem}.dmg.blockmap`, `${stem}.zip`, `${stem}.zip.blockmap`, 'latest-mac.yml', path.join('mac-arm64', 'Navette.app')];
 }
 
@@ -115,8 +115,8 @@ for (const a of artifacts) {
 if (missing.length) fail(`missing after the build: ${missing.join(', ')}`);
 const latest = readFileSync(path.join(RELEASE_DIR, 'latest-mac.yml'), 'utf8');
 const urls = [...latest.matchAll(/^\s*-?\s*url:\s*(\S+)\s*$/gm)].map((m) => m[1]);
-const zip = `Navette-${version}-arm64.zip`;
-const dmg = `Navette-${version}-arm64.dmg`;
+const zip = `Navette-${version}-mac-apple-silicon.zip`;
+const dmg = `Navette-${version}-mac-apple-silicon.dmg`;
 const mainPath = /^path:\s*(\S+)\s*$/m.exec(latest)?.[1];
 if (!urls.includes(zip) || !urls.includes(dmg) || mainPath !== zip) {
   fail(`latest-mac.yml does not name ${zip} and ${dmg} (files[].url: ${urls.join(', ') || 'none'}; path: ${mainPath ?? 'none'})`);

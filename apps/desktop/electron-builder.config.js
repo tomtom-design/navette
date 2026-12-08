@@ -28,8 +28,8 @@ export const BUILD_MODES = /** @type {const} */ (['dev', 'unsigned', 'signed']);
 /** Where electron-updater (T38) looks for releases; the build itself never publishes (`--publish never`). */
 export const PUBLISH = Object.freeze({ provider: 'github', owner: 'tomtom-design', repo: 'navette' });
 
-/** `Navette-<version>-arm64.dmg` / `.zip` (CONTRACTS.md#release). */
-export const ARTIFACT_NAME = '${productName}-${version}-${arch}.${ext}';
+/** `Navette-<version>-mac-apple-silicon.dmg` / `.zip` (CONTRACTS.md#release). */
+export const ARTIFACT_NAME = '${productName}-${version}-mac-apple-silicon.${ext}';
 
 /** @param {'dev' | 'unsigned' | 'signed'} mode */
 export function buildConfig(mode = 'dev') {
