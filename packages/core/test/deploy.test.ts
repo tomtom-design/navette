@@ -30,7 +30,8 @@ beforeEach(async () => {
     files: { 'style.css': '/* Theme Name: Acme */\n', '.github/workflows/deploy.yml': WPE_WORKFLOW },
   });
   gh = await installFakeGh(path.join(dir, 'gh'), { auth: true });
-  tools = { processEnv: { ...gh.env, ...GIT_TEST_ENV }, fallbackDirs: [], pollIntervalMs: 5, runAppearTimeoutMs: 5_000 };
+  // dataDir: deploys append to the sync history; never the user's real Navette data
+  tools = { processEnv: { ...gh.env, ...GIT_TEST_ENV }, fallbackDirs: [], pollIntervalMs: 5, runAppearTimeoutMs: 5_000, dataDir: path.join(dir, 'data') };
   const codeDeploy = { method: 'git' as const, repo: 'acme/acme-theme', branch: 'main' };
   site = SiteSchema.parse({
     id: 'site-acme',
@@ -164,6 +165,8 @@ describe('deploy (job)', { timeout: 30_000 }, () => {
     expect(snap.result).toEqual({
       pushedSha: sha,
       run: { id: RUN_ID, url: RUN_URL, status: 'completed', conclusion: 'success', workflow: 'Deploy to WP Engine' },
+      mode: 'push',
+      historyId: expect.stringMatching(/^deploy_/),
     });
     expect(originSha(repo)).toBe(sha);
     expect(events.flatMap((e) => (e.type === 'step-start' ? [e.title] : []))).toEqual([

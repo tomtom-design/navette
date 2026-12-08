@@ -22,6 +22,16 @@ export interface DeployToolOptions {
   fallbackDirs?: readonly string[];
 }
 
+/** Only the tool options of a larger options object (never spreads unrelated fields into child processes). */
+export function deployTools(opts: DeployToolOptions): DeployToolOptions {
+  const t: DeployToolOptions = {};
+  if (opts.processEnv) t.processEnv = opts.processEnv;
+  if (opts.git) t.git = opts.git;
+  if (opts.gh) t.gh = opts.gh;
+  if (opts.fallbackDirs) t.fallbackDirs = opts.fallbackDirs;
+  return t;
+}
+
 export interface RunOptions {
   log?: LogSink;
   signal?: AbortSignal;

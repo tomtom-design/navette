@@ -163,6 +163,28 @@ export interface SyncDeps {
 // History (JSON lines)
 // ---------------------------------------------------------------------------
 
+/** Git deploy recorded in the sync history (`kind: 'deploy'`, direction 'push'). */
+export const DeployHistoryInfoSchema = z.object({
+  method: z.literal('git'),
+  mode: z.enum(['push', 'redeploy']),
+  /** GitHub `owner/name`. */
+  repo: z.string(),
+  branch: z.string(),
+  /** origin/<branch> before the push (null: new branch, or a redeploy of `sha`). */
+  fromSha: z.string().nullable(),
+  /** The deployed commit. */
+  sha: z.string(),
+  runId: z.number().int().optional(),
+  runUrl: z.string().optional(),
+  /** Conclusion of the GitHub Actions run when it was followed to its end. */
+  conclusion: z.string().nullable().optional(),
+});
+export type DeployHistoryInfo = z.infer<typeof DeployHistoryInfoSchema>;
+
+/**
+ * One line of `<dataDir>/history/<siteId>.jsonl`: a sync, or a git deploy (`kind: 'deploy'` + `deploy`).
+ * Migration-safe: entries written before `kind` existed have none and are syncs (see historyEntryKind).
+ */
 export const SyncHistoryEntrySchema = z.object({
   id: z.string(),
   planId: z.string(),
@@ -188,5 +210,13 @@ export const SyncHistoryEntrySchema = z.object({
   backups: z.array(z.object({ kind: z.string(), path: z.string().optional(), name: z.string().optional(), description: z.string() })),
   warnings: z.array(z.string()),
   error: z.object({ code: z.string().optional(), message: z.string() }).optional(),
+  /** Absent = 'sync' (entries written before deploys were recorded). */
+  kind: z.enum(['sync', 'deploy']).optional(),
+  deploy: DeployHistoryInfoSchema.optional(),
 });
 export type SyncHistoryEntry = z.infer<typeof SyncHistoryEntrySchema>;
+
+/** 'sync' or 'deploy' (an entry without `kind` is a sync). */
+export function historyEntryKind(entry: Pick<SyncHistoryEntry, 'kind'>): 'sync' | 'deploy' {
+  return entry.kind ?? 'sync';
+}

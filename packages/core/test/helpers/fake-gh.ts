@@ -3,6 +3,9 @@
  *   auth          `gh auth status` succeeds when true
  *   runList       queue of `gh run list` outputs (the last one repeats)
  *   runView       per run id, queue of `gh run view <id>` outputs (the last one repeats)
+ *   workflowRun   queue of `gh workflow run` results (the last one repeats): `{ "stdout": "..." }`, or nothing
+ *                 printed when absent (gh prints nothing when not on a terminal)
+ *   repoView      `gh repo view` output (default `{ "nameWithOwner": "acme/acme-theme" }`)
  * An entry `{ "__exit": n, "stderr": "..." }` makes that call fail. Every call's argv is appended to `calls`.
  */
 import { readFileSync } from 'node:fs';
@@ -13,6 +16,8 @@ export interface FakeGhState {
   auth: boolean;
   runList?: unknown[];
   runView?: Record<string, unknown[]>;
+  workflowRun?: unknown[];
+  repoView?: unknown;
 }
 
 export interface FakeGh {
@@ -53,6 +58,13 @@ if (args[0] === 'auth' && args[1] === 'status') {
   process.exit(1);
 }
 if (args[0] === 'run' && args[1] === 'list') reply(take(state.runList), []);
+if (args[0] === 'workflow' && args[1] === 'run') {
+  const v = take(state.workflowRun);
+  if (v && typeof v === 'object' && '__exit' in v) reply(v);
+  if (v && typeof v === 'object' && typeof v.stdout === 'string') process.stdout.write(v.stdout);
+  process.exit(0);
+}
+if (args[0] === 'repo' && args[1] === 'view') reply(state.repoView, { nameWithOwner: 'acme/acme-theme' });
 if (args[0] === 'run' && args[1] === 'view') {
   const id = args[2];
   const queue = (state.runView || {})[id];
@@ -91,13 +103,14 @@ export async function installFakeGh(dir: string, state: FakeGhState): Promise<Fa
   };
 }
 
-/** A JSON fixture of test/fixtures/gh, with `headSha` (runs) replaced when given. */
-export function ghFixture(name: string, overrides: { headSha?: string; databaseId?: number } = {}): unknown {
+/** A JSON fixture of test/fixtures/gh, with `headSha`, `databaseId`, `createdAt` (runs) replaced when given. */
+export function ghFixture(name: string, overrides: { headSha?: string; databaseId?: number; createdAt?: string } = {}): unknown {
   const data = JSON.parse(readFileSync(new URL(`../fixtures/gh/${name}.json`, import.meta.url), 'utf8')) as unknown;
   const patch = (o: Record<string, unknown>): Record<string, unknown> => ({
     ...o,
     ...(overrides.headSha && 'headSha' in o ? { headSha: overrides.headSha } : {}),
     ...(overrides.databaseId !== undefined && 'headSha' in o ? { databaseId: overrides.databaseId } : {}),
+    ...(overrides.createdAt !== undefined && 'createdAt' in o ? { createdAt: overrides.createdAt } : {}),
   });
   return Array.isArray(data) ? data.map((r) => patch(r as Record<string, unknown>)) : data;
 }
