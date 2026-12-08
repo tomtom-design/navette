@@ -44,7 +44,8 @@ export function hostDetail(env: Environment): string | undefined {
     case 'ssh':
       return `${env.host.user}@${env.host.host}`;
     case 'sftp':
-      return `${env.host.user}@${env.host.host}`;
+      // "SFTP · <host>" (the port when it is not 22).
+      return `${env.host.host}${env.host.port && env.host.port !== 22 ? `:${env.host.port}` : ''}`;
   }
 }
 

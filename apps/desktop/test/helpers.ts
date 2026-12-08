@@ -9,9 +9,10 @@ import { DemoNewSite } from '../src/main/service/demo/new-site.js';
 import { DemoRuntimeEdit } from '../src/main/service/demo/runtime-edit.js';
 import { DemoRuntime } from '../src/main/service/demo/runtime.js';
 import { DemoSetup } from '../src/main/service/demo/setup.js';
+import { DemoSftp } from '../src/main/service/demo/sftp.js';
 import { DemoSync } from '../src/main/service/demo/sync.js';
 import { DemoWpe } from '../src/main/service/demo/wpe.js';
-import type { DeployBackend, NewSiteBackend, WpeBackend } from '../src/main/service/backends.js';
+import type { DeployBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
 import { createNavetteService } from '../src/main/service/service.js';
 import type { NavetteServiceHost } from '../src/main/service/service.js';
 import type { ShellAdapter } from '../src/main/service/shell.js';
@@ -118,6 +119,8 @@ export interface ServiceFixture {
   registry: SiteRegistry;
   shell: FakeShell;
   clock: { now: number };
+  /** The demo SFTP backend (default): its pins, key changes and Keychain items. */
+  sftp: DemoSftp;
 }
 
 /** Service wired to the demo backend at speed 0 (instant) over a temp registry. */
@@ -139,6 +142,10 @@ export async function createTestService(
     newSite?: (runtime: DemoRuntime) => NewSiteBackend;
     /** Git deploy backend (default: the demo one, which never runs git or gh). */
     deploy?: () => DeployBackend;
+    /** SFTP backend (default: the demo one, which never connects nor runs `security`). */
+    sftp?: (demo: DemoSftp) => SftpBackend;
+    /** Process env the demo SFTP backend reads (NAVETTE_DEMO_SFTP); default empty. */
+    sftpEnv?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -151,6 +158,7 @@ export async function createTestService(
     new DemoRuntime({ listSites: () => registry.listSites(), speed, initiallyRunning: opts.running ?? [] }),
     opts.localTarget ? { localTarget: opts.localTarget } : {},
   );
+  const sftp = new DemoSftp({ speed, env: opts.sftpEnv ?? {} });
   const setup = new DemoSetup({ listSites: () => registry.listSites(), runtime, speed, initial: opts.setup ?? {}, now: () => clock.now, home: path.join(fx.base, 'home') });
   const service = createNavetteService({
     dataDir: fx.dataDir,
@@ -158,12 +166,13 @@ export async function createTestService(
       kind: 'demo',
       runtime,
       // Wired like select.ts: a preview of a stopped site fails with SYNC_LOCAL_UNAVAILABLE.
-      sync: new DemoSync({ speed, now: () => clock.now, localStatus: (site) => runtime.status(site) }),
+      sync: new DemoSync({ speed, now: () => clock.now, localStatus: (site) => runtime.status(site), sftpPreflight: (env) => sftp.preflight(env) }),
       setup,
       runtimeEdit: new DemoRuntimeEdit({ listSites: () => registry.listSites(), runtime, setupState: (site) => setup.state(site), speed, now: () => clock.now }),
       wpe: opts.wpe ? opts.wpe(registry) : new DemoWpe({ listSites: () => registry.listSites(), speed }),
       newSite: opts.newSite ? opts.newSite(runtime) : new DemoNewSite({ runtime, speed }),
       deploy: opts.deploy ? opts.deploy() : new DemoDeploy({ speed }),
+      sftp: opts.sftp ? opts.sftp(sftp) : sftp,
     },
     shell,
     local: { dataDir: fx.localDir, logsDir: false },
@@ -172,7 +181,7 @@ export async function createTestService(
     home: path.join(fx.base, 'home'),
     ...(opts.chooseFolder ? { chooseFolder: opts.chooseFolder } : {}),
   });
-  return { fx, service, registry, shell, clock };
+  return { fx, service, registry, shell, clock, sftp };
 }
 
 export function wpeEnv(id: string, name: string, install?: string, extra: Partial<Site['environments'][number]> = {}): Site['environments'][number] {

@@ -23,6 +23,7 @@ import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
+import type { SftpDraft, SftpPasswordInput, SftpPasswordSaved, SftpTestOptions, SftpTestView, SftpTrustResult, SftpTrustTarget } from './sftp.js';
 import type { SshIdentityView } from './ssh-identity.js';
 import type { UpdateStatus } from './updates.js';
 
@@ -398,6 +399,18 @@ export interface NavetteService {
     chooseSshPublicKey(): Promise<SshIdentityView>;
     resetSshPublicKey(): Promise<SshIdentityView>;
     resetSshAgentSocket(): Promise<SshIdentityView>;
+  };
+  /**
+   * SFTP-only environments: connection test, host key trust, password to the Keychain. Form values
+   * and ids only; a password goes renderer → main once (test or save) and never comes back.
+   */
+  environments: {
+    /** Connect read-only (no remote write; the host key is pinned on first use) and look at the WordPress root. */
+    testSftp(siteId: string, draft: SftpDraft, opts?: SftpTestOptions): Promise<SftpTestView>;
+    /** Forget the pinned host key (after an explicit confirmation); the next connection trusts the server's current key. */
+    trustSftpHostKey(siteId: string, target: SftpTrustTarget, opts: { confirmed: true }): Promise<SftpTrustResult>;
+    /** Write the password to the login keychain (service navette.sftp, account <user>@<host>:<port>); returns its reference. */
+    saveSftpPassword(input: SftpPasswordInput): Promise<SftpPasswordSaved>;
   };
   sites: {
     list(): Promise<Site[]>;

@@ -1,0 +1,179 @@
+import { AlertTriangle, CheckCircle2, CircleAlert, KeyRound, ShieldAlert } from 'lucide-react';
+import { useState } from 'react';
+import { missingWordPressParts, sftpProblem } from '../../../shared/sftp';
+import type { SftpHostKeyDetails, SftpProblem, SftpSecretMode, SftpTestView, SftpTrustTarget } from '../../../shared/sftp';
+import { ApiError, api, errorMessage } from '../lib/api';
+import { Button, cx, Spinner } from './ui';
+
+/** A problem in plain words: what happened, how to fix it, and the engine's own message as the detail. */
+export function ProblemBox({ problem, detail, className, ...data }: { problem: SftpProblem; detail?: string | undefined; className?: string; [data: `data-${string}`]: string }) {
+  return (
+    <div className={cx('flex items-start gap-2.5 rounded-[8px] bg-red-soft px-3 py-2.5 text-[12.5px] leading-snug', className)} role="alert" {...data}>
+      <AlertTriangle className="mt-px size-4 shrink-0 text-red" strokeWidth={2} />
+      <div className="min-w-0">
+        <div className="font-semibold">{problem.title}</div>
+        <div className="mt-0.5 text-fg">{problem.fix}</div>
+        {detail && <div className="selectable mt-1 text-[11.5px] break-words text-fg-2">{detail}</div>}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * SFTP_HOSTKEY_MISMATCH: the key trusted before vs the one the server presents now, and "Trust the New
+ * Key…" behind an explicit confirmation. Main forgets the pin (the renderer sends ids only); the next
+ * connection trusts and pins the server's key, then `onTrusted` runs (test again / preview again).
+ */
+export function HostKeyChanged({
+  siteId,
+  target,
+  details,
+  onTrusted,
+  className,
+}: {
+  siteId: string;
+  target: SftpTrustTarget;
+  details: SftpHostKeyDetails;
+  onTrusted?: (approved: string) => void;
+  className?: string;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const problem = sftpProblem('SFTP_HOSTKEY_MISMATCH')!;
+  const where = `${details.host}${details.port === 22 ? '' : `:${details.port}`}`;
+
+  const trust = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api.environments.trustSftpHostKey(siteId, target, { confirmed: true });
+      setConfirming(false);
+      onTrusted?.(details.actualFingerprint);
+    } catch (err) {
+      setError(err instanceof ApiError && err.code === 'SFTP_TEST_EXPIRED' ? 'This result is out of date: test the connection again.' : errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={cx('rounded-[8px] border border-red-dot/30 bg-red-soft px-3 py-2.5 text-[12.5px] leading-snug', className)} role="alert" data-sftp-hostkey="changed">
+      <div className="flex items-start gap-2.5">
+        <ShieldAlert className="mt-px size-4 shrink-0 text-red" strokeWidth={2} />
+        <div className="min-w-0 flex-1">
+          <div className="font-semibold">
+            {problem.title}: <span className="font-mono text-[12px]">{where}</span>
+          </div>
+          <div className="mt-0.5 text-fg">{problem.fix}</div>
+          <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[11.5px]">
+            <dt className="text-fg-2">Trusted before</dt>
+            <dd className="selectable font-mono break-all text-fg" data-fingerprint="expected">
+              {details.expectedFingerprint ?? 'unknown'}
+            </dd>
+            <dt className="text-fg-2">Presented now</dt>
+            <dd className="selectable font-mono break-all text-red" data-fingerprint="actual">
+              {details.actualFingerprint}
+            </dd>
+          </dl>
+          {confirming ? (
+            <div className="mt-2.5 rounded-[6px] bg-raised/70 px-2.5 py-2" data-sftp-trust-confirm>
+              <div className="text-fg">
+                Trust the new key only if your host confirms that the server presents <span className="font-mono text-[11.5px]">{details.actualFingerprint}</span>.
+                Navette forgets the old key and trusts the server’s key on the next connection.
+              </div>
+              <div className="mt-2 flex items-center gap-2">
+                <Button size="sm" variant="danger" loading={busy} onClick={() => void trust()}>
+                  Trust New Key
+                </Button>
+                <Button size="sm" disabled={busy} onClick={() => setConfirming(false)}>
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button size="sm" className="mt-2.5" icon={KeyRound} onClick={() => setConfirming(true)}>
+              Trust the New Key…
+            </Button>
+          )}
+          {error && <div className="mt-1.5 text-[11.5px] text-red">{error}</div>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export type SftpTestOutcome =
+  | { kind: 'idle' }
+  | { kind: 'testing'; source: SftpSecretMode; typed: boolean }
+  | { kind: 'ok'; result: SftpTestView; user: string; host: string; port: number; approved?: string }
+  | { kind: 'hostkey'; details: SftpHostKeyDetails }
+  | { kind: 'error'; problem: SftpProblem; detail?: string };
+
+/** What Test Connection found: the host key (pinned now, or known), the login, the WordPress root. */
+export function SftpTestResult({ outcome }: { outcome: SftpTestOutcome }) {
+  if (outcome.kind === 'idle' || outcome.kind === 'hostkey') return null;
+  if (outcome.kind === 'testing') {
+    return (
+      <div className="mt-2 flex items-center gap-2 text-[12px] text-fg-2" data-sftp-test="testing">
+        <Spinner />
+        {outcome.typed || outcome.source === 'keychain'
+          ? outcome.typed
+            ? 'Connecting… nothing is written on the server.'
+            : 'Connecting… macOS may ask to allow Keychain access.'
+          : 'Connecting… 1Password may ask you to approve with Touch ID.'}
+      </div>
+    );
+  }
+  if (outcome.kind === 'error') return <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} data-sftp-test="error" />;
+  const { result: r, approved } = outcome;
+  const missing = missingWordPressParts(r.root.found);
+  const keyChangedAgain = approved !== undefined && approved !== r.hostKey.fingerprint;
+  return (
+    <div className="mt-2 rounded-[8px] border border-card-border bg-card px-3 py-2.5 text-[12.5px] leading-snug shadow-[var(--card-shadow)]" data-sftp-test="ok">
+      <Line ok>
+        Connected as <span className="font-mono text-[12px]">{outcome.user}</span> to{' '}
+        <span className="font-mono text-[12px]">
+          {outcome.host}
+          {outcome.port === 22 ? '' : `:${outcome.port}`}
+        </span>
+        . Nothing was written on the server.
+      </Line>
+      <Line ok={!keyChangedAgain} warn={keyChangedAgain}>
+        {keyChangedAgain
+          ? 'The server now presents yet another key than the one you trusted:'
+          : r.hostKey.pinned === 'new'
+            ? 'Host key trusted on this first connection:'
+            : 'Host key matches the trusted one:'}
+        <span className="selectable mt-0.5 block font-mono text-[11.5px] break-all text-fg-2" data-sftp-fingerprint={r.hostKey.pinned}>
+          {r.hostKey.fingerprint}
+        </span>
+      </Line>
+      {!r.root.exists ? (
+        <Line warn>
+          <span className="font-mono text-[12px]">{r.root.path}</span> doesn’t exist on the server: check the WordPress root.
+        </Line>
+      ) : r.root.looksLikeWordPress ? (
+        <Line ok>
+          <span className="font-mono text-[12px]">{r.root.path}</span> looks like WordPress
+          {r.root.found.includes('../wp-config.php') ? ' (wp-config.php one level up)' : ''}.
+        </Line>
+      ) : (
+        <Line warn>
+          <span className="font-mono text-[12px]">{r.root.path}</span> doesn’t look like WordPress: no {missing.join(', ')}.
+        </Line>
+      )}
+      {r.demo && <div className="mt-1 pl-6 text-[11px] text-fg-3">Demo backend: no server was contacted.</div>}
+    </div>
+  );
+}
+
+function Line({ ok, warn, children }: { ok?: boolean; warn?: boolean; children: React.ReactNode }) {
+  const Icon = warn ? CircleAlert : CheckCircle2;
+  return (
+    <div className="flex items-start gap-2 py-[2px]">
+      <Icon className={cx('mt-px size-4 shrink-0', warn ? 'text-orange' : ok ? 'text-green' : 'text-fg-3')} strokeWidth={2.2} />
+      <div className="min-w-0 flex-1">{children}</div>
+    </div>
+  );
+}

@@ -23,6 +23,7 @@ import type { MethodArgs, ServiceMethod } from '../shared/ipc.js';
 import type { IpcResult, NavetteService } from '../shared/types.js';
 import { SettingsPatchSchema } from './service/settings.js';
 import { NotificationEmailSchema, WpeKeychainInputSchema, WpeRefsInputSchema } from './service/wpe.js';
+import { SftpDraftSchema, SftpPasswordInputSchema, SftpTestOptionsSchema, SftpTrustOptionsSchema, SftpTrustTargetSchema } from './service/sftp.js';
 
 // ---------------------------------------------------------------------------
 // Argument schemas
@@ -181,6 +182,11 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'connections.chooseSshPublicKey': none,
   'connections.resetSshPublicKey': none,
   'connections.resetSshAgentSocket': none,
+  // SFTP environments: form values and ids only. The password is sent once (test or save), never returned;
+  // `keychain:` references are derived in main; trusting a new host key needs the confirmation flag.
+  'environments.testSftp': z.tuple([IdSchema, SftpDraftSchema, SftpTestOptionsSchema.optional()]),
+  'environments.trustSftpHostKey': z.tuple([IdSchema, SftpTrustTargetSchema, SftpTrustOptionsSchema]),
+  'environments.saveSftpPassword': z.tuple([SftpPasswordInputSchema]),
   'sites.list': none,
   'sites.get': id,
   'sites.update': z.tuple([IdSchema, SiteUpdateSchema]),

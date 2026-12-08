@@ -1,10 +1,13 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, Ban, Check, CircleDashed, Copy, Inbox, Loader2, MinusCircle, X, XCircle } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { hostKeyDetailsOf } from '../../../shared/sftp';
+import { syncProblem } from '../../../shared/sync-view';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
 import { api, errorMessage } from '../lib/api';
 import { bytes, clockTime, duration, relativeTime } from '../lib/format';
 import { addJobEvents, isActive, isBackgroundJob, jobSummary, setState, toast, useStore } from '../lib/store';
+import { HostKeyChanged, ProblemBox } from './SftpParts';
 import { Button, cx, IconButton, Segmented } from './ui';
 
 type LogEvent = Extract<JobEvent, { type: 'log' }>;
@@ -189,6 +192,11 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   const pct = job.progress?.total ? Math.min(100, (job.progress.current / job.progress.total) * 100) : undefined;
   const elapsed = job.startedAt ? (job.endedAt ?? now) - job.startedAt : 0;
   const summary = useStore((s) => jobSummary(s, job));
+  // A sync that failed over SFTP: the fix in plain words; a changed host key can be trusted from here.
+  const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
+  const envId = typeof job.meta?.envId === 'string' ? job.meta.envId : undefined;
+  const hostKey = job.kind.startsWith('sync.') && job.error?.code === 'SFTP_HOSTKEY_MISMATCH' ? hostKeyDetailsOf(job.error) : undefined;
+  const problem = job.status === 'failed' ? syncProblem(job.error?.code) : undefined;
 
   return (
     <>
@@ -212,6 +220,11 @@ function JobDetail({ job }: { job: JobSnapshot }) {
           </Button>
         )}
       </div>
+      {hostKey && siteId && envId ? (
+        <HostKeyChanged className="mx-4 mb-2 shrink-0" siteId={siteId} target={{ envId }} details={hostKey} />
+      ) : (
+        problem && <ProblemBox className="mx-4 mb-2 shrink-0" problem={problem} data-job-problem={job.error?.code ?? ''} />
+      )}
       {steps.length > 0 && (
         <div className="flex shrink-0 flex-wrap gap-1.5 px-4 pb-2">
           {steps.map((s, i) => (

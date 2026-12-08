@@ -18,6 +18,7 @@ export interface JobMeta {
     | 'create'
     | 'wpe-test'
     | 'wpe-installs'
+    | 'sftp-test'
     | 'runtime-change'
     | 'runtime-revert'
     | 'deploy-plan'

@@ -55,6 +55,10 @@ export const SCREENSHOT_SCENES = [
   'update-available',
   'update-ready',
   'update-error',
+  // SFTP-only environments (T40): the edit form, Test Connection (key trusted on first use), a changed host key.
+  'env-sftp',
+  'env-sftp-test-ok',
+  'env-sftp-hostkey-changed',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

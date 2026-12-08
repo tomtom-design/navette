@@ -17,6 +17,7 @@ import type {
   RuntimeChoices,
 } from '@navette/core';
 import type { NewSiteBackend, NewSitePlanInput, NewSiteRunInput } from '../backends.js';
+import { transportOptions } from './sync.js';
 
 /** The core functions this adapter calls (fakes in tests). */
 export interface CoreNewSiteApi {
@@ -33,6 +34,8 @@ export class CoreNewSiteBackend implements NewSiteBackend {
   constructor(
     private readonly runtime: DdevRuntime,
     core: Partial<CoreNewSiteApi> = {},
+    /** Pinned SFTP host keys (`<dataDir>/sftp_known_hosts.json`): a copy of an SFTP environment checks its key like a sync. */
+    private readonly sftpKnownHostsFile?: string,
   ) {
     this.core = { ...CORE, ...core };
   }
@@ -50,8 +53,8 @@ export class CoreNewSiteBackend implements NewSiteBackend {
       runtime: this.runtime,
       registry: opts.registry,
       sitesRoot: opts.sitesRoot,
-      // The clone's pull connects like a sync: Navette's own key for environments in `navette` identity mode.
-      ...(opts.sshIdentity ? { transportOptions: { ssh: { identity: opts.sshIdentity } } } : {}),
+      // The clone's pull connects like a sync: Navette's own key for environments in `navette` identity mode, Navette's SFTP pins.
+      ...transportOptions(opts.sshIdentity, this.sftpKnownHostsFile),
     });
   }
 }

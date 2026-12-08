@@ -47,6 +47,8 @@ export function localReadiness(state: RuntimeState | undefined, setup?: SiteSetu
 export interface FlowError {
   message: string;
   code?: string;
+  /** What main sent with the error (e.g. a changed SFTP host key's fingerprints). */
+  details?: Record<string, unknown>;
 }
 
 export type StartThenPlanState<P> =
@@ -84,7 +86,12 @@ const FINAL: ReadonlySet<JobStatus> = new Set(['succeeded', 'failed', 'cancelled
 function toFlowError(err: unknown): FlowError {
   const message = err instanceof Error ? err.message : String(err);
   const code = (err as { code?: unknown } | null)?.code;
-  return typeof code === 'string' ? { message, code } : { message };
+  const details = (err as { details?: unknown } | null)?.details;
+  return {
+    message,
+    ...(typeof code === 'string' ? { code } : {}),
+    ...(details && typeof details === 'object' ? { details: details as Record<string, unknown> } : {}),
+  };
 }
 
 export class StartThenPlan<P> {

@@ -23,6 +23,9 @@ import type {
   RuntimeChangeResult,
   RuntimeChoices,
   RuntimeProvider,
+  SftpConnectionTest,
+  SftpConnectionTestOptions,
+  SftpTestHost,
   Site,
   SiteRegistry,
   SiteSetupState,
@@ -217,6 +220,25 @@ export interface DeployBackend {
   reset?(): void;
 }
 
+/**
+ * SFTP-only environments (core: testSftpConnection, forgetSftpHostKey, Keychain writes). Real: ssh2 and
+ * `security`. Demo: simulated servers, host key pins and an in-memory "keychain" that keeps no password.
+ */
+export interface SftpBackend {
+  /**
+   * Core's read-only testSftpConnection (`knownHostsFile`: Navette's pins under its data dir, never
+   * ~/.ssh). Throws core's typed SFTP_* / SECRET_* errors; the password is never in one.
+   */
+  test(host: SftpTestHost, opts: SftpConnectionTestOptions): Promise<SftpConnectionTest>;
+  /** Remove a pinned host key; resolves whether one existed. */
+  forgetHostKey(knownHostsFile: string, host: string, port: number): Promise<boolean>;
+  keychainSetPassword(service: string, account: string, password: string): Promise<void>;
+  /** Resolves false when no such item existed. */
+  keychainDeletePassword(service: string, account: string): Promise<boolean>;
+  /** Demo only: forget simulated pins, key changes and Keychain items (screenshot passes). */
+  reset?(): void;
+}
+
 export interface Backends {
   kind: BackendKind;
   runtime: RuntimeBackend;
@@ -232,4 +254,6 @@ export interface Backends {
   sshIdentity?: SshIdentityBackend;
   /** Absent (tests): git deploys report DEPLOY_UNAVAILABLE; nothing is called. */
   deploy?: DeployBackend;
+  /** Absent (tests): SFTP tests, host key trust and Keychain writes report SFTP_UNAVAILABLE; nothing is called. */
+  sftp?: SftpBackend;
 }

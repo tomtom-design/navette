@@ -78,6 +78,7 @@ import { UpdateController } from './updater.js';
 import type { UpdaterAdapter } from './updater.js';
 import type { UpdateDisabledReason } from '../../shared/updates.js';
 import { WpeCredentials, WpeSettingsStore } from './wpe.js';
+import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
 
 export interface CreateServiceOptions {
   dataDir: string;
@@ -180,6 +181,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const listedRuns = new Map<string, Map<number, { url: string; repo: string }>>();
   /** WP Engine API credentials: references in `<dataDir>/wpengine-api.json`, values only ever in main. */
   const wpe = new WpeCredentials(new WpeSettingsStore(opts.dataDir), opts.backends.wpe);
+  /** SFTP-only environments: connection test, host key trust, Keychain passwords (values only ever in main). */
+  const sftp = new SftpEnvironments({ dataDir: opts.dataDir, kind: opts.backends.kind, hub, backend: opts.backends.sftp, now });
   /** Last active-theme detection per site (the buttons reuse it for a while instead of asking WordPress again). */
   const themes = new Map<string, { theme: ActiveTheme | undefined; at: number }>();
   const THEME_REUSE_MS = 2 * 60_000;
@@ -499,16 +502,31 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
 
     connections,
 
+    environments: {
+      testSftp: async (siteId, draft, testOpts = {}) => sftp.test(await requireSite(siteId), draft, testOpts),
+      trustSftpHostKey: async (siteId, target, trustOpts) => {
+        // IPC requires the flag; the service checks it too (other callers: CLI-like tests).
+        if (trustOpts?.confirmed !== true) throw new NavetteError('CONFIRMATION_REQUIRED', 'Confirm that you trust the new host key first.');
+        return sftp.trust(await requireSite(siteId), target);
+      },
+      saveSftpPassword: (input) => sftp.savePassword(input),
+    },
+
     sites: {
       list: async () =>
         (await Promise.all((await registry.listSites()).map(shown))).sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' })),
       get: async (id) => shown(await requireSite(id)),
       update: async (id, patch: SiteUpdate) => {
         const site = await requireSite(id);
+        // SFTP hosts: https public URL, safe root, a password reference main can vouch for (before anything is written).
+        for (const { env, before } of storedEnvironments(site, patch)) assertSftpEnvironment(env, before);
+        const keychainBefore = navetteSftpAccounts(await registry.listSites());
         if (patch.name !== undefined) await registry.updateSite(site.id, { name: patch.name });
         for (const envId of patch.removeEnvironments ?? []) await registry.removeEnvironment(site.id, envId);
         for (const u of patch.updateEnvironments ?? []) await registry.updateEnvironment(site.id, u.id, u.patch);
         for (const e of patch.addEnvironments ?? []) await registry.addEnvironment(site.id, e);
+        // A Keychain password Navette wrote that no environment uses any more is deleted, not orphaned.
+        await sftp.collectKeychain(keychainBefore, navetteSftpAccounts(await registry.listSites()));
         events.emit({ type: 'sites-changed' });
         return requireSite(site.id);
       },
@@ -763,7 +781,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         );
         const snap = await job.done;
         if (snap.status !== 'succeeded' || !job.result) {
-          throw new NavetteError(snap.error?.code ?? 'SYNC_PLAN_FAILED', snap.error?.message ?? 'Could not build the preview');
+          // A changed SFTP host key keeps its fingerprints: the sheet shows them and offers "Trust the New Key".
+          throw rendererJobError(snap.error, 'SYNC_PLAN_FAILED', 'Could not build the preview');
         }
         const plan = job.result;
         // Never let an engine lower protection: core's rule decides.
@@ -829,7 +848,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         );
         const snap = await job.done;
         if (snap.status !== 'succeeded' || !job.result) {
-          throw new NavetteError(snap.error?.code ?? 'SYNC_TABLES_FAILED', snap.error?.message ?? 'Could not list the tables');
+          throw rendererJobError(snap.error, 'SYNC_TABLES_FAILED', 'Could not list the tables');
         }
         return job.result;
       },

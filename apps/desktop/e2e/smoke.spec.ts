@@ -175,6 +175,65 @@ test('settings › connections: Navette SSH key status and the per-environment i
   await expect(sheet).toBeHidden();
 });
 
+test('SFTP environment: added with a Keychain password, connection tested, a changed host key trusted (demo)', async ({ page, navette }) => {
+  await main(page).getByRole('button', { name: 'Add Environment' }).first().click();
+  const sheet = page.getByRole('dialog', { name: 'Add environment' });
+  await expect(sheet.getByRole('radio', { name: 'Development' })).toBeChecked();
+  await sheet.getByRole('radio', { name: 'SFTP only' }).click();
+  await sheet.getByRole('textbox', { name: 'Host name' }).fill('files.ateliernord.example');
+  await sheet.getByRole('textbox', { name: 'User' }).fill('ateliernord');
+  await sheet.getByRole('textbox', { name: 'WordPress root' }).fill('/var/www/ateliernord');
+  // Plain http is refused until allowed (unprotected environments only).
+  await sheet.getByRole('textbox', { name: 'Public URL' }).fill('http://dev.ateliernord.example');
+  await expect(sheet.getByText('Use an https:// public URL, or allow insecure HTTP for this environment.')).toBeVisible();
+  await expect(sheet.getByRole('checkbox', { name: /Allow insecure HTTP/ })).toBeVisible();
+  await sheet.getByRole('textbox', { name: 'Public URL' }).fill('https://dev.ateliernord.example');
+  await expect(sheet.getByRole('checkbox', { name: /Allow insecure HTTP/ })).toHaveCount(0);
+  await sheet.getByRole('radio', { name: 'Keychain' }).click();
+  await sheet.getByLabel('Password', { exact: true }).fill('demo-only-password');
+
+  const testButton = sheet.getByRole('button', { name: 'Test Connection' });
+  await testButton.click();
+  const ok = sheet.locator('[data-sftp-test="ok"]');
+  await expect(ok).toContainText('Host key trusted on this first connection');
+  await expect(ok).toContainText('/var/www/ateliernord looks like WordPress');
+  const firstKey = await ok.locator('[data-sftp-fingerprint]').textContent();
+
+  // The server presents another key (demo switch, read by main on each connection).
+  await navette.app.evaluate(() => {
+    process.env.NAVETTE_DEMO_SFTP = 'hostkey-changed';
+  });
+  try {
+    await testButton.click();
+    const warning = sheet.locator('[data-sftp-hostkey="changed"]');
+    await expect(warning).toContainText('The server’s identity changed');
+    await expect(warning.locator('[data-fingerprint="expected"]')).toHaveText(firstKey ?? '');
+    const newKey = (await warning.locator('[data-fingerprint="actual"]').textContent()) ?? '';
+    expect(newKey).toMatch(/^SHA256:/);
+    expect(newKey).not.toBe(firstKey);
+    await warning.getByRole('button', { name: 'Trust the New Key…' }).click();
+    await warning.getByRole('button', { name: 'Trust New Key' }).click();
+    await expect(ok.locator('[data-sftp-fingerprint="new"]')).toHaveText(newKey);
+  } finally {
+    await navette.app.evaluate(() => {
+      delete process.env.NAVETTE_DEMO_SFTP;
+    });
+  }
+
+  await sheet.getByRole('button', { name: 'Add Environment' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(main(page).getByText('files.ateliernord.example')).toBeVisible();
+
+  // Leave the shared app state as found.
+  await main(page).getByRole('button', { name: 'Edit environment' }).last().click();
+  const edit = page.getByRole('dialog', { name: 'Edit environment' });
+  await expect(edit.getByLabel('Password', { exact: true })).toHaveAttribute('placeholder', 'Saved in Keychain');
+  await edit.getByRole('button', { name: 'Remove Environment' }).click();
+  await edit.getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(edit).toBeHidden();
+  await expect(main(page).getByText('files.ateliernord.example')).toHaveCount(0);
+});
+
 test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {
   await sidebar(page).getByRole('button', { name: 'New Site… (⌘N)' }).click();
   const sheet = page.getByRole('dialog', { name: 'New Site' });

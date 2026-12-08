@@ -10,10 +10,13 @@ declare global {
 /** Error from the main process, with its stable `code` (e.g. CONFIRMATION_REQUIRED). */
 export class ApiError extends Error {
   readonly code: string | undefined;
+  /** Structured details main chose to send (e.g. a changed SFTP host key's fingerprints). */
+  readonly details: Record<string, unknown> | undefined;
   constructor(err: SerializedError) {
     super(err.message);
     this.name = err.name;
     this.code = err.code;
+    this.details = err.details;
   }
 }
 

@@ -12,6 +12,7 @@ import {
   planWpeApi,
   requiresConfirmation,
   serializeError,
+  sftpHomeHostBlocker,
   SYNC_PLAN_VERSION,
   toDbPlan,
   WPE_PURGE_CACHE_TYPES,
@@ -50,6 +51,11 @@ export interface DemoSyncOptions {
    * real transport does (SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE). Omitted: always connects.
    */
   sshPreflight?: (env: Environment, settings: SshIdentitySettings | undefined) => Promise<void>;
+  /**
+   * The SFTP host key check (DemoSftp's pins): when given, a changed key fails the connection like core
+   * (SFTP_HOSTKEY_MISMATCH). Omitted: always connects.
+   */
+  sftpPreflight?: (env: Environment) => Promise<void>;
 }
 
 /**
@@ -62,6 +68,7 @@ export class DemoSync implements SyncBackend {
   private readonly now: () => number;
   private readonly localStatus: DemoSyncOptions['localStatus'];
   private readonly sshPreflight: DemoSyncOptions['sshPreflight'];
+  private readonly sftpPreflight: DemoSyncOptions['sftpPreflight'];
   private readonly historyBySite = new Map<string, SyncHistoryEntry[]>();
 
   constructor(opts: DemoSyncOptions = {}) {
@@ -69,10 +76,12 @@ export class DemoSync implements SyncBackend {
     this.now = opts.now ?? Date.now;
     this.localStatus = opts.localStatus;
     this.sshPreflight = opts.sshPreflight;
+    this.sftpPreflight = opts.sftpPreflight;
   }
 
   async tables(input: { site: Site; env: Environment; direction: SyncDirection; sshIdentity?: SshIdentitySettings }): Promise<DbTableInfo[]> {
     await this.sshPreflight?.(input.env, input.sshIdentity);
+    await this.sftpPreflight?.(input.env);
     return demoTables(input.site.id, `${input.env.id}:${input.direction}`).map(({ name, bytes }) => ({ name, bytes }));
   }
 
@@ -90,7 +99,8 @@ export class DemoSync implements SyncBackend {
 
     const remote = await ctx.step(`Connect to ${env.name}`, async () => {
       await this.sshPreflight?.(env, input.sshIdentity);
-      ctx.log('info', `ssh -o BatchMode=yes ${label} (demo)`, { stream: 'system' });
+      await this.sftpPreflight?.(env);
+      ctx.log('info', env.host.type === 'sftp' ? `connect ${label} (demo)` : `ssh -o BatchMode=yes ${label} (demo)`, { stream: 'system' });
       await d(350);
       ctx.log('info', 'WordPress 6.9.1 · PHP 8.2.29 · wp-cli 2.12.0', { stream: 'stdout' });
       return remoteEndpoint(env, input.remoteUrlHint);
@@ -179,7 +189,8 @@ export class DemoSync implements SyncBackend {
       destination: direction === 'pull' ? { side: 'local', url: local.url } : { side: 'remote', url: remote.url },
       transport: { kind: env.host.type === 'sftp' ? 'sftp' : 'ssh', label },
       warnings,
-      blockers: [],
+      // SFTP: the WordPress the DB bridge reaches must be the public URL's site (core's blocker, same wording).
+      blockers: env.host.type === 'sftp' ? [sftpHomeHostBlocker(env.host, remote.url)].filter((b): b is string => !!b) : [],
       requiresConfirmation: needsConfirm,
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);

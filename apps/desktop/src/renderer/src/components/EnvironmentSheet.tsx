@@ -2,14 +2,18 @@ import { ChevronDown, ChevronRight, GitBranch, Lock, Plus, Trash2 } from 'lucide
 import { useEffect, useMemo, useState } from 'react';
 import { candidatesFor, codeDeployOf, codeDeployProblem, codeLabel, draftOf, sameCodeDeploy } from '../../../shared/deploy';
 import type { CodeDeployCandidate, CodeDeployDetection, CodeDeployDraft } from '../../../shared/deploy';
+import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
+import type { SftpDraft, SftpSecretMode } from '../../../shared/sftp';
 import { sshIdentityOf, withSshIdentity } from '../../../shared/ssh-identity';
 import type { EnvSshIdentity, SshIdentityMode } from '../../../shared/ssh-identity';
 import type { EnvironmentInput, Host } from '../../../shared/types';
-import { api, errorMessage } from '../lib/api';
+import { ApiError, api, errorMessage } from '../lib/api';
 import { capitalize } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
+import { HostKeyChanged, SftpTestResult } from './SftpParts';
+import type { SftpTestOutcome } from './SftpParts';
 import { Banner } from './SyncSheet';
-import { Button, CloseButton, Segmented, Sheet, SheetFooter, Switch, TextField } from './ui';
+import { Button, Checkbox, CloseButton, Segmented, Sheet, SheetFooter, Switch, TextField } from './ui';
 
 type HostType = Host['type'];
 type SshOptions = NonNullable<Extract<Host, { type: 'ssh' }>['ssh']>;
@@ -43,11 +47,43 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
   const [root, setRoot] = useState(h && h.type !== 'wpengine' ? h.root : '');
   const [wpCli, setWpCli] = useState(h?.type === 'ssh' ? (h.wpCliPath ?? '') : '');
   const [publicUrl, setPublicUrl] = useState(h?.type === 'sftp' ? h.publicUrl : '');
+  const savedSftp = h?.type === 'sftp' ? h : undefined;
+  const [allowInsecure, setAllowInsecure] = useState(savedSftp?.allowInsecureHttp === true);
+  /** SFTP password: the user's 1Password reference, or typed once and kept in the login keychain by main. */
+  const [secretMode, setSecretMode] = useState<SftpSecretMode>(sftpSecretMode(savedSftp?.secretRef));
+  const [opRef, setOpRef] = useState(savedSftp?.secretRef.startsWith('op://') ? savedSftp.secretRef : '');
+  /** Keychain mode only: typed, sent to main once (test or save), cleared after saving. */
+  const [password, setPassword] = useState('');
+  const [testOutcome, setTestOutcome] = useState<SftpTestOutcome>({ kind: 'idle' });
   /** `ssh.identity` as set on the environment (undefined: the host type's default). */
   const [identity, setIdentity] = useState<SshIdentityMode | undefined>(h && h.type !== 'sftp' ? h.ssh?.identity : undefined);
   const [url, setUrl] = useState(existing?.url ?? '');
   const name = nameChoice === 'custom' ? customName.trim().toLowerCase() : nameChoice;
   const [prot, setProt] = useState<boolean>(existing?.protected ?? name === 'production');
+  const portNum = port ? Number(port) : undefined;
+  /** The saved Keychain item still names this server (user, host and port unchanged). */
+  const keychainSaved =
+    !!savedSftp &&
+    savedSftp.secretRef.startsWith('keychain:') &&
+    savedSftp.user === user &&
+    savedSftp.host === host &&
+    (savedSftp.port ?? SFTP_DEFAULT_PORT) === (portNum ?? SFTP_DEFAULT_PORT);
+  /** Host, user or port changed: the saved Keychain item no longer applies (main removes it once unused). */
+  const keychainMoved = !!savedSftp && savedSftp.secretRef.startsWith('keychain:') && !keychainSaved;
+  const insecureUrl = isInsecurePublicUrl(publicUrl);
+  /** Insecure HTTP only for an unprotected environment whose public URL needs it (main enforces it too). */
+  const insecureAllowed = !prot && insecureUrl && allowInsecure;
+  const sftpProblems = useMemo(() => {
+    if (type !== 'sftp') return [];
+    const hostProblem = sftpHostProblem({ host, port: portNum, user, root, publicUrl, allowInsecureHttp: insecureAllowed }, prot);
+    const secretProblem = sftpSecretProblem(secretMode, { opRef, password, saved: keychainSaved, user, host });
+    return [hostProblem, secretProblem].filter((p): p is string => !!p);
+  }, [type, host, portNum, user, root, publicUrl, insecureAllowed, prot, secretMode, opRef, password, keychainSaved]);
+
+  // A result describes the fields it was run with: any change makes it stale.
+  useEffect(() => {
+    setTestOutcome({ kind: 'idle' });
+  }, [type, host, port, user, root, publicUrl, insecureAllowed, prot, secretMode, opRef]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -74,17 +110,17 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
     else if (taken.has(name)) p.push(`${site?.name} already has a ${name} environment.`);
     if (url && !isUrl(url)) p.push('The site URL must start with https:// or http://.');
     if (type === 'wpengine' && install && !INSTALL_RE.test(install)) p.push('Install names are 3-14 lowercase letters/digits, starting with a letter.');
-    if (type !== 'wpengine') {
+    if (type === 'ssh') {
       if (!host) p.push('Enter the host.');
       if (!user) p.push('Enter the user.');
       if (!root.startsWith('/')) p.push('The WordPress root must be an absolute path.');
       if (port && !(Number(port) >= 1 && Number(port) <= 65535)) p.push('Invalid port.');
-      if (type === 'sftp' && !isUrl(publicUrl)) p.push('SFTP hosts need the public URL of the docroot.');
     }
+    p.push(...sftpProblems);
     const codeProblem = codeOn ? codeDeployProblem(code) : undefined;
     if (codeProblem) p.push(codeProblem);
     return p;
-  }, [name, taken, site, url, type, install, host, user, root, port, publicUrl, codeOn, code]);
+  }, [name, taken, site, url, type, install, host, user, root, port, sftpProblems, codeOn, code]);
 
   if (!site) return null;
 
@@ -97,7 +133,52 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
   };
   const idInfo = type === 'sftp' ? undefined : sshIdentityOf(type, { ...prevSsh(type), identity });
 
-  const buildHost = (): Host => {
+  /** The SFTP form as Test Connection sends it (no password, no `keychain:` reference: main derives it). */
+  const sftpDraft = (): SftpDraft => ({
+    host,
+    ...(portNum !== undefined ? { port: portNum } : {}),
+    user,
+    root,
+    publicUrl,
+    ...(insecureAllowed ? { allowInsecureHttp: true } : {}),
+    protected: prot,
+    secret: secretMode === 'op' ? { kind: 'op', ref: opRef.trim() } : { kind: 'keychain' },
+  });
+
+  const testSftp = async (approved?: string) => {
+    if (sftpProblems.length) return;
+    const typed = secretMode === 'keychain' && !!password;
+    setTestOutcome({ kind: 'testing', source: secretMode, typed });
+    try {
+      const result = await api.environments.testSftp(site.id, sftpDraft(), {
+        ...(typed ? { password } : {}),
+        ...(existing ? { envId: existing.id } : {}),
+      });
+      setTestOutcome({ kind: 'ok', result, user, host, port: portNum ?? SFTP_DEFAULT_PORT, ...(approved ? { approved } : {}) });
+    } catch (err) {
+      const details = err instanceof ApiError ? hostKeyDetailsOf(err) : undefined;
+      if (details?.testId) {
+        setTestOutcome({ kind: 'hostkey', details });
+        return;
+      }
+      const code = err instanceof ApiError ? err.code : undefined;
+      const problem = sftpProblem(code, typed ? undefined : secretMode) ?? { title: 'The connection test failed', fix: 'Check the fields, then test again.' };
+      setTestOutcome({ kind: 'error', problem, detail: errorMessage(err) });
+    }
+  };
+
+  /** `secretRef` of the saved host: the 1Password reference, the password just saved to the Keychain, or the saved item. */
+  const sftpSecretRef = async (): Promise<string> => {
+    if (secretMode === 'op') return opRef.trim();
+    if (password) {
+      const saved = await api.environments.saveSftpPassword({ user, host, ...(portNum !== undefined ? { port: portNum } : {}), password });
+      setPassword('');
+      return saved.secretRef;
+    }
+    return savedSftp!.secretRef; // keychainSaved (sftpSecretProblem requires a password otherwise)
+  };
+
+  const buildHost = (secretRef?: string): Host => {
     const p = port ? { port: Number(port) } : {};
     switch (type) {
       case 'wpengine': {
@@ -121,8 +202,9 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
           root,
           ...p,
           publicUrl,
-          // Keychain item name; the password itself is never stored in the registry.
-          secretRef: existing?.host.type === 'sftp' ? existing.host.secretRef : `navette.sftp.${site.slug}.${name}`,
+          ...(insecureAllowed ? { allowInsecureHttp: true } : {}),
+          // A reference only (1Password or Keychain): the password itself is never in the registry.
+          secretRef: secretRef ?? '',
         };
     }
   };
@@ -132,8 +214,14 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
     setSaving(true);
     setError(undefined);
     const codeDeploy = codeOn ? codeDeployOf(code) : undefined;
-    const env: EnvironmentInput = { name, host: buildHost(), protected: prot, ...(url ? { url } : {}), ...(codeDeploy ? { codeDeploy } : {}) };
     try {
+      const env: EnvironmentInput = {
+        name,
+        host: buildHost(type === 'sftp' ? await sftpSecretRef() : undefined),
+        protected: prot,
+        ...(url ? { url } : {}),
+        ...(codeDeploy ? { codeDeploy } : {}),
+      };
       if (existing) {
         // `url: undefined` / `codeDeploy: undefined` clear previous values (the registry merges patches).
         await api.sites.update(site.id, { updateEnvironments: [{ id: existing.id, patch: { ...env, url: url || undefined, codeDeploy } }] });
@@ -208,15 +296,17 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
           <>
             <FormRow label="Host">
               <div className="flex gap-2">
-                <TextField mono value={host} onChange={(e) => setHost(e.target.value.trim())} placeholder="ssh.example.com" />
-                <TextField mono value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))} placeholder="22" className="w-[72px]" />
+                <TextField mono aria-label="Host name" value={host} onChange={(e) => setHost(e.target.value.trim())} placeholder={type === 'sftp' ? 'sftp.example.com' : 'ssh.example.com'} />
+                <div className="w-[72px] shrink-0">
+                  <TextField mono aria-label="Port" value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))} placeholder="22" />
+                </div>
               </div>
             </FormRow>
             <FormRow label="User">
-              <TextField mono value={user} onChange={(e) => setUser(e.target.value.trim())} placeholder="deploy" />
+              <TextField mono aria-label="User" value={user} onChange={(e) => setUser(e.target.value.trim())} placeholder="deploy" />
             </FormRow>
             <FormRow label="WordPress root" hint="Absolute path of the remote docroot.">
-              <TextField mono value={root} onChange={(e) => setRoot(e.target.value.trim())} placeholder="/var/www/html" />
+              <TextField mono aria-label="WordPress root" value={root} onChange={(e) => setRoot(e.target.value.trim())} placeholder="/var/www/html" />
             </FormRow>
             {type === 'ssh' && (
               <FormRow label="WP-CLI path" hint="Optional; defaults to wp on the PATH.">
@@ -225,11 +315,77 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
             )}
             {type === 'sftp' && (
               <>
-                <FormRow label="Public URL" hint="Where the docroot is served; used to reach the temporary database bridge.">
-                  <TextField mono value={publicUrl} onChange={(e) => setPublicUrl(e.target.value.trim())} placeholder="https://example.com" />
+                <FormRow label="Public URL" hint="The https:// address of the WordPress root: the database goes through a temporary file Navette reaches there.">
+                  <TextField mono aria-label="Public URL" value={publicUrl} onChange={(e) => setPublicUrl(e.target.value.trim())} placeholder="https://www.example.com" />
+                  {insecureUrl && !prot && (
+                    <div className="mt-2 rounded-[8px] bg-yellow-soft px-2.5 py-2" data-sftp-insecure>
+                      <Checkbox
+                        checked={allowInsecure}
+                        onChange={setAllowInsecure}
+                        label="Allow insecure HTTP"
+                        description="The database then travels unencrypted between this Mac and the server. Only for a test server or a trusted network; never for a protected environment."
+                      />
+                    </div>
+                  )}
                 </FormRow>
-                <FormRow label="Password" hint="Will be stored in the macOS Keychain (arrives with the SFTP transport).">
-                  <TextField type="password" disabled placeholder="Stored in Keychain" />
+                <FormRow
+                  label="Password"
+                  hint={
+                    secretMode === 'op'
+                      ? 'In 1Password, right-click the password field › Copy Secret Reference. 1Password asks for Touch ID when Navette connects.'
+                      : keychainSaved
+                        ? 'Saved in your login keychain. Type a new one to replace it.'
+                        : keychainMoved
+                          ? 'The host, user or port changed: type the password again. Navette saves it for the new server and deletes the old Keychain item.'
+                          : 'Typed once: Navette saves it in your login keychain and never shows it again.'
+                  }
+                >
+                  <Segmented<SftpSecretMode>
+                    value={secretMode}
+                    onChange={(m) => {
+                      setSecretMode(m);
+                      setPassword('');
+                    }}
+                    options={[
+                      { value: 'op', label: '1Password' },
+                      { value: 'keychain', label: 'Keychain' },
+                    ]}
+                  />
+                  <div className="mt-2">
+                    {secretMode === 'op' ? (
+                      <TextField mono aria-label="Password reference" value={opRef} onChange={(e) => setOpRef(e.target.value)} placeholder="op://Private/Example SFTP/password" />
+                    ) : (
+                      <TextField
+                        type="password"
+                        aria-label="Password"
+                        autoComplete="off"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder={keychainSaved ? 'Saved in Keychain' : ''}
+                      />
+                    )}
+                  </div>
+                </FormRow>
+                <FormRow label="Connection">
+                  <Button
+                    size="sm"
+                    onClick={() => void testSftp()}
+                    disabled={sftpProblems.length > 0 || testOutcome.kind === 'testing' || saving}
+                    title={sftpProblems[0] ?? 'Connects without writing anything on the server'}
+                  >
+                    Test Connection
+                  </Button>
+                  {testOutcome.kind === 'hostkey' ? (
+                    <HostKeyChanged
+                      className="mt-2"
+                      siteId={site.id}
+                      target={{ testId: testOutcome.details.testId! }}
+                      details={testOutcome.details}
+                      onTrusted={(approved) => void testSftp(approved)}
+                    />
+                  ) : (
+                    <SftpTestResult outcome={testOutcome} />
+                  )}
                 </FormRow>
               </>
             )}
@@ -273,7 +429,11 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
           }}
           onToggle={setCodeOn}
         />
-        {problems.length > 0 && (name || host || install || codeOn) && <div className="pl-[136px] text-[12px] text-orange">{problems[0]}</div>}
+        {problems.length > 0 && (name || host || install || codeOn) && (
+          <div className="pl-[136px] text-[12px] text-orange" data-env-problem>
+            {problems[0]}
+          </div>
+        )}
         {error && <Banner level="danger" message={error} />}
         <button type="submit" hidden />
       </form>

@@ -7,6 +7,7 @@ import { DemoNewSite } from './demo/new-site.js';
 import { DemoRuntimeEdit } from './demo/runtime-edit.js';
 import { DemoRuntime } from './demo/runtime.js';
 import { DemoSetup } from './demo/setup.js';
+import { DemoSftp } from './demo/sftp.js';
 import type { DemoSetupPin } from './demo/setup.js';
 import { DemoSshIdentity } from './demo/ssh-identity.js';
 import { DemoSync } from './demo/sync.js';
@@ -15,9 +16,11 @@ import { CoreSetupBackend } from './real/adopt.js';
 import { CoreDeployBackend } from './real/deploy.js';
 import { CoreNewSiteBackend } from './real/new-site.js';
 import { CoreRuntimeEditBackend } from './real/runtime-edit.js';
+import { createRealSftpBackend } from './real/sftp.js';
 import { CoreSshIdentity } from './real/ssh-identity.js';
 import { CoreSyncBackend } from './real/sync.js';
 import { createRealWpeBackend } from './real/wpe.js';
+import { sftpKnownHostsFile } from './sftp.js';
 
 export const NAVETTE_BACKEND_ENV = 'NAVETTE_BACKEND';
 
@@ -64,22 +67,26 @@ export function createBackends(
 } {
   if (kind === 'real') {
     const runtime = new DdevRuntime({ listSites: deps.listSites });
+    // SFTP host keys are pinned in Navette's data dir (never ~/.ssh), for syncs, copies and connection tests alike.
+    const knownHostsFile = sftpKnownHostsFile(deps.dataDir);
     return {
       backends: {
         kind: 'real',
         runtime,
-        sync: new CoreSyncBackend({ dataDir: deps.dataDir, localTarget: (site) => runtime.localTarget(site) }),
+        sync: new CoreSyncBackend({ dataDir: deps.dataDir, localTarget: (site) => runtime.localTarget(site), sftpKnownHostsFile: knownHostsFile }),
         setup: new CoreSetupBackend(runtime),
         // PHP / database / local URL edits: snapshot first; the admin dialog only for non-ddev.site hostnames.
         runtimeEdit: new CoreRuntimeEditBackend(runtime),
         // New site: a folder in the sites folder, DDEV, then wordpress.org or a full pull of an environment.
-        newSite: new CoreNewSiteBackend(runtime),
+        newSite: new CoreNewSiteBackend(runtime, {}, knownHostsFile),
         // 1Password (`op read`), Keychain (`security`) and the WP Engine API: only when an action needs them.
         wpe: createRealWpeBackend(),
         // Settings > Connections: stats the .pub / agent socket, fingerprints a Navette-owned .pub.
         sshIdentity: new CoreSshIdentity(),
         // Git deploys: local git, `git push` (fast-forward only) and gh, only when the user deploys.
         deploy: new CoreDeployBackend({}, { dataDir: deps.dataDir }),
+        // SFTP-only environments: core's read-only connection test, host key pins, Keychain writes (only when the user acts).
+        sftp: createRealSftpBackend(),
       },
     };
   }
@@ -92,12 +99,19 @@ export function createBackends(
   // Simulated creation; the site it creates is added to the (demo data dir's) registry.
   const newSite = new DemoNewSite({ runtime, ...speed, sshPreflight: (env, settings) => sshIdentity.preflight(env, settings) });
   const deploy = new DemoDeploy(speed);
+  // Simulated SFTP servers and host key pins (NAVETTE_DEMO_SFTP=hostkey-changed); never connects nor runs `security`.
+  const sftp = new DemoSftp(speed);
   return {
     backends: {
       kind: 'demo',
       runtime,
       // Previews need the local site running, as with the real engine.
-      sync: new DemoSync({ ...speed, localStatus: (site) => runtime.status(site), sshPreflight: (env, settings) => sshIdentity.preflight(env, settings) }),
+      sync: new DemoSync({
+        ...speed,
+        localStatus: (site) => runtime.status(site),
+        sshPreflight: (env, settings) => sshIdentity.preflight(env, settings),
+        sftpPreflight: (env) => sftp.preflight(env),
+      }),
       // Setup states and the adopt job are simulated in memory (nothing copied, registry untouched).
       setup,
       // Plans with core's rules, simulated jobs; results live in memory (no disk, DDEV, /etc/hosts or registry).
@@ -108,11 +122,13 @@ export function createBackends(
       newSite,
       // Simulated detection, plans, redeploys and GitHub Actions runs (NAVETTE_DEMO_DEPLOY picks a scenario); never runs git or gh.
       deploy,
+      sftp,
     },
     resetDemo: () => {
       runtime.reset();
       setup.reset();
       deploy.reset();
+      sftp.reset();
       return newSite.reset();
     },
   };

@@ -135,6 +135,27 @@ async function wpeTestScene(refs: WpeRefsInput, expect: 'ok' | 'error'): Promise
   return waitFor(() => !!document.querySelector(`[data-wpe-test="${expect}"]`));
 }
 
+/**
+ * Studio Pivot's SFTP production in the environment sheet; with `until`, Test Connection clicked and
+ * that result scrolled into view.
+ */
+async function sftpEnvScene(until?: string): Promise<boolean> {
+  reset();
+  const site = shotSite('sftp');
+  const env = site?.environments.find((e) => e.host.type === 'sftp');
+  if (!site || !env) return false;
+  await show(site);
+  await openFresh({ kind: 'env', siteId: site.id, envId: env.id });
+  if (!(await waitFor(() => !!document.querySelector('[role="dialog"] input[aria-label="Password reference"]')))) return false;
+  if (!until) return true;
+  await wait(100);
+  if (!clickButton('Test Connection')) return false;
+  if (!(await waitFor(() => !!document.querySelector(`[role="dialog"] ${until}`)))) return false;
+  document.querySelector(`[role="dialog"] ${until}`)?.scrollIntoView({ block: 'center' });
+  await wait(150);
+  return true;
+}
+
 /** Open a sheet as a fresh mount (reset + reopen of the same kind in one tick would reuse the mounted sheet). */
 async function openFresh(sheet: NonNullable<ReturnType<typeof getState>['sheet']>): Promise<void> {
   await waitFor(() => !document.querySelector('[role="dialog"]'), 1500);
@@ -587,6 +608,17 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await show(shotSite('showcase'));
     await openFresh({ kind: 'settings', tab: 'general' });
     return waitFor(() => !!document.querySelector('[role="dialog"] [data-update-state="error"]'));
+  },
+  'env-sftp'() {
+    return sftpEnvScene();
+  },
+  'env-sftp-test-ok'() {
+    // The demo is reset before each theme pass: the first connection trusts the host key.
+    return sftpEnvScene('[data-sftp-test="ok"] [data-sftp-fingerprint="new"]');
+  },
+  'env-sftp-hostkey-changed'() {
+    // Main sets NAVETTE_DEMO_SFTP=hostkey-changed: the server presents another key than the pinned one.
+    return sftpEnvScene('[data-sftp-hostkey="changed"]');
   },
 };
 

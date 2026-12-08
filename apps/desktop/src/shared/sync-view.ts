@@ -3,6 +3,8 @@
  */
 import type { DbTableInfo, FileChange, SyncPlan, SyncResult } from '@navette/core';
 import { deployNoun } from './deploy.js';
+import { homeHostBlockerText, sftpProblem } from './sftp.js';
+import type { SftpProblem } from './sftp.js';
 
 export type WarningLevel = 'info' | 'warn' | 'danger';
 
@@ -31,6 +33,22 @@ export function planWarnings(plan: SyncPlan): PlanWarning[] {
   }
   const rank = { danger: 0, warn: 1, info: 2 } as const;
   return out.sort((a, b) => rank[a.level] - rank[b.level]);
+}
+
+/** A plan blocker as the sheet shows it: core's SFTP "home host differs" in plain words, any other as it is. */
+export function blockerText(blocker: string): string {
+  return homeHostBlockerText(blocker) ?? blocker;
+}
+
+/** SFTP previews that include the database: how it travels (core's temporary PHP bridge, always deleted). */
+export function sftpBridgeLine(plan: SyncPlan): string | undefined {
+  if (plan.transport.kind !== 'sftp' || !plan.db) return undefined;
+  return `The database goes through a temporary PHP file that Navette uploads to the WordPress root on ${plan.env.name} for this ${plan.direction} and always deletes afterwards, even after an error or a cancel.`;
+}
+
+/** Title and fix of a failed preview or sync over SFTP (SFTP_*, BRIDGE_*, SECRET_*); undefined for other codes. */
+export function syncProblem(code: string | undefined): SftpProblem | undefined {
+  return sftpProblem(code);
 }
 
 export interface CodeDeployedView {

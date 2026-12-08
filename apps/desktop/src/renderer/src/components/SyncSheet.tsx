@@ -27,7 +27,19 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DbTableInfo, Environment, FileChange, JobSnapshot, Site, SyncDirection, SyncPlan, SyncRequest } from '../../../shared/types';
-import { backupDescription, codeDeployedView, excludePatterns, fileTotals, includedTables, listedFiles, planWarnings, wpeApiLine } from '../../../shared/sync-view';
+import {
+  backupDescription,
+  blockerText,
+  codeDeployedView,
+  excludePatterns,
+  fileTotals,
+  includedTables,
+  listedFiles,
+  planWarnings,
+  sftpBridgeLine,
+  syncProblem,
+  wpeApiLine,
+} from '../../../shared/sync-view';
 import type { WarningLevel } from '../../../shared/sync-view';
 import { openActivity, openSetup } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
@@ -36,10 +48,12 @@ import { localReadiness, StartThenPlan } from '../lib/start-then-plan';
 import type { StartThenPlanState } from '../lib/start-then-plan';
 import { activeJobForSite, getState, setState, useStore, waitForJob } from '../lib/store';
 import type { State } from '../lib/store';
+import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { sshIdentityProblem } from '../../../shared/ssh-identity';
 import { ConfirmPhrase, phraseConfirmed } from './Confirmation';
 import { SshIdentityErrorBanner } from './ConnectionsTab';
 import { displayUrl, envDotClass, hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
+import { HostKeyChanged, ProblemBox } from './SftpParts';
 import { Button, Checkbox, CloseButton, cx, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch } from './ui';
 
 type Scope = 'all' | 'wp-content' | 'themes' | 'plugins' | 'uploads' | 'custom';
@@ -150,9 +164,13 @@ export function SyncSheet({
   const readiness = localReadiness(runtimeState, setupState);
   const cannotStart = readiness === 'cannot-start';
   const needsStart = !cannotStart && (readiness === 'needs-start' || (flow.phase === 'needs-start' && flow.cause === 'unreachable'));
-  const planError = flow.phase === 'error' && flow.stage === 'plan' ? flow.error.message : undefined;
+  const planFlowError = flow.phase === 'error' && flow.stage === 'plan' ? flow.error : undefined;
+  const planError = planFlowError?.message;
   // Navette's SSH key missing / agent down (core's preflight): say how to fix it, not the raw message.
-  const identityProblem = flow.phase === 'error' && flow.stage === 'plan' ? sshIdentityProblem(flow.error) : undefined;
+  const identityProblem = planFlowError ? sshIdentityProblem(planFlowError) : undefined;
+  // SFTP: a changed host key (fingerprints + "Trust the New Key"), DB bridge and secret errors in plain words.
+  const hostKey = hostKeyDetailsOf(planFlowError);
+  const planProblem = syncProblem(planFlowError?.code);
 
   const env = site?.environments.find((e) => e.id === envId);
 
@@ -431,6 +449,10 @@ export function SyncSheet({
           </div>
           {identityProblem ? (
             <SshIdentityErrorBanner problem={identityProblem} className="mt-4" />
+          ) : hostKey && planFlowError?.code === 'SFTP_HOSTKEY_MISMATCH' && env ? (
+            <HostKeyChanged className="mt-4" siteId={siteId} target={{ envId: env.id }} details={hostKey} onTrusted={() => void preview()} />
+          ) : planProblem ? (
+            <ProblemBox className="mt-4" problem={planProblem} detail={planError} data-sync-problem={planFlowError?.code ?? ''} />
           ) : (
             planError && <Banner level="danger" message={planError} className="mt-4" />
           )}
@@ -842,13 +864,14 @@ function PlanPreview({
   const tables = db ? includedTables(db) : [];
   const warnings = planWarnings(plan);
   const wpe = wpeApiLine(plan);
+  const bridge = sftpBridgeLine(plan);
   const code = codeDeployedView(plan);
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready>
       {plan.blockers.length + warnings.length > 0 && (
         <div className="mb-4 space-y-2">
           {plan.blockers.map((b, i) => (
-            <Banner key={`b${i}`} level="danger" message={`Cannot run: ${b}`} />
+            <Banner key={`b${i}`} level="danger" message={`Cannot run: ${blockerText(b)}`} />
           ))}
           {warnings.map((w, i) => (
             <Banner key={i} level={w.level} message={w.message} />
@@ -885,6 +908,13 @@ function PlanPreview({
               Set Up…
             </button>
           )}
+        </div>
+      )}
+
+      {bridge && (
+        <div className="mt-1.5 flex items-center gap-2 rounded-[8px] bg-fill px-3 py-2 text-[12px]" data-sftp-bridge>
+          <Database className="size-3.5 shrink-0 text-fg-2" strokeWidth={2.2} />
+          <span className="min-w-0 flex-1 text-fg-2">{bridge}</span>
         </div>
       )}
 

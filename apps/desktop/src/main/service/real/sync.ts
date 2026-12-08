@@ -35,6 +35,8 @@ export interface CoreSyncBackendOptions {
   dataDir: string;
   /** DdevRuntime.localTarget */
   localTarget: (site: Site) => LocalTarget;
+  /** Pinned SFTP host keys (`<dataDir>/sftp_known_hosts.json`, never ~/.ssh): SFTP-only environments. */
+  sftpKnownHostsFile?: string;
   createSession?: (deps: SyncDeps) => SyncSessionLike;
   /** Close sessions unused for this long (ms), default 5 min (the ssh master dies at 300 s anyway). */
   idleMs?: number;
@@ -54,6 +56,17 @@ interface PlanEntry {
   key: string;
   deps: SyncDeps;
   core: SyncPlan;
+}
+
+/** Core's TransportOptions for a session: Navette's SSH identity, and its SFTP host key pins. */
+export function transportOptions(sshIdentity: SshIdentitySettings | undefined, sftpKnownHostsFile: string | undefined): Pick<SyncDeps, 'transportOptions'> {
+  if (!sshIdentity && !sftpKnownHostsFile) return {};
+  return {
+    transportOptions: {
+      ...(sshIdentity ? { ssh: { identity: sshIdentity } } : {}),
+      ...(sftpKnownHostsFile ? { sftp: { knownHostsFile: sftpKnownHostsFile } } : {}),
+    },
+  };
 }
 
 export class CoreSyncBackend implements SyncBackend {
@@ -133,8 +146,9 @@ export class CoreSyncBackend implements SyncBackend {
         dataDir: this.opts.dataDir,
         // Core plans a WP Engine backup point + cache purge for pushes (plan.wpeApi) when this is set.
         ...(wpeApi ? { wpeApi: wpeApi.client } : {}),
-        // Navette's own key for environments in `navette` identity mode (core preflights it: SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE).
-        ...(sshIdentity ? { transportOptions: { ssh: { identity: sshIdentity } } } : {}),
+        // Navette's own key for environments in `navette` identity mode (core preflights it: SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE);
+        // SFTP hosts check their key against Navette's pins.
+        ...transportOptions(sshIdentity, this.opts.sftpKnownHostsFile),
       };
       pooled = { key, session: this.createSession(deps), deps, lastUsed: this.now(), busy: 0 };
       this.pool.set(key, pooled);

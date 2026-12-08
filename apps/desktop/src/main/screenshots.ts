@@ -44,6 +44,8 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'redeploy-unavailable': { NAVETTE_DEMO_DEPLOY: 'up-to-date-no-dispatch' },
   'redeploy-running': { NAVETTE_DEMO_DEPLOY: 'up-to-date' },
   'recent-syncs-deploys': { NAVETTE_DEMO_DEPLOY: 'up-to-date' },
+  // Demo SFTP (service/demo/sftp.ts): the server presents a new host key (read on each connection).
+  'env-sftp-hostkey-changed': { NAVETTE_DEMO_SFTP: 'hostkey-changed' },
 };
 
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {
