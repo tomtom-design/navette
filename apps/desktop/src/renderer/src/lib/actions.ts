@@ -4,7 +4,8 @@ import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { isSyncResult } from '../../../shared/sync-view';
 import type { MenuCommand, ShellTarget, Site, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { api, errorMessage, onEvent } from './api';
-import { activeJobForSite, addJobEvents, getState, isBackgroundJob, isSetUp, jobSummary, setState, toast, upsertJob } from './store';
+import { aboutSheet, activeJobForSite, addJobEvents, getState, isBackgroundJob, isSetUp, jobSummary, setState, toast, upsertJob } from './store';
+import type { Sheet } from './store';
 
 let booted = false;
 
@@ -179,6 +180,12 @@ export function openNewSite(mode?: 'blank' | 'environment'): void {
   setState({ sheet: { kind: 'new-site', ...(mode ? { mode } : {}) }, quickOpen: false });
 }
 
+/** Open About Navette over the window or over Settings (see aboutSheet); any other sheet stays. */
+export function openAbout(settingsTab?: Extract<Sheet, { kind: 'settings' }>['tab']): void {
+  const sheet = aboutSheet(getState().sheet, settingsTab);
+  if (sheet) setState({ sheet, quickOpen: false });
+}
+
 /** Open "Change PHP / Database / Local URL" on the given part. */
 export function openRuntimeEdit(siteId: string, mode: RuntimeEditMode): void {
   setState({ sheet: { kind: 'runtime', siteId, mode }, quickOpen: false });
@@ -272,7 +279,7 @@ export function openActivity(jobId?: string): void {
 export function runCommand(command: MenuCommand): void {
   const s = getState();
   const siteId = s.selectedSiteId;
-  if (s.sheet && command !== 'settings.open' && command !== 'import.local') return;
+  if (s.sheet && command !== 'settings.open' && command !== 'import.local' && command !== 'about.open') return;
   switch (command) {
     case 'quick-open':
       setState({ quickOpen: !s.quickOpen });
@@ -291,6 +298,9 @@ export function runCommand(command: MenuCommand): void {
       return;
     case 'settings.open':
       setState({ sheet: { kind: 'settings' }, quickOpen: false });
+      return;
+    case 'about.open':
+      openAbout();
       return;
   }
   if (!siteId) return;

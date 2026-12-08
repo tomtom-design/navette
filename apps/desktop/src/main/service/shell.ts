@@ -36,6 +36,9 @@ const DB_CLIENTS = [
   { name: 'Sequel Ace', bundle: 'Sequel Ace.app' },
 ];
 
+/** The only page the `vendorSite` target opens (About Navette's "Made by" link): fixed here, never sent by the renderer. */
+export const VENDOR_SITE_URL = 'https://tomtom.design';
+
 export class ShellError extends NavetteError {
   constructor(code: string, message: string) {
     super(code, message);
@@ -108,6 +111,10 @@ export class ShellService {
   async open(target: ShellTarget, ctx: ShellContext): Promise<void> {
     if (target.kind === 'dataDir') {
       await this.adapter.openFolder(ctx.dataDir);
+      return;
+    }
+    if (target.kind === 'vendorSite') {
+      await this.adapter.openExternal(VENDOR_SITE_URL);
       return;
     }
     const site = ctx.site;

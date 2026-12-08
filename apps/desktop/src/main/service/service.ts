@@ -964,7 +964,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     shell: {
       open: async (target) => {
         const s = await settings.get();
-        if (target.kind === 'dataDir') {
+        if (target.kind === 'dataDir' || target.kind === 'vendorSite') {
           await shell.open(target, { editorPreference: s.editor, dataDir: opts.dataDir });
           return;
         }

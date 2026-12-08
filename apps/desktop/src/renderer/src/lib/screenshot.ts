@@ -535,6 +535,13 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(150);
     return true;
   },
+  async about() {
+    reset();
+    // Over the showcase site, as when About Navette is chosen from the app menu.
+    await show(shotSite('showcase'));
+    await openFresh({ kind: 'about' });
+    return waitFor(() => !!document.querySelector('[data-about-version]')?.textContent?.startsWith('Version') && !!document.querySelector<HTMLImageElement>('[data-about] img')?.complete);
+  },
 };
 
 /**

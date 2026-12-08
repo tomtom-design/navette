@@ -17,7 +17,8 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
     {
       label: app.name,
       submenu: [
-        { role: 'about' },
+        // Navette's own About sheet (version, license, tom & tom link) instead of the default panel.
+        { id: 'about', ...cmd('About Navette', 'about.open') },
         { type: 'separator' },
         cmd('Settings…', 'settings.open', 'CmdOrCtrl+,'),
         { type: 'separator' },

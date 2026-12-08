@@ -31,7 +31,20 @@ export type Sheet =
   | { kind: 'deploy'; siteId: string; envId: string }
   /** Pick the WP Engine install of an environment that has none (WP Engine API lookup). */
   | { kind: 'wpe-install'; siteId: string; envId: string }
-  | { kind: 'settings'; tab?: 'general' | 'runtime' | 'hosting' | 'connections' };
+  | { kind: 'settings'; tab?: 'general' | 'runtime' | 'hosting' | 'connections' }
+  /** About Navette; `back`: the Settings sheet it was opened over (closing returns there). */
+  | { kind: 'about'; back?: Extract<Sheet, { kind: 'settings' }> };
+
+/**
+ * The About sheet to open over `current`: over the window, or over Settings (closing goes back there,
+ * on `settingsTab` when given). Undefined while any other sheet is open: About never discards a form
+ * or a running job.
+ */
+export function aboutSheet(current: Sheet | undefined, settingsTab?: Extract<Sheet, { kind: 'settings' }>['tab']): Sheet | undefined {
+  if (current && current.kind !== 'settings') return undefined;
+  const tab = settingsTab ?? current?.tab;
+  return { kind: 'about', ...(current ? { back: { kind: 'settings', ...(tab ? { tab } : {}) } } : {}) };
+}
 
 export interface Toast {
   id: number;

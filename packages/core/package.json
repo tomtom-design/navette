@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Navette core: registry, jobs, exec, importers (pure Node, no Electron).",
+  "license": "MIT",
   "type": "module",
   "exports": {
     ".": {

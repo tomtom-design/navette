@@ -54,6 +54,8 @@ export const ShellTargetSchema = z.discriminatedUnion('kind', [
   // A GitHub Actions run of an environment's deploy workflow, by id: main finds it (history or listed runs) and computes the URL.
   z.object({ kind: z.literal('actionsRun'), siteId: IdSchema, envId: IdSchema, runId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict(),
   z.object({ kind: z.literal('dataDir') }).strict(),
+  // About Navette's "Made by" link: no URL from here, main opens its fixed constant.
+  z.object({ kind: z.literal('vendorSite') }).strict(),
 ]);
 
 /** Setup choices: a folder name (not a path), a DB source, the reimport flag. sitesRoot comes from settings in main. */

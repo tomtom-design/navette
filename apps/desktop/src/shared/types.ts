@@ -309,7 +309,9 @@ export type ShellTarget =
    * entries or of the runs main last listed for it (URL computed and checked in main).
    */
   | { kind: 'actionsRun'; siteId: string; envId: string; runId: number }
-  | { kind: 'dataDir' };
+  | { kind: 'dataDir' }
+  /** The vendor's website (About Navette): main opens its fixed URL, the renderer sends none. */
+  | { kind: 'vendorSite' };
 
 // ---------------------------------------------------------------------------
 // Events pushed main → renderer
@@ -329,6 +331,7 @@ export type MenuCommand =
   | 'activity.toggle'
   | 'import.local'
   | 'settings.open'
+  | 'about.open'
   | 'sidebar.toggle';
 
 export type ServiceEvent =

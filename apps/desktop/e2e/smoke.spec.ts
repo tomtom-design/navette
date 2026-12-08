@@ -273,6 +273,52 @@ test('git redeploy: nothing new on staging, the workflow starts again and Recent
   }
 });
 
+test('about: the app menu and Settings open About Navette; its link sends the fixed vendorSite target', async ({ page, navette }) => {
+  // shell.open from this window is answered here (contents.ipc wins over ipcMain): the target is recorded and no browser ever opens.
+  await navette.app.evaluate(({ BrowserWindow }) => {
+    const seen: unknown[] = [];
+    (globalThis as { __navetteShellTargets?: unknown[] }).__navetteShellTargets = seen;
+    BrowserWindow.getAllWindows()[0]!.webContents.ipc.handle('navette:shell.open', (_event, target: unknown) => {
+      seen.push(target);
+      return { ok: true, value: undefined };
+    });
+  });
+  try {
+    // Navette › About Navette (the menu item's own click handler: a menu command to the renderer).
+    const clicked = await navette.app.evaluate(({ Menu }) => {
+      const item = Menu.getApplicationMenu()?.getMenuItemById('about');
+      item?.click();
+      return item?.label;
+    });
+    expect(clicked).toBe('About Navette');
+    const about = page.getByRole('dialog', { name: 'About Navette' });
+    await expect(about).toBeVisible();
+    await expect(about).toBeFocused();
+    await expect(about.getByRole('heading', { name: 'Navette' })).toBeVisible();
+    await expect(about.getByText(/^Version \d+\.\d+\.\d+/)).toBeVisible();
+    await expect(about.getByText('MIT License')).toBeVisible();
+    await expect(about.getByText('© 2026 tom & tom')).toBeVisible();
+
+    await about.getByRole('link', { name: /^tom & tom/ }).click();
+    await expect.poll(() => navette.app.evaluate(() => (globalThis as { __navetteShellTargets?: unknown[] }).__navetteShellTargets)).toEqual([{ kind: 'vendorSite' }]);
+    await page.keyboard.press('Escape');
+    await expect(about).toBeHidden();
+
+    // Settings › About Navette; Escape goes back to Settings.
+    await sidebar(page).getByRole('button', { name: 'Settings (⌘,)' }).click();
+    const settings = page.getByRole('dialog', { name: 'Settings' });
+    await settings.getByRole('button', { name: 'About Navette' }).click();
+    await expect(about).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(about).toBeHidden();
+    await expect(settings).toBeVisible();
+    await settings.getByRole('button', { name: 'Done' }).click();
+    await expect(settings).toBeHidden();
+  } finally {
+    await navette.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.webContents.ipc.removeHandler('navette:shell.open'));
+  }
+});
+
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {
   // Sampled every 500 ms since launch (fixtures.ts), so across every test above when the file runs whole.
   await navette.visibility.tick();

@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "description": "Navette desktop app (Electron + React).",
+  "license": "MIT",
+  "author": {
+    "name": "tom & tom",
+    "url": "https://tomtom.design"
+  },
   "type": "module",
   "main": "./dist/main/index.js",
   "scripts": {

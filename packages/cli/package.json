@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "navette: thin CLI over @navette/core.",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "navette": "./dist/bin.js"

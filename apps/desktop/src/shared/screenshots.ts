@@ -50,6 +50,7 @@ export const SCREENSHOT_SCENES = [
   'redeploy-unavailable',
   'redeploy-running',
   'recent-syncs-deploys',
+  'about',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

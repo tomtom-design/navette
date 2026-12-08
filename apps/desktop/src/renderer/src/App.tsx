@@ -1,5 +1,6 @@
 import { AlertCircle, CheckCircle2, Download, Info, Layers, PanelLeft, Plus, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { AboutSheet } from './components/AboutSheet';
 import { ActivityDrawer } from './components/ActivityDrawer';
 import { DeploySheet } from './components/DeploySheet';
 import { EnvironmentSheet } from './components/EnvironmentSheet';
@@ -116,6 +117,7 @@ export function App() {
       {sheet?.kind === 'sync' && <SyncSheet key={`${sheet.siteId}:${sheet.direction}:${sheet.envId ?? ''}`} siteId={sheet.siteId} direction={sheet.direction} envId={sheet.envId} autoPreview={sheet.autoPreview} />}
       {sheet?.kind === 'import' && <ImportSheet />}
       {sheet?.kind === 'settings' && <SettingsSheet tab={sheet.tab} />}
+      {sheet?.kind === 'about' && <AboutSheet back={sheet.back} />}
       {sheet?.kind === 'env' && <EnvironmentSheet key={sheet.envId ?? 'new'} siteId={sheet.siteId} envId={sheet.envId} />}
       {sheet?.kind === 'wpe-install' && <InstallPickerSheet key={`${sheet.siteId}:${sheet.envId}`} siteId={sheet.siteId} envId={sheet.envId} />}
       {sheet?.kind === 'setup' && <SetupSheet key={`${sheet.siteId}:${sheet.reimport ? 'reimport' : 'setup'}`} siteId={sheet.siteId} reimport={sheet.reimport} />}

@@ -2,7 +2,7 @@ import { Cloud, Cpu, Monitor, Moon, Network, SlidersHorizontal, Sun } from 'luci
 import { useEffect, useState } from 'react';
 import type { EditorInfo, PerformanceMode, Settings, SettingsPatch, TerminalInfo, ThemePreference } from '../../../shared/types';
 import { DEFAULT_SITES_ROOT } from '../../../shared/adopt';
-import { openShell } from '../lib/actions';
+import { openAbout, openShell } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { tildify } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
@@ -197,7 +197,16 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
         {tab === 'hosting' && <HostingTab onOpenConnections={() => setTab('connections')} />}
         {tab === 'connections' && <ConnectionsTab />}
       </div>
-      <SheetFooter left={info ? `Navette ${info.version} · Electron ${info.electron}` : null}>
+      <SheetFooter
+        left={
+          <span className="inline-flex items-center gap-2.5">
+            {info && <span>{`Navette ${info.version} · Electron ${info.electron}`}</span>}
+            <button type="button" className="rounded-[3px] font-medium text-accent hover:underline" onClick={() => openAbout(tab)}>
+              About Navette
+            </button>
+          </span>
+        }
+      >
         <Button size="lg" variant="primary" onClick={close}>
           Done
         </Button>

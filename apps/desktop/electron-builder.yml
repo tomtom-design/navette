@@ -3,7 +3,7 @@
 # app ships no node_modules at all: every dependency is a devDependency.
 appId: app.navette.desktop
 productName: Navette
-copyright: Navette
+copyright: "Copyright © 2026 tom & tom"
 directories:
   output: release
   buildResources: resources
