@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-08
+
 ### Added
 - SFTP-only environments in the app: add or edit one with host, port, user, WordPress folder and public URL. The password is kept as a 1Password reference or in the macOS Keychain. Test Connection checks the login, shows the server's host key the first time, and tells you whether the folder looks like WordPress, without changing anything on the server.
 - If an SFTP server's host key changes, Navette shows the key it trusted before and the new one, and connects again only after you choose Trust New Key.
@@ -61,5 +63,6 @@ This is Navette's first public release. Safety comes first: every push and pull 
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
 
-[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.0...HEAD
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/tomtom-design/navette/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/tomtom-design/navette/releases/tag/v0.1.0
