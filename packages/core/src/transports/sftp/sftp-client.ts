@@ -77,6 +77,14 @@ export interface HostKeyErrorDetails {
   actualFingerprint: string;
 }
 
+/** The server's host key as verified when a session opened. */
+export interface SftpHostKeyInfo {
+  /** `SHA256:<base64>`. */
+  fingerprint: string;
+  /** `new`: this connection pinned it (TOFU); `known`: it matched the pin already in the known-hosts file. */
+  pinned: 'new' | 'known';
+}
+
 /**
  * Drop the pinned host key of host:port (after the user confirmed that the server really changed), so the
  * next connection pins the new key. Resolves true when a key was removed, false when none was pinned.
@@ -132,6 +140,8 @@ export class SftpSession {
   private constructor(
     private readonly conn: Client,
     private readonly sftp: SFTPWrapper,
+    /** The host key checked during the handshake (always set once `open` resolved). */
+    readonly hostKey: SftpHostKeyInfo | undefined,
   ) {
     this.maxReadLen = Math.max(4096, sftp._maxReadLen ?? 32_768);
     this.maxWriteLen = Math.max(4096, sftp._maxWriteLen ?? 32_768);
@@ -235,10 +245,16 @@ export class SftpSession {
     });
     if (!pinned && seen) {
       known.hosts[hostId] = { fingerprint: seen, addedAt: new Date().toISOString() };
-      await atomicWriteFile(opts.knownHostsFile, JSON.stringify(known, null, 2) + '\n', { mode: 0o600 });
+      try {
+        await atomicWriteFile(opts.knownHostsFile, JSON.stringify(known, null, 2) + '\n', { mode: 0o600 });
+      } catch (err) {
+        conn.end(); // no session object to close yet: never leave the connection open
+        throw err;
+      }
       opts.log?.(`Pinned the host key of ${hostId} on first use (${seen})`);
     }
-    return new SftpSession(conn, sftp);
+    // The verifier accepted `seen`: it equals the pin read above ('known'), or was pinned just now ('new').
+    return new SftpSession(conn, sftp, seen ? { fingerprint: seen, pinned: pinned ? 'known' : 'new' } : undefined);
   }
 
   private guard(): void {

@@ -13,8 +13,18 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { executeSync, inspectDumpFile, planSync, readSyncHistory, SiteSchema, sftpEndpointLabel, SftpTransport } from '../../src/index.js';
-import type { Environment, JobContext, Site, SftpHost, SftpTransportOptions, SyncDeps, SyncRequest } from '../../src/index.js';
+import {
+  executeSync,
+  inspectDumpFile,
+  planSync,
+  readSyncHistory,
+  serializeError,
+  SiteSchema,
+  sftpEndpointLabel,
+  SftpTransport,
+  testSftpConnection,
+} from '../../src/index.js';
+import type { Environment, JobContext, Site, SftpHost, SftpTestHost, SftpTransportOptions, SyncDeps, SyncRequest } from '../../src/index.js';
 import { createTestContext } from '../helpers/fake-context.js';
 import { composeFile, localSiteFixture, resetLocalSite } from '../helpers/docker-local-target.js';
 import type { DockerLocalTarget, LocalStandIn } from '../helpers/docker-local-target.js';
@@ -353,5 +363,73 @@ describe.skipIf(!E2E)('SFTP transport e2e (sftp-wp <-> sftp local stand-in)', ()
     }
     expect(await remoteLeftovers()).toEqual([]);
     expect(ctx.lines.join('\n')).toMatch(/Deleted a DB bridge left behind by an earlier run/);
+  });
+});
+
+describe.skipIf(!E2E)('SFTP connection test e2e (sftp-wp, read-only)', () => {
+  let conn: Conn['sftpWp'];
+  let host: SftpTestHost;
+  let password: string;
+  let dir: string;
+
+  /** Every entry of the SFTP chroot (path, type, size, mtime, ctime, mode): any write on the remote changes it. */
+  const remoteSnapshot = (): Promise<string> => remote(`find /home/sftpuser -printf '%p %y %s %T@ %C@ %m\\n' | sort`);
+
+  beforeAll(async () => {
+    conn = (JSON.parse(readFileSync(path.join(REMOTES, 'connection.json'), 'utf8')) as Conn).sftpWp;
+    password = process.env.NAVETTE_SFTP_PASSWORD ?? conn.password;
+    host = { type: 'sftp', host: conn.host, port: conn.port, user: conn.user, root: conn.root, publicUrl: conn.url };
+    dir = await mkdtemp(path.join(tmpdir(), 'navette-sftp-conntest-e2e-'));
+  });
+
+  afterAll(async () => {
+    if (dir) await rm(dir, { recursive: true, force: true });
+  });
+
+  it('checks the WordPress root without changing the remote: pinned new, then known', async () => {
+    const knownHostsFile = path.join(dir, 'known.json');
+    const before = await remoteSnapshot();
+    expect(before.split('\n').length).toBeGreaterThan(100);
+
+    const first = await testSftpConnection(host, { knownHostsFile, protected: true, password });
+    expect(first.hostKey.pinned).toBe('new');
+    expect(first.hostKey.fingerprint).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
+    expect(first.root).toEqual({ path: conn.root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] });
+    const pins = JSON.parse(await readFile(knownHostsFile, 'utf8')) as { hosts: Record<string, { fingerprint: string }> };
+    expect(pins.hosts[`[${conn.host}]:${conn.port}`]?.fingerprint).toBe(first.hostKey.fingerprint);
+
+    const second = await testSftpConnection({ ...host, root: `${conn.root}/` }, { knownHostsFile, protected: false, password });
+    expect(second).toEqual({ ...first, hostKey: { fingerprint: first.hostKey.fingerprint, pinned: 'known' } });
+
+    expect(JSON.stringify([first, second])).not.toContain(password);
+    expect(await remoteSnapshot()).toBe(before);
+    expect(await remoteLeftovers()).toEqual([]);
+    expect(await remoteTempFiles()).toBe('0');
+  });
+
+  it('a missing root is reported (exists: false), not thrown', async () => {
+    const res = await testSftpConnection({ ...host, root: `${conn.root}/navette-missing-dir` }, { knownHostsFile: path.join(dir, 'missing.json'), protected: false, password });
+    expect(res.root).toEqual({ path: `${conn.root}/navette-missing-dir`, exists: false, looksLikeWordPress: false, found: [] });
+    expect(res.hostKey.pinned).toBe('new');
+  });
+
+  it('a wrong password gives SFTP_AUTH_FAILED (and is never echoed)', async () => {
+    const wrong = `wrong-${randomBytes(8).toString('hex')}`;
+    const err = await testSftpConnection(host, { knownHostsFile: path.join(dir, 'auth.json'), protected: false, password: wrong }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'SFTP_AUTH_FAILED' });
+    expect(JSON.stringify(serializeError(err, { includeStack: true }))).not.toContain(wrong);
+  });
+
+  it('a tampered pin gives SFTP_HOSTKEY_MISMATCH with both fingerprints', async () => {
+    const knownHostsFile = path.join(dir, 'tampered.json');
+    const { hostKey } = await testSftpConnection(host, { knownHostsFile, protected: false, password });
+    const pins = JSON.parse(await readFile(knownHostsFile, 'utf8')) as { hosts: Record<string, { fingerprint: string }> };
+    const forged = `SHA256:${'A'.repeat(43)}`;
+    pins.hosts[`[${conn.host}]:${conn.port}`]!.fingerprint = forged;
+    await writeFile(knownHostsFile, JSON.stringify(pins));
+    await expect(testSftpConnection(host, { knownHostsFile, protected: false, password })).rejects.toMatchObject({
+      code: 'SFTP_HOSTKEY_MISMATCH',
+      details: { host: conn.host, port: conn.port, expectedFingerprint: forged, actualFingerprint: hostKey.fingerprint },
+    });
   });
 });

@@ -114,6 +114,45 @@ export function isLoopbackHost(hostname: string): boolean {
 }
 
 /**
+ * The remote root as used on the wire (no trailing slash; `/` stays `/`). Throws SFTP_UNSAFE_ROOT for a
+ * relative root or one with a `..` segment. Shared by the transport and testSftpConnection.
+ */
+export function normalizeSftpRoot(root: string): string {
+  const normalized = root.replace(/\/+$/, '') || '/';
+  if (!normalized.startsWith('/') || normalized.split('/').includes('..')) {
+    throw new NavetteError('SFTP_UNSAFE_ROOT', `Unsupported remote root ${root}`);
+  }
+  return normalized;
+}
+
+/**
+ * The rule for the public URL the DB bridge is reached through (pure; shared by push/pull and
+ * testSftpConnection). Plain `http:` is fine for loopback hosts; otherwise it throws SFTP_INSECURE_HTTP
+ * for a protected environment, or unless the host sets `allowInsecureHttp`. Returns true when the URL is
+ * plain HTTP and only allowed by that opt-in (the caller may warn), false otherwise.
+ */
+export function checkSftpPublicUrl(
+  host: Pick<SftpHost, 'publicUrl' | 'allowInsecureHttp'>,
+  opts: { protected: boolean; envName?: string },
+): boolean {
+  const u = new URL(host.publicUrl);
+  if (u.protocol !== 'http:' || isLoopbackHost(u.hostname)) return false;
+  if (opts.protected) {
+    throw new NavetteError(
+      'SFTP_INSECURE_HTTP',
+      `${opts.envName ?? 'This environment'} is a protected environment and its public URL ${host.publicUrl} is plain HTTP: the database would travel unencrypted. Use an https:// public URL`,
+    );
+  }
+  if (host.allowInsecureHttp !== true) {
+    throw new NavetteError(
+      'SFTP_INSECURE_HTTP',
+      `The public URL ${host.publicUrl} of ${opts.envName ?? 'this environment'} is plain HTTP: the database would travel unencrypted (requests are signed, not encrypted). Use an https:// public URL, or allow insecure HTTP for this host explicitly`,
+    );
+  }
+  return true;
+}
+
+/**
  * Plan blocker when the WordPress the bridge found (its home URL) is not the site of the environment's
  * public URL: the bridge would read or overwrite another site's database (a wp-config.php serving
  * several environments, a docroot shared between sites, a wrong root or URL in the settings).
@@ -170,9 +209,7 @@ export class SftpTransport implements Transport {
   constructor(env: Environment, opts: SftpTransportOptions = {}) {
     if (env.host.type !== 'sftp') throw new NavetteError('TRANSPORT_UNSUPPORTED', `Environment "${env.name}" is not an SFTP host`);
     this.host = env.host;
-    const root = env.host.root.replace(/\/+$/, '') || '/';
-    if (root.split('/').includes('..')) throw new NavetteError('SFTP_UNSAFE_ROOT', `Unsupported remote root ${env.host.root}`);
-    this.root = root;
+    this.root = normalizeSftpRoot(env.host.root);
     this.label = sftpEndpointLabel(env.host);
     this.opts = opts;
     this.protectedEnv = isEnvironmentProtected(env);
@@ -389,20 +426,7 @@ export class SftpTransport implements Transport {
 
   /** Plain HTTP only for loopback hosts, or when the host allows it explicitly (never for a protected environment). */
   private checkPublicUrl(ctx: JobContext): void {
-    const u = new URL(this.host.publicUrl);
-    if (u.protocol !== 'http:' || isLoopbackHost(u.hostname)) return;
-    if (this.protectedEnv) {
-      throw new NavetteError(
-        'SFTP_INSECURE_HTTP',
-        `${this.envName} is a protected environment and its public URL ${this.host.publicUrl} is plain HTTP: the database would travel unencrypted. Use an https:// public URL`,
-      );
-    }
-    if (this.host.allowInsecureHttp !== true) {
-      throw new NavetteError(
-        'SFTP_INSECURE_HTTP',
-        `The public URL ${this.host.publicUrl} of ${this.envName} is plain HTTP: the database would travel unencrypted (requests are signed, not encrypted). Use an https:// public URL, or allow insecure HTTP for this host explicitly`,
-      );
-    }
+    if (!checkSftpPublicUrl(this.host, { protected: this.protectedEnv, envName: this.envName })) return;
     if (!this.warnedHttp) {
       this.warnedHttp = true;
       ctx.warn(`${this.host.publicUrl} is plain HTTP (allowed for this host): the database travels unencrypted`);
