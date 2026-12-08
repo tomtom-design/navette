@@ -238,7 +238,7 @@ export function jobSummary(s: Pick<State, 'sites'>, job: JobSnapshot): string | 
 
 /** Preview / table-list / WP Engine API lookup jobs: shown inline where they were asked for, not as activity (unless they fail). */
 export function isBackgroundJob(job: Pick<JobSnapshot, 'kind'>): boolean {
-  return job.kind === 'sync.plan' || job.kind === 'sync.tables' || job.kind === 'deploy.plan' || job.kind.startsWith('wpe.') || job.kind.startsWith('sftp.');
+  return job.kind === 'sync.plan' || job.kind === 'sync.tables' || job.kind === 'deploy.plan' || job.kind.startsWith('wpe.') || job.kind.startsWith('sftp.') || job.kind.startsWith('ftp.');
 }
 
 export function isActive(job: JobSnapshot | undefined): boolean {

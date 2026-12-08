@@ -23,6 +23,7 @@ import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
+import type { FtpDraft, FtpPasswordInput, FtpPasswordSaved, FtpTestOptions, FtpTestView, FtpTrustResult, FtpTrustTarget } from './ftp.js';
 import type { SftpDraft, SftpPasswordInput, SftpPasswordSaved, SftpTestOptions, SftpTestView, SftpTrustResult, SftpTrustTarget } from './sftp.js';
 import type { SshIdentityView } from './ssh-identity.js';
 import type { UpdateStatus } from './updates.js';
@@ -433,7 +434,7 @@ export interface NavetteService {
     resetSshAgentSocket(): Promise<SshIdentityView>;
   };
   /**
-   * SFTP-only environments: connection test, host key trust, password to the Keychain. Form values
+   * SFTP-only and FTP environments: connection test, host key / certificate trust, password to the Keychain. Form values
    * and ids only; a password goes renderer → main once (test or save) and never comes back.
    */
   environments: {
@@ -443,6 +444,15 @@ export interface NavetteService {
     trustSftpHostKey(siteId: string, target: SftpTrustTarget, opts: { confirmed: true }): Promise<SftpTrustResult>;
     /** Write the password to the login keychain (service navette.sftp, account <user>@<host>:<port>); returns its reference. */
     saveSftpPassword(input: SftpPasswordInput): Promise<SftpPasswordSaved>;
+    /** Connect read-only to an FTP server (nothing written, nothing pinned): TLS state, login, WordPress root. */
+    testFtp(siteId: string, draft: FtpDraft, opts?: FtpTestOptions): Promise<FtpTestView>;
+    /**
+     * Pin the certificate a recent test or preview reported (FTP_TLS_UNTRUSTED), or replace the pinned one
+     * (FTP_TLS_PIN_MISMATCH), after an explicit confirmation. Main holds the fingerprint; the renderer sends its id.
+     */
+    trustFtpCertificate(siteId: string, target: FtpTrustTarget, opts: { confirmed: true }): Promise<FtpTrustResult>;
+    /** Write the password to the login keychain (service navette.ftp, account <user>@<host>:<port>); returns its reference. */
+    saveFtpPassword(input: FtpPasswordInput): Promise<FtpPasswordSaved>;
   };
   sites: {
     list(): Promise<Site[]>;

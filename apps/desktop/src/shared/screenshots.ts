@@ -59,6 +59,10 @@ export const SCREENSHOT_SCENES = [
   'env-sftp',
   'env-sftp-test-ok',
   'env-sftp-hostkey-changed',
+  // FTP environments (T54): the edit form (FTPS by default), the plain-FTP opt-in warning, an untrusted certificate.
+  'env-ftp',
+  'env-ftp-plain',
+  'env-ftp-untrusted',
   // Favorites (T47): two sites pinned at the top of the sidebar, the selected one's star on. Other scenes show none.
   'sidebar-favorites',
   // WP Engine environment suggestions (T49): the import's suggestions (strong preselected, possible, tie), the site
@@ -93,7 +97,7 @@ export const SHOT_SITES = {
   needsInstall: 'galerie-boreale',
   /** Set up, stopped, on a generic SSH host (pull offers "Start Site and Pull"). */
   stopped: 'cabinet-tremblay',
-  /** Set up, stopped, on an SFTP-only host (the activity scene starts it for the job list). */
+  /** Set up, stopped, on an SFTP-only host (the activity scene starts it for the job list; the FTP scenes add a staging). */
   sftp: 'studio-pivot',
   /** No environment; the demo WP Engine API lists installs named after it (site page "Found on WP Engine" card). */
   wpeSuggest: 'ferme-lavoie',

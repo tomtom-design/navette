@@ -156,6 +156,39 @@ async function sftpEnvScene(until?: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * Add Environment on Studio Pivot, FTP chosen (FTPS by default) and its staging typed in (nothing is
+ * saved); `then` stages the rest (a click) and names what to wait for, scrolled into view.
+ */
+async function ftpEnvScene(then?: () => string | undefined): Promise<boolean> {
+  reset();
+  const site = shotSite('sftp');
+  if (!site) return false;
+  await show(site);
+  await openFresh({ kind: 'env', siteId: site.id });
+  if (!(await waitFor(() => clickIn('[role="radio"]', 'FTP')))) return false;
+  // The password from 1Password (a new environment starts on Keychain).
+  if (!(await waitFor(() => clickIn('[role="radio"]', '1Password')))) return false;
+  if (!(await waitFor(() => !!document.querySelector('[role="dialog"] input[aria-label="Password reference"]')))) return false;
+  const fields: Array<[string, string]> = [
+    ['Host name', 'ftp.studiopivot.example'],
+    ['User', 'pivotstaging'],
+    ['WordPress root', '/staging'],
+    ['Public URL', 'https://staging.studiopivot.example'],
+    ['Password reference', 'op://Private/Studio Pivot FTP/password'],
+  ];
+  if (!fields.every(([label, value]) => typeInto(label, value))) return false;
+  if (!(await waitFor(() => !document.querySelector('[role="dialog"] [data-env-problem]')))) return false;
+  if (!then) return true;
+  await wait(100);
+  const until = then();
+  if (!until) return false;
+  if (!(await waitFor(() => !!document.querySelector(`[role="dialog"] ${until}`)))) return false;
+  document.querySelector(`[role="dialog"] ${until}`)?.scrollIntoView({ block: 'center' });
+  await wait(150);
+  return true;
+}
+
 /** Open a sheet as a fresh mount (reset + reopen of the same kind in one tick would reuse the mounted sheet). */
 async function openFresh(sheet: NonNullable<ReturnType<typeof getState>['sheet']>): Promise<void> {
   await waitFor(() => !document.querySelector('[role="dialog"]'), 1500);
@@ -621,6 +654,17 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
   'env-sftp-hostkey-changed'() {
     // Main sets NAVETTE_DEMO_SFTP=hostkey-changed: the server presents another key than the pinned one.
     return sftpEnvScene('[data-sftp-hostkey="changed"]');
+  },
+  'env-ftp'() {
+    return ftpEnvScene();
+  },
+  'env-ftp-plain'() {
+    // Unprotected staging: "Plain FTP — not encrypted" shows its opt-in and warning (unchecked).
+    return ftpEnvScene(() => (clickIn('[role="radio"]', 'Plain FTP — not encrypted') ? '[data-ftp-plain="opt-in"]' : undefined));
+  },
+  'env-ftp-untrusted'() {
+    // Main sets NAVETTE_DEMO_FTP=self-signed: Test Connection reports the certificate and offers to trust it.
+    return ftpEnvScene(() => (clickButton('Test Connection') ? '[data-ftp-cert="untrusted"]' : undefined));
   },
   async 'import-wpe-suggestions'() {
     reset();

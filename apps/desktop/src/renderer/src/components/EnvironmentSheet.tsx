@@ -2,6 +2,8 @@ import { ChevronDown, ChevronRight, GitBranch, Lock, Plus, Trash2 } from 'lucide
 import { useEffect, useMemo, useState } from 'react';
 import { candidatesFor, codeDeployOf, codeDeployProblem, codeLabel, draftOf, sameCodeDeploy } from '../../../shared/deploy';
 import type { CodeDeployCandidate, CodeDeployDetection, CodeDeployDraft } from '../../../shared/deploy';
+import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem } from '../../../shared/ftp';
+import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
 import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
 import type { SftpDraft, SftpSecretMode } from '../../../shared/sftp';
 import { siteUrlPrefill } from '../../../shared/site-url';
@@ -11,7 +13,9 @@ import type { EnvironmentInput, Host } from '../../../shared/types';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { capitalize } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
-import { HostKeyChanged, SftpTestResult } from './SftpParts';
+import { CertificateTrust, FtpTestResult } from './FtpParts';
+import type { FtpTestOutcome } from './FtpParts';
+import { HostKeyChanged, PasswordField, SftpTestResult } from './SftpParts';
 import type { SftpTestOutcome } from './SftpParts';
 import { Banner } from './SyncSheet';
 import { Button, Checkbox, CloseButton, Segmented, Sheet, SheetFooter, Switch, TextField } from './ui';
@@ -56,17 +60,24 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
   const [user, setUser] = useState(h && h.type !== 'wpengine' ? h.user : '');
   const [root, setRoot] = useState(h && h.type !== 'wpengine' ? h.root : '');
   const [wpCli, setWpCli] = useState(h?.type === 'ssh' ? (h.wpCliPath ?? '') : '');
-  const [publicUrl, setPublicUrl] = useState(h?.type === 'sftp' ? h.publicUrl : '');
   const savedSftp = h?.type === 'sftp' ? h : undefined;
-  const [allowInsecure, setAllowInsecure] = useState(savedSftp?.allowInsecureHttp === true);
-  /** SFTP password: the user's 1Password reference, or typed once and kept in the login keychain by main. */
-  const [secretMode, setSecretMode] = useState<SftpSecretMode>(sftpSecretMode(savedSftp?.secretRef));
-  const [opRef, setOpRef] = useState(savedSftp?.secretRef.startsWith('op://') ? savedSftp.secretRef : '');
+  const savedFtp = ftpHostOf(h);
+  /** The saved host that has a password and a public URL (SFTP or FTP). */
+  const savedRemote = savedSftp ?? savedFtp;
+  const [publicUrl, setPublicUrl] = useState(savedRemote?.publicUrl ?? '');
+  const [allowInsecure, setAllowInsecure] = useState(savedRemote?.allowInsecureHttp === true);
+  /** SFTP / FTP password: the user's 1Password reference, or typed once and kept in the login keychain by main. */
+  const [secretMode, setSecretMode] = useState<SftpSecretMode>(sftpSecretMode(savedRemote?.secretRef));
+  const [opRef, setOpRef] = useState(savedRemote?.secretRef.startsWith('op://') ? savedRemote.secretRef : '');
   /** Keychain mode only: typed, sent to main once (test or save), cleared after saving. */
   const [password, setPassword] = useState('');
   const [testOutcome, setTestOutcome] = useState<SftpTestOutcome>({ kind: 'idle' });
+  /** FTP: FTPS (explicit) unless the environment says otherwise; plain FTP only with its explicit opt-in. */
+  const [security, setSecurity] = useState<FtpSecurity>(savedFtp?.security ?? 'ftps-explicit');
+  const [allowPlain, setAllowPlain] = useState(savedFtp?.security === 'plain' && savedFtp.allowInsecureFtp === true);
+  const [ftpOutcome, setFtpOutcome] = useState<FtpTestOutcome>({ kind: 'idle' });
   /** `ssh.identity` as set on the environment (undefined: the host type's default). */
-  const [identity, setIdentity] = useState<SshIdentityMode | undefined>(h && h.type !== 'sftp' ? h.ssh?.identity : undefined);
+  const [identity, setIdentity] = useState<SshIdentityMode | undefined>(h?.type === 'wpengine' || h?.type === 'ssh' ? h.ssh?.identity : undefined);
   const [url, setUrl] = useState(prefill.url);
   /** The source note (below the field) disappears the moment the user edits it. */
   const [urlTouched, setUrlTouched] = useState(false);
@@ -74,29 +85,39 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
   const name = nameChoice === 'custom' ? customName.trim().toLowerCase() : nameChoice;
   const [prot, setProt] = useState<boolean>(existing?.protected ?? name === 'production');
   const portNum = port ? Number(port) : undefined;
-  /** The saved Keychain item still names this server (user, host and port unchanged). */
+  /** SFTP and FTP hosts: a password, a public URL and Test Connection. */
+  const remote = type === 'sftp' || type === 'ftp';
+  /** The port connected to (the field, else the host type's default: 22, or 21 / 990 for FTP). */
+  const effectivePort = portNum ?? (type === 'ftp' ? ftpDefaultPort(security) : SFTP_DEFAULT_PORT);
+  const savedPort = savedSftp ? (savedSftp.port ?? SFTP_DEFAULT_PORT) : savedFtp ? ftpPort(savedFtp) : undefined;
+  /** The saved Keychain item still names this server (same host type, user, host and port). */
   const keychainSaved =
-    !!savedSftp &&
-    savedSftp.secretRef.startsWith('keychain:') &&
-    savedSftp.user === user &&
-    savedSftp.host === host &&
-    (savedSftp.port ?? SFTP_DEFAULT_PORT) === (portNum ?? SFTP_DEFAULT_PORT);
+    !!savedRemote &&
+    savedRemote.type === type &&
+    savedRemote.secretRef.startsWith('keychain:') &&
+    savedRemote.user === user &&
+    savedRemote.host === host &&
+    savedPort === effectivePort;
   /** Host, user or port changed: the saved Keychain item no longer applies (main removes it once unused). */
-  const keychainMoved = !!savedSftp && savedSftp.secretRef.startsWith('keychain:') && !keychainSaved;
+  const keychainMoved = !!savedRemote && savedRemote.secretRef.startsWith('keychain:') && !keychainSaved;
   const insecureUrl = isInsecurePublicUrl(publicUrl);
   /** Insecure HTTP only for an unprotected environment whose public URL needs it (main enforces it too). */
   const insecureAllowed = !prot && insecureUrl && allowInsecure;
-  const sftpProblems = useMemo(() => {
-    if (type !== 'sftp') return [];
-    const hostProblem = sftpHostProblem({ host, port: portNum, user, root, publicUrl, allowInsecureHttp: insecureAllowed }, prot);
+  /** Plain FTP only opted in, for an unprotected environment (main enforces it too: FTP_INSECURE). */
+  const plainAllowed = security === 'plain' && allowPlain && !prot;
+  const remoteProblems = useMemo(() => {
+    if (type !== 'sftp' && type !== 'ftp') return [];
+    const fields = { host, port: portNum, user, root, publicUrl, allowInsecureHttp: insecureAllowed };
+    const hostProblem = type === 'ftp' ? ftpHostProblem({ ...fields, security, allowInsecureFtp: allowPlain }, prot) : sftpHostProblem(fields, prot);
     const secretProblem = sftpSecretProblem(secretMode, { opRef, password, saved: keychainSaved, user, host });
     return [hostProblem, secretProblem].filter((p): p is string => !!p);
-  }, [type, host, portNum, user, root, publicUrl, insecureAllowed, prot, secretMode, opRef, password, keychainSaved]);
+  }, [type, host, portNum, user, root, publicUrl, insecureAllowed, security, allowPlain, prot, secretMode, opRef, password, keychainSaved]);
 
   // A result describes the fields it was run with: any change makes it stale.
   useEffect(() => {
     setTestOutcome({ kind: 'idle' });
-  }, [type, host, port, user, root, publicUrl, insecureAllowed, prot, secretMode, opRef]);
+    setFtpOutcome({ kind: 'idle' });
+  }, [type, host, port, user, root, publicUrl, insecureAllowed, security, plainAllowed, prot, secretMode, opRef]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -129,22 +150,22 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
       if (!root.startsWith('/')) p.push('The WordPress root must be an absolute path.');
       if (port && !(Number(port) >= 1 && Number(port) <= 65535)) p.push('Invalid port.');
     }
-    p.push(...sftpProblems);
+    p.push(...remoteProblems);
     const codeProblem = codeOn ? codeDeployProblem(code) : undefined;
     if (codeProblem) p.push(codeProblem);
     return p;
-  }, [name, taken, site, url, type, install, host, user, root, port, sftpProblems, codeOn, code]);
+  }, [name, taken, site, url, type, install, host, user, root, port, remoteProblems, codeOn, code]);
 
   if (!site) return null;
 
   /** The existing host's ssh options when the type is unchanged (identityFile / options of test hosts are kept). */
-  const prevSsh = (t: 'wpengine' | 'ssh'): SshOptions | undefined => (h && h.type !== 'sftp' && h.type === t ? h.ssh : undefined);
+  const prevSsh = (t: 'wpengine' | 'ssh'): SshOptions | undefined => ((h?.type === 'wpengine' || h?.type === 'ssh') && h.type === t ? h.ssh : undefined);
   /** What the form does not edit survives a save; `identity` comes from the toggle. */
   const sshOptions = (t: 'wpengine' | 'ssh'): { ssh?: SshOptions } => {
     const ssh = withSshIdentity(prevSsh(t), identity);
     return ssh ? { ssh } : {};
   };
-  const idInfo = type === 'sftp' ? undefined : sshIdentityOf(type, { ...prevSsh(type), identity });
+  const idInfo = type === 'sftp' || type === 'ftp' ? undefined : sshIdentityOf(type, { ...prevSsh(type), identity });
 
   /** The SFTP form as Test Connection sends it (no password, no `keychain:` reference: main derives it). */
   const sftpDraft = (): SftpDraft => ({
@@ -159,7 +180,7 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
   });
 
   const testSftp = async (approved?: string) => {
-    if (sftpProblems.length) return;
+    if (remoteProblems.length) return;
     const typed = secretMode === 'keychain' && !!password;
     setTestOutcome({ kind: 'testing', source: secretMode, typed });
     try {
@@ -180,15 +201,61 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
     }
   };
 
+  /** The FTP form as Test Connection sends it (no password, no `keychain:` reference: main derives it). */
+  const ftpDraft = (): FtpDraft => ({
+    host,
+    ...(portNum !== undefined ? { port: portNum } : {}),
+    user,
+    root,
+    publicUrl,
+    security,
+    ...(plainAllowed ? { allowInsecureFtp: true } : {}),
+    ...(insecureAllowed ? { allowInsecureHttp: true } : {}),
+    protected: prot,
+    secret: secretMode === 'op' ? { kind: 'op', ref: opRef.trim() } : { kind: 'keychain' },
+  });
+
+  /** `trusted`: the fingerprint just pinned ("Trust This Certificate…"), to notice yet another certificate. */
+  const testFtp = async (trusted?: string) => {
+    if (remoteProblems.length) return;
+    const typed = secretMode === 'keychain' && !!password;
+    setFtpOutcome({ kind: 'testing', source: secretMode, typed });
+    try {
+      const result = await api.environments.testFtp(site.id, ftpDraft(), {
+        ...(typed ? { password } : {}),
+        ...(existing ? { envId: existing.id } : {}),
+      });
+      setFtpOutcome({ kind: 'ok', result, user, host, port: effectivePort, ...(trusted ? { trusted } : {}) });
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : undefined;
+      const details = err instanceof ApiError ? certificateDetailsOf(err) : undefined;
+      if (details?.testId && (code === 'FTP_TLS_UNTRUSTED' || code === 'FTP_TLS_PIN_MISMATCH')) {
+        setFtpOutcome({ kind: 'certificate', code, details });
+        return;
+      }
+      const problem = ftpProblem(code, typed ? undefined : secretMode) ?? { title: 'The connection test failed', fix: 'Check the fields, then test again.' };
+      setFtpOutcome({ kind: 'error', problem, detail: errorMessage(err) });
+    }
+  };
+
+  /** FTPS choice; a port left at the previous choice's default follows the new one (21 ↔ 990). */
+  const changeSecurity = (next: FtpSecurity) => {
+    if (port && Number(port) === ftpDefaultPort(security)) setPort(String(ftpDefaultPort(next)));
+    setSecurity(next);
+  };
+
   /** `secretRef` of the saved host: the 1Password reference, the password just saved to the Keychain, or the saved item. */
-  const sftpSecretRef = async (): Promise<string> => {
+  const remoteSecretRef = async (): Promise<string> => {
     if (secretMode === 'op') return opRef.trim();
     if (password) {
-      const saved = await api.environments.saveSftpPassword({ user, host, ...(portNum !== undefined ? { port: portNum } : {}), password });
+      const saved =
+        type === 'ftp'
+          ? await api.environments.saveFtpPassword({ user, host, port: effectivePort, password })
+          : await api.environments.saveSftpPassword({ user, host, ...(portNum !== undefined ? { port: portNum } : {}), password });
       setPassword('');
       return saved.secretRef;
     }
-    return savedSftp!.secretRef; // keychainSaved (sftpSecretProblem requires a password otherwise)
+    return savedRemote!.secretRef; // keychainSaved (sftpSecretProblem requires a password otherwise)
   };
 
   const buildHost = (secretRef?: string): Host => {
@@ -219,6 +286,20 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
           // A reference only (1Password or Keychain): the password itself is never in the registry.
           secretRef: secretRef ?? '',
         };
+      case 'ftp':
+        return {
+          type: 'ftp',
+          host,
+          user,
+          root,
+          ...p,
+          publicUrl,
+          security,
+          // Plain FTP only with its opt-in, never protected (main and core refuse it too: FTP_INSECURE).
+          ...(plainAllowed ? { allowInsecureFtp: true } : {}),
+          ...(insecureAllowed ? { allowInsecureHttp: true } : {}),
+          secretRef: secretRef ?? '',
+        };
     }
   };
 
@@ -230,7 +311,7 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
     try {
       const env: EnvironmentInput = {
         name,
-        host: buildHost(type === 'sftp' ? await sftpSecretRef() : undefined),
+        host: buildHost(remote ? await remoteSecretRef() : undefined),
         protected: prot,
         ...(url ? { url } : {}),
         ...(codeDeploy ? { codeDeploy } : {}),
@@ -298,6 +379,7 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
               { value: 'wpengine', label: 'WP Engine' },
               { value: 'ssh', label: 'SSH + WP-CLI' },
               { value: 'sftp', label: 'SFTP only' },
+              { value: 'ftp', label: 'FTP' },
             ]}
           />
         </FormRow>
@@ -309,24 +391,65 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
           <>
             <FormRow label="Host">
               <div className="flex gap-2">
-                <TextField mono aria-label="Host name" value={host} onChange={(e) => setHost(e.target.value.trim())} placeholder={type === 'sftp' ? 'sftp.example.com' : 'ssh.example.com'} />
+                <TextField
+                  mono
+                  aria-label="Host name"
+                  value={host}
+                  onChange={(e) => setHost(e.target.value.trim())}
+                  placeholder={type === 'sftp' ? 'sftp.example.com' : type === 'ftp' ? 'ftp.example.com' : 'ssh.example.com'}
+                />
                 <div className="w-[72px] shrink-0">
-                  <TextField mono aria-label="Port" value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))} placeholder="22" />
+                  <TextField
+                    mono
+                    aria-label="Port"
+                    value={port}
+                    onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))}
+                    placeholder={type === 'ftp' ? String(ftpDefaultPort(security)) : '22'}
+                  />
                 </div>
               </div>
             </FormRow>
+            {type === 'ftp' && (
+              <FormRow label="Security" hint={securityHint(security, prot)}>
+                <Segmented<FtpSecurity>
+                  value={security}
+                  onChange={changeSecurity}
+                  options={[
+                    { value: 'ftps-explicit', label: 'FTPS (TLS)' },
+                    { value: 'ftps-implicit', label: 'FTPS implicit' },
+                    // Never for a protected environment (main refuses it too: FTP_INSECURE).
+                    { value: 'plain', label: 'Plain FTP — not encrypted', disabled: prot },
+                  ]}
+                />
+                {security === 'plain' &&
+                  (prot ? (
+                    <div className="mt-2 text-[12px] text-red" data-ftp-plain="blocked">
+                      Plain FTP is never allowed for a protected environment: choose FTPS, or turn off Protection.
+                    </div>
+                  ) : (
+                    <div className="mt-2 rounded-[8px] bg-red-soft px-2.5 py-2" data-ftp-plain="opt-in">
+                      <Checkbox
+                        checked={allowPlain}
+                        onChange={setAllowPlain}
+                        label="Allow plain FTP for this environment"
+                        description="The password and every file travel unencrypted between this Mac and the server: anyone on the network path can read or change them. Only for a test server or a trusted network."
+                      />
+                    </div>
+                  ))}
+              </FormRow>
+            )}
             <FormRow label="User">
               <TextField mono aria-label="User" value={user} onChange={(e) => setUser(e.target.value.trim())} placeholder="deploy" />
             </FormRow>
-            <FormRow label="WordPress root" hint="Absolute path of the remote docroot.">
-              <TextField mono aria-label="WordPress root" value={root} onChange={(e) => setRoot(e.target.value.trim())} placeholder="/var/www/html" />
+            <FormRow label="WordPress root" hint={type === 'ftp' ? 'Absolute path of the WordPress folder as the FTP user sees it.' : 'Absolute path of the remote docroot.'}>
+              <TextField mono aria-label="WordPress root" value={root} onChange={(e) => setRoot(e.target.value.trim())} placeholder={type === 'ftp' ? '/public_html' : '/var/www/html'} />
             </FormRow>
             {type === 'ssh' && (
               <FormRow label="WP-CLI path" hint="Optional; defaults to wp on the PATH.">
                 <TextField mono value={wpCli} onChange={(e) => setWpCli(e.target.value.trim())} placeholder="wp" />
               </FormRow>
             )}
-            {type === 'sftp' && (
+            {remote && (
               <>
                 <FormRow label="Public URL" hint="The https:// address of the WordPress root: the database goes through a temporary file Navette reaches there.">
                   <TextField mono aria-label="Public URL" value={publicUrl} onChange={(e) => setPublicUrl(e.target.value.trim())} placeholder="https://www.example.com" />
@@ -341,54 +464,35 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
                     </div>
                   )}
                 </FormRow>
-                <FormRow
-                  label="Password"
-                  hint={
-                    secretMode === 'op'
-                      ? 'In 1Password, right-click the password field › Copy Secret Reference. 1Password asks for Touch ID when Navette connects.'
-                      : keychainSaved
-                        ? 'Saved in your login keychain. Type a new one to replace it.'
-                        : keychainMoved
-                          ? 'The host, user or port changed: type the password again. Navette saves it for the new server and deletes the old Keychain item.'
-                          : 'Typed once: Navette saves it in your login keychain and never shows it again.'
-                  }
-                >
-                  <Segmented<SftpSecretMode>
-                    value={secretMode}
-                    onChange={(m) => {
-                      setSecretMode(m);
-                      setPassword('');
-                    }}
-                    options={[
-                      { value: 'op', label: '1Password' },
-                      { value: 'keychain', label: 'Keychain' },
-                    ]}
+                <FormRow label="Password">
+                  <PasswordField
+                    mode={secretMode}
+                    onMode={setSecretMode}
+                    opRef={opRef}
+                    onOpRef={setOpRef}
+                    password={password}
+                    onPassword={setPassword}
+                    keychainSaved={keychainSaved}
+                    keychainMoved={keychainMoved}
+                    opPlaceholder={type === 'ftp' ? 'op://Private/Example FTP/password' : 'op://Private/Example SFTP/password'}
                   />
-                  <div className="mt-2">
-                    {secretMode === 'op' ? (
-                      <TextField mono aria-label="Password reference" value={opRef} onChange={(e) => setOpRef(e.target.value)} placeholder="op://Private/Example SFTP/password" />
-                    ) : (
-                      <TextField
-                        type="password"
-                        aria-label="Password"
-                        autoComplete="off"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder={keychainSaved ? 'Saved in Keychain' : ''}
-                      />
-                    )}
-                  </div>
                 </FormRow>
                 <FormRow label="Connection">
                   <Button
                     size="sm"
-                    onClick={() => void testSftp()}
-                    disabled={sftpProblems.length > 0 || testOutcome.kind === 'testing' || saving}
-                    title={sftpProblems[0] ?? 'Connects without writing anything on the server'}
+                    onClick={() => void (type === 'ftp' ? testFtp() : testSftp())}
+                    disabled={remoteProblems.length > 0 || testOutcome.kind === 'testing' || ftpOutcome.kind === 'testing' || saving}
+                    title={remoteProblems[0] ?? 'Connects without writing anything on the server'}
                   >
                     Test Connection
                   </Button>
-                  {testOutcome.kind === 'hostkey' ? (
+                  {type === 'ftp' ? (
+                    ftpOutcome.kind === 'certificate' ? (
+                      <CertificateTrust className="mt-2" siteId={site.id} code={ftpOutcome.code} details={ftpOutcome.details} onTrusted={(fp) => void testFtp(fp)} />
+                    ) : (
+                      <FtpTestResult outcome={ftpOutcome} />
+                    )
+                  ) : testOutcome.kind === 'hostkey' ? (
                     <HostKeyChanged
                       className="mt-2"
                       siteId={site.id}
@@ -605,6 +709,14 @@ function CodeDeploySection({
       )}
     </div>
   );
+}
+
+/** What the FTPS choice means (plain FTP has its own opt-in box). */
+function securityHint(security: FtpSecurity, prot: boolean): string | undefined {
+  if (security === 'plain') return undefined;
+  const how = security === 'ftps-implicit' ? 'Encrypted from the first byte, usually on port 990.' : 'Encrypted with TLS, usually on port 21.';
+  const trust = ' Its certificate must come from a trusted authority, or be one you trust after testing.';
+  return `${how}${trust}${prot ? ' Plain FTP is unavailable while Protection is on.' : ''}`;
 }
 
 /** Which key the next connection uses, and whether that is the host type's default. */

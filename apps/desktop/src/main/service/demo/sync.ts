@@ -4,10 +4,13 @@ import {
   CancelledError,
   codePathSelected,
   confirmationPhrase,
+  ftpEndpointLabel,
+  ftpHomeHostBlocker,
   isEnvironmentProtected,
   NavetteError,
   newId,
   normalizeSelectedPaths,
+  PLAIN_FTP_WARNING,
   PLAN_MAX_ENTRIES,
   planWpeApi,
   requiresConfirmation,
@@ -56,6 +59,12 @@ export interface DemoSyncOptions {
    * (SFTP_HOSTKEY_MISMATCH). Omitted: always connects.
    */
   sftpPreflight?: (env: Environment) => Promise<void>;
+  /**
+   * The FTP checks (DemoFtp: plain FTP refused when protected, certificates against its pins): when given,
+   * an untrusted or changed certificate fails the connection like core (FTP_TLS_UNTRUSTED /
+   * FTP_TLS_PIN_MISMATCH). Omitted: always connects.
+   */
+  ftpPreflight?: (env: Environment) => Promise<void>;
 }
 
 /**
@@ -69,6 +78,7 @@ export class DemoSync implements SyncBackend {
   private readonly localStatus: DemoSyncOptions['localStatus'];
   private readonly sshPreflight: DemoSyncOptions['sshPreflight'];
   private readonly sftpPreflight: DemoSyncOptions['sftpPreflight'];
+  private readonly ftpPreflight: DemoSyncOptions['ftpPreflight'];
   private readonly historyBySite = new Map<string, SyncHistoryEntry[]>();
 
   constructor(opts: DemoSyncOptions = {}) {
@@ -77,11 +87,13 @@ export class DemoSync implements SyncBackend {
     this.localStatus = opts.localStatus;
     this.sshPreflight = opts.sshPreflight;
     this.sftpPreflight = opts.sftpPreflight;
+    this.ftpPreflight = opts.ftpPreflight;
   }
 
   async tables(input: { site: Site; env: Environment; direction: SyncDirection; sshIdentity?: SshIdentitySettings }): Promise<DbTableInfo[]> {
     await this.sshPreflight?.(input.env, input.sshIdentity);
     await this.sftpPreflight?.(input.env);
+    await this.ftpPreflight?.(input.env);
     return demoTables(input.site.id, `${input.env.id}:${input.direction}`).map(({ name, bytes }) => ({ name, bytes }));
   }
 
@@ -100,7 +112,11 @@ export class DemoSync implements SyncBackend {
     const remote = await ctx.step(`Connect to ${env.name}`, async () => {
       await this.sshPreflight?.(env, input.sshIdentity);
       await this.sftpPreflight?.(env);
-      ctx.log('info', env.host.type === 'sftp' ? `connect ${label} (demo)` : `ssh -o BatchMode=yes ${label} (demo)`, { stream: 'system' });
+      await this.ftpPreflight?.(env);
+      const bridged = env.host.type === 'sftp' || env.host.type === 'ftp';
+      ctx.log('info', bridged ? `connect ${label} (demo)` : `ssh -o BatchMode=yes ${label} (demo)`, { stream: 'system' });
+      // Core's FtpTransport warns once per job on a plain FTP host.
+      if (env.host.type === 'ftp' && env.host.security === 'plain') ctx.warn(PLAIN_FTP_WARNING);
       await d(350);
       ctx.log('info', 'WordPress 6.9.1 · PHP 8.2.29 · wp-cli 2.12.0', { stream: 'stdout' });
       return remoteEndpoint(env, input.remoteUrlHint);
@@ -187,10 +203,10 @@ export class DemoSync implements SyncBackend {
       remote: { ...remote, root: remoteRoot(env), wpVersion: '6.9.1' },
       source: direction === 'pull' ? { side: 'remote', url: remote.url } : { side: 'local', url: local.url },
       destination: direction === 'pull' ? { side: 'local', url: local.url } : { side: 'remote', url: remote.url },
-      transport: { kind: env.host.type === 'sftp' ? 'sftp' : 'ssh', label },
+      transport: { kind: env.host.type === 'sftp' || env.host.type === 'ftp' ? env.host.type : 'ssh', label },
       warnings,
-      // SFTP: the WordPress the DB bridge reaches must be the public URL's site (core's blocker, same wording).
-      blockers: env.host.type === 'sftp' ? [sftpHomeHostBlocker(env.host, remote.url)].filter((b): b is string => !!b) : [],
+      // SFTP / FTP: the WordPress the DB bridge reaches must be the public URL's site (core's blockers, same wording).
+      blockers: [bridgeBlocker(env, remote.url)].filter((b): b is string => !!b),
       requiresConfirmation: needsConfirm,
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
@@ -443,7 +459,16 @@ export function hostLabel(env: Environment): string {
       return `${env.host.user}@${env.host.host}${env.host.port && env.host.port !== 22 ? `:${env.host.port}` : ''}`;
     case 'sftp':
       return `sftp://${env.host.user}@${env.host.host}${env.host.port && env.host.port !== 22 ? `:${env.host.port}` : ''}`;
+    case 'ftp':
+      return ftpEndpointLabel(env.host);
   }
+}
+
+/** Core's plan blocker when the DB bridge (SFTP, FTP) reached another site than the public URL's. */
+function bridgeBlocker(env: Environment, remoteHome: string): string | undefined {
+  if (env.host.type === 'sftp') return sftpHomeHostBlocker(env.host, remoteHome);
+  if (env.host.type === 'ftp') return ftpHomeHostBlocker(env.host, remoteHome);
+  return undefined;
 }
 
 function remoteRoot(env: Environment): string {
@@ -454,7 +479,7 @@ function remoteRoot(env: Environment): string {
 function remoteEndpoint(env: Environment, hint?: string): SyncEndpointInfo {
   let url = hint ?? env.url;
   if (!url && env.host.type === 'wpengine' && env.host.install) url = `https://${env.host.install}.wpenginepowered.com`;
-  if (!url && env.host.type === 'sftp') url = env.host.publicUrl;
+  if (!url && (env.host.type === 'sftp' || env.host.type === 'ftp')) url = env.host.publicUrl;
   if (!url && env.host.type === 'ssh') url = `https://${env.host.host}`;
   const home = (url ?? 'https://example.invalid').replace(/\/+$/, '');
   return { url: home, siteUrl: home, absPath: `${remoteRoot(env)}/`, tablePrefix: 'wp_', multisite: false };

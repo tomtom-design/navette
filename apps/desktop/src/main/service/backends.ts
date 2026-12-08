@@ -39,6 +39,7 @@ import type {
   WpeApiClient,
   WpeApiSettings,
 } from '@navette/core';
+import type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from './ftp-core.js';
 import type { BackendKind } from '../../shared/types.js';
 
 /** The part of core's RuntimeProvider the desktop uses (DdevRuntime satisfies it as is). */
@@ -239,6 +240,28 @@ export interface SftpBackend {
   reset?(): void;
 }
 
+/**
+ * FTP environments (core: testFtpConnection, pinFtpTlsCertificate / forgetFtpTlsPin, Keychain writes).
+ * Real: core's FTP client and `security`. Demo: simulated servers, certificates and pins, and an in-memory
+ * "keychain" that keeps no password.
+ */
+export interface FtpBackend {
+  /**
+   * Core's read-only testFtpConnection (`tlsPinsFile`: Navette's pins under its data dir; nothing is
+   * pinned by a test). Throws core's typed FTP_* / SECRET_* errors; the password is never in one.
+   */
+  test(host: FtpTestHost, opts: FtpConnectionTestOptions): Promise<FtpConnectionTest>;
+  /** Pin a certificate's SHA-256 fingerprint for `host:port` (after the user's explicit confirmation). */
+  pinCertificate(tlsPinsFile: string, host: string, port: number, fingerprint256: string): Promise<void>;
+  /** Remove the pin of `host:port`; resolves whether one existed. */
+  forgetPin(tlsPinsFile: string, host: string, port: number): Promise<boolean>;
+  keychainSetPassword(service: string, account: string, password: string): Promise<void>;
+  /** Resolves false when no such item existed. */
+  keychainDeletePassword(service: string, account: string): Promise<boolean>;
+  /** Demo only: forget simulated pins, certificate changes and Keychain items (screenshot passes). */
+  reset?(): void;
+}
+
 export interface Backends {
   kind: BackendKind;
   runtime: RuntimeBackend;
@@ -256,4 +279,6 @@ export interface Backends {
   deploy?: DeployBackend;
   /** Absent (tests): SFTP tests, host key trust and Keychain writes report SFTP_UNAVAILABLE; nothing is called. */
   sftp?: SftpBackend;
+  /** Absent (tests): FTP tests, certificate trust and Keychain writes report FTP_UNAVAILABLE; nothing is called. */
+  ftp?: FtpBackend;
 }

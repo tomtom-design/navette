@@ -7,6 +7,7 @@ import { DemoNewSite } from './demo/new-site.js';
 import { DemoRuntimeEdit } from './demo/runtime-edit.js';
 import { DemoRuntime } from './demo/runtime.js';
 import { DemoSetup } from './demo/setup.js';
+import { DemoFtp } from './demo/ftp.js';
 import { DemoSftp } from './demo/sftp.js';
 import type { DemoSetupPin } from './demo/setup.js';
 import { DemoSshIdentity } from './demo/ssh-identity.js';
@@ -16,10 +17,12 @@ import { CoreSetupBackend } from './real/adopt.js';
 import { CoreDeployBackend } from './real/deploy.js';
 import { CoreNewSiteBackend } from './real/new-site.js';
 import { CoreRuntimeEditBackend } from './real/runtime-edit.js';
+import { createRealFtpBackend } from './real/ftp.js';
 import { createRealSftpBackend } from './real/sftp.js';
 import { CoreSshIdentity } from './real/ssh-identity.js';
 import { CoreSyncBackend } from './real/sync.js';
 import { createRealWpeBackend } from './real/wpe.js';
+import { ftpTlsPinsFile } from './ftp.js';
 import { sftpKnownHostsFile } from './sftp.js';
 
 export const NAVETTE_BACKEND_ENV = 'NAVETTE_BACKEND';
@@ -73,7 +76,12 @@ export function createBackends(
       backends: {
         kind: 'real',
         runtime,
-        sync: new CoreSyncBackend({ dataDir: deps.dataDir, localTarget: (site) => runtime.localTarget(site), sftpKnownHostsFile: knownHostsFile }),
+        sync: new CoreSyncBackend({
+          dataDir: deps.dataDir,
+          localTarget: (site) => runtime.localTarget(site),
+          sftpKnownHostsFile: knownHostsFile,
+          ftpTlsPinsFile: ftpTlsPinsFile(deps.dataDir),
+        }),
         setup: new CoreSetupBackend(runtime),
         // PHP / database / local URL edits: snapshot first; the admin dialog only for non-ddev.site hostnames.
         runtimeEdit: new CoreRuntimeEditBackend(runtime),
@@ -87,6 +95,8 @@ export function createBackends(
         deploy: new CoreDeployBackend({}, { dataDir: deps.dataDir }),
         // SFTP-only environments: core's read-only connection test, host key pins, Keychain writes (only when the user acts).
         sftp: createRealSftpBackend(),
+        // FTP environments: core's read-only connection test, certificate pins (explicit only), Keychain writes (only when the user acts).
+        ftp: createRealFtpBackend(),
       },
     };
   }
@@ -101,6 +111,8 @@ export function createBackends(
   const deploy = new DemoDeploy(speed);
   // Simulated SFTP servers and host key pins (NAVETTE_DEMO_SFTP=hostkey-changed); never connects nor runs `security`.
   const sftp = new DemoSftp(speed);
+  // Simulated FTP servers, certificates and pins (NAVETTE_DEMO_FTP=self-signed | cert-changed); never connects nor runs `security`.
+  const ftp = new DemoFtp(speed);
   return {
     backends: {
       kind: 'demo',
@@ -111,6 +123,7 @@ export function createBackends(
         localStatus: (site) => runtime.status(site),
         sshPreflight: (env, settings) => sshIdentity.preflight(env, settings),
         sftpPreflight: (env) => sftp.preflight(env),
+        ftpPreflight: (env) => ftp.preflight(env),
       }),
       // Setup states and the adopt job are simulated in memory (nothing copied, registry untouched).
       setup,
@@ -123,12 +136,14 @@ export function createBackends(
       // Simulated detection, plans, redeploys and GitHub Actions runs (NAVETTE_DEMO_DEPLOY picks a scenario); never runs git or gh.
       deploy,
       sftp,
+      ftp,
     },
     resetDemo: () => {
       runtime.reset();
       setup.reset();
       deploy.reset();
       sftp.reset();
+      ftp.reset();
       return newSite.reset();
     },
   };

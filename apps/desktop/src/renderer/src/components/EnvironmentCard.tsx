@@ -1,6 +1,7 @@
-import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, GitBranch, Lock, MoreHorizontal, Rocket, Server } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, GitBranch, Lock, MoreHorizontal, Rocket, Server, ShieldOff } from 'lucide-react';
 import { useState } from 'react';
 import { deployNoun } from '../../../shared/deploy';
+import { ftpDefaultPort, ftpHostOf, ftpSecurityLabel } from '../../../shared/ftp';
 import { isInferredSiteUrl, siteUrlOf, siteUrlSourceNote } from '../../../shared/site-url';
 import type { Environment, EnvironmentHints, Site, SyncHistoryItem } from '../../../shared/types';
 import { openDeploy, openShell, openSync } from '../lib/actions';
@@ -35,7 +36,14 @@ export function envDotClass(name: string): string {
 }
 
 export function hostTypeLabel(env: Environment): string {
+  const ftp = ftpHostOf(env.host);
+  if (ftp) return ftpSecurityLabel(ftp.security);
   return env.host.type === 'wpengine' ? 'WP Engine' : env.host.type === 'ssh' ? 'SSH' : 'SFTP';
+}
+
+/** Plain FTP: the card's host line in warning tone (the password and files travel unencrypted). */
+export function isPlainFtp(env: Environment): boolean {
+  return ftpHostOf(env.host)?.security === 'plain';
 }
 
 export function hostDetail(env: Environment): string | undefined {
@@ -47,6 +55,9 @@ export function hostDetail(env: Environment): string | undefined {
     case 'sftp':
       // "SFTP · <host>" (the port when it is not 22).
       return `${env.host.host}${env.host.port && env.host.port !== 22 ? `:${env.host.port}` : ''}`;
+    case 'ftp':
+      // "FTPS · <host>" (the port when it is not the security's default).
+      return `${env.host.host}${env.host.port && env.host.port !== ftpDefaultPort(env.host.security) ? `:${env.host.port}` : ''}`;
   }
 }
 
@@ -68,6 +79,7 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
   const url = siteUrlOf(env, { hints, wpePrimaryDomain });
   const urlInferred = isInferredSiteUrl(url.source);
   const detail = hostDetail(env);
+  const plainFtp = isPlainFtp(env);
 
   return (
     <div
@@ -93,9 +105,13 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
       </div>
 
       <div className="mt-2 px-3.5">
-        <div className="flex items-center gap-1.5 text-[12px] text-fg-2">
-          <Server className="size-3.5 shrink-0" strokeWidth={1.8} />
-          <span>{hostTypeLabel(env)}</span>
+        <div
+          className={cx('flex items-center gap-1.5 text-[12px]', plainFtp ? 'text-orange' : 'text-fg-2')}
+          title={plainFtp ? 'Plain FTP: the password and files travel unencrypted' : undefined}
+          data-host-label={plainFtp ? 'plain-ftp' : undefined}
+        >
+          {plainFtp ? <ShieldOff className="size-3.5 shrink-0" strokeWidth={1.8} /> : <Server className="size-3.5 shrink-0" strokeWidth={1.8} />}
+          <span className={cx(plainFtp && 'font-medium')}>{hostTypeLabel(env)}</span>
           {detail && (
             <>
               <span className="text-fg-3">·</span>

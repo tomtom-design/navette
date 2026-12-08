@@ -29,7 +29,7 @@ import {
   sftpSecretProblem,
 } from '../src/shared/sftp.js';
 import type { SftpDraft } from '../src/shared/sftp.js';
-import { blockerText, sftpBridgeLine, syncProblem } from '../src/shared/sync-view.js';
+import { blockerText, bridgeLine, syncProblem } from '../src/shared/sync-view.js';
 import { createTestService, siteInput, wpeEnv } from './helpers.js';
 
 const PASSWORD = 'Tr0ub4dor-&-3-harbor';
@@ -345,9 +345,9 @@ describe('previews over SFTP', () => {
     const plan = await t.service.sync.plan(req());
     expect(plan.transport.kind).toBe('sftp');
     expect(plan.blockers).toEqual([]);
-    expect(sftpBridgeLine(plan)).toMatch(/temporary PHP file .* always deletes/);
+    expect(bridgeLine(plan)).toMatch(/temporary PHP file .* always deletes/);
     const { db: _db, ...withoutDb } = plan;
-    expect(sftpBridgeLine(withoutDb)).toBeUndefined();
+    expect(bridgeLine(withoutDb)).toBeUndefined();
   });
 
   it('the home-host blocker (core’s wording) reads as a plain sentence', async () => {

@@ -8,9 +8,10 @@
  * gathers once (never per render, never a network call from here) and hands in; this function stays
  * pure.
  */
+import { ftpHostOf } from './ftp.js';
 import type { Environment, EnvironmentHints } from './types.js';
 
-/** Where an inferred URL came from. `explicit`: typed by the user (or an SFTP host's required public URL). */
+/** Where an inferred URL came from. `explicit`: typed by the user (or an SFTP / FTP host's required public URL). */
 export type SiteUrlSource = 'explicit' | 'last-sync' | 'wpe-primary-domain' | 'local' | 'wpe-install';
 
 export interface SiteUrlInfo {
@@ -48,8 +49,8 @@ export const SITE_URL_SOURCE_NOTE: Record<Exclude<SiteUrlSource, 'explicit'>, st
 /**
  * The URL for an environment and why, in priority order: `env.url`, the remote home at the last sync
  * (T56 — see `SiteUrlContext.lastSyncHome`, not produced by any caller yet), the WP Engine API's primary
- * domain of the install, Local's import hint, the WP Engine install's default domain, else (SFTP) the
- * host's required public URL.
+ * domain of the install, Local's import hint, the WP Engine install's default domain, else (SFTP, FTP)
+ * the host's required public URL.
  */
 export function siteUrlOf(env: Environment, ctx: SiteUrlContext = {}): SiteUrlInfo {
   if (env.url) return { url: env.url, source: 'explicit' };
@@ -58,6 +59,8 @@ export function siteUrlOf(env: Environment, ctx: SiteUrlContext = {}): SiteUrlIn
   if (ctx.hints?.urlHint) return { url: ctx.hints.urlHint, source: 'local' };
   if (env.host.type === 'wpengine' && env.host.install) return { url: `https://${env.host.install}.wpenginepowered.com`, source: 'wpe-install' };
   if (env.host.type === 'sftp') return { url: env.host.publicUrl, source: 'explicit' };
+  const ftp = ftpHostOf(env.host);
+  if (ftp) return { url: ftp.publicUrl, source: 'explicit' };
   return { url: '', source: null };
 }
 

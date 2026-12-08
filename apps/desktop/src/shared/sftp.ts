@@ -264,6 +264,17 @@ export function sftpProblem(code: string | undefined, source?: SftpSecretMode): 
       };
     case 'SFTP_HOSTKEY_UNKNOWN':
       return { title: 'This server isn’t trusted yet', fix: 'Test the connection in the environment’s settings: Navette trusts the server’s key on that first connection.' };
+    default:
+      return remoteCommonProblem(code, source, 'SFTP');
+  }
+}
+
+/**
+ * Secret (1Password / Keychain) and DB bridge codes, shared by the SFTP and FTP transports. `via`: the
+ * protocol the files go over (named in the fixes).
+ */
+export function remoteCommonProblem(code: string | undefined, source: SftpSecretMode | undefined, via: 'SFTP' | 'FTP'): SftpProblem | undefined {
+  switch (code) {
     case 'SECRET_NOT_FOUND':
       return source === 'op'
         ? { title: '1Password reference not found', fix: 'Check the reference: in 1Password, right-click the password field › Copy Secret Reference.' }
@@ -291,7 +302,7 @@ export function sftpProblem(code: string | undefined, source?: SftpSecretMode): 
     case 'BRIDGE_NOT_DELETED':
       return {
         title: 'The temporary database bridge couldn’t be deleted',
-        fix: 'Navette deletes it on the next connection to this server. To remove it now, delete the .php file named in the log from the WordPress root over SFTP.',
+        fix: `Navette deletes it on the next connection to this server. To remove it now, delete the .php file named in the log from the WordPress root over ${via}.`,
       };
     case 'BRIDGE_UNREACHABLE':
       return { title: 'The database bridge can’t be reached', fix: 'Navette uploaded it but couldn’t call it through the public URL. Check that the public URL serves this WordPress root.' };

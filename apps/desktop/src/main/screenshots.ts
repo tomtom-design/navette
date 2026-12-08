@@ -46,6 +46,8 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'recent-syncs-deploys': { NAVETTE_DEMO_DEPLOY: 'up-to-date' },
   // Demo SFTP (service/demo/sftp.ts): the server presents a new host key (read on each connection).
   'env-sftp-hostkey-changed': { NAVETTE_DEMO_SFTP: 'hostkey-changed' },
+  // Demo FTP (service/demo/ftp.ts): the server presents a self-signed certificate no authority vouches for.
+  'env-ftp-untrusted': { NAVETTE_DEMO_FTP: 'self-signed' },
 };
 
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {

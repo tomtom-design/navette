@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { missingWordPressParts, sftpProblem } from '../../../shared/sftp';
 import type { SftpHostKeyDetails, SftpProblem, SftpSecretMode, SftpTestView, SftpTrustTarget } from '../../../shared/sftp';
 import { ApiError, api, errorMessage } from '../lib/api';
-import { Button, cx, Spinner } from './ui';
+import { Button, cx, Segmented, Spinner, TextField } from './ui';
 
 /** A problem in plain words: what happened, how to fix it, and the engine's own message as the detail. */
 export function ProblemBox({ problem, detail, className, ...data }: { problem: SftpProblem; detail?: string | undefined; className?: string; [data: `data-${string}`]: string }) {
@@ -113,21 +113,9 @@ export type SftpTestOutcome =
 /** What Test Connection found: the host key (pinned now, or known), the login, the WordPress root. */
 export function SftpTestResult({ outcome }: { outcome: SftpTestOutcome }) {
   if (outcome.kind === 'idle' || outcome.kind === 'hostkey') return null;
-  if (outcome.kind === 'testing') {
-    return (
-      <div className="mt-2 flex items-center gap-2 text-[12px] text-fg-2" data-sftp-test="testing">
-        <Spinner />
-        {outcome.typed || outcome.source === 'keychain'
-          ? outcome.typed
-            ? 'Connecting… nothing is written on the server.'
-            : 'Connecting… macOS may ask to allow Keychain access.'
-          : 'Connecting… 1Password may ask you to approve with Touch ID.'}
-      </div>
-    );
-  }
+  if (outcome.kind === 'testing') return <TestingLine source={outcome.source} typed={outcome.typed} data-sftp-test="testing" />;
   if (outcome.kind === 'error') return <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} data-sftp-test="error" />;
   const { result: r, approved } = outcome;
-  const missing = missingWordPressParts(r.root.found);
   const keyChangedAgain = approved !== undefined && approved !== r.hostKey.fingerprint;
   return (
     <div className="mt-2 rounded-[8px] border border-card-border bg-card px-3 py-2.5 text-[12.5px] leading-snug shadow-[var(--card-shadow)]" data-sftp-test="ok">
@@ -149,31 +137,123 @@ export function SftpTestResult({ outcome }: { outcome: SftpTestOutcome }) {
           {r.hostKey.fingerprint}
         </span>
       </Line>
-      {!r.root.exists ? (
-        <Line warn>
-          <span className="font-mono text-[12px]">{r.root.path}</span> doesn’t exist on the server: check the WordPress root.
-        </Line>
-      ) : r.root.looksLikeWordPress ? (
-        <Line ok>
-          <span className="font-mono text-[12px]">{r.root.path}</span> looks like WordPress
-          {r.root.found.includes('../wp-config.php') ? ' (wp-config.php one level up)' : ''}.
-        </Line>
-      ) : (
-        <Line warn>
-          <span className="font-mono text-[12px]">{r.root.path}</span> doesn’t look like WordPress: no {missing.join(', ')}.
-        </Line>
-      )}
-      {r.demo && <div className="mt-1 pl-6 text-[11px] text-fg-3">Demo backend: no server was contacted.</div>}
+      <RootLine root={r.root} />
+      {r.demo && <DemoNote />}
     </div>
   );
 }
 
-function Line({ ok, warn, children }: { ok?: boolean; warn?: boolean; children: React.ReactNode }) {
+/** "Connecting…" with what may ask the user something (Touch ID for 1Password, a Keychain prompt). */
+export function TestingLine({ source, typed, ...data }: { source: SftpSecretMode; typed: boolean; [data: `data-${string}`]: string }) {
+  return (
+    <div className="mt-2 flex items-center gap-2 text-[12px] text-fg-2" {...data}>
+      <Spinner />
+      {typed || source === 'keychain'
+        ? typed
+          ? 'Connecting… nothing is written on the server.'
+          : 'Connecting… macOS may ask to allow Keychain access.'
+        : 'Connecting… 1Password may ask you to approve with Touch ID.'}
+    </div>
+  );
+}
+
+/** What a connection test found at the WordPress root. */
+export function RootLine({ root }: { root: SftpTestView['root'] }) {
+  const missing = missingWordPressParts(root.found);
+  return !root.exists ? (
+    <Line warn>
+      <span className="font-mono text-[12px]">{root.path}</span> doesn’t exist on the server: check the WordPress root.
+    </Line>
+  ) : root.looksLikeWordPress ? (
+    <Line ok>
+      <span className="font-mono text-[12px]">{root.path}</span> looks like WordPress
+      {root.found.includes('../wp-config.php') ? ' (wp-config.php one level up)' : ''}.
+    </Line>
+  ) : (
+    <Line warn>
+      <span className="font-mono text-[12px]">{root.path}</span> doesn’t look like WordPress: no {missing.join(', ')}.
+    </Line>
+  );
+}
+
+export function DemoNote() {
+  return <div className="mt-1 pl-6 text-[11px] text-fg-3">Demo backend: no server was contacted.</div>;
+}
+
+/** One line of a connection test result: a green check, an orange warning, or neutral. */
+export function Line({ ok, warn, children }: { ok?: boolean; warn?: boolean; children: React.ReactNode }) {
   const Icon = warn ? CircleAlert : CheckCircle2;
   return (
     <div className="flex items-start gap-2 py-[2px]">
       <Icon className={cx('mt-px size-4 shrink-0', warn ? 'text-orange' : ok ? 'text-green' : 'text-fg-3')} strokeWidth={2.2} />
       <div className="min-w-0 flex-1">{children}</div>
     </div>
+  );
+}
+
+/**
+ * Where an SFTP or FTP password lives: the user's 1Password reference, or typed once (sent to main once,
+ * kept in the login keychain by main, never shown again).
+ */
+export function PasswordField({
+  mode,
+  onMode,
+  opRef,
+  onOpRef,
+  password,
+  onPassword,
+  keychainSaved,
+  keychainMoved,
+  opPlaceholder,
+}: {
+  mode: SftpSecretMode;
+  onMode: (m: SftpSecretMode) => void;
+  opRef: string;
+  onOpRef: (v: string) => void;
+  password: string;
+  onPassword: (v: string) => void;
+  /** A Keychain item already holds this server's password. */
+  keychainSaved: boolean;
+  /** The host, user or port changed since the item was saved. */
+  keychainMoved: boolean;
+  opPlaceholder: string;
+}) {
+  const hint =
+    mode === 'op'
+      ? 'In 1Password, right-click the password field › Copy Secret Reference. 1Password asks for Touch ID when Navette connects.'
+      : keychainSaved
+        ? 'Saved in your login keychain. Type a new one to replace it.'
+        : keychainMoved
+          ? 'The host, user or port changed: type the password again. Navette saves it for the new server and deletes the old Keychain item.'
+          : 'Typed once: Navette saves it in your login keychain and never shows it again.';
+  return (
+    <>
+      <Segmented<SftpSecretMode>
+        value={mode}
+        onChange={(m) => {
+          onMode(m);
+          onPassword('');
+        }}
+        options={[
+          { value: 'op', label: '1Password' },
+          { value: 'keychain', label: 'Keychain' },
+        ]}
+      />
+      <div className="mt-2">
+        {mode === 'op' ? (
+          <TextField mono aria-label="Password reference" value={opRef} onChange={(e) => onOpRef(e.target.value)} placeholder={opPlaceholder} />
+        ) : (
+          <TextField
+            type="password"
+            aria-label="Password"
+            autoComplete="off"
+            value={password}
+            onChange={(e) => onPassword(e.target.value)}
+            placeholder={keychainSaved ? 'Saved in Keychain' : ''}
+          />
+        )}
+      </div>
+      <div className="mt-1 text-[11.5px] text-fg-3">{hint}</div>
+    </>
   );
 }

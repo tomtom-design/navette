@@ -3,6 +3,7 @@
  */
 import type { DbTableInfo, FileChange, SyncPlan, SyncResult } from '@navette/core';
 import { deployNoun } from './deploy.js';
+import { ftpProblem, PLAIN_FTP_WARNING } from './ftp.js';
 import { homeHostBlockerText, sftpProblem } from './sftp.js';
 import type { SftpProblem } from './sftp.js';
 
@@ -29,26 +30,37 @@ export function planWarnings(plan: SyncPlan): PlanWarning[] {
   const folded = codeDeployedView(plan) ? (m: string) => /^Code deployed through git \(.*\) is excluded from this push/.test(m) : () => false;
   for (const message of plan.warnings) {
     if (folded(message)) continue;
+    // Plain FTP: the sheet shows its own warning line (plainFtpLine).
+    if (/^Plain FTP\b/.test(message)) continue;
     out.push({ level: /DELETED|REPLACED|DROPPED|will be overwritten/.test(message) ? 'warn' : 'info', message });
   }
   const rank = { danger: 0, warn: 1, info: 2 } as const;
   return out.sort((a, b) => rank[a.level] - rank[b.level]);
 }
 
-/** A plan blocker as the sheet shows it: core's SFTP "home host differs" in plain words, any other as it is. */
+/** A plan blocker as the sheet shows it: core's SFTP / FTP "home host differs" in plain words, any other as it is. */
 export function blockerText(blocker: string): string {
   return homeHostBlockerText(blocker) ?? blocker;
 }
 
-/** SFTP previews that include the database: how it travels (core's temporary PHP bridge, always deleted). */
-export function sftpBridgeLine(plan: SyncPlan): string | undefined {
-  if (plan.transport.kind !== 'sftp' || !plan.db) return undefined;
+/** SFTP and FTP previews that include the database: how it travels (core's temporary PHP bridge, always deleted). */
+export function bridgeLine(plan: SyncPlan): string | undefined {
+  const kind = plan.transport.kind;
+  if ((kind !== 'sftp' && kind !== 'ftp') || !plan.db) return undefined;
   return `The database goes through a temporary PHP file that Navette uploads to the WordPress root on ${plan.env.name} for this ${plan.direction} and always deletes afterwards, even after an error or a cancel.`;
 }
 
-/** Title and fix of a failed preview or sync over SFTP (SFTP_*, BRIDGE_*, SECRET_*); undefined for other codes. */
-export function syncProblem(code: string | undefined): SftpProblem | undefined {
-  return sftpProblem(code);
+/** A preview to or from a plain-FTP environment: the warning line (the password and files travel unencrypted). */
+export function plainFtpLine(env: { host: { type: string; security?: unknown } } | undefined): string | undefined {
+  return env?.host.type === 'ftp' && env.host.security === 'plain' ? PLAIN_FTP_WARNING : undefined;
+}
+
+/**
+ * Title and fix of a failed preview or sync over SFTP or FTP (SFTP_*, FTP_*, BRIDGE_*, SECRET_*); undefined
+ * for other codes. `hostType`: the environment's (names the protocol in the bridge fixes).
+ */
+export function syncProblem(code: string | undefined, hostType?: string): SftpProblem | undefined {
+  return hostType === 'ftp' ? ftpProblem(code) : (sftpProblem(code) ?? ftpProblem(code));
 }
 
 export interface CodeDeployedView {

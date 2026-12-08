@@ -235,7 +235,7 @@ export function allowedHosts(site: Site, ctx: Pick<ShellContext, 'status' | 'ext
       hosts.add(`${env.host.install}.wpengine.com`);
       hosts.add(`${env.host.install}.wpenginepowered.com`);
     }
-    if (env.host.type === 'sftp') add(env.host.publicUrl);
+    if (env.host.type === 'sftp' || env.host.type === 'ftp') add(env.host.publicUrl);
   }
   return hosts;
 }

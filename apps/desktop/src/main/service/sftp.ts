@@ -70,7 +70,7 @@ export const SftpPasswordSchema = z
   .max(1024, 'the password is too long')
   .refine((v) => !/[\r\n\0]/.test(v), 'the password must be a single line');
 
-const isHttpUrl = (v: string) => {
+export const isHttpUrl = (v: string) => {
   try {
     const u = new URL(v);
     return u.protocol === 'http:' || u.protocol === 'https:';
@@ -79,12 +79,12 @@ const isHttpUrl = (v: string) => {
   }
 };
 
-const HostNameSchema = z.string().trim().refine(isSftpHostName, 'must be a host name or IP address (no spaces, / or @)');
-const UserSchema = z.string().trim().refine(isSftpUser, 'must be a user name (no spaces, / or :)');
-const PortSchema = z.number().int().min(1).max(65535);
+export const HostNameSchema = z.string().trim().refine(isSftpHostName, 'must be a host name or IP address (no spaces, / or @)');
+export const UserSchema = z.string().trim().refine(isSftpUser, 'must be a user name (no spaces, / or :)');
+export const PortSchema = z.number().int().min(1).max(65535);
 
 /** `op://vault/item/field` only: the renderer never sends `keychain:` references (main derives them). */
-const OpRefSchema = z
+export const OpRefSchema = z
   .string()
   .trim()
   .min(1)
@@ -180,17 +180,49 @@ export function assertSftpEnvironment(env: Pick<Environment, 'name' | 'protected
   );
 }
 
-/** Accounts of the Keychain items Navette wrote for SFTP passwords that some environment references. */
-export function navetteSftpAccounts(sites: Site[]): Set<string> {
+/**
+ * Accounts of the Keychain items Navette wrote under `service` (navette.sftp, navette.ftp) that some
+ * environment of any site references.
+ */
+export function navetteKeychainAccounts(sites: Site[], service: string): Set<string> {
   const out = new Set<string>();
   for (const site of sites) {
     for (const e of site.environments) {
-      if (e.host.type !== 'sftp') continue;
-      const parts = keychainRefParts(e.host.secretRef);
-      if (parts?.service === SFTP_KEYCHAIN_SERVICE) out.add(parts.account);
+      const ref = 'secretRef' in e.host ? e.host.secretRef : undefined;
+      const parts = ref ? keychainRefParts(ref) : undefined;
+      if (parts?.service === service) out.add(parts.account);
     }
   }
   return out;
+}
+
+/** Accounts of the Keychain items Navette wrote for SFTP passwords that some environment references. */
+export function navetteSftpAccounts(sites: Site[]): Set<string> {
+  return navetteKeychainAccounts(sites, SFTP_KEYCHAIN_SERVICE);
+}
+
+/**
+ * Delete the Keychain items of `service` that were referenced before a change and no longer are (host,
+ * user or port changed, password moved to 1Password, environment removed). Best effort: resolves the
+ * accounts removed.
+ */
+export async function deleteUnusedKeychainItems(
+  backend: { keychainDeletePassword(service: string, account: string): Promise<boolean> } | undefined,
+  service: string,
+  before: Set<string>,
+  after: Set<string>,
+): Promise<string[]> {
+  if (!backend) return [];
+  const removed: string[] = [];
+  for (const account of before) {
+    if (after.has(account)) continue;
+    try {
+      if (await backend.keychainDeletePassword(service, account)) removed.push(account);
+    } catch (err) {
+      console.warn(`[navette] could not delete the Keychain item ${service}/${account}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return removed;
 }
 
 // ---------------------------------------------------------------------------
@@ -310,19 +342,8 @@ export class SftpEnvironments {
    * After environments changed: delete the Keychain items Navette wrote that no environment references
    * any more (host, user or port changed, password moved to 1Password, environment removed). Best effort.
    */
-  async collectKeychain(before: Set<string>, after: Set<string>): Promise<string[]> {
-    const backend = this.opts.backend;
-    if (!backend) return [];
-    const removed: string[] = [];
-    for (const account of before) {
-      if (after.has(account)) continue;
-      try {
-        if (await backend.keychainDeletePassword(SFTP_KEYCHAIN_SERVICE, account)) removed.push(account);
-      } catch (err) {
-        console.warn(`[navette] could not delete the Keychain item ${SFTP_KEYCHAIN_SERVICE}/${account}: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
-    return removed;
+  collectKeychain(before: Set<string>, after: Set<string>): Promise<string[]> {
+    return deleteUnusedKeychainItems(this.opts.backend, SFTP_KEYCHAIN_SERVICE, before, after);
   }
 
   /** Demo only: forget the mismatches seen (screenshot passes). */
@@ -363,7 +384,7 @@ export class SftpEnvironments {
 }
 
 /** Code + message only (no details, no cause), any typed value masked. */
-function sanitize(err: unknown, fallbackCode: string, secret: string): NavetteError {
+export function sanitize(err: unknown, fallbackCode: string, secret: string): NavetteError {
   const code = (err as { code?: unknown } | null)?.code;
   const message = err instanceof Error ? err.message : String(err);
   return new NavetteError(typeof code === 'string' ? code : fallbackCode, createRedactor([secret])(message));

@@ -1,12 +1,14 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, Ban, Check, CircleDashed, Copy, Inbox, Loader2, MinusCircle, X, XCircle } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { certificateDetailsOf } from '../../../shared/ftp';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { syncProblem } from '../../../shared/sync-view';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
 import { api, errorMessage } from '../lib/api';
 import { bytes, clockTime, duration, relativeTime } from '../lib/format';
 import { addJobEvents, isActive, isBackgroundJob, jobSummary, setState, toast, useStore } from '../lib/store';
+import { CertificateTrust } from './FtpParts';
 import { HostKeyChanged, ProblemBox } from './SftpParts';
 import { Button, cx, IconButton, Segmented } from './ui';
 
@@ -192,11 +194,14 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   const pct = job.progress?.total ? Math.min(100, (job.progress.current / job.progress.total) * 100) : undefined;
   const elapsed = job.startedAt ? (job.endedAt ?? now) - job.startedAt : 0;
   const summary = useStore((s) => jobSummary(s, job));
-  // A sync that failed over SFTP: the fix in plain words; a changed host key can be trusted from here.
+  // A sync that failed over SFTP or FTP: the fix in plain words; a changed host key can be trusted from here,
+  // a certificate is shown (it is trusted from Test Connection, where main holds what it saw).
   const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
   const envId = typeof job.meta?.envId === 'string' ? job.meta.envId : undefined;
+  const hostType = useStore((s) => s.sites.find((x) => x.id === siteId)?.environments.find((e) => e.id === envId)?.host.type);
   const hostKey = job.kind.startsWith('sync.') && job.error?.code === 'SFTP_HOSTKEY_MISMATCH' ? hostKeyDetailsOf(job.error) : undefined;
-  const problem = job.status === 'failed' ? syncProblem(job.error?.code) : undefined;
+  const certificate = job.kind.startsWith('sync.') ? certificateDetailsOf(job.error) : undefined;
+  const problem = job.status === 'failed' ? syncProblem(job.error?.code, hostType) : undefined;
 
   return (
     <>
@@ -222,6 +227,8 @@ function JobDetail({ job }: { job: JobSnapshot }) {
       </div>
       {hostKey && siteId && envId ? (
         <HostKeyChanged className="mx-4 mb-2 shrink-0" siteId={siteId} target={{ envId }} details={hostKey} />
+      ) : certificate && siteId && (job.error?.code === 'FTP_TLS_UNTRUSTED' || job.error?.code === 'FTP_TLS_PIN_MISMATCH') ? (
+        <CertificateTrust className="mx-4 mb-2 shrink-0" siteId={siteId} code={job.error.code} details={certificate} />
       ) : (
         problem && <ProblemBox className="mx-4 mb-2 shrink-0" problem={problem} data-job-problem={job.error?.code ?? ''} />
       )}

@@ -25,6 +25,7 @@ import type { MethodArgs, ServiceMethod } from '../shared/ipc.js';
 import type { IpcResult, NavetteService } from '../shared/types.js';
 import { SettingsPatchSchema } from './service/settings.js';
 import { NotificationEmailSchema, WpeKeychainInputSchema, WpeRefsInputSchema } from './service/wpe.js';
+import { FtpDraftSchema, FtpPasswordInputSchema, FtpTestOptionsSchema, FtpTrustOptionsSchema, FtpTrustTargetSchema } from './service/ftp.js';
 import { SftpDraftSchema, SftpPasswordInputSchema, SftpTestOptionsSchema, SftpTrustOptionsSchema, SftpTrustTargetSchema } from './service/sftp.js';
 
 // ---------------------------------------------------------------------------
@@ -213,6 +214,11 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'environments.testSftp': z.tuple([IdSchema, SftpDraftSchema, SftpTestOptionsSchema.optional()]),
   'environments.trustSftpHostKey': z.tuple([IdSchema, SftpTrustTargetSchema, SftpTrustOptionsSchema]),
   'environments.saveSftpPassword': z.tuple([SftpPasswordInputSchema]),
+  // FTP environments: the same rules; a certificate is trusted only by the id main issued with its details
+  // (never a host nor a fingerprint from the renderer), and only with the confirmation flag.
+  'environments.testFtp': z.tuple([IdSchema, FtpDraftSchema, FtpTestOptionsSchema.optional()]),
+  'environments.trustFtpCertificate': z.tuple([IdSchema, FtpTrustTargetSchema, FtpTrustOptionsSchema]),
+  'environments.saveFtpPassword': z.tuple([FtpPasswordInputSchema]),
   'sites.list': none,
   'sites.get': id,
   'sites.update': z.tuple([IdSchema, SiteUpdateSchema]),

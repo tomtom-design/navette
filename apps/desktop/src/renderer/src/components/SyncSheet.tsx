@@ -36,7 +36,8 @@ import {
   includedTables,
   listedFiles,
   planWarnings,
-  sftpBridgeLine,
+  bridgeLine,
+  plainFtpLine,
   syncProblem,
   wpeApiLine,
 } from '../../../shared/sync-view';
@@ -48,12 +49,14 @@ import { localReadiness, StartThenPlan } from '../lib/start-then-plan';
 import type { StartThenPlanState } from '../lib/start-then-plan';
 import { activeJobForSite, getState, setState, useStore, waitForJob } from '../lib/store';
 import type { State } from '../lib/store';
+import { certificateDetailsOf } from '../../../shared/ftp';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { siteUrlOf } from '../../../shared/site-url';
 import { sshIdentityProblem } from '../../../shared/ssh-identity';
 import { ConfirmPhrase, phraseConfirmed } from './Confirmation';
 import { SshIdentityErrorBanner } from './ConnectionsTab';
 import { envDotClass, hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
+import { CertificateTrust, PlainFtpLine } from './FtpParts';
 import { HostKeyChanged, ProblemBox } from './SftpParts';
 import { Button, Checkbox, CloseButton, cx, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch } from './ui';
 
@@ -170,11 +173,12 @@ export function SyncSheet({
   const planError = planFlowError?.message;
   // Navette's SSH key missing / agent down (core's preflight): say how to fix it, not the raw message.
   const identityProblem = planFlowError ? sshIdentityProblem(planFlowError) : undefined;
-  // SFTP: a changed host key (fingerprints + "Trust the New Key"), DB bridge and secret errors in plain words.
-  const hostKey = hostKeyDetailsOf(planFlowError);
-  const planProblem = syncProblem(planFlowError?.code);
-
   const env = site?.environments.find((e) => e.id === envId);
+  // SFTP: a changed host key (fingerprints + "Trust the New Key"); FTP: an untrusted or changed certificate
+  // ("Trust This Certificate…"); DB bridge and secret errors in plain words.
+  const hostKey = hostKeyDetailsOf(planFlowError);
+  const certificate = certificateDetailsOf(planFlowError);
+  const planProblem = syncProblem(planFlowError?.code, env?.host.type);
 
   // A preview holds an SSH session on the engine side: drop it when it is replaced or the sheet
   // closes without running it.
@@ -460,6 +464,8 @@ export function SyncSheet({
             <SshIdentityErrorBanner problem={identityProblem} className="mt-4" />
           ) : hostKey && planFlowError?.code === 'SFTP_HOSTKEY_MISMATCH' && env ? (
             <HostKeyChanged className="mt-4" siteId={siteId} target={{ envId: env.id }} details={hostKey} onTrusted={() => void preview()} />
+          ) : certificate && (planFlowError?.code === 'FTP_TLS_UNTRUSTED' || planFlowError?.code === 'FTP_TLS_PIN_MISMATCH') ? (
+            <CertificateTrust className="mt-4" siteId={siteId} code={planFlowError.code} details={certificate} onTrusted={() => void preview()} />
           ) : planProblem ? (
             <ProblemBox className="mt-4" problem={planProblem} detail={planError} data-sync-problem={planFlowError?.code ?? ''} />
           ) : (
@@ -471,7 +477,15 @@ export function SyncSheet({
       ) : flow.phase === 'error' ? (
         <StartFailed siteName={site.name} message={flow.error.message} jobId={flow.jobId} />
       ) : (
-        <PlanPreview plan={ready} planning={flow.phase === 'planning'} afterStart={flow.phase === 'planning' && flow.afterStart} siteId={siteId} siteName={site.name} error={error} />
+        <PlanPreview
+          plan={ready}
+          planning={flow.phase === 'planning'}
+          afterStart={flow.phase === 'planning' && flow.afterStart}
+          siteId={siteId}
+          siteName={site.name}
+          plainFtp={!!plainFtpLine(env)}
+          error={error}
+        />
       )}
 
       <SheetFooter
@@ -829,6 +843,7 @@ function PlanPreview({
   afterStart,
   siteId,
   siteName,
+  plainFtp,
   error,
 }: {
   plan?: SyncPlan;
@@ -837,6 +852,8 @@ function PlanPreview({
   afterStart?: boolean;
   siteId: string;
   siteName: string;
+  /** The environment is plain FTP: the warning line. */
+  plainFtp: boolean;
   error?: string;
 }) {
   const planLine = useStore((s) => {
@@ -873,7 +890,7 @@ function PlanPreview({
   const tables = db ? includedTables(db) : [];
   const warnings = planWarnings(plan);
   const wpe = wpeApiLine(plan);
-  const bridge = sftpBridgeLine(plan);
+  const bridge = bridgeLine(plan);
   const code = codeDeployedView(plan);
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready>
@@ -926,6 +943,7 @@ function PlanPreview({
           <span className="min-w-0 flex-1 text-fg-2">{bridge}</span>
         </div>
       )}
+      {plainFtp && <PlainFtpLine className="mt-1.5" />}
 
       {code && (
         <div className="mt-1.5 rounded-[8px] bg-fill px-3 py-2 text-[12px]" data-code-deployed>

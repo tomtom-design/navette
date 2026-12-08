@@ -1,0 +1,183 @@
+/*
+ * Demo FTP backend: simulated servers, TLS certificates and pins, and an in-memory "keychain" that keeps
+ * no password. Never opens a connection, never runs `security`, never reads or writes a pins file.
+ *
+ * Outcomes are deterministic so tests, screenshots and the e2e can show each of them:
+ *  - a host containing "unreachable": FTP_CONNECT_FAILED;
+ *  - a host containing "notls" with FTPS chosen: FTP_TLS_UNSUPPORTED (the server only speaks plain FTP);
+ *  - a user containing "invalid", or the typed password "wrong-password": FTP_AUTH_FAILED;
+ *  - a root containing "missing": the root does not exist; containing "empty": it exists but is not WordPress;
+ *  - certificates are valid through the system CAs (trust `ca`, pins not consulted) unless
+ *    NAVETTE_DEMO_FTP (read on each connection) says otherwise, or the host contains "self-signed":
+ *      `self-signed`: the server presents a self-signed certificate: FTP_TLS_UNTRUSTED until the user
+ *        trusts it (pinned), then `pinned`;
+ *      `cert-changed`: the server presents a new self-signed certificate (for that host, until the demo is
+ *        reset) while an older one is pinned: FTP_TLS_PIN_MISMATCH until the new one is trusted;
+ *  - plain FTP: no TLS (trust `none`); refused for a protected environment (FTP_INSECURE), as core does;
+ *  - a 1Password reference whose field is not a usual credential name (a typo such as `pasword`), or a
+ *    Keychain item not saved in this session: SECRET_NOT_FOUND; no password and no reference: SECRET_REF_INVALID.
+ * Nothing is ever pinned by a connection: only pinCertificate (after the user's confirmation) pins.
+ */
+import { createHash } from 'node:crypto';
+import { NavetteError, parseSecretRef, SecretError } from '@navette/core';
+import type { Environment } from '@navette/core';
+import { ftpHostOf, ftpPort } from '../../../shared/ftp.js';
+import type { FtpSecurity } from '../../../shared/ftp.js';
+import type { FtpBackend } from '../backends.js';
+import type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from '../ftp-core.js';
+import { sleep } from './sleep.js';
+
+export const DEMO_FTP_ENV = 'NAVETTE_DEMO_FTP';
+
+/** 1Password field names the demo treats as existing. */
+const KNOWN_FIELDS = new Set(['password', 'credential', 'secret', 'ftp-password', 'mot-de-passe']);
+
+const VALID_FROM = '2026-09-01T00:00:00.000Z';
+const VALID_TO = '2027-09-01T00:00:00.000Z';
+
+export interface DemoFtpOptions {
+  /** Delay multiplier (0 = instant). */
+  speed?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export class DemoFtp implements FtpBackend {
+  /** `host:port` → pinned fingerprint. */
+  private readonly pins = new Map<string, string>();
+  /** Hosts whose certificate changed (sticky until reset). */
+  private readonly rotated = new Set<string>();
+  /** `service/account` of the items "written" (the password itself is dropped at once). */
+  private readonly keychain = new Set<string>();
+  private readonly speed: number;
+  private readonly env: NodeJS.ProcessEnv;
+
+  constructor(opts: DemoFtpOptions = {}) {
+    this.speed = opts.speed ?? 1;
+    this.env = opts.env ?? process.env;
+  }
+
+  async test(host: FtpTestHost, opts: FtpConnectionTestOptions): Promise<FtpConnectionTest> {
+    if (host.security === 'plain' && opts.protected) {
+      throw new NavetteError('FTP_INSECURE', 'Plain FTP is refused for a protected environment: use FTPS');
+    }
+    await sleep(250 * this.speed, opts.signal);
+    if (!opts.password) this.resolveSecret(host.secretRef);
+    const tls = await this.connect(host.host, ftpPort(host), host.security ?? 'ftps-explicit', opts.signal);
+    if (/invalid/i.test(host.user) || opts.password === 'wrong-password') {
+      throw new NavetteError('FTP_AUTH_FAILED', `${endpoint(host)}: 530 Login incorrect`);
+    }
+    await sleep(300 * this.speed, opts.signal);
+    const root = host.root.replace(/\/+$/, '') || '/';
+    if (/missing/i.test(root)) return { tls, root: { path: root, exists: false, looksLikeWordPress: false, found: [] } };
+    if (/empty/i.test(root)) return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] } };
+    return { tls, root: { path: root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] } };
+  }
+
+  pinCertificate(_tlsPinsFile: string, host: string, port: number, fingerprint256: string): Promise<void> {
+    this.pins.set(`${host}:${port}`, fingerprint256);
+    return Promise.resolve();
+  }
+
+  forgetPin(_tlsPinsFile: string, host: string, port: number): Promise<boolean> {
+    return Promise.resolve(this.pins.delete(`${host}:${port}`));
+  }
+
+  keychainSetPassword(service: string, account: string, _password: string): Promise<void> {
+    this.keychain.add(`${service}/${account}`);
+    return Promise.resolve();
+  }
+
+  keychainDeletePassword(service: string, account: string): Promise<boolean> {
+    return Promise.resolve(this.keychain.delete(`${service}/${account}`));
+  }
+
+  /**
+   * The checks of a sync of a saved FTP environment (DemoSync's preflight): plain FTP refused when
+   * protected, and the same certificates and pins as Test Connection, so an untrusted or changed
+   * certificate blocks previews until it is trusted.
+   */
+  async preflight(env: Environment): Promise<void> {
+    const h = ftpHostOf(env.host);
+    if (!h) return;
+    if (h.security === 'plain' && (env.protected ?? env.name === 'production')) {
+      throw new NavetteError('FTP_INSECURE', `${env.name} is protected: plain FTP is refused, use FTPS`);
+    }
+    await this.connect(h.host, ftpPort(h), h.security ?? 'ftps-explicit');
+  }
+
+  reset(): void {
+    this.pins.clear();
+    this.rotated.clear();
+    this.keychain.clear();
+  }
+
+  /** Demo items written in this session (tests). */
+  get keychainItems(): string[] {
+    return [...this.keychain];
+  }
+
+  /** Pinned `host:port` → fingerprint (tests). */
+  get pinned(): Record<string, string> {
+    return Object.fromEntries(this.pins);
+  }
+
+  private async connect(host: string, port: number, security: FtpSecurity, signal?: AbortSignal): Promise<FtpConnectionTest['tls']> {
+    const id = `${host}:${port}`;
+    if (/unreachable/i.test(host)) {
+      await sleep(400 * this.speed, signal);
+      throw new NavetteError('FTP_CONNECT_FAILED', `Cannot connect to ftp://${id}: connect ETIMEDOUT`);
+    }
+    if (security === 'plain') return { security, trust: 'none' };
+    if (/notls/i.test(host)) {
+      throw new NavetteError('FTP_TLS_UNSUPPORTED', security === 'ftps-implicit' ? `${id}: TLS handshake failed` : `${id}: 504 AUTH TLS not supported`);
+    }
+    const mode = this.env[DEMO_FTP_ENV]?.trim();
+    const subject = `CN=${host}`;
+    const base = { security, protocol: 'TLSv1.3', subject, validTo: VALID_TO };
+    if (mode !== 'self-signed' && mode !== 'cert-changed' && !/self-signed/i.test(host)) {
+      return { ...base, trust: 'ca', fingerprint256: fingerprint(id, 'ca') };
+    }
+    if (mode === 'cert-changed' && !this.rotated.has(id)) {
+      // The certificate trusted before (pinned earlier), then the server's renewed one.
+      if (!this.pins.has(id)) this.pins.set(id, fingerprint(id, 0));
+      this.rotated.add(id);
+    }
+    const actual = fingerprint(id, this.rotated.has(id) ? 1 : 0);
+    const pinned = this.pins.get(id);
+    if (!pinned) {
+      throw new NavetteError('FTP_TLS_UNTRUSTED', `TLS certificate of ${id} is not trusted (self-signed)`, {
+        details: { host, port, fingerprint256: actual, subject, issuer: subject, validFrom: VALID_FROM, validTo: VALID_TO, reason: 'self-signed' },
+      });
+    }
+    if (pinned !== actual) {
+      throw new NavetteError('FTP_TLS_PIN_MISMATCH', `TLS certificate of ${id} changed: pinned ${pinned}, server presented ${actual}`, {
+        details: { host, port, expectedFingerprint256: pinned, fingerprint256: actual, subject, validTo: VALID_TO },
+      });
+    }
+    return { ...base, trust: 'pinned', fingerprint256: actual };
+  }
+
+  /** Like core's resolver: a missing 1Password field or Keychain item fails before connecting. */
+  private resolveSecret(ref: string | undefined): void {
+    if (!ref) throw new SecretError('SECRET_REF_INVALID', 'No password and no secret reference to test the connection with');
+    const parsed = parseSecretRef(ref);
+    if (parsed.kind === 'op') {
+      const field = (ref.split('?')[0] ?? '').split('/').pop()?.toLowerCase() ?? '';
+      if (!KNOWN_FIELDS.has(field)) throw new SecretError('SECRET_NOT_FOUND', `1Password could not resolve the reference: no field "${field}" in that item`);
+      return;
+    }
+    if (!this.keychain.has(`${parsed.service}/${parsed.account}`)) {
+      throw new SecretError('SECRET_NOT_FOUND', `No Keychain password for service "${parsed.service}", account "${parsed.account}": save it again in Navette settings`);
+    }
+  }
+}
+
+function endpoint(h: FtpTestHost): string {
+  return `ftp://${h.user}@${h.host}:${ftpPort(h)}${h.root}`;
+}
+
+/** A stable SHA-256 fingerprint per host and certificate (`AB:CD:…`, Node's fingerprint256 format). */
+function fingerprint(id: string, generation: number | 'ca'): string {
+  const hex = createHash('sha256').update(`navette-demo-ftps:${id}:${generation}`).digest('hex').toUpperCase();
+  return hex.match(/../g)!.join(':');
+}

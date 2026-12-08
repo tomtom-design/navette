@@ -9,10 +9,11 @@ import { DemoNewSite } from '../src/main/service/demo/new-site.js';
 import { DemoRuntimeEdit } from '../src/main/service/demo/runtime-edit.js';
 import { DemoRuntime } from '../src/main/service/demo/runtime.js';
 import { DemoSetup } from '../src/main/service/demo/setup.js';
+import { DemoFtp } from '../src/main/service/demo/ftp.js';
 import { DemoSftp } from '../src/main/service/demo/sftp.js';
 import { DemoSync } from '../src/main/service/demo/sync.js';
 import { DemoWpe } from '../src/main/service/demo/wpe.js';
-import type { DeployBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
+import type { DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
 import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
 import type { ShellAdapter } from '../src/main/service/shell.js';
@@ -121,6 +122,8 @@ export interface ServiceFixture {
   clock: { now: number };
   /** The demo SFTP backend (default): its pins, key changes and Keychain items. */
   sftp: DemoSftp;
+  /** The demo FTP backend (default): its certificates, pins and Keychain items. */
+  ftp: DemoFtp;
 }
 
 /** Service wired to the demo backend at speed 0 (instant) over a temp registry. */
@@ -146,6 +149,10 @@ export async function createTestService(
     sftp?: (demo: DemoSftp) => SftpBackend;
     /** Process env the demo SFTP backend reads (NAVETTE_DEMO_SFTP); default empty. */
     sftpEnv?: NodeJS.ProcessEnv;
+    /** FTP backend (default: the demo one, which never connects nor runs `security`). */
+    ftp?: (demo: DemoFtp) => FtpBackend;
+    /** Process env the demo FTP backend reads (NAVETTE_DEMO_FTP); default empty. */
+    ftpEnv?: NodeJS.ProcessEnv;
     /** Native context menu stand-in (sites.showMenu). */
     popupMenu?: (items: ContextMenuItem[]) => void;
   } = {},
@@ -161,6 +168,7 @@ export async function createTestService(
     opts.localTarget ? { localTarget: opts.localTarget } : {},
   );
   const sftp = new DemoSftp({ speed, env: opts.sftpEnv ?? {} });
+  const ftp = new DemoFtp({ speed, env: opts.ftpEnv ?? {} });
   const setup = new DemoSetup({ listSites: () => registry.listSites(), runtime, speed, initial: opts.setup ?? {}, now: () => clock.now, home: path.join(fx.base, 'home') });
   const service = createNavetteService({
     dataDir: fx.dataDir,
@@ -168,13 +176,14 @@ export async function createTestService(
       kind: 'demo',
       runtime,
       // Wired like select.ts: a preview of a stopped site fails with SYNC_LOCAL_UNAVAILABLE.
-      sync: new DemoSync({ speed, now: () => clock.now, localStatus: (site) => runtime.status(site), sftpPreflight: (env) => sftp.preflight(env) }),
+      sync: new DemoSync({ speed, now: () => clock.now, localStatus: (site) => runtime.status(site), sftpPreflight: (env) => sftp.preflight(env), ftpPreflight: (env) => ftp.preflight(env) }),
       setup,
       runtimeEdit: new DemoRuntimeEdit({ listSites: () => registry.listSites(), runtime, setupState: (site) => setup.state(site), speed, now: () => clock.now }),
       wpe: opts.wpe ? opts.wpe(registry) : new DemoWpe({ listSites: () => registry.listSites(), speed }),
       newSite: opts.newSite ? opts.newSite(runtime) : new DemoNewSite({ runtime, speed }),
       deploy: opts.deploy ? opts.deploy() : new DemoDeploy({ speed }),
       sftp: opts.sftp ? opts.sftp(sftp) : sftp,
+      ftp: opts.ftp ? opts.ftp(ftp) : ftp,
     },
     shell,
     local: { dataDir: fx.localDir, logsDir: false },
@@ -184,7 +193,7 @@ export async function createTestService(
     ...(opts.chooseFolder ? { chooseFolder: opts.chooseFolder } : {}),
     ...(opts.popupMenu ? { popupMenu: opts.popupMenu } : {}),
   });
-  return { fx, service, registry, shell, clock, sftp };
+  return { fx, service, registry, shell, clock, sftp, ftp };
 }
 
 export function wpeEnv(id: string, name: string, install?: string, extra: Partial<Site['environments'][number]> = {}): Site['environments'][number] {

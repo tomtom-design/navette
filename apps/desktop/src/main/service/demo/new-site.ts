@@ -44,6 +44,7 @@ import type {
   SshIdentitySettings,
 } from '@navette/core';
 import { z } from 'zod';
+import { ftpHostOf } from '../../../shared/ftp.js';
 import { ADMIN_USER_RE, LOCALE_RE, NEW_SITE_STEP_ORDER, SLUG_RE } from '../../../shared/new-site.js';
 import type { NewSiteBackend, NewSitePlanInput, NewSiteRunInput } from '../backends.js';
 import { int, rng } from './fixtures.js';
@@ -370,6 +371,7 @@ function inputProblems(input: Partial<NewSiteInput>): string[] {
     } else {
       const e = parsed.data;
       if (e.host.type === 'sftp') out.push(`environment "${e.name}" is an SFTP host: cloning from SFTP is not supported yet`);
+      else if (ftpHostOf(e.host)) out.push(`environment "${e.name}" is an FTP host: cloning from FTP is not supported yet`);
       else if (e.host.type === 'wpengine' && !e.host.install) out.push(`environment "${e.name}" has no WP Engine install name yet: set it before cloning`);
     }
   } else {

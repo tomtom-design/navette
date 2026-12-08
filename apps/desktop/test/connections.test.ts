@@ -285,7 +285,7 @@ describe('per-environment identity (ssh.identity through sites.update)', () => {
       { type: 'ssh', host: 'h', user: 'u', root: '/r', ssh: { identityFile: '/k' } },
     ];
     for (const host of hosts) {
-      if (host.type === 'sftp') continue;
+      if (host.type === 'sftp' || host.type === 'ftp') continue;
       expect(envSshIdentity(host)!.mode, JSON.stringify(host)).toBe(sshIdentityMode({ hostType: host.type, ssh: host.ssh ?? {} }));
     }
     expect(envSshIdentity({ type: 'wpengine', install: 'acme' })).toEqual({ mode: 'navette', defaultMode: 'navette', explicit: false });

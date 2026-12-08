@@ -37,6 +37,8 @@ export interface CoreSyncBackendOptions {
   localTarget: (site: Site) => LocalTarget;
   /** Pinned SFTP host keys (`<dataDir>/sftp_known_hosts.json`, never ~/.ssh): SFTP-only environments. */
   sftpKnownHostsFile?: string;
+  /** Pinned FTPS certificates (`<dataDir>/ftp_tls_pins.json`): FTP environments. */
+  ftpTlsPinsFile?: string;
   createSession?: (deps: SyncDeps) => SyncSessionLike;
   /** Close sessions unused for this long (ms), default 5 min (the ssh master dies at 300 s anyway). */
   idleMs?: number;
@@ -58,13 +60,19 @@ interface PlanEntry {
   core: SyncPlan;
 }
 
-/** Core's TransportOptions for a session: Navette's SSH identity, and its SFTP host key pins. */
-export function transportOptions(sshIdentity: SshIdentitySettings | undefined, sftpKnownHostsFile: string | undefined): Pick<SyncDeps, 'transportOptions'> {
-  if (!sshIdentity && !sftpKnownHostsFile) return {};
+/** Core's TransportOptions for a session: Navette's SSH identity, its SFTP host key pins and its FTPS certificate pins. */
+export function transportOptions(
+  sshIdentity: SshIdentitySettings | undefined,
+  sftpKnownHostsFile: string | undefined,
+  ftpTlsPinsFile?: string,
+): Pick<SyncDeps, 'transportOptions'> {
+  if (!sshIdentity && !sftpKnownHostsFile && !ftpTlsPinsFile) return {};
   return {
     transportOptions: {
       ...(sshIdentity ? { ssh: { identity: sshIdentity } } : {}),
       ...(sftpKnownHostsFile ? { sftp: { knownHostsFile: sftpKnownHostsFile } } : {}),
+      // The FTPS certificate pins Test Connection / Trust wrote (never core's ~/.navette default).
+      ...(ftpTlsPinsFile ? { ftp: { tlsPinsFile: ftpTlsPinsFile } } : {}),
     },
   };
 }
@@ -147,8 +155,8 @@ export class CoreSyncBackend implements SyncBackend {
         // Core plans a WP Engine backup point + cache purge for pushes (plan.wpeApi) when this is set.
         ...(wpeApi ? { wpeApi: wpeApi.client } : {}),
         // Navette's own key for environments in `navette` identity mode (core preflights it: SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE);
-        // SFTP hosts check their key against Navette's pins.
-        ...transportOptions(sshIdentity, this.opts.sftpKnownHostsFile),
+        // SFTP hosts check their key against Navette's pins, FTPS hosts their certificate.
+        ...transportOptions(sshIdentity, this.opts.sftpKnownHostsFile, this.opts.ftpTlsPinsFile),
       };
       pooled = { key, session: this.createSession(deps), deps, lastUsed: this.now(), busy: 0 };
       this.pool.set(key, pooled);

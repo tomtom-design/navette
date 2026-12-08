@@ -86,6 +86,7 @@ import { wantsWpeSuggestions } from '../../shared/wpe-suggest.js';
 import type { WpeSuggestStatus } from '../../shared/wpe-suggest.js';
 import { assertNoEnvironments, selectedImportItems, suggestedEnvironments } from './wpe-suggest.js';
 import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
+import { assertFtpEnvironment, FtpEnvironments, navetteFtpAccounts } from './ftp.js';
 
 export interface CreateServiceOptions {
   dataDir: string;
@@ -202,6 +203,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const wpe = new WpeCredentials(new WpeSettingsStore(opts.dataDir), opts.backends.wpe);
   /** SFTP-only environments: connection test, host key trust, Keychain passwords (values only ever in main). */
   const sftp = new SftpEnvironments({ dataDir: opts.dataDir, kind: opts.backends.kind, hub, backend: opts.backends.sftp, now });
+  /** FTP environments: connection test, certificate trust (explicit pins only), Keychain passwords (values only ever in main). */
+  const ftp = new FtpEnvironments({ dataDir: opts.dataDir, kind: opts.backends.kind, hub, backend: opts.backends.ftp, now });
   /** Last active-theme detection per site (the buttons reuse it for a while instead of asking WordPress again). */
   const themes = new Map<string, { theme: ActiveTheme | undefined; at: number }>();
   const THEME_REUSE_MS = 2 * 60_000;
@@ -619,6 +622,13 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         return sftp.trust(await requireSite(siteId), target);
       },
       saveSftpPassword: (input) => sftp.savePassword(input),
+      testFtp: async (siteId, draft, testOpts = {}) => ftp.test(await requireSite(siteId), draft, testOpts),
+      trustFtpCertificate: async (siteId, target, trustOpts) => {
+        // IPC requires the flag; the service checks it too (other callers: CLI-like tests).
+        if (trustOpts?.confirmed !== true) throw new NavetteError('CONFIRMATION_REQUIRED', 'Confirm that you trust this certificate first.');
+        return ftp.trust(await requireSite(siteId), target);
+      },
+      saveFtpPassword: (input) => ftp.savePassword(input),
     },
 
     sites: {
@@ -627,15 +637,22 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       get: async (id) => shown(await requireSite(id)),
       update: async (id, patch: SiteUpdate) => {
         const site = await requireSite(id);
-        // SFTP hosts: https public URL, safe root, a password reference main can vouch for (before anything is written).
-        for (const { env, before } of storedEnvironments(site, patch)) assertSftpEnvironment(env, before);
-        const keychainBefore = navetteSftpAccounts(await registry.listSites());
+        // SFTP and FTP hosts: https public URL, safe root, plain FTP only opted in and unprotected, a password
+        // reference main can vouch for (before anything is written).
+        for (const { env, before } of storedEnvironments(site, patch)) {
+          assertSftpEnvironment(env, before);
+          assertFtpEnvironment(env, before);
+        }
+        const sitesBefore = await registry.listSites();
+        const keychainBefore = { sftp: navetteSftpAccounts(sitesBefore), ftp: navetteFtpAccounts(sitesBefore) };
         if (patch.name !== undefined) await registry.updateSite(site.id, { name: patch.name });
         for (const envId of patch.removeEnvironments ?? []) await registry.removeEnvironment(site.id, envId);
         for (const u of patch.updateEnvironments ?? []) await registry.updateEnvironment(site.id, u.id, u.patch);
         for (const e of patch.addEnvironments ?? []) await registry.addEnvironment(site.id, e);
-        // A Keychain password Navette wrote that no environment uses any more is deleted, not orphaned.
-        await sftp.collectKeychain(keychainBefore, navetteSftpAccounts(await registry.listSites()));
+        // A Keychain password Navette wrote that no environment of any site uses any more is deleted, not orphaned.
+        const sitesAfter = await registry.listSites();
+        await sftp.collectKeychain(keychainBefore.sftp, navetteSftpAccounts(sitesAfter));
+        await ftp.collectKeychain(keychainBefore.ftp, navetteFtpAccounts(sitesAfter));
         events.emit({ type: 'sites-changed' });
         return requireSite(site.id);
       },
@@ -933,8 +950,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         );
         const snap = await job.done;
         if (snap.status !== 'succeeded' || !job.result) {
-          // A changed SFTP host key keeps its fingerprints: the sheet shows them and offers "Trust the New Key".
-          throw rendererJobError(snap.error, 'SYNC_PLAN_FAILED', 'Could not build the preview');
+          // A changed SFTP host key keeps its fingerprints: the sheet shows them and offers "Trust the New Key";
+          // an untrusted or changed FTPS certificate keeps its details and a trust id ("Trust This Certificate…").
+          throw ftp.previewError(site, env, snap.error) ?? rendererJobError(snap.error, 'SYNC_PLAN_FAILED', 'Could not build the preview');
         }
         const plan = job.result;
         // Never let an engine lower protection: core's rule decides.
@@ -1000,7 +1018,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         );
         const snap = await job.done;
         if (snap.status !== 'succeeded' || !job.result) {
-          throw rendererJobError(snap.error, 'SYNC_TABLES_FAILED', 'Could not list the tables');
+          throw ftp.previewError(site, env, snap.error) ?? rendererJobError(snap.error, 'SYNC_TABLES_FAILED', 'Could not list the tables');
         }
         return job.result;
       },

@@ -40,7 +40,7 @@ export interface EnvSshIdentity {
 
 /** Same rule as core's `sshIdentityMode` (kept in step by test/connections.test.ts). */
 export function envSshIdentity(host: Host): EnvSshIdentity | undefined {
-  return host.type === 'sftp' ? undefined : sshIdentityOf(host.type, host.ssh);
+  return host.type === 'sftp' || host.type === 'ftp' ? undefined : sshIdentityOf(host.type, host.ssh);
 }
 
 /** `envSshIdentity` for a host being edited (type + its ssh options). */
