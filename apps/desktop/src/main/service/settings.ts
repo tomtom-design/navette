@@ -55,6 +55,9 @@ const StoredFavoriteSitesSchema = z
   .array(z.unknown())
   .transform((ids) => [...new Set(ids.filter((v): v is string => IdSchema.safeParse(v).success))].slice(0, MAX_FAVORITES));
 
+/** Sites whose "Found on WP Engine" card was dismissed: read like the favorites (bad entries dropped, the rest kept). */
+const StoredDismissedSchema = StoredFavoriteSitesSchema;
+
 export const SettingsSchema = z.object({
   theme: z.enum(['system', 'light', 'dark']),
   editor: z.enum(['auto', 'vscode', 'cursor']),
@@ -66,13 +69,17 @@ export const SettingsSchema = z.object({
   sshIdentity: StoredSshIdentitySchema,
   checkForUpdates: z.boolean(),
   favoriteSites: StoredFavoriteSitesSchema,
+  dismissedWpeSuggestions: StoredDismissedSchema,
 });
 
 /**
  * What the renderer may patch: everything but sitesRoot and sshIdentity (paths never come from the
- * renderer) and favoriteSites (settings.setFavorite, checked against the registry in main).
+ * renderer), favoriteSites (settings.setFavorite) and dismissedWpeSuggestions
+ * (settings.setWpeSuggestionsDismissed), both checked against the registry in main.
  */
-export const SettingsPatchSchema = SettingsSchema.omit({ sitesRoot: true, sshIdentity: true, favoriteSites: true }).partial().strict();
+export const SettingsPatchSchema = SettingsSchema.omit({ sitesRoot: true, sshIdentity: true, favoriteSites: true, dismissedWpeSuggestions: true })
+  .partial()
+  .strict();
 
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system',
@@ -87,6 +94,8 @@ export const DEFAULT_SETTINGS: Settings = {
   checkForUpdates: true,
   // Absent from files written before T47: no favorites.
   favoriteSites: [],
+  // Absent from files written before T49: no dismissed "Found on WP Engine" card.
+  dismissedWpeSuggestions: [],
 };
 
 /** Desktop preferences, `<dataDir>/desktop-settings.json` (no secrets ever go here). */
@@ -145,16 +154,32 @@ export class SettingsStore {
   }
 
   /**
-   * Drop the favorites whose site is not in the registry (`knownIds`, read once this write's turn
-   * comes). Resolves with the new settings, or undefined when none was dropped.
+   * Main only, once it checked the site is in the registry (to hide it): hide (Not Now) or show again a
+   * site's "Found on WP Engine" card. No change, no write.
+   */
+  async setWpeSuggestionsDismissed(siteId: string, dismissed: boolean): Promise<Settings> {
+    const id = IdSchema.parse(siteId);
+    return this.write((current) => {
+      const ids = withFavorite(current.dismissedWpeSuggestions, id, dismissed);
+      if (ids === current.dismissedWpeSuggestions) return undefined;
+      // Bounded like the favorites: the oldest dismissals go first (each is a registered site anyway).
+      return { ...current, dismissedWpeSuggestions: ids.slice(-MAX_FAVORITES) };
+    });
+  }
+
+  /**
+   * Drop the favorites and dismissed suggestions whose site is not in the registry (`knownIds`, read
+   * once this write's turn comes). Resolves with the new settings, or undefined when none was dropped.
    */
   async pruneFavorites(knownIds: () => Promise<Iterable<string>>): Promise<Settings | undefined> {
     let changed = false;
     const next = await this.write(async (current) => {
-      const ids = pruneFavorites(current.favoriteSites, new Set(await knownIds()));
-      if (ids === current.favoriteSites) return undefined;
+      const known = new Set(await knownIds());
+      const favorites = pruneFavorites(current.favoriteSites, known);
+      const dismissed = pruneFavorites(current.dismissedWpeSuggestions, known);
+      if (favorites === current.favoriteSites && dismissed === current.dismissedWpeSuggestions) return undefined;
       changed = true;
-      return { ...current, favoriteSites: [...ids] };
+      return { ...current, favoriteSites: [...favorites], dismissedWpeSuggestions: [...dismissed] };
     });
     return changed ? next : undefined;
   }

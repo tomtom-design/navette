@@ -61,6 +61,12 @@ export const SCREENSHOT_SCENES = [
   'env-sftp-hostkey-changed',
   // Favorites (T47): two sites pinned at the top of the sidebar, the selected one's star on. Other scenes show none.
   'sidebar-favorites',
+  // WP Engine environment suggestions (T49): the import's suggestions (strong preselected, possible, tie), the site
+  // page's "Found on WP Engine" card, and its Settings hint when the API is not connected (the import scene shows
+  // the import's hint).
+  'import-wpe-suggestions',
+  'site-wpe-suggestion',
+  'site-wpe-hint',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];
@@ -89,6 +95,8 @@ export const SHOT_SITES = {
   stopped: 'cabinet-tremblay',
   /** Set up, stopped, on an SFTP-only host (the activity scene starts it for the job list). */
   sftp: 'studio-pivot',
+  /** No environment; the demo WP Engine API lists installs named after it (site page "Found on WP Engine" card). */
+  wpeSuggest: 'ferme-lavoie',
 } as const;
 
 export type ShotSiteRole = keyof typeof SHOT_SITES;

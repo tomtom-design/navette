@@ -88,6 +88,13 @@ const SITES: ShotSite[] = [
     setup: { state: 'set-up' },
   },
   {
+    role: 'wpeSuggest',
+    name: 'Ferme Lavoie',
+    // Created in Navette, no environment yet: the demo WP Engine API lists fermelavoie, fermelavoiestg and fermelavoiedev.
+    runtime: ddev('8.3', mysql),
+    environments: [],
+  },
+  {
     role: 'folderTaken',
     name: 'Fondation Horizon',
     localId: 'shotHorizon01',
@@ -144,10 +151,16 @@ const SITES: ShotSite[] = [
   },
 ];
 
-/** Local sites the synthetic Local install lists besides the imported ones (the wizard offers them). */
+/**
+ * Local sites the synthetic Local install lists besides the imported ones (the wizard offers them). Those
+ * without a WP Engine connection get suggestions from the demo WP Engine API (service/demo/wpe.ts): Théâtre
+ * Odyssée a strong match, Boulangerie Soleil a possible one, Librairie Phare a tie.
+ */
 const LOCAL_ONLY = [
   { id: 'shotPatisserie01', name: 'Pâtisserie Mireille', slug: 'patisserie-mireille', wpe: true },
   { id: 'shotOdyssee01', name: 'Théâtre Odyssée', slug: 'theatre-odyssee', wpe: false },
+  { id: 'shotBoulangerie01', name: 'Boulangerie Soleil', slug: 'boulangerie-soleil', wpe: false },
+  { id: 'shotLibrairie01', name: 'Librairie Phare', slug: 'librairie-phare', wpe: false },
 ];
 
 export interface ScreenshotFixture {

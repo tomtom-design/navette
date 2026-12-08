@@ -1,13 +1,19 @@
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Download, FolderSearch, RefreshCw } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ImportApplyResult, LocalImportPlan, LocalImportPlanItem } from '../../../shared/types';
+import { initialImportChoices, wantsWpeSuggestions } from '../../../shared/wpe-suggest';
+import type { ImportWpeChoice, WpeSuggestionChoice, WpeSuggestStatus } from '../../../shared/wpe-suggest';
 import { selectSite } from '../lib/actions';
-import { api, errorMessage } from '../lib/api';
+import { ApiError, api, errorMessage } from '../lib/api';
 import { plural, relativeTime, tildify } from '../lib/format';
 import { setState, useStore } from '../lib/store';
 import { Badge, Button, Checkbox, CloseButton, cx, Sheet, SheetFooter, Spinner } from './ui';
 import { DEFAULT_SITES_ROOT } from '../../../shared/adopt';
 import { Banner } from './SyncSheet';
+import { ChosenWpeEnvironments, ImportWpeSuggestionsRow, WpeSuggestFailed, WpeSuggestHint } from './WpeSuggestions';
+
+/** WP Engine API suggestions for the sites Local gave no environment: asked after the plan shows, never blocking. */
+type WpeLoad = { state: 'idle' } | { state: 'loading' } | WpeSuggestStatus;
 
 const ENV_SHORT: Record<string, string> = { production: 'prod', staging: 'stg', development: 'dev' };
 
@@ -20,33 +26,73 @@ export function ImportSheet() {
   const [expanded, setExpanded] = useState<string>();
   const [applying, setApplying] = useState(false);
   const [result, setResult] = useState<ImportApplyResult>();
+  const [wpe, setWpe] = useState<WpeLoad>({ state: 'idle' });
+  /** Installs chosen from the WP Engine suggestions, by Local site id (high-confidence matches preselected). */
+  const [choices, setChoices] = useState<Record<string, WpeSuggestionChoice>>({});
+  /** Bumped by each scan and by Import: a late answer of an older one is ignored. */
+  const loads = useRef(0);
 
-  const load = async () => {
+  const suggest = useCallback(async (seq: number) => {
+    setWpe({ state: 'loading' });
+    let next: WpeLoad;
+    let p: LocalImportPlan | undefined;
+    try {
+      const r = await api.import.wpeSuggestions();
+      next = r.status;
+      p = r.plan;
+    } catch (err) {
+      next = { state: 'failed', code: (err instanceof ApiError && err.code) || 'WPE_API_FAILED', message: errorMessage(err) };
+    }
+    if (seq !== loads.current) return;
+    if (p) {
+      const creatable = new Set(p.items.filter((i) => i.action === 'create').map((i) => i.localSiteId));
+      setPlan(p);
+      setSelected((sel) => new Set([...sel].filter((id) => creatable.has(id))));
+      setChoices(initialImportChoices(p));
+    }
+    setWpe(next);
+  }, []);
+
+  const load = useCallback(async () => {
+    const seq = ++loads.current;
     setLoading(true);
     setError(undefined);
+    setChoices({});
+    setWpe({ state: 'idle' });
     try {
       const p = await api.import.planLocal();
+      if (seq !== loads.current) return;
       setPlan(p);
       setSelected(new Set(p.items.filter((i) => i.action === 'create').map((i) => i.localSiteId)));
+      if (p.items.some(wantsWpeSuggestions)) void suggest(seq);
     } catch (err) {
-      setError(errorMessage(err));
+      if (seq === loads.current) setError(errorMessage(err));
     } finally {
-      setLoading(false);
+      if (seq === loads.current) setLoading(false);
     }
-  };
+  }, [suggest]);
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [load]);
 
   const creatable = useMemo(() => plan?.items.filter((i) => i.action === 'create') ?? [], [plan]);
+  /** New sites first (what Import acts on, with their WP Engine suggestions), then the others; plan order within. */
+  const rows = useMemo(() => [...(plan?.items ?? [])].sort((a, b) => Number(b.action === 'create') - Number(a.action === 'create')), [plan]);
   const allSelected = creatable.length > 0 && creatable.every((i) => selected.has(i.localSiteId));
+  const withoutEnvs = creatable.some((i) => i.environments.length === 0);
+  /** The choices sent with Import: selected sites only. */
+  const chosen: ImportWpeChoice[] = [...selected].flatMap((id) => {
+    const c = choices[id];
+    return c?.installs.length ? [{ localSiteId: id, ...c }] : [];
+  });
 
   const apply = async () => {
+    loads.current++; // suggestions still on their way are not wanted any more
     setApplying(true);
     setError(undefined);
     try {
-      const r = await api.import.applyLocal([...selected]);
+      const r = await api.import.applyLocal([...selected], chosen.length ? chosen : undefined);
       setResult(r);
       if (r.created[0]) selectSite(r.created[0].id);
     } catch (err) {
@@ -104,6 +150,8 @@ export function ImportSheet() {
               All {plan.items.length} Local sites are already in Navette. Rescan after creating sites in Local.
             </div>
           )}
+          {withoutEnvs && wpe.state === 'not-configured' && <WpeSuggestHint className="mx-5 mt-3" />}
+          {withoutEnvs && wpe.state === 'failed' && <WpeSuggestFailed code={wpe.code} message={wpe.message} className="mx-5 mt-3" />}
           <table className="mt-2 w-full border-collapse text-[12.5px]">
             <thead className="sticky top-0 z-10 bg-bg/95 backdrop-blur">
               <tr className="h-[30px] border-b border-sep text-left text-[11px] font-semibold text-fg-2">
@@ -122,10 +170,18 @@ export function ImportSheet() {
               </tr>
             </thead>
             <tbody>
-              {plan.items.map((item) => (
+              {rows.map((item) => (
                 <ImportRow
                   key={item.localSiteId}
                   item={item}
+                  choice={choices[item.localSiteId]}
+                  onChoice={(c) =>
+                    setChoices((all) => {
+                      const { [item.localSiteId]: _old, ...rest } = all;
+                      return c ? { ...rest, [item.localSiteId]: c } : rest;
+                    })
+                  }
+                  wpeLoading={wpe.state === 'loading'}
                   checked={selected.has(item.localSiteId)}
                   onCheck={(v) =>
                     setSelected((s) => {
@@ -176,12 +232,18 @@ export function ImportSheet() {
 
 function ImportRow({
   item,
+  choice,
+  onChoice,
+  wpeLoading,
   checked,
   onCheck,
   expanded,
   onToggle,
 }: {
   item: LocalImportPlanItem;
+  choice: WpeSuggestionChoice | undefined;
+  onChoice: (choice: WpeSuggestionChoice | undefined) => void;
+  wpeLoading: boolean;
   checked: boolean;
   onCheck: (v: boolean) => void;
   expanded: boolean;
@@ -220,7 +282,16 @@ function ImportRow({
         <td className="pr-3">
           <div className="flex flex-wrap gap-1">
             {item.environments.length === 0 ? (
-              <span className="text-fg-3">None</span>
+              canImport && choice?.installs.length ? (
+                <ChosenWpeEnvironments item={item} choice={choice} />
+              ) : canImport && wpeLoading ? (
+                <span className="inline-flex items-center gap-1.5 text-fg-3" data-wpe-loading>
+                  <Spinner className="size-3 text-fg-3" />
+                  Checking WP Engine…
+                </span>
+              ) : (
+                <span className="text-fg-3">None</span>
+              )
             ) : (
               item.environments.map((e) => (
                 <span
@@ -253,6 +324,7 @@ function ImportRow({
           </div>
         </td>
       </tr>
+      {canImport && wantsWpeSuggestions(item) && <ImportWpeSuggestionsRow item={item} choice={choice} onChoice={onChoice} dimmed={!checked} />}
       {expanded && (
         <tr className="border-b border-sep bg-fill/50">
           <td />

@@ -26,6 +26,7 @@ import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from '.
 import type { SftpDraft, SftpPasswordInput, SftpPasswordSaved, SftpTestOptions, SftpTestView, SftpTrustResult, SftpTrustTarget } from './sftp.js';
 import type { SshIdentityView } from './ssh-identity.js';
 import type { UpdateStatus } from './updates.js';
+import type { ImportWpeChoice, ImportWpeSuggestions, WpeSiteSuggestionsView, WpeSuggestionChoice } from './wpe-suggest.js';
 
 export type {
   DbTableInfo,
@@ -109,13 +110,18 @@ export interface Settings {
    * settings.setFavorite only (main checks the site exists); ids of removed sites are pruned.
    */
   favoriteSites: string[];
+  /**
+   * Sites whose "Found on WP Engine" card was dismissed (Not Now), by id. Changed through
+   * settings.setWpeSuggestionsDismissed only (main checks the site exists); ids of removed sites are pruned.
+   */
+  dismissedWpeSuggestions: string[];
 }
 
 /**
  * What the renderer may change directly (sitesRoot goes through settings.chooseSitesRoot / resetSitesRoot,
- * favorites through settings.setFavorite).
+ * favorites through settings.setFavorite, dismissed suggestions through settings.setWpeSuggestionsDismissed).
  */
-export type SettingsPatch = Partial<Omit<Settings, 'sitesRoot' | 'sshIdentity' | 'favoriteSites'>>;
+export type SettingsPatch = Partial<Omit<Settings, 'sitesRoot' | 'sshIdentity' | 'favoriteSites' | 'dismissedWpeSuggestions'>>;
 
 export interface EditorInfo {
   id: EditorId;
@@ -384,6 +390,8 @@ export interface NavetteService {
     resetSitesRoot(): Promise<Settings>;
     /** Add a site to the favorites (it must be in the registry) or remove it; pushes settings-changed. */
     setFavorite(siteId: string, favorite: boolean): Promise<Settings>;
+    /** Hide (Not Now) or show again a site's "Found on WP Engine" card (the site must be in the registry to hide it). */
+    setWpeSuggestionsDismissed(siteId: string, dismissed: boolean): Promise<Settings>;
   };
   /** WP Engine API: credentials (references only) and install lookup. No method ever returns a secret value. */
   wpengine: {
@@ -402,6 +410,12 @@ export interface NavetteService {
     installs(siteId: string, envId: string): Promise<WpeInstallLookup>;
     /** Every install the API user can see (New Site › From an Environment › Find on WP Engine…). */
     listInstalls(): Promise<WpeInstallChoice[]>;
+    /**
+     * WP Engine sites whose installs probably belong to a site with no environment (computed in main from
+     * the API's install list; `[]` for a site that has environments). Never throws for a missing or failing
+     * API: `status` says so.
+     */
+    suggest(siteId: string): Promise<WpeSiteSuggestionsView>;
   };
   /** Settings > Connections: Navette's SSH identity. Paths are picked or reset in main only. */
   connections: {
@@ -442,11 +456,26 @@ export interface NavetteService {
     planNew(draft: NewSiteDraft): Promise<NewSitePlanView>;
     /** New site: queue a planned creation (job kind `site.create`); the admin password is sent here, once. */
     create(planId: string, opts?: NewSiteCreateOptions): Promise<JobSnapshot>;
+    /**
+     * "Found on WP Engine › Add": add the chosen installs of the site's suggestion as WP Engine environments
+     * (production protected). Checked in main against the suggestion it computes again; the site must have
+     * no environment.
+     */
+    addSuggestedEnvironments(siteId: string, choice: WpeSuggestionChoice): Promise<Site>;
   };
   import: {
     planLocal(): Promise<LocalImportPlan>;
-    /** `selectedIds` are Local site ids from the last plan. */
-    applyLocal(selectedIds: string[]): Promise<ImportApplyResult>;
+    /**
+     * Ask the WP Engine API for the installs of the last plan's sites without environments: the plan again,
+     * with `wpeSuggestions` on those items (kept in main for applyLocal). Never throws for a missing or
+     * failing API: `status` says so.
+     */
+    wpeSuggestions(): Promise<ImportWpeSuggestions>;
+    /**
+     * `selectedIds` are Local site ids from the last plan; `choices`: installs chosen from its WP Engine
+     * suggestions (only offered ones are accepted), added to those sites as environments.
+     */
+    applyLocal(selectedIds: string[], choices?: ImportWpeChoice[]): Promise<ImportApplyResult>;
   };
   /** "Set Up in Navette": copy a Local site into the sites folder and run it with DDEV. */
   setup: {

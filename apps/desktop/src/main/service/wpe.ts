@@ -18,7 +18,7 @@ import {
   WpeApiSettingsSchema,
   wpeEnvironmentFor,
 } from '@navette/core';
-import type { Environment, JobContext, Site, WpeApiSettings } from '@navette/core';
+import type { Environment, JobContext, Site, WpeApiSettings, WpeInstall } from '@navette/core';
 import { z } from 'zod';
 import type { WpeCredentialStatus, WpeInstallChoice, WpeInstallLookup, WpeKeychainInput, WpeRefsInput, WpeTestResult } from '../../shared/types.js';
 import { isEmail, isKeychainAccount, isOpRef, isPlainUserId, WPE_NOT_CONFIGURED } from '../../shared/wpe.js';
@@ -257,6 +257,13 @@ export class WpeCredentials {
         }),
       )
       .sort((a, b) => (a.siteName ?? '').localeCompare(b.siteName ?? '') || rank(a.environment) - rank(b.environment) || a.name.localeCompare(b.name));
+  }
+
+  /** Every install the API user can see, as the API lists them (WP Engine environment suggestions). */
+  async rawInstalls(ctx: JobContext): Promise<WpeInstall[]> {
+    const h = await this.handle();
+    if (!h) throw notConfigured();
+    return h.client.listInstalls({}, { ctx });
   }
 
   /**

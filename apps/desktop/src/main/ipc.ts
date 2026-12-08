@@ -13,11 +13,13 @@ import {
   serializeError,
   SyncDirectionSchema,
   SyncRequestSchema,
+  WPE_INSTALL_RE,
 } from '@navette/core';
 import type { SerializedError } from '@navette/core';
 import { z } from 'zod';
 import { FOLDER_NAME_MAX, FOLDER_NAME_RE, LOCAL_DB_SOURCES } from '../shared/adopt.js';
 import { NAME_MAX, PASSWORD_MAX, SLUG_RE } from '../shared/new-site.js';
+import { MAX_SUGGESTED_INSTALLS } from '../shared/wpe-suggest.js';
 import { channelFor, SERVICE_METHODS } from '../shared/ipc.js';
 import type { MethodArgs, ServiceMethod } from '../shared/ipc.js';
 import type { IpcResult, NavetteService } from '../shared/types.js';
@@ -156,6 +158,22 @@ export const NewSiteCreateOptionsSchema = z
   })
   .strict();
 
+/**
+ * Installs chosen from a WP Engine suggestion: names only (at most one per environment), never an
+ * environment. Main checks them against the suggestions it computed and builds the environments itself.
+ */
+export const WpeSuggestionChoiceSchema = z
+  .object({
+    wpeSiteId: z.string().min(1).max(200).nullable(),
+    installs: z.array(z.string().regex(WPE_INSTALL_RE, 'must be a WP Engine install name')).min(1).max(MAX_SUGGESTED_INSTALLS),
+  })
+  .strict();
+
+/** Local site ids of the last import plan. */
+const LocalSiteIdSchema = z.string().min(1).max(200);
+
+export const ImportWpeChoiceSchema = WpeSuggestionChoiceSchema.extend({ localSiteId: LocalSiteIdSchema }).strict();
+
 const none = z.tuple([]);
 const id = z.tuple([IdSchema]);
 
@@ -170,6 +188,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'settings.resetSitesRoot': none,
   // Favorites: a site id and a flag; main checks the site is in the registry before adding it.
   'settings.setFavorite': z.tuple([IdSchema, z.boolean()]),
+  // "Found on WP Engine" card: a site id and a flag; main checks the site is in the registry before hiding it.
+  'settings.setWpeSuggestionsDismissed': z.tuple([IdSchema, z.boolean()]),
   // References only (op://, validated with core's parser); `keychain:` refs are generated in main.
   'wpengine.status': none,
   'wpengine.saveRefs': z.tuple([WpeRefsInputSchema]),
@@ -179,6 +199,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'wpengine.test': none,
   'wpengine.installs': z.tuple([IdSchema, IdSchema]),
   'wpengine.listInstalls': none,
+  // Suggestions are computed in main from the site and the API's install list: the site id only.
+  'wpengine.suggest': id,
   // Settings > Connections: no argument ever carries a path (the picker runs in main).
   'connections.sshIdentity': none,
   'connections.chooseSshPublicKey': none,
@@ -200,8 +222,12 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sites.newChoices': none,
   'sites.planNew': z.tuple([NewSiteDraftSchema]),
   'sites.create': z.tuple([IdSchema, NewSiteCreateOptionsSchema.optional()]),
+  // "Found on WP Engine › Add": install names of the suggestion; main computes it again and builds the environments.
+  'sites.addSuggestedEnvironments': z.tuple([IdSchema, WpeSuggestionChoiceSchema]),
   'import.planLocal': none,
-  'import.applyLocal': z.tuple([z.array(z.string().min(1).max(200)).min(1).max(500)]),
+  'import.wpeSuggestions': none,
+  // Choices: install names per Local site, checked against the suggestions of the plan main keeps.
+  'import.applyLocal': z.tuple([z.array(LocalSiteIdSchema).min(1).max(500), z.array(ImportWpeChoiceSchema).max(500).optional()]),
   'setup.states': none,
   'setup.plan': z.tuple([IdSchema, SetupOptionsSchema.optional()]),
   'setup.run': z.tuple([IdSchema, SetupOptionsSchema.optional()]),

@@ -2,6 +2,7 @@ import { AlertTriangle, CheckCircle2, KeyRound, LockKeyhole } from 'lucide-react
 import { useEffect, useState } from 'react';
 import type { WpeCredentialStatus } from '../../../shared/types';
 import { emailProblem, isKeychainAccount, passwordRefProblem, userRefProblem, wpeProblem } from '../../../shared/wpe';
+import { clearWpeSuggestions } from '../lib/actions';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { toast } from '../lib/store';
 import { Badge, Button, cx, Spinner, TextField } from './ui';
@@ -75,6 +76,8 @@ export function WpeApiSection() {
       else if (mode === 'op') next = await api.wpengine.saveRefs({ user: user.trim(), password: passwordRef.trim(), notificationEmail });
       else next = await api.wpengine.saveKeychain({ user: user.trim(), password, notificationEmail });
       adopt(next);
+      // Other credentials, other installs: site pages ask for their WP Engine suggestions again.
+      clearWpeSuggestions();
       return next;
     } catch (err) {
       setPassword('');
@@ -104,6 +107,7 @@ export function WpeApiSection() {
     try {
       const wasKeychain = status?.source === 'keychain';
       adopt(await api.wpengine.remove());
+      clearWpeSuggestions();
       toast({ kind: 'success', title: wasKeychain ? 'Removed from the Keychain' : 'WP Engine API credentials removed' }, 2600);
     } catch (err) {
       setOutcome(outcomeOf(err));

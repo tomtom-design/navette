@@ -11,6 +11,7 @@ import { createNavetteService } from '../src/main/service/service.js';
 import type { NavetteServiceHost } from '../src/main/service/service.js';
 import { SHOT_HOME_DIR, SHOT_SITES, shotPathAliases } from '../src/shared/screenshots.js';
 import type { ShotSiteRole } from '../src/shared/screenshots.js';
+import { initialImportChoices, siteCardSuggestion } from '../src/shared/wpe-suggest.js';
 import { FakeShell } from './helpers.js';
 
 /** A service on demo engines over a fresh data dir with screenshot mode's synthetic sites. */
@@ -86,8 +87,36 @@ describe('screenshot mode data (synthetic sites)', () => {
   it('lists its Local sites in the import wizard (imported ones as already in Navette)', async () => {
     const t = await staged();
     const plan = await t.service.import.planLocal();
-    expect(plan.items).toHaveLength(8);
-    expect(plan.items.filter((i) => i.action === 'create').map((i) => i.site.slug).sort()).toEqual(['patisserie-mireille', 'theatre-odyssee']);
+    expect(plan.items).toHaveLength(10);
+    expect(plan.items.filter((i) => i.action === 'create').map((i) => i.site.slug).sort()).toEqual([
+      'boulangerie-soleil',
+      'librairie-phare',
+      'patisserie-mireille',
+      'theatre-odyssee',
+    ]);
+  });
+
+  it('gives the demo WP Engine API a strong, a possible and a tied match to import, and a site page card', async () => {
+    const t = await staged();
+    await t.service.wpengine.saveRefs({ user: 'op://Private/WP Engine API/username', password: 'op://Private/WP Engine API/credential' });
+    await t.service.import.planLocal();
+    const { plan } = await t.service.import.wpeSuggestions();
+    const bySlug = (slug: string) => plan!.items.find((i) => i.site.slug === slug)!.wpeSuggestions!;
+    const odyssee = bySlug('theatre-odyssee');
+    expect(odyssee[0]).toMatchObject({ confidence: 'high', siteName: 'Théâtre Odyssée' });
+    expect(odyssee[0]!.environments.map((e) => [e.environment, e.confidence])).toEqual([
+      ['production', 'high'],
+      ['staging', 'high'],
+      ['development', 'high'],
+    ]);
+    expect(bySlug('boulangerie-soleil').map((s) => s.confidence)).toEqual(['medium']);
+    expect(bySlug('librairie-phare').map((s) => s.confidence)).toEqual(['low', 'low']);
+    expect(initialImportChoices(plan!)).toEqual({ shotOdyssee01: { wpeSiteId: 'demo-wpe-theatre-odyssee', installs: ['theatreodyssee', 'theatreodysstg', 'theatreodysdev'] } });
+
+    const view = await t.service.wpengine.suggest(await t.id('wpeSuggest'));
+    expect(siteCardSuggestion(view.suggestions)?.environments.map((e) => e.install)).toEqual(['fermelavoie', 'fermelavoiestg', 'fermelavoiedev']);
+    // The other synthetic sites have environments: no suggestion.
+    expect((await t.service.wpengine.suggest(await t.id('showcase'))).suggestions).toEqual([]);
   });
 
   it('keeps every folder under its stand-in home, which captures show as ~ (never the scratch path)', async () => {

@@ -20,7 +20,8 @@ export default defineConfig({
   projects: [
     // screenshots.spec.ts: screenshot mode on fresh scratch data, every scene ready (about 50 s).
     // favorites.spec.ts: its own app (its last test relaunches it on the same scratch data).
-    { name: 'smoke', testMatch: ['smoke.spec.ts', 'favorites.spec.ts', 'screenshots.spec.ts'] },
+    // wpe-suggest.spec.ts: its own app (it saves demo WP Engine API references).
+    { name: 'smoke', testMatch: ['smoke.spec.ts', 'favorites.spec.ts', 'wpe-suggest.spec.ts', 'screenshots.spec.ts'] },
     { name: 'packaged', testMatch: 'packaged.spec.ts' },
   ],
 });

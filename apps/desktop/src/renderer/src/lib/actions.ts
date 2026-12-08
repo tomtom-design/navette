@@ -3,6 +3,8 @@ import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { isSyncResult } from '../../../shared/sync-view';
 import type { MenuCommand, ShellTarget, Site, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
+import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
+import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
 import { api, errorMessage, onEvent } from './api';
 import { aboutSheet, activeJobForSite, addJobEvents, getState, isBackgroundJob, isFavorite, isSetUp, jobSummary, setState, toast, upsertJob } from './store';
 import type { Sheet } from './store';
@@ -297,6 +299,55 @@ export async function setFavorite(siteId: string, favorite: boolean): Promise<vo
     setState({ settings: await api.settings.setFavorite(siteId, favorite) });
   } catch (err) {
     toast({ kind: 'error', title: favorite ? 'Could not add to Favorites' : 'Could not remove from Favorites', message: errorMessage(err) });
+  }
+}
+
+/** Latest request per site: an older answer arriving late never replaces a newer one. */
+const suggestRequests = new Map<string, number>();
+
+/**
+ * WP Engine suggestions of a site without environments (site page card). Main reuses the API's install
+ * list for a few minutes, so showing the site again is cheap; never throws (the status says why not).
+ */
+export async function loadWpeSuggestions(siteId: string): Promise<void> {
+  const seq = (suggestRequests.get(siteId) ?? 0) + 1;
+  suggestRequests.set(siteId, seq);
+  try {
+    const view = await api.wpengine.suggest(siteId);
+    if (suggestRequests.get(siteId) === seq) setState((s) => ({ wpeSuggestions: { ...s.wpeSuggestions, [siteId]: view } }));
+  } catch {
+    // best effort (the site was removed meanwhile)
+  }
+}
+
+/** Forget every loaded suggestion (WP Engine API credentials changed): site pages ask again. */
+export function clearWpeSuggestions(): void {
+  suggestRequests.clear();
+  setState({ wpeSuggestions: {} });
+}
+
+/** "Not Now" on the "Found on WP Engine" card (kept per site in the settings), or show it again. */
+export async function setWpeSuggestionsDismissed(siteId: string, dismissed: boolean): Promise<void> {
+  try {
+    setState({ settings: await api.settings.setWpeSuggestionsDismissed(siteId, dismissed) });
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not hide the suggestion', message: errorMessage(err) });
+  }
+}
+
+/** "Found on WP Engine › Add": main checks the choice against the suggestion it computes again, then adds them. */
+export async function addSuggestedEnvironments(siteId: string, choice: WpeSuggestionChoice, environments: readonly WpeEnvironmentSuggestion[]): Promise<boolean> {
+  try {
+    const site = await api.sites.addSuggestedEnvironments(siteId, choice);
+    setState((s) => ({ sites: s.sites.map((x) => (x.id === site.id ? site : x)) }));
+    void loadHints(siteId);
+    const production = environments.some((e) => e.environment === 'production');
+    toast({ kind: 'success', title: `Added ${describeSuggestedInstalls(environments)}`, message: production ? 'Production is protected: pushes ask for a typed confirmation.' : undefined }, 3200);
+    return true;
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not add the WP Engine environments', message: errorMessage(err) });
+    void loadWpeSuggestions(siteId);
+    return false;
   }
 }
 

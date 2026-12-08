@@ -14,7 +14,7 @@ import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES, shotPathAliases } from '.
 import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import type { UpdateState, UpdateStatus } from '../../../shared/updates';
-import { loadDeployRuns, loadHints, loadHistory, refreshSites, selectSite } from './actions';
+import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, refreshSites, selectSite } from './actions';
 import { api } from './api';
 import { setPathAliases } from './format';
 import { getState, setState, waitForJob } from './store';
@@ -317,8 +317,10 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
   },
   async import() {
     reset();
+    // WP Engine API not connected: the sites Local gave no environment get the Settings › Hosting hint.
+    await api.wpengine.remove().catch(() => undefined);
     await openFresh({ kind: 'import' });
-    return waitFor(() => !!document.querySelector('table tbody tr'));
+    return waitFor(() => !!document.querySelector('table tbody tr') && !!document.querySelector('[role="dialog"] [data-wpe-hint]'));
   },
   async settings() {
     reset();
@@ -620,6 +622,20 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     // Main sets NAVETTE_DEMO_SFTP=hostkey-changed: the server presents another key than the pinned one.
     return sftpEnvScene('[data-sftp-hostkey="changed"]');
   },
+  async 'import-wpe-suggestions'() {
+    reset();
+    // Connected: strong matches preselected (Théâtre Odyssée, or the e2e seed's Studio Lumen), a possible one and a tie unchecked.
+    await api.wpengine.saveRefs(WPE_REFS);
+    await openFresh({ kind: 'import' });
+    const preselected = () => document.querySelector('[role="dialog"] [data-wpe-suggestions] [role="checkbox"][aria-checked="true"]');
+    return waitFor(() => !!preselected() && !document.querySelector('[role="dialog"] [data-wpe-loading]'));
+  },
+  'site-wpe-suggestion'() {
+    return wpeSuggestionScene(true, '[data-wpe-suggestion="ready"]');
+  },
+  'site-wpe-hint'() {
+    return wpeSuggestionScene(false, '[data-wpe-hint]');
+  },
   async 'sidebar-favorites'() {
     reset();
     // Two favorites with different rows: running, and stopped with the "needs install name" badge.
@@ -633,6 +649,22 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     return waitFor(() => favorites().length === 2 && favorites().includes(showcase.id) && !!document.querySelector('[data-favorite="on"]'));
   },
 };
+
+/**
+ * Ferme Lavoie (no environment) with the WP Engine API connected (its "Found on WP Engine" card) or not
+ * (the Settings hint); never dismissed for the scene.
+ */
+async function wpeSuggestionScene(connected: boolean, until: string): Promise<boolean> {
+  reset();
+  const site = shotSite('wpeSuggest');
+  if (!site || site.environments.length > 0) return false;
+  if (connected) await api.wpengine.saveRefs(WPE_REFS);
+  else await api.wpengine.remove().catch(() => undefined);
+  if (getState().settings?.dismissedWpeSuggestions.includes(site.id)) setState({ settings: await api.settings.setWpeSuggestionsDismissed(site.id, false) });
+  clearWpeSuggestions();
+  await show(site);
+  return waitFor(() => !!document.querySelector(`main ${until}`));
+}
 
 /** Exactly these favorites (main's settings, then the store): the favorites scene sets two, every other scene none. */
 async function setFavorites(ids: string[]): Promise<void> {

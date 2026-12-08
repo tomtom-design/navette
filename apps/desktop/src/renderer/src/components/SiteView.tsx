@@ -29,6 +29,7 @@ import { hostOf, relativeTime, shortDate, tildify } from '../lib/format';
 import { activeJobForSite, isFavorite, setState, toast, useStore } from '../lib/store';
 import { EnvironmentCard } from './EnvironmentCard';
 import { RecentSyncs } from './RecentSyncs';
+import { SiteWpeSuggestion } from './WpeSuggestions';
 import { Badge, Button, cx, Group, IconButton, Row, SectionTitle, Spinner, StatusDot } from './ui';
 
 export function SiteHeaderToolbar({ site }: { site: Site }) {
@@ -219,17 +220,21 @@ export function SiteView({ site }: { site: Site }) {
           Environments
         </SectionTitle>
         {envs.length === 0 ? (
-          <Group className="flex items-center gap-4 px-5 py-5">
-            <div className="flex size-10 items-center justify-center rounded-[10px] bg-fill">
-              <Globe className="size-5 text-fg-3" strokeWidth={1.7} />
+          <Group>
+            <div className="flex items-center gap-4 px-5 py-5">
+              <div className="flex size-10 items-center justify-center rounded-[10px] bg-fill">
+                <Globe className="size-5 text-fg-3" strokeWidth={1.7} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="font-semibold">No remote environment yet</div>
+                <div className="text-[12px] text-fg-2">Link a WP Engine install, an SSH host or an SFTP-only host to push and pull.</div>
+              </div>
+              <Button icon={Plus} onClick={() => setState({ sheet: { kind: 'env', siteId: site.id } })}>
+                Add Environment
+              </Button>
             </div>
-            <div className="min-w-0 flex-1">
-              <div className="font-semibold">No remote environment yet</div>
-              <div className="text-[12px] text-fg-2">Link a WP Engine install, an SSH host or an SFTP-only host to push and pull.</div>
-            </div>
-            <Button icon={Plus} onClick={() => setState({ sheet: { kind: 'env', siteId: site.id } })}>
-              Add Environment
-            </Button>
+            {/* WP Engine API suggestions (T49): "Found on WP Engine … Add", or the Settings hint. */}
+            <SiteWpeSuggestion site={site} />
           </Group>
         ) : (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-3">

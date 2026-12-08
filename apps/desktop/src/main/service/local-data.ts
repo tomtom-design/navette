@@ -1,5 +1,5 @@
 import { planLocalImport, readConnectEvents } from '@navette/core';
-import type { LocalImportPlan, Site } from '@navette/core';
+import type { LocalImportPlan, Site, WpeInstall } from '@navette/core';
 import type { SiteHints, SyncHistoryItem } from '../../shared/types.js';
 
 export interface LocalDataOptions {
@@ -27,8 +27,9 @@ export class LocalData {
     return this.opts.localDir;
   }
 
-  plan(existingSites: readonly Site[]): Promise<LocalImportPlan> {
-    return planLocalImport({ localDir: this.opts.localDir, logsDir: this.opts.logsDir, existingSites });
+  /** `wpeInstalls`: the WP Engine API's install list (fetched by the caller): items without environments get suggestions. */
+  plan(existingSites: readonly Site[], wpeInstalls?: readonly WpeInstall[]): Promise<LocalImportPlan> {
+    return planLocalImport({ localDir: this.opts.localDir, logsDir: this.opts.logsDir, existingSites, ...(wpeInstalls ? { wpeInstalls } : {}) });
   }
 
   /** Install candidates + URL hints for a site's environments (matched by environment name). */

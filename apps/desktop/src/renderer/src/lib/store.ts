@@ -16,6 +16,7 @@ import type { SetupStateMap } from '../../../shared/adopt';
 import type { SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { UpdateStatus } from '../../../shared/updates';
+import type { WpeSiteSuggestionsView } from '../../../shared/wpe-suggest';
 import { describeSyncResult, isSyncResult } from '../../../shared/sync-view';
 
 export type Sheet =
@@ -74,6 +75,8 @@ export interface State {
   hints: Record<string, SiteHints>;
   /** Active theme per site (loaded with the site view). */
   themes: Record<string, SiteThemeInfo>;
+  /** WP Engine environment suggestions of sites without environments (loaded with the site view). */
+  wpeSuggestions: Record<string, WpeSiteSuggestionsView>;
   selectedSiteId?: string;
   search: string;
   sidebarHidden: boolean;
@@ -109,6 +112,7 @@ let state: State = {
   deployRuns: {},
   hints: {},
   themes: {},
+  wpeSuggestions: {},
   search: '',
   sidebarHidden: false,
   quickOpen: false,

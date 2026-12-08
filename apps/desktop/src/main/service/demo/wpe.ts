@@ -82,7 +82,7 @@ class DemoWpeApiClient implements WpeApiClient {
 
   async listInstalls(filter: { siteId?: string } = {}, opts: WpeCallOptions = {}): Promise<WpeInstall[]> {
     await this.authenticate(opts, 900);
-    const installs = demoInstalls(await this.opts.listSites());
+    const installs = demoApiInstalls(await this.opts.listSites());
     return filter.siteId ? installs.filter((i) => i.siteId === filter.siteId) : installs;
   }
 
@@ -187,4 +187,85 @@ export function demoInstalls(sites: Site[]): WpeInstall[] {
     }
   }
   return [...out.values()];
+}
+
+/**
+ * Fictional WP Engine sites no registry environment points to, so environment suggestions (T49) have
+ * something to find: screenshot mode's synthetic Local install and sites (a strong match with staging and
+ * development siblings, a possible match, a tie between two WP Engine sites, a site page card) and the e2e
+ * seed's Studio Lumen.
+ */
+const SUGGESTION_SITES: ReadonlyArray<{ siteId: string; siteName: string; installs: ReadonlyArray<readonly [string, WpeEnvironmentName, string?]> }> = [
+  // Strong: the install name is the site's; staging and development come along as its siblings.
+  {
+    siteId: 'demo-wpe-theatre-odyssee',
+    siteName: 'Théâtre Odyssée',
+    installs: [
+      ['theatreodyssee', 'production', 'theatreodyssee.example'],
+      ['theatreodysstg', 'staging'],
+      ['theatreodysdev', 'development'],
+    ],
+  },
+  // Possible: the install name is the start of the slug (WP Engine's 14 characters), the domain shares its name.
+  {
+    siteId: 'demo-wpe-boulangerie-soleil',
+    siteName: 'Boulangerie Soleil',
+    installs: [
+      ['boulangeriesol', 'production', 'boulangeriesoleil.example'],
+      ['boulangeriestg', 'staging'],
+    ],
+  },
+  // A tie: two WP Engine sites match Librairie Phare just as well (nothing preselected).
+  { siteId: 'demo-wpe-librairie-phare', siteName: 'Librairie Phare', installs: [['librairiephar', 'production']] },
+  {
+    siteId: 'demo-wpe-phare-editions',
+    siteName: 'Phare Éditions',
+    installs: [
+      ['phareeditions', 'production', 'librairiephare.example'],
+      ['phareeditistg', 'staging'],
+    ],
+  },
+  // Site page card (screenshot mode's Ferme Lavoie, a site with no environment).
+  {
+    siteId: 'demo-wpe-ferme-lavoie',
+    siteName: 'Ferme Lavoie',
+    installs: [
+      ['fermelavoie', 'production', 'fermelavoie.example'],
+      ['fermelavoiestg', 'staging'],
+      ['fermelavoiedev', 'development'],
+    ],
+  },
+  // The e2e seed's Local install: Studio Lumen has no WP Engine connection in Local.
+  {
+    siteId: 'demo-wpe-studio-lumen',
+    siteName: 'Studio Lumen',
+    installs: [
+      ['studiolumen', 'production', 'studiolumen.example'],
+      ['studiolumenstg', 'staging'],
+    ],
+  },
+];
+
+/** The demo API's install list: the registry's WP Engine sites (demoInstalls), then the fictional ones above. */
+export function demoApiInstalls(sites: Site[]): WpeInstall[] {
+  const installs = demoInstalls(sites);
+  const names = new Set(installs.map((i) => i.name));
+  for (const site of SUGGESTION_SITES) {
+    for (const [name, environment, domain] of site.installs) {
+      if (names.has(name)) continue;
+      names.add(name);
+      installs.push({
+        id: `demo-${name}`,
+        name,
+        environment,
+        siteId: site.siteId,
+        siteName: site.siteName,
+        primaryDomain: domain ?? `${name}.wpenginepowered.com`,
+        cname: `${name}.wpengine.com`,
+        phpVersion: '8.2',
+        status: 'active',
+      });
+    }
+  }
+  return installs;
 }

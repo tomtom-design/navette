@@ -23,8 +23,10 @@ import {
   sameThemeCache,
   SiteRegistry,
   siteJobKey,
+  suggestWpeEnvironments,
   themeCacheEntry,
   tildify,
+  wpeSuggestSiteFromSite,
 } from '@navette/core';
 import type {
   ActiveTheme,
@@ -42,6 +44,7 @@ import type {
   SyncHistoryEntry,
   SyncPlan,
   SyncRequest,
+  WpeInstall,
 } from '@navette/core';
 import { adoptedFrom } from '../../shared/adopt.js';
 import { DEPLOY_JOB_KIND, DEPLOY_PLAN_JOB_KIND, deployRunUrl, githubRunUrl, isGitHubRepo } from '../../shared/deploy.js';
@@ -78,6 +81,10 @@ import { UpdateController } from './updater.js';
 import type { UpdaterAdapter } from './updater.js';
 import type { UpdateDisabledReason } from '../../shared/updates.js';
 import { WpeCredentials, WpeSettingsStore } from './wpe.js';
+import { WPE_NOT_CONFIGURED } from '../../shared/wpe.js';
+import { wantsWpeSuggestions } from '../../shared/wpe-suggest.js';
+import type { WpeSuggestStatus } from '../../shared/wpe-suggest.js';
+import { assertNoEnvironments, selectedImportItems, suggestedEnvironments } from './wpe-suggest.js';
 import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
 
 export interface CreateServiceOptions {
@@ -408,6 +415,36 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     return job.result;
   };
 
+  /**
+   * The WP Engine API's install list for environment suggestions (import, site page), reused for a few
+   * minutes with the same credentials: browsing sites must not call the API (and maybe Touch ID) each time.
+   * A failed fetch is not kept.
+   */
+  const INSTALLS_REUSE_MS = 5 * 60_000;
+  let installsCache: { key: string; at: number; installs: Promise<WpeInstall[]> } | undefined;
+  const suggestInstalls = async (): Promise<WpeInstall[]> => {
+    await wpe.requireConfigured();
+    // References and email (not secret): other credentials, other list.
+    const key = (await wpe.handle())?.key ?? '';
+    if (installsCache && installsCache.key === key && now() - installsCache.at <= INSTALLS_REUSE_MS) return installsCache.installs;
+    const entry = {
+      key,
+      at: now(),
+      installs: wpeJob('wpe.installs', 'List WP Engine installs', { action: 'wpe-installs' }, (ctx) => wpe.rawInstalls(ctx)),
+    };
+    installsCache = entry;
+    entry.installs.catch(() => {
+      if (installsCache === entry) installsCache = undefined;
+    });
+    return entry.installs;
+  };
+
+  /** A missing or failing API never blocks anything: its error becomes a status (code + sanitized message). */
+  const suggestStatus = (err: unknown): WpeSuggestStatus => {
+    const e = wpe.sanitize(err);
+    return e.code === WPE_NOT_CONFIGURED ? { state: 'not-configured' } : { state: 'failed', code: e.code ?? 'WPE_API_FAILED', message: e.message };
+  };
+
   const updater = new UpdateController({
     currentVersion: opts.app.version,
     ...(opts.updates?.adapter ? { adapter: opts.updates.adapter } : {}),
@@ -442,6 +479,14 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   events.on((e) => {
     if (e.type === 'sites-changed') void pruneFavorites().catch(() => undefined);
   });
+
+  const setWpeSuggestionsDismissed = async (siteId: string, dismissed: boolean): Promise<Settings> => {
+    await loadSettings();
+    const site = await registry.getSite(siteId);
+    // Only a site of the registry is hidden; a gone one can still be shown again (pruned anyway).
+    if (dismissed && !site) throw new NavetteError('SITE_NOT_FOUND', `No site "${siteId}"`);
+    return applySettings(await settings.setWpeSuggestionsDismissed(site?.id ?? siteId, dismissed));
+  };
 
   const setFavorite = async (siteId: string, favorite: boolean): Promise<Settings> => {
     await loadSettings();
@@ -502,6 +547,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       },
       resetSitesRoot: async () => applySettings(await settings.setSitesRoot(DEFAULT_SETTINGS.sitesRoot)),
       setFavorite,
+      setWpeSuggestionsDismissed,
     },
 
     wpengine: {
@@ -533,6 +579,17 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       listInstalls: async () => {
         const sites = await registry.listSites();
         return wpeJob('wpe.installs', 'List WP Engine installs', { action: 'wpe-installs' }, (ctx) => wpe.allInstalls(sites, ctx));
+      },
+      suggest: async (siteId) => {
+        const site = await requireSite(siteId);
+        // Suggestions are for sites without environments: no API call for the others.
+        if (site.environments.length > 0) return { siteId: site.id, status: { state: 'ok' }, suggestions: [] };
+        try {
+          const installs = await suggestInstalls();
+          return { siteId: site.id, status: { state: 'ok' }, suggestions: suggestWpeEnvironments(wpeSuggestSiteFromSite(site), installs) };
+        } catch (err) {
+          return { siteId: site.id, status: suggestStatus(err), suggestions: [] };
+        }
       },
     },
 
@@ -638,6 +695,22 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         });
         return job.snapshot();
       },
+
+      addSuggestedEnvironments: async (siteId, choice) => {
+        const site = await requireSite(siteId);
+        assertNoEnvironments(site);
+        let installs: WpeInstall[];
+        try {
+          installs = await suggestInstalls();
+        } catch (err) {
+          throw wpe.sanitize(err);
+        }
+        // Built here from the suggestions computed now: the renderer only names the installs.
+        const envs = suggestedEnvironments(site, suggestWpeEnvironments(wpeSuggestSiteFromSite(site), installs), choice);
+        for (const env of envs) await registry.addEnvironment(site.id, env);
+        events.emit({ type: 'sites-changed' });
+        return requireSite(site.id);
+      },
     },
 
     import: {
@@ -645,12 +718,26 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         lastImportPlan = await local.plan(await registry.listSites());
         return lastImportPlan;
       },
-      applyLocal: async (selectedIds): Promise<ImportApplyResult> => {
+      wpeSuggestions: async () => {
+        const base = lastImportPlan ?? (lastImportPlan = await local.plan(await registry.listSites()));
+        // Only sites Local gave no environment get suggestions: no API call when there is none.
+        if (!base.items.some(wantsWpeSuggestions)) return { status: { state: 'ok' } };
+        let installs: WpeInstall[];
+        try {
+          installs = await suggestInstalls();
+        } catch (err) {
+          return { status: suggestStatus(err) };
+        }
+        lastImportPlan = await local.plan(await registry.listSites(), installs);
+        return { status: { state: 'ok' }, plan: lastImportPlan };
+      },
+      applyLocal: async (selectedIds, choices = []): Promise<ImportApplyResult> => {
         const plan = lastImportPlan ?? (await local.plan(await registry.listSites()));
-        const wanted = new Set(selectedIds);
         const unknown = selectedIds.filter((id) => !plan.items.some((i) => i.localSiteId === id));
         if (unknown.length) throw new NavetteError('IMPORT_UNKNOWN_SITE', `Not in the import plan: ${unknown.join(', ')}`);
-        const result = await applyLocalImportPlan({ ...plan, items: plan.items.filter((i) => wanted.has(i.localSiteId)) }, registry);
+        // Chosen WP Engine suggestions become planned environments (only ones this plan offered).
+        const items = selectedImportItems(plan, selectedIds, choices);
+        const result = await applyLocalImportPlan({ ...plan, items }, registry);
         lastImportPlan = undefined;
         if (result.created.length) events.emit({ type: 'sites-changed' });
         return {
