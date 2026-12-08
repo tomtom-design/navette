@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Favorite sites: star a site in its header, from its right-click menu in the sidebar, or with Site › Toggle Favorite (⌘D). Favorites get their own section at the top of the sidebar and come first in Quick Open.
+- WP Engine environments found through the WP Engine API for sites that have none. When you import from Local, a strong match is preselected and each suggested install can be unchecked; weaker matches are only listed. A site with no environment shows a "Found on WP Engine" card that adds them in one click, or Not Now to hide it for that site. Without the API connected, a short hint points to Settings › Hosting.
+- On the command line, `navette wpe suggest <site>` lists those suggestions, and `navette import local` includes them in its plan when the WP Engine API credentials are set.
+
+### Changed
+- If one site in an import from Local can't be created (for example, two environments with the same name), Navette skips that site and says why, instead of failing the whole import.
+
 ## [0.1.1] - 2026-12-08
 
 ### Added
