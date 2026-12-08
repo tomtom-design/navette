@@ -79,9 +79,11 @@ export async function scanAppTree(source: string): Promise<AppTreeScan> {
         if (isExcludedFromCopy(p)) {
           scan.excluded.push(p);
         } else if (e.isDirectory()) {
-          count += await walk(p);
+          const n = await walk(p);
+          count += n;
         } else if (e.isFile()) {
-          scan.bytes += (await lstat(p)).size;
+          const st = await lstat(p);
+          scan.bytes += st.size;
           scan.files++;
           count++;
         } else if (e.isSymbolicLink()) {

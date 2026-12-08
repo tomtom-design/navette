@@ -40,6 +40,23 @@ export default tseslint.config(
     files: ['**/*.js', '**/*.mjs'],
     ...tseslint.configs.disableTypeChecked,
   },
+  // T59: an arithmetic/bitwise compound assignment with an awaited right side reads the left side
+  // before the await resolves (lost update under concurrency, e.g. Promise.all(...map(async ...))).
+  // Logical assignments (??=, ||=, &&=) are excluded: they short-circuit and are the memoization idiom.
+  {
+    files: ['**/*.{ts,tsx,js,mjs}'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            "AssignmentExpression[operator!='='][operator!='??='][operator!='||='][operator!='&&='] AwaitExpression",
+          message:
+            'Compound assignment with await reads the left side before the await (lost update): await into a const first',
+        },
+      ],
+    },
+  },
   {
     files: ['**/test/**/*.ts'],
     rules: {
