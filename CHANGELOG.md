@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- SFTP-only environments in the app: add or edit one with host, port, user, WordPress folder and public URL. The password is kept as a 1Password reference or in the macOS Keychain. Test Connection checks the login, shows the server's host key the first time, and tells you whether the folder looks like WordPress, without changing anything on the server.
+- If an SFTP server's host key changes, Navette shows the key it trusted before and the new one, and connects again only after you choose Trust New Key.
+
+### Changed
+- Release files are now named `Navette-<version>-mac-apple-silicon.dmg` and `.zip`.
+
+### Fixed
+- Text fields in Set Up, New Site and the PHP, database and URL sheet no longer lose focus while you type; the checks run once typing pauses.
+
 ## [0.1.0] - 2026-12-08
 
 Navette is a macOS app that runs local WordPress sites on DDEV and pushes and pulls them to WP Engine, SSH and SFTP hosts, replacing Local for that work. It is a desktop app; the same engine also drives a `navette` command-line tool, built from source.
