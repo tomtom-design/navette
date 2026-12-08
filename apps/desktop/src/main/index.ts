@@ -9,7 +9,7 @@ import type { OpenDialogOptions } from 'electron';
 import { EVENT_CHANNEL } from '../shared/ipc.js';
 import type { MenuCommand, RendererEvent, Settings } from '../shared/types.js';
 import { Broadcaster } from './broadcast.js';
-import { debugSwitches } from './debug.js';
+import { debugSwitches, packagedDebugGuard } from './debug.js';
 import { withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
 import { launchMode } from './launch-mode.js';
@@ -75,6 +75,24 @@ app.setPath('userData', path.join(defaultDataDir(), 'Electron'));
 const debug = debugSwitches({ isPackaged: app.isPackaged, env: process.env });
 for (const [name, value] of debug.switches) app.commandLine.appendSwitch(name, value);
 if (debug.warning) console.warn(`[navette] ${debug.warning}`);
+refuseDebuggingWhenPackaged();
+
+/**
+ * A packaged build never opens a debugging endpoint: --remote-debugging-port/-pipe are removed here,
+ * before `ready` (when Chromium would start the DevTools handler); --inspect* is already ignored by
+ * Electron (fuse EnableNodeCliInspectArguments off). Quits if a switch cannot be removed.
+ */
+function refuseDebuggingWhenPackaged(): void {
+  const guard = packagedDebugGuard({ isPackaged: app.isPackaged, argv: process.argv, hasSwitch: (s) => app.commandLine.hasSwitch(s) });
+  for (const s of guard.remove) app.commandLine.removeSwitch(s);
+  const refused = [...guard.remove, ...guard.inspect].map((s) => (s.startsWith('--') ? s : `--${s}`));
+  if (refused.length) console.warn(`[navette] packaged build: debugging refused, ignoring ${refused.join(', ')}`);
+  const left = guard.remove.filter((s) => app.commandLine.hasSwitch(s));
+  if (left.length) {
+    console.error(`[navette] packaged build: could not remove ${left.map((s) => `--${s}`).join(', ')}; quitting`);
+    process.exit(1);
+  }
+}
 
 if (!screenshotDir && !app.requestSingleInstanceLock()) {
   app.quit();
@@ -161,6 +179,9 @@ function openWindow(): BrowserWindow {
     ...(restored ? { bounds: restored } : {}),
   });
   if (!background) trackWindowState(win, (state) => windowState.save(state));
+  // Readiness signal of background launches that cannot use CDP (e2e/packaged.spec.ts: a packaged
+  // build refuses debugging): the renderer has loaded and run its scripts.
+  if (background) win.webContents.once('did-finish-load', () => console.log(`[navette] background launch ready: window loaded (${app.isPackaged ? 'packaged' : 'unpackaged'})`));
   win.once('ready-to-show', () => {
     if (screenshotDir) void captureAndQuit(win, screenshotDir);
     if (background) return;

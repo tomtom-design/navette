@@ -1,24 +1,37 @@
 /*
- * The dev-only debugging surface must stay out of the packaged app. Runs the release build from
- * `pnpm --filter desktop package` (the `e2e:packaged` script packages first) with
- * NAVETTE_DEBUG_PORT set, on scratch data: no CDP listener on that port, no window.__navetteDebug.
- * The same probe against the unpackaged build is the positive control. Both run in the background
- * (NAVETTE_BACKGROUND=1, from an LSUIElement copy of the bundle: lib/background-app.ts), and the
- * packaged one is watched for an on-screen window, a Dock icon or focus.
+ * The packaged release build: `pnpm --filter desktop e2e:packaged` runs `release:build:unsigned`
+ * first (release/mac-arm64/Navette.app: fused, sealed ad hoc). Its fuses and its debug-switch guard
+ * keep Playwright's Electron driver out (no --inspect, no CDP), so this is a smoke without a
+ * debugging protocol:
+ * - fuses:check reads the fuse policy back (and fails on the unfused dev Electron: negative control);
+ *   the bundle passes `codesign --verify --strict` with an ad hoc signature;
+ * - the app starts on scratch data with the demo backend and every debugging switch it must refuse
+ *   (NAVETTE_DEBUG_PORT, --remote-debugging-port, --remote-debugging-pipe, --inspect): it logs its
+ *   readiness line ("background launch ready", src/main/index.ts), nothing listens, the pipe stays
+ *   silent, it never shows a window, a Dock icon or focus, and it quits cleanly on SIGTERM;
+ * - control: the unpackaged build does open the same endpoints, so the probes would notice.
+ * Every launch runs in the background (NAVETTE_BACKGROUND=1, from an LSUIElement copy of the bundle:
+ * lib/background-app.ts). Packaged launches also pass --use-mock-keychain: with the cookie encryption
+ * fuse, Chromium would otherwise read or create a "Navette Safe Storage" item in the login Keychain.
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
-import { _electron, expect, test } from '@playwright/test';
+import type { Readable, Writable } from 'node:stream';
+import { expect, test } from '@playwright/test';
 import { backgroundExecutable } from './lib/background-app.ts';
 import { APP_DIR, appEnv, assertBuilt, createScratchRoot, electronBinary, scratchLayout, seedScratch } from './lib/scratch.ts';
 import type { Scratch } from './lib/scratch.ts';
 import { formatReport, VisibilityWatch } from './lib/visibility.ts';
 
-const PACKAGED_BINARY = path.join(APP_DIR, 'release', 'mac-arm64', 'Navette.app', 'Contents', 'MacOS', 'Navette');
+const PACKAGED_APP = path.join(APP_DIR, 'release', 'mac-arm64', 'Navette.app');
+const PACKAGED_BINARY = path.join(PACKAGED_APP, 'Contents', 'MacOS', 'Navette');
+const FUSES_CHECK = path.join(APP_DIR, 'scripts', 'fuses-check.js');
+const READY_RE = /\[navette\] background launch ready: window loaded \(packaged\)/;
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -39,11 +52,79 @@ async function cdpAnswers(port: number, host = '127.0.0.1'): Promise<boolean> {
   }
 }
 
+/** Whether anything accepts a TCP connection on 127.0.0.1:port. */
+function listening(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect(port, '127.0.0.1');
+    const done = (v: boolean) => {
+      socket.destroy();
+      resolve(v);
+    };
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+    socket.setTimeout(1000, () => done(false));
+  });
+}
+
 /** This Mac's first non-loopback IPv4 address, if any (to prove the port is loopback-only). */
 function lanAddress(): string | undefined {
   return Object.values(networkInterfaces())
     .flat()
     .find((i) => i?.family === 'IPv4' && !i.internal)?.address;
+}
+
+interface Launch {
+  child: ChildProcess;
+  output: () => string;
+  /** CDP over --remote-debugging-pipe: what the app wrote to fd 4 after a request on fd 3. */
+  pipeAnswer: (waitMs: number) => Promise<string>;
+}
+
+/** Spawn with fds 3/4 as pipes (the --remote-debugging-pipe transport), stdout/stderr captured. */
+function launch(executable: string, args: string[], env: Record<string, string>, pids: Set<number>): Launch {
+  const child = spawn(executable, args, { cwd: APP_DIR, env, stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'] });
+  if (child.pid) pids.add(child.pid);
+  let output = '';
+  child.stdout?.on('data', (d: Buffer) => (output += d.toString()));
+  child.stderr?.on('data', (d: Buffer) => (output += d.toString()));
+  let answer = '';
+  (child.stdio[4] as Readable | null)?.on('data', (d: Buffer) => (answer += d.toString()));
+  (child.stdio[3] as Writable | null)?.on('error', () => undefined);
+  return {
+    child,
+    output: () => output,
+    pipeAnswer: async (waitMs) => {
+      (child.stdio[3] as Writable | null)?.write(`${JSON.stringify({ id: 1, method: 'Browser.getVersion' })}\0`);
+      await new Promise((r) => setTimeout(r, waitMs));
+      return answer;
+    },
+  };
+}
+
+function exited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+/** SIGTERM, then the exit code (null + 'killed' after 10 s). */
+async function quit(child: ChildProcess): Promise<{ code: number | null; signal: string | null }> {
+  if (exited(child)) return { code: child.exitCode, signal: child.signalCode };
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve({ code: null, signal: 'killed after 10 s' });
+    }, 10_000);
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    });
+    child.kill('SIGTERM');
+  });
+}
+
+async function waitForReady(l: Launch): Promise<void> {
+  await expect
+    .poll(() => (exited(l.child) ? `exited (${l.child.exitCode ?? l.child.signalCode}): ${l.output()}` : READY_RE.test(l.output())), { timeout: 30_000 })
+    .toBe(true);
 }
 
 let scratch: Scratch;
@@ -60,44 +141,88 @@ test.afterAll(async () => {
 test('control: the unpackaged build opens CDP on NAVETTE_DEBUG_PORT, loopback only', async () => {
   assertBuilt();
   const port = await freePort();
-  const child = spawn(electronBinary(), [APP_DIR], { cwd: APP_DIR, env: appEnv(scratch, { NAVETTE_DEBUG_PORT: String(port) }), stdio: 'ignore' });
+  const l = launch(electronBinary(), [APP_DIR], appEnv(scratch, { NAVETTE_DEBUG_PORT: String(port) }), new Set());
   try {
     await expect.poll(() => cdpAnswers(port), { timeout: 20_000 }).toBe(true);
     const lan = lanAddress();
     if (lan) expect(await cdpAnswers(port, lan)).toBe(false);
   } finally {
-    child.kill('SIGTERM');
+    // Awaited: the next launch on this scratch data needs the single-instance lock.
+    await quit(l.child);
   }
 });
 
-test('the packaged app ignores NAVETTE_DEBUG_PORT and exposes no dev hook', async () => {
-  test.skip(!existsSync(PACKAGED_BINARY), `no packaged app at ${PACKAGED_BINARY}: pnpm --filter desktop package`);
-  const port = await freePort();
-  const app = await _electron.launch({
-    executablePath: backgroundExecutable(PACKAGED_BINARY),
-    args: [],
-    env: appEnv(scratch, { NAVETTE_DEBUG_PORT: String(port) }),
-    timeout: 30_000,
-  });
-  const pid = app.process().pid;
-  const visibility = new VisibilityWatch(() => (pid ? [pid] : []), 300).start();
+test('control: the unpackaged build honours --remote-debugging-pipe and --inspect', async () => {
+  assertBuilt();
+  const inspectPort = await freePort();
+  const l = launch(electronBinary(), [APP_DIR, '--remote-debugging-pipe', `--inspect=127.0.0.1:${inspectPort}`], appEnv(scratch), new Set());
   try {
-    const page = await app.firstWindow();
-    // Fully started: the renderer has loaded the scratch registry.
-    await expect(page.getByRole('complementary').getByRole('button', { name: 'Atelier Nord' })).toBeVisible({ timeout: 20_000 });
-    expect(await app.evaluate(({ app: electronApp }) => electronApp.isPackaged)).toBe(true);
-    // Playwright opens its own debugging port (0 = random); NAVETTE_DEBUG_PORT must not replace it.
-    expect(await app.evaluate(({ app: electronApp }) => electronApp.commandLine.getSwitchValue('remote-debugging-port'))).not.toBe(String(port));
-    expect(await cdpAnswers(port)).toBe(false);
-    expect(await page.evaluate(() => typeof (globalThis as { __navetteDebug?: unknown }).__navetteDebug)).toBe('undefined');
-    // NAVETTE_BACKGROUND=1 works in a packaged build too: it only hides.
-    await visibility.tick();
-    const report = await visibility.stop();
-    expect(report.samples).toBeGreaterThan(1);
-    expect(report.findings, formatReport(report)).toEqual([]);
-    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map((w) => w.isVisible()))).toEqual([false]);
+    await expect.poll(() => listening(inspectPort), { timeout: 20_000 }).toBe(true);
+    expect(await l.pipeAnswer(3000)).toContain('"protocolVersion"');
   } finally {
-    await visibility.stop();
-    await app.close().catch(() => undefined);
+    await quit(l.child);
   }
+});
+
+test.describe('packaged release app', () => {
+  test.beforeEach(() => {
+    test.skip(!existsSync(PACKAGED_BINARY), `no packaged app at ${PACKAGED_BINARY}: pnpm --filter desktop release:build:unsigned`);
+  });
+
+  test('fuses:check passes on it (and fails on the unfused dev Electron); sealed ad hoc', () => {
+    const ok = spawnSync(process.execPath, [FUSES_CHECK, PACKAGED_APP], { encoding: 'utf8' });
+    expect(ok.status, ok.stdout + ok.stderr).toBe(0);
+    for (const fuse of ['RunAsNode', 'EnableCookieEncryption', 'EnableNodeOptionsEnvironmentVariable', 'EnableNodeCliInspectArguments', 'EnableEmbeddedAsarIntegrityValidation', 'OnlyLoadAppFromAsar']) {
+      expect(ok.stdout).toMatch(new RegExp(`${fuse}\\s+\\S+\\s+expected \\S+\\s+ok`));
+    }
+    const devElectron = path.join(APP_DIR, 'node_modules', 'electron', 'dist', 'Electron.app');
+    const bad = spawnSync(process.execPath, [FUSES_CHECK, devElectron], { encoding: 'utf8' });
+    expect(bad.status, bad.stdout + bad.stderr).toBe(1);
+    expect(bad.stdout).toMatch(/RunAsNode\s+on\s+expected off\s+MISMATCH/);
+
+    const verify = spawnSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', PACKAGED_APP], { encoding: 'utf8' });
+    expect(verify.status, verify.stderr).toBe(0);
+    const info = spawnSync('/usr/bin/codesign', ['-dv', PACKAGED_APP], { encoding: 'utf8' });
+    expect(info.stderr).toMatch(/^Identifier=app\.navette\.desktop$/m);
+    expect(info.stderr).toMatch(/^Signature=adhoc$/m);
+  });
+
+  test('starts invisibly and refuses NAVETTE_DEBUG_PORT, --remote-debugging-port and --inspect', async () => {
+    const [envPort, cliPort, inspectPort] = [await freePort(), await freePort(), await freePort()];
+    const pids = new Set<number>();
+    const visibility = new VisibilityWatch(() => [...pids], 300).start();
+    const l = launch(
+      backgroundExecutable(PACKAGED_BINARY),
+      ['--use-mock-keychain', `--remote-debugging-port=${cliPort}`, `--inspect=127.0.0.1:${inspectPort}`],
+      appEnv(scratch, { NAVETTE_DEBUG_PORT: String(envPort) }),
+      pids,
+    );
+    try {
+      await waitForReady(l);
+      expect(l.output()).toMatch(/debugging refused, ignoring --remote-debugging-port, --inspect/);
+      expect(l.output()).not.toMatch(/DevTools listening|Debugger listening/);
+      for (const port of [envPort, cliPort, inspectPort]) expect(await listening(port), `port ${port}`).toBe(false);
+      await visibility.tick();
+      const report = await visibility.stop();
+      expect(report.samples).toBeGreaterThan(1);
+      expect(report.findings, formatReport(report)).toEqual([]);
+      expect(await quit(l.child)).toEqual({ code: 0, signal: null });
+    } finally {
+      await visibility.stop();
+      await quit(l.child);
+    }
+  });
+
+  test('refuses --remote-debugging-pipe', async () => {
+    const pids = new Set<number>();
+    const l = launch(backgroundExecutable(PACKAGED_BINARY), ['--use-mock-keychain', '--remote-debugging-pipe'], appEnv(scratch), pids);
+    try {
+      await waitForReady(l);
+      expect(l.output()).toMatch(/debugging refused, ignoring --remote-debugging-pipe/);
+      expect(await l.pipeAnswer(3000)).toBe('');
+      expect(exited(l.child)).toBe(false);
+    } finally {
+      await quit(l.child);
+    }
+  });
 });

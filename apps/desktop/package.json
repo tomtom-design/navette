@@ -14,10 +14,13 @@
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "start": "electron-vite preview",
-    "package": "install-electron && electron-vite build && electron-builder --config electron-builder.yml --mac dir --arm64",
+    "package": "install-electron && electron-vite build && electron-builder --config electron-builder.config.js --mac dir --arm64",
+    "release:build": "node scripts/release-build.js --signed",
+    "release:build:unsigned": "node scripts/release-build.js --unsigned",
+    "fuses:check": "node scripts/fuses-check.js",
     "test": "vitest run",
     "e2e": "pnpm --filter @navette/core build && electron-vite build && playwright test -c e2e/playwright.config.ts --project smoke",
-    "e2e:packaged": "pnpm run package && playwright test -c e2e/playwright.config.ts --project packaged",
+    "e2e:packaged": "pnpm --filter @navette/core build && pnpm run release:build:unsigned && playwright test -c e2e/playwright.config.ts --project packaged",
     "drive": "node e2e/drive.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p src/renderer/tsconfig.json --noEmit",
     "screenshots": "electron-vite build && electron .",
@@ -25,6 +28,7 @@
     "icons": "node scripts/make-icons.js"
   },
   "devDependencies": {
+    "@electron/fuses": "1.8.0",
     "@navette/core": "workspace:*",
     "@playwright/test": "1.65.2",
     "@tailwindcss/vite": "4.3.5",

@@ -7,7 +7,7 @@
  * apps/desktop/node_modules/.cache (not the OS temp dir: under /var/folders the sandbox that agent
  * shells run in refuses Chromium's sandbox extension for the bundle).
  * The dev Electron's Info.plist is not bound to its (linker) signature, so the edit keeps it valid;
- * a bundle that binds it (the packaged app, sealed ad hoc by scripts/adhoc-sign.js) is re-sealed
+ * a bundle that binds it (the packaged app, sealed ad hoc by scripts/after-pack.js) is re-sealed
  * ad hoc. Anything else (another OS, a failed clone) falls back to the original executable:
  * NAVETTE_BACKGROUND=1 still hides everything but that first flash.
  *

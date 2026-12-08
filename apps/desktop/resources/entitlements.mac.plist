@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened-runtime entitlements of the signed release build (app and helpers), electron-builder.config.js.
+  Only what Electron needs: V8 compiles JavaScript at run time (MAP_JIT pages) in the main process and
+  in every renderer. Deliberately absent: allow-unsigned-executable-memory (Electron 12+ uses MAP_JIT),
+  disable-library-validation (no native modules, everything is signed by the same identity),
+  allow-dyld-environment-variables, Apple Events, camera, microphone.
+-->
+<plist version="1.0">
+  <dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+  </dict>
+</plist>

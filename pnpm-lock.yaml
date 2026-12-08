@@ -35,6 +35,9 @@ importers:
 
   apps/desktop:
     devDependencies:
+      '@electron/fuses':
+        specifier: 1.8.0
+        version: 1.8.0
       '@navette/core':
         specifier: workspace:*
         version: link:../../packages/core

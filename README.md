@@ -343,8 +343,24 @@ backend. The app runs invisibly: no window on screen, no Dock icon, no focus cha
 
 ```bash
 pnpm --filter desktop e2e            # smoke tests and every screenshot scene
-pnpm --filter desktop e2e:packaged   # packages the app, then checks the release build
+pnpm --filter desktop e2e:packaged   # builds the unsigned release, then checks it: fuses, no debugging port, invisible start
 ```
+
+Release builds go to `apps/desktop/release/`: `Navette-<version>-arm64.dmg` and `.zip`, their `.blockmap` files,
+`latest-mac.yml` and `mac-arm64/Navette.app`. Every packaged build has the same Electron fuses (no running as
+Node, no `NODE_OPTIONS`, no inspector, app code only from an integrity-checked `app.asar`, encrypted cookies) and
+refuses remote debugging switches.
+
+```bash
+pnpm --filter desktop release:build:unsigned   # ad-hoc signed, not notarized, no Keychain access: agents, CI, dry runs
+pnpm --filter desktop release:build            # Developer ID signed, hardened runtime, notarized and stapled
+pnpm --filter desktop fuses:check apps/desktop/release/mac-arm64/Navette.app   # reads the fuses back
+```
+
+The signed build needs a Developer ID Application certificate in the login Keychain (`CSC_NAME` picks one by
+name or SHA-1 when there are several) and an App Store Connect API key for notarization: `APPLE_API_KEY` (path
+to the `.p8` file), `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`. It stops before building when one of the three is
+missing. It is normally run through `pnpm release`, which provides them for the build only.
 
 The screenshots in `docs/screenshots` come from the app's screenshot mode, which stages every screen on
 synthetic sites in light and dark and saves PNGs (development builds only, scratch data only):

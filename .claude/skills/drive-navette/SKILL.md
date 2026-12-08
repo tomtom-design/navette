@@ -137,7 +137,7 @@ In attach mode, main-process logs are not captured (they are in Simon's terminal
 
 ```bash
 pnpm --filter desktop e2e            # builds core and the app, then e2e/smoke.spec.ts (about 40 s) and e2e/screenshots.spec.ts (about 90 s): about 2.5 min; keep new scenes cheap
-pnpm --filter desktop e2e:packaged   # packages release/mac-arm64/Navette.app, then checks it: no CDP port, no dev hook
+pnpm --filter desktop e2e:packaged   # release:build:unsigned (dmg, zip, latest-mac.yml, fused ad hoc app), then launches it hidden: fuses, debug switches refused, no CDP
 pnpm --filter desktop exec playwright test -c e2e/playwright.config.ts --project smoke -g "import wizard"   # one test (build first)
 ```
 

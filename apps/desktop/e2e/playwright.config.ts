@@ -5,7 +5,7 @@ import { defineConfig } from '@playwright/test';
 /*
  * Electron e2e for the BUILT app (dist/): `pnpm --filter desktop e2e` builds core and the app, then
  * runs the smoke project. Not part of `pnpm -r test` (vitest only collects test/**).
- * `pnpm --filter desktop e2e:packaged` packages the app and checks the release build.
+ * `pnpm --filter desktop e2e:packaged` builds the unsigned release (release:build:unsigned) and checks it.
  */
 export default defineConfig({
   testDir: '.',
