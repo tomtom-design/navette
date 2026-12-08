@@ -37,6 +37,7 @@ This is Navette's first public release. Safety comes first: every push and pull 
 
 #### App
 - An About window with the app's version and its MIT license.
+- Automatic updates from GitHub Releases: Navette checks shortly after launch and every 6 hours, downloads a new version in the background, and offers Restart to Update. It never restarts while a sync, deploy, setup or import is running; otherwise the update installs when you quit. Check for Updates… is in the Navette menu, and automatic checks can be turned off in Settings.
 - The `navette` command-line tool, for scripting the same imports, pulls, pushes and deploys as the app (built from a source checkout; it is not part of the app download).
 
 ### Requirements
