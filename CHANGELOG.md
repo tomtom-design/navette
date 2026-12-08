@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-08
+
 ### Added
 - Favorite sites: star a site in its header, from its right-click menu in the sidebar, or with Site › Toggle Favorite (⌘D). Favorites get their own section at the top of the sidebar and come first in Quick Open.
 - WP Engine environments found through the WP Engine API for sites that have none. When you import from Local, a strong match is preselected and each suggested install can be unchecked; weaker matches are only listed. A site with no environment shows a "Found on WP Engine" card that adds them in one click, or Not Now to hide it for that site. Without the API connected, a short hint points to Settings › Hosting.
@@ -71,6 +73,7 @@ This is Navette's first public release. Safety comes first: every push and pull 
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
 
-[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.1...HEAD
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/tomtom-design/navette/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/tomtom-design/navette/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/tomtom-design/navette/releases/tag/v0.1.0
