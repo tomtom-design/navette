@@ -15,13 +15,15 @@
  *     server, and the record is dropped (the quick check then compares the real values).
  */
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { z } from 'zod';
 import { NavetteError } from '../../errors.js';
 import { atomicWriteFile } from '../../util/fs.js';
 import type { RemoteTree } from '../shared/bridged-transport.js';
 import { remoteAbs } from '../shared/remote-checks.js';
-import { tempNameFor } from '../shared/tree.js';
+import { errMessage, tempNameFor } from '../shared/tree.js';
 import type { EntryKind, ListedEntry, WriteAttrs } from '../shared/tree.js';
+import { renameLeftTargetMissing } from './ftp-client.js';
 import type { FtpSession } from './ftp-client.js';
 
 const RecordSchema = z.object({
@@ -124,6 +126,11 @@ export interface FtpTreeOptions {
 /** The remote tree (FTP) rooted at `root`. */
 export class FtpTreeFs implements RemoteTree {
   readonly label: string;
+  /**
+   * Set once a listing came from a plain LIST (no MLSD, `LIST -a` refused), which may leave dot-files out:
+   * this tree then says nothing about dot-files.
+   */
+  dotFilesUnknown = false;
 
   constructor(
     private readonly session: () => FtpSession,
@@ -142,6 +149,7 @@ export class FtpTreeFs implements RemoteTree {
     const s = this.session();
     await this.opts.mtimes.load();
     const entries = await s.list(this.abs(rel));
+    if (s.listingMayHideDotFiles) this.dotFilesUnknown = true;
     return entries.map((e) => {
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       // A symlink whose target the listing does not show cannot be compared or recreated: skipped like a device.
@@ -193,10 +201,27 @@ export class FtpTreeFs implements RemoteTree {
         warnings.push(`${this.label}: the server refused to set file permissions (SITE CHMOD): new files keep the server's default permissions`);
       }
       const timeSet = await s.setMtime(tmp, attrs.mtime);
-      await s.renameOver(tmp, target).catch((err: unknown) => {
-        throw destError(err);
-      });
+      let leftover: string | undefined;
+      try {
+        leftover = await s.renameOver(tmp, target);
+      } catch (err) {
+        const missing = renameLeftTargetMissing(err);
+        if (!missing) throw destError(err);
+        if (s.alive || !(await this.putBack(missing.previous, target))) {
+          renamed = true; // both versions stay where the error says
+          throw destError(err);
+        }
+        throw destError(
+          new NavetteError('FTP_DISCONNECTED', `${this.label}: could not replace ${rel} (${errMessage(err)}); its previous version was put back over a new connection`, {
+            cause: err,
+            details: { target, temp: tmp },
+          }),
+        );
+      }
       renamed = true;
+      if (leftover) {
+        warnings.push(`${this.label}: the previous version of ${rel} could not be deleted after the update: it stays on the server as ${path.posix.basename(leftover)} (hidden file, delete it manually)`);
+      }
       if (timeSet && s.preciseListing) {
         this.opts.mtimes.delete(rel);
       } else {
@@ -207,6 +232,17 @@ export class FtpTreeFs implements RemoteTree {
       if (!renamed) await this.removeTemp(s, tmp);
     }
     return warnings;
+  }
+
+  /** After a lost connection left `target` moved aside: rename it back over a fresh session. Never throws. */
+  private async putBack(previous: string, target: string): Promise<boolean> {
+    try {
+      const live = await this.opts.cleanupSession();
+      await live.rename(previous, target);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Never throws: on a lost session, a fresh one removes the temp file. */

@@ -2,8 +2,10 @@
  * A tiny in-process FTP / FTPS server for FtpSession and FtpTransport tests, serving a local directory.
  * Just enough of RFC 959/2228/3659 for basic-ftp: AUTH TLS (explicit) or implicit TLS, USER/PASS, FEAT,
  * PBSZ/PROT, EPSV (data connections TLS when PROT P), MLSD/MLST or LIST, MDTM (read, and the vsftpd
- * `MDTM <time> <path>` form), MFMT, RETR/STOR, DELE/RMD/MKD, RNFR/RNTO, SITE CHMOD. Every command is
- * recorded (`commands`), so tests can check what the client sent (and when).
+ * `MDTM <time> <path>` form), MFMT, SIZE, RETR/STOR, DELE/RMD/MKD, RNFR/RNTO, SITE CHMOD. Every command is
+ * recorded (`commands`), so tests can check what the client sent (and when). `LIST` without `-a` hides
+ * dot-files (like `ls -l`); `override` answers any command in place of the server (refusals, dropped
+ * connections).
  */
 import { execFile } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
@@ -39,6 +41,20 @@ export async function makeSelfSignedCert(cn: string): Promise<TestCert | undefin
   }
 }
 
+/**
+ * Clients in this process see no resumable TLS session, as with a server that issues neither session
+ * tickets nor session IDs (Node's TLS server always issues one): data connections then offer no session,
+ * and basic-ftp waits for their handshake before an upload. Returns the restore function.
+ */
+export function withoutTlsResumption(): () => void {
+  const proto = tls.TLSSocket.prototype;
+  const original = Object.getOwnPropertyDescriptor(proto, 'getSession');
+  proto.getSession = () => undefined;
+  return () => {
+    if (original) Object.defineProperty(proto, 'getSession', original);
+  };
+}
+
 export interface MiniFtpOptions {
   /** Directory served as `/`. */
   root: string;
@@ -58,11 +74,25 @@ export interface MiniFtpOptions {
   refuseProt?: boolean;
   /** LIST answers this text instead of a listing. */
   listOverride?: string;
+  /** `LIST -a` is refused (501): clients fall back to a plain LIST, which hides dot-files. */
+  refuseListA?: boolean;
+  /**
+   * vsftpd order: 150 is sent first, the data connection's TLS handshake happens after it (default: the
+   * handshake completes before 150).
+   */
+  lateDataTls?: boolean;
+  /**
+   * Answer a command in place of the server: a reply line (e.g. `553 File exists`), or `CLOSE` to drop the
+   * control connection; undefined lets the server handle it. `renameFrom` is the pending RNFR path.
+   */
+  override?: (verb: string, arg: string, state: { renameFrom: string | undefined }) => string | undefined;
 }
 
 export interface MiniFtpServer {
   port: number;
   commands: string[];
+  /** Bytes received over STOR data connections (after TLS). */
+  readonly dataBytesReceived: number;
   close(): Promise<void>;
 }
 
@@ -96,6 +126,7 @@ function listTime(ms: number): string {
 
 export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpServer> {
   const commands: string[] = [];
+  let dataBytesReceived = 0;
   const sockets = new Set<Socket>();
   const servers = new Set<net.Server>();
   const local = (p: string): string => {
@@ -115,16 +146,28 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
     const reply = (text: string): void => {
       if (!sock.destroyed) sock.write(`${text}\r\n`);
     };
+    let lateTls = false;
     const takeData = async (): Promise<Socket> => {
       if (!pending) throw new Error('no data connection');
       const p = pending;
       pending = undefined;
       return p;
     };
+    /** The data connection once 150 is sent: TLS starts now in the vsftpd order. */
+    const afterPreliminary = (ds: Socket): Socket => {
+      if (!lateTls) return ds;
+      const dataCert = (opts.dataCert ?? opts.cert)!;
+      const secure = new tls.TLSSocket(ds, { isServer: true, secureContext: tls.createSecureContext({ key: dataCert.key, cert: dataCert.cert }) });
+      secure.on('error', () => undefined);
+      sockets.add(secure);
+      return secure;
+    };
     const sendData = async (data: Buffer | string): Promise<void> => {
-      const ds = await takeData();
+      const raw = await takeData();
       reply('150 Opening data connection');
+      const ds = afterPreliminary(raw);
       await new Promise<void>((resolve) => {
+        ds.once('close', () => resolve());
         ds.end(data, () => resolve());
       });
       await new Promise((r) => setTimeout(r, 5));
@@ -149,6 +192,16 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
       commands.push(line);
       const needAuth = !['USER', 'PASS', 'AUTH', 'FEAT', 'QUIT', 'PBSZ', 'PROT', 'OPTS', 'SYST'].includes(verb);
       if (needAuth && !authed) return reply('530 Please login');
+      const forced = opts.override?.(verb, arg, { renameFrom });
+      if (forced !== undefined) {
+        if (verb === 'RNTO') renameFrom = undefined;
+        if (['RETR', 'STOR', 'LIST', 'MLSD', 'NLST'].includes(verb)) await takeData().then((d) => d.destroy()).catch(() => undefined);
+        if (forced === 'CLOSE') {
+          sock.destroy();
+          return;
+        }
+        return reply(forced);
+      }
       try {
         switch (verb) {
           case 'AUTH': {
@@ -193,9 +246,10 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
             return reply('257 "/"');
           case 'EPSV': {
             const dataCert = opts.dataCert ?? opts.cert;
-            const server = prot && dataCert ? tls.createServer({ key: dataCert.key, cert: dataCert.cert }) : net.createServer();
+            lateTls = prot && !!dataCert && opts.lateDataTls === true;
+            const server = prot && dataCert && !lateTls ? tls.createServer({ key: dataCert.key, cert: dataCert.cert }) : net.createServer();
             servers.add(server);
-            const event = prot ? 'secureConnection' : 'connection';
+            const event = prot && !lateTls ? 'secureConnection' : 'connection';
             pending = new Promise<Socket>((resolve) => {
               server.once(event, (ds: Socket) => {
                 ds.on('error', () => undefined);
@@ -213,7 +267,14 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
           case 'LIST': {
             if (verb === 'MLSD' && !opts.mlsd) return reply('500 Unknown command');
             let target = arg;
-            if (verb === 'LIST' && /^-a\b/.test(target)) target = target.replace(/^-a\s*/, '');
+            const all = verb === 'MLSD' || /^-a\b/.test(target);
+            if (verb === 'LIST' && /^-a\b/.test(target)) {
+              if (opts.refuseListA) {
+                await takeData().then((d) => d.destroy()).catch(() => undefined);
+                return reply('501 Invalid option -a');
+              }
+              target = target.replace(/^-a\s*/, '');
+            }
             const dir = local(target || '/');
             const st = await lstat(dir).catch(() => undefined);
             if (verb === 'LIST' && opts.listOverride !== undefined) return sendData(opts.listOverride);
@@ -224,7 +285,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
               }
               return sendData(''); // vsftpd: an empty listing
             }
-            const names = (await readdir(dir)).sort();
+            const names = (await readdir(dir)).filter((n) => all || !n.startsWith('.')).sort();
             const lines: string[] = [];
             if (verb === 'MLSD') lines.push(`type=cdir;modify=${timeval(st.mtimeMs)}; .`, `type=pdir;modify=${timeval(st.mtimeMs)}; ..`);
             else lines.push(`total ${names.length}`);
@@ -260,6 +321,11 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
             await utimes(local(m[2]!), t, t);
             return reply(`213 Modify=${m[1]}; ${m[2]}`);
           }
+          case 'SIZE': {
+            const st = await lstat(local(arg)).catch(() => undefined);
+            if (!st?.isFile()) return reply('550 Could not get file size');
+            return reply(`213 ${st.size}`);
+          }
           case 'RETR': {
             const p = local(arg);
             const st = await lstat(p).catch(() => undefined);
@@ -270,10 +336,14 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
             return sendData(await readFile(p));
           }
           case 'STOR': {
-            const ds = await takeData();
+            const raw = await takeData();
             reply('150 Ok to send data');
+            const ds = afterPreliminary(raw);
             const chunks: Buffer[] = [];
-            ds.on('data', (c: Buffer) => chunks.push(c));
+            ds.on('data', (c: Buffer) => {
+              chunks.push(c);
+              dataBytesReceived += c.length;
+            });
             await new Promise<void>((resolve) => {
               let done = false;
               const end = (): void => {
@@ -357,6 +427,9 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
   return {
     port: (control.address() as AddressInfo).port,
     commands,
+    get dataBytesReceived() {
+      return dataBytesReceived;
+    },
     async close() {
       for (const s of sockets) s.destroy();
       for (const s of servers) s.close();

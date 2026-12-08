@@ -3,8 +3,10 @@
  * in-process FTP server with three server profiles: MLSD + MFMT (Pure-FTPd/ProFTPD-like), LIST + MDTM
  * + `MDTM <time> <path>` (vsftpd-like), and LIST only (mtime record). Each must push, pull, honour
  * delete and leave nothing to transfer on the next plan. Plus the DB bridge cleanup over a fake FTP
- * session + `php -S` (same harness as SFTP).
+ * session + `php -S` (same harness as SFTP), replacing files on a server that refuses RNTO onto an
+ * existing file, dot-files a plain LIST hides, and a bridge whose DELE and MLST are refused.
  */
+import { existsSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -333,5 +335,246 @@ describe.skipIf(!PHP_BIN)('FtpTransport bridge cleanup (fake FTP session + php -
       await t.close();
     }
     expect(await host.extraFiles()).toEqual([]);
+  });
+});
+
+const plainHost = (port: number): FtpHost => ({
+  type: 'ftp',
+  host: '127.0.0.1',
+  port,
+  user: 'ftpuser',
+  root: '/public_html',
+  secretRef: 'keychain:navette.ftp/ftpuser@127.0.0.1:21',
+  publicUrl: 'https://staging.example.test',
+  security: 'plain',
+  allowInsecureFtp: true,
+});
+
+describe('FtpTransport: replacing a file on a server that refuses RNTO onto an existing file', () => {
+  let base: string;
+  let remoteFs: string;
+  let local: string;
+  let srv: MiniFtpServer;
+  let env: Environment;
+  let opts: FtpTransportOptions;
+  /** Drop the control connection at the second RNFR of the same temp file (once the target is aside). */
+  let dropOnRetry = false;
+  const tempRe = /\/\.[^/]*\.navette-[0-9a-f]+\.tmp$/;
+
+  beforeAll(async () => {
+    base = await mkdtemp(path.join(tmpdir(), 'navette-ftp-replace-'));
+    remoteFs = path.join(base, 'remote');
+    local = path.join(base, 'local');
+    await mkdir(path.join(remoteFs, 'public_html'), { recursive: true });
+    await mkdir(local, { recursive: true });
+    const rnfr = new Map<string, number>();
+    srv = await startMiniFtpServer({
+      root: remoteFs,
+      user: 'ftpuser',
+      password: PASSWORD,
+      security: 'plain',
+      mlsd: true,
+      mfmt: true,
+      override: (verb, arg, st) => {
+        if (verb === 'RNFR' && tempRe.test(arg)) {
+          const n = (rnfr.get(arg) ?? 0) + 1;
+          rnfr.set(arg, n);
+          if (n === 2 && dropOnRetry) return 'CLOSE';
+        }
+        if (verb === 'RNTO' && st.renameFrom !== undefined && tempRe.test(st.renameFrom) && existsSync(path.join(remoteFs, arg))) return '553 Rename failed: file exists';
+        return undefined;
+      },
+    });
+    env = { id: 'env-ftp', name: 'staging', host: plainHost(srv.port) };
+    opts = { home: base, bridgeJournalFile: path.join(base, 'ftp_bridges.json'), secretResolver: { resolve: () => Promise.resolve(PASSWORD) }, timeoutMs: 5000 };
+  });
+
+  afterAll(async () => {
+    await srv?.close();
+    if (base) await rm(base, { recursive: true, force: true });
+  });
+
+  const remoteNames = async (): Promise<string[]> => (await readdir(path.join(remoteFs, 'public_html'))).sort();
+  const pushSpec = (): FileTransferSpec => ({ direction: 'push', localRoot: local, filters: [], delete: false });
+
+  it('updates through an aside copy: the target is never deleted while it is the only version', async () => {
+    await writeFile(path.join(remoteFs, 'public_html', 'index.php'), 'remote old');
+    await writeFile(path.join(local, 'index.php'), 'local new version');
+    const t = new FtpTransport(env, opts);
+    try {
+      expect((await t.transferFiles(pushSpec(), createTestContext())).counts.update).toBe(1);
+    } finally {
+      await t.close();
+    }
+    expect(await readFile(path.join(remoteFs, 'public_html', 'index.php'), 'utf8')).toBe('local new version');
+    expect(await remoteNames()).toEqual(['index.php']);
+    expect(srv.commands).not.toContain('DELE /public_html/index.php');
+    expect(srv.commands.some((c) => /^RNTO \/public_html\/\.navette-old-[0-9a-f]{8}-index_php$/.test(c))).toBe(true);
+  });
+
+  it('connection lost once the target is aside: put back over a new connection, the push fails', async () => {
+    await writeFile(path.join(remoteFs, 'public_html', 'index.php'), 'remote old');
+    await utimes(path.join(remoteFs, 'public_html', 'index.php'), 1_600_000_000, 1_600_000_000);
+    await writeFile(path.join(local, 'index.php'), 'local newer version');
+    dropOnRetry = true;
+    const t = new FtpTransport(env, opts);
+    let err: unknown;
+    try {
+      err = await t.transferFiles(pushSpec(), createTestContext()).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+    } finally {
+      dropOnRetry = false;
+      await t.close();
+    }
+    expect(await readFile(path.join(remoteFs, 'public_html', 'index.php'), 'utf8').catch(() => 'missing')).toBe('remote old');
+    expect(await remoteNames()).toEqual(['index.php']);
+    expect(err).toMatchObject({ code: 'FTP_DISCONNECTED' });
+    expect((err as Error).message).toContain('its previous version was put back over a new connection');
+  });
+});
+
+describe('FtpTransport: a server whose LIST hides dot-files (no MLSD, LIST -a refused)', () => {
+  let base: string;
+  let remoteFs: string;
+  let srv: MiniFtpServer;
+  let env: Environment;
+  let opts: FtpTransportOptions;
+
+  beforeAll(async () => {
+    base = await mkdtemp(path.join(tmpdir(), 'navette-ftp-dotfiles-'));
+    remoteFs = path.join(base, 'remote');
+    await mkdir(path.join(remoteFs, 'public_html', 'wp-content'), { recursive: true });
+    await writeFile(path.join(remoteFs, 'public_html', 'index.php'), '<?php // remote\n');
+    await writeFile(path.join(remoteFs, 'public_html', '.htaccess'), '# remote rules\n');
+    await writeFile(path.join(remoteFs, 'public_html', 'wp-content', '.user.ini'), 'memory_limit=1G\n');
+    await writeFile(path.join(remoteFs, 'public_html', 'wp-content', 'a.txt'), 'a');
+    srv = await startMiniFtpServer({ root: remoteFs, user: 'ftpuser', password: PASSWORD, security: 'plain', mlsd: false, mdtm: true, refuseListA: true });
+    env = { id: 'env-ftp', name: 'staging', host: plainHost(srv.port) };
+    opts = {
+      home: base,
+      mtimeRecordFile: path.join(base, 'ftp_mtimes.json'),
+      bridgeJournalFile: path.join(base, 'ftp_bridges.json'),
+      secretResolver: { resolve: () => Promise.resolve(PASSWORD) },
+      timeoutMs: 5000,
+    };
+  });
+
+  afterAll(async () => {
+    await srv?.close();
+    if (base) await rm(base, { recursive: true, force: true });
+  });
+
+  it('pull with delete: local dot-files the listing cannot show are kept, with one warning', async () => {
+    const local = path.join(base, 'pull');
+    await mkdir(path.join(local, 'wp-content'), { recursive: true });
+    await mkdir(path.join(local, '.well-known', 'acme'), { recursive: true });
+    await writeFile(path.join(local, '.htaccess'), '# local rules\n');
+    await writeFile(path.join(local, 'wp-content', '.user.ini'), 'local\n');
+    await writeFile(path.join(local, '.well-known', 'acme', 'token'), 't');
+    await writeFile(path.join(local, 'local-only.txt'), 'x');
+    const spec: FileTransferSpec = { direction: 'pull', localRoot: local, filters: [], delete: true };
+    const t = new FtpTransport(env, opts);
+    const ctx = createTestContext();
+    try {
+      const plan = await t.planFiles(spec, ctx);
+      expect(plan.changes.filter((c) => c.action === 'delete').map((c) => c.path)).toEqual(['local-only.txt']);
+      const warnings = ctx.lines.filter((l) => l.startsWith('[warn]') && l.includes('dot-files'));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain('LIST -a refused');
+      // .htaccess, wp-content/.user.ini, .well-known/, .well-known/acme/, .well-known/acme/token
+      expect(warnings[0]).toContain('5 local dot-file path(s) kept instead of deleted');
+      await t.transferFiles(spec, createTestContext());
+    } finally {
+      await t.close();
+    }
+    expect(srv.commands.some((c) => c.startsWith('LIST -a '))).toBe(true); // tried first, refused
+    expect(srv.commands).toContain('LIST /public_html');
+    expect(await exists(path.join(local, 'local-only.txt'))).toBe(false);
+    expect(await readFile(path.join(local, '.htaccess'), 'utf8')).toBe('# local rules\n');
+    expect(await exists(path.join(local, 'wp-content', '.user.ini'))).toBe(true);
+    expect(await exists(path.join(local, '.well-known', 'acme', 'token'))).toBe(true);
+    expect(await readFile(path.join(local, 'wp-content', 'a.txt'), 'utf8')).toBe('a');
+  });
+
+  it('push with delete: remote dot-files it cannot see are left alone', async () => {
+    const local = path.join(base, 'push');
+    await mkdir(path.join(local, 'wp-content'), { recursive: true });
+    await writeFile(path.join(local, 'index.php'), '<?php // local\n');
+    const spec: FileTransferSpec = { direction: 'push', localRoot: local, filters: [], delete: true };
+    const t = new FtpTransport(env, opts);
+    try {
+      const plan = await t.planFiles(spec, createTestContext());
+      expect(plan.changes.filter((c) => c.action === 'delete').map((c) => c.path)).toEqual(['wp-content/a.txt']);
+      await t.transferFiles(spec, createTestContext());
+    } finally {
+      await t.close();
+    }
+    expect(await readFile(path.join(remoteFs, 'public_html', '.htaccess'), 'utf8')).toBe('# remote rules\n');
+    expect(await exists(path.join(remoteFs, 'public_html', 'wp-content', '.user.ini'))).toBe(true);
+    expect(await exists(path.join(remoteFs, 'public_html', 'wp-content', 'a.txt'))).toBe(false);
+  });
+});
+
+describe.skipIf(!PHP_BIN)('FtpTransport bridge cleanup: a refused DELE + MLST 550 is not taken for a deleted bridge', () => {
+  let host: PhpHost;
+  let home: string;
+  let srv: MiniFtpServer;
+  const BRIDGE_RE = /^\/public_html\/[a-z2-7]{32}\.php$/;
+
+  beforeAll(async () => {
+    host = await startPhpHost();
+    home = await mkdtemp(path.join(tmpdir(), 'navette-ftp-bridge-refused-'));
+    srv = await startMiniFtpServer({
+      root: path.dirname(host.docroot),
+      user: 'ftpuser',
+      password: PASSWORD,
+      security: 'plain',
+      mlsd: true,
+      chmod: true,
+      override: (verb, arg) => ((verb === 'DELE' || verb === 'MLST') && BRIDGE_RE.test(arg) ? '550 Permission denied' : undefined),
+    });
+  });
+  afterAll(async () => {
+    await srv?.close();
+    await host?.stop();
+    if (home) await rm(home, { recursive: true, force: true });
+  });
+
+  it('keeps the journal entry and reports the bridge as not deleted', async () => {
+    const env: Environment = { id: 'env-ftp', name: 'staging', host: { ...plainHost(srv.port), publicUrl: host.url } };
+    const journalFile = path.join(home, 'ftp_bridges.json');
+    // The bridge cannot delete itself either: its cleanup request never arrives.
+    const fetchNoCleanup: typeof fetch = (input, init) =>
+      new Headers(init?.headers).get('x-navette-action') === 'cleanup' ? Promise.reject(new TypeError('fetch failed (test: cleanup blocked)')) : fetch(input, init);
+    const ctx = createTestContext();
+    let deployed = '';
+    const t = new FtpTransport(env, {
+      home,
+      bridgeJournalFile: journalFile,
+      secretResolver: { resolve: () => Promise.resolve(PASSWORD) },
+      timeoutMs: 5000,
+      fetch: fetchNoCleanup,
+      onBridgeDeployed: (p) => {
+        deployed = p;
+        ctx.abort();
+      },
+    });
+    try {
+      await expect(t.dbTables(ctx)).rejects.toThrow();
+    } finally {
+      await t.close();
+    }
+    expect(deployed).toMatch(BRIDGE_RE);
+    try {
+      expect(await host.extraFiles()).toContain(path.posix.basename(deployed)); // still on the server
+      expect(await readFile(journalFile, 'utf8')).toContain(deployed);
+      expect(t.leftoverBridges).toEqual([deployed]);
+      expect(ctx.lines.some((l) => l.startsWith('[error]') && l.includes('Could not delete the DB bridge'))).toBe(true);
+      expect(ctx.lines.some((l) => l.includes('DB bridge removed'))).toBe(false);
+    } finally {
+      for (const n of await host.extraFiles()) await rm(path.join(host.docroot, n), { force: true });
+    }
   });
 });

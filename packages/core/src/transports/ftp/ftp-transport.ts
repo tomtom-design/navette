@@ -20,7 +20,7 @@ import { BridgedTransport } from '../shared/bridged-transport.js';
 import type { BridgedTransportOptions, RemoteTree } from '../shared/bridged-transport.js';
 import { bridgeHomeHostBlocker, checkBridgePublicUrl, normalizeRemoteRoot } from '../shared/remote-checks.js';
 import { errMessage } from '../shared/tree.js';
-import type { Manifest } from '../shared/tree.js';
+import type { Manifest, TreeFs } from '../shared/tree.js';
 import { FtpSession } from './ftp-client.js';
 import type { FtpConnectOptions } from './ftp-client.js';
 import type { FtpSecurity } from './ftp-tls.js';
@@ -95,6 +95,15 @@ export function ftpHomeHostBlocker(host: FtpHost, remoteHome: string): string | 
   return bridgeHomeHostBlocker(ftpEndpointLabel(host), host.publicUrl, remoteHome);
 }
 
+/** `p` is a dot-name, or under one, that the (dot-file hiding) source listing did not show. */
+function underUnseenDotName(p: string, src: Manifest): boolean {
+  const parts = p.split('/');
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i]!.startsWith('.') && !src.has(parts.slice(0, i + 1).join('/'))) return true;
+  }
+  return false;
+}
+
 function ftpHostOf(env: Environment): FtpHost {
   if (env.host.type !== 'ftp') throw new NavetteError('TRANSPORT_UNSUPPORTED', `Environment "${env.name}" is not an FTP host`);
   return env.host;
@@ -154,14 +163,27 @@ export class FtpTransport extends BridgedTransport<FtpHost, FtpSession, FtpTrans
     });
   }
 
+  /** An MLST 550 may be a refusal: the bridge counts as gone only once its directory listing confirms it. */
+  protected override bridgeGone(session: FtpSession, remotePath: string): Promise<boolean> {
+    return session.absent(remotePath);
+  }
+
   /** One control connection: transfers run one at a time anyway. */
   protected override fileConcurrency(): number | undefined {
     return this.opts.concurrency ?? 1;
   }
 
-  /** FTP cannot create symlinks: a push leaves them out (like an exclude: nothing at that path is touched). */
-  protected override adjustManifests(spec: FileTransferSpec, src: Manifest, dst: Manifest, ctx: JobContext): void {
-    if (spec.direction !== 'push') return;
+  /**
+   * Pull from a server whose listings may hide dot-files: local dot-files (and whatever is under a dot
+   * directory) the remote listing did not show are kept out of the comparison, so a delete never removes
+   * them. Push: FTP cannot create symlinks, they are left out (like an exclude: nothing at that path is
+   * touched). A push never deletes a remote dot-file it cannot see anyway (only listed entries are).
+   */
+  protected override adjustManifests(spec: FileTransferSpec, src: Manifest, dst: Manifest, ctx: JobContext, trees: { from: TreeFs; to: TreeFs }): void {
+    if (spec.direction === 'pull') {
+      if (trees.from instanceof FtpTreeFs && trees.from.dotFilesUnknown) this.keepUnseenDotFiles(spec, src, dst, ctx);
+      return;
+    }
     const links = [...src].filter(([, e]) => e.kind === 'symlink').map(([p]) => p);
     if (links.length === 0) return;
     for (const p of links) {
@@ -172,6 +194,19 @@ export class FtpTransport extends BridgedTransport<FtpHost, FtpSession, FtpTrans
     }
     const shown = links.slice(0, 5).join(', ');
     ctx.warn(`FTP cannot create symlinks: ${links.length} skipped (${shown}${links.length > 5 ? ', …' : ''})`);
+  }
+
+  private keepUnseenDotFiles(spec: FileTransferSpec, src: Manifest, dst: Manifest, ctx: JobContext): void {
+    let kept = 0;
+    if (spec.delete) {
+      for (const p of [...dst.keys()]) {
+        if (src.has(p) || !underUnseenDotName(p, src)) continue;
+        dst.delete(p);
+        kept++;
+      }
+    }
+    const keptNote = kept > 0 ? `; ${kept} local dot-file path(s) kept instead of deleted` : spec.delete ? '; local dot-files are never deleted by this pull' : '';
+    ctx.warn(`${this.label} lists files without dot-files (no MLSD, LIST -a refused): dot-files on the server (.htaccess...) cannot be seen and are not pulled${keptNote}`);
   }
 
   protected override async afterTransfer(ctx: JobContext): Promise<void> {

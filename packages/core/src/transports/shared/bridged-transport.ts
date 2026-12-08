@@ -204,13 +204,21 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
   }
 
   /** Last word on the walked manifests before they are compared (e.g. entries the protocol cannot write). */
-  protected adjustManifests(_spec: FileTransferSpec, _src: Manifest, _dst: Manifest, _ctx: JobContext): void {
+  protected adjustManifests(_spec: FileTransferSpec, _src: Manifest, _dst: Manifest, _ctx: JobContext, _trees: { from: TreeFs; to: TreeFs }): void {
     // nothing by default
   }
 
   /** Called after every transfer (success or not), e.g. to persist per-file state. Must not throw. */
   protected async afterTransfer(_ctx: JobContext): Promise<void> {
     // nothing by default
+  }
+
+  /**
+   * Whether a bridge file is gone (lstat semantics). A protocol whose "missing" answer may also mean
+   * "refused" overrides it to confirm (FTP: an MLST 550).
+   */
+  protected async bridgeGone(session: S, remotePath: string): Promise<boolean> {
+    return (await session.lstatMaybe(remotePath)) === undefined;
   }
 
   /** Files transferred in parallel (undefined: applyDiff's default). */
@@ -291,7 +299,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       walkTree(to, spec.filters, { signal: ctx.signal }),
     ]);
     for (const w of [...a.warnings, ...b.warnings]) ctx.warn(w);
-    this.adjustManifests(spec, a.manifest, b.manifest, ctx);
+    this.adjustManifests(spec, a.manifest, b.manifest, ctx, { from, to });
     return { src: a.manifest, dst: b.manifest, from, to };
   }
 
@@ -449,7 +457,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       try {
         await session.unlinkMaybe(e.path).catch(() => undefined);
         await session.unlinkMaybe(remoteJoin(this.root, e.stateFile)).catch(() => undefined);
-        if ((await session.lstatMaybe(e.path)) === undefined) {
+        if (await this.bridgeGone(session, e.path)) {
           await journal.remove(this.label, e.path);
           ctx?.warn(`Deleted a DB bridge left behind by an earlier run on ${this.label} (${this.redactedPath(e)})`);
         } else {
@@ -536,7 +544,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     let lastErr: unknown;
     // In the common case a final request already made the bridge delete itself (state included).
     const present = await this.remote(undefined, signal)
-      .then(async (s) => (await s.lstatMaybe(b.remotePath)) !== undefined)
+      .then(async (s) => !(await this.bridgeGone(s, b.remotePath)))
       .catch(() => true);
     if (present) {
       try {
@@ -564,7 +572,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
         });
         await s.unlinkMaybe(b.statePath).catch(() => undefined);
         // Absent counts as removed even if unlink failed (the bridge deleted itself).
-        removed = (await s.lstatMaybe(b.remotePath)) === undefined;
+        removed = await this.bridgeGone(s, b.remotePath);
         if (!removed) {
           seenPresent = true;
           throw unlinkErr instanceof Error ? unlinkErr : new Error('still present after delete');

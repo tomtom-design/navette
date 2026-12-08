@@ -3,11 +3,12 @@
  * before the password is sent, pins, implicit TLS, PROT P required, data connections bound to the control
  * certificate, MLSD and LIST listings, typed errors, the password never in an error.
  */
-import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { forgetFtpTlsPin, FtpSession, pinFtpTlsCertificate, serializeError } from '../src/index.js';
+import { forgetFtpTlsPin, FtpCommandError, FtpSession, pinFtpTlsCertificate, serializeError } from '../src/index.js';
 import type { FtpConnectOptions } from '../src/index.js';
 import { makeSelfSignedCert, startMiniFtpServer } from './helpers/mini-ftp-server.js';
 import type { MiniFtpOptions, MiniFtpServer, TestCert } from './helpers/mini-ftp-server.js';
@@ -218,5 +219,85 @@ describe('FtpSession (mini FTP server)', () => {
     await session.mkdir('/public_html/newdir');
     expect(await session.rmdirMaybe('/public_html/newdir')).toBe(true);
     expect(await session.rmdirMaybe('/public_html/newdir')).toBe(false);
+  });
+});
+
+describe('FtpSession.renameOver (temp file over an existing target)', () => {
+  const dirRel = '/public_html/rn';
+  const local = (p: string): string => path.join(root, ...p.split('/').filter(Boolean));
+  /** A temp file of ours (as tempNameFor names them), not a `.navette-old-` copy. */
+  const isTemp = (p: string | undefined): boolean => p !== undefined && /\/\.[^/]*\.navette-[0-9a-f]+\.tmp$/.test(p);
+
+  async function files(name: string): Promise<{ target: string; tmp: string }> {
+    await mkdir(local(dirRel), { recursive: true });
+    for (const n of await readdir(local(dirRel))) await rm(path.join(local(dirRel), n), { force: true });
+    const target = `${dirRel}/${name}`;
+    const tmp = `${dirRel}/.${name.replace(/\./g, '_')}.navette-0a1b2c3d.tmp`;
+    await writeFile(local(target), 'previous version');
+    await writeFile(local(tmp), 'new version');
+    return { target, tmp };
+  }
+
+  const leftovers = async (): Promise<string[]> => (await readdir(local(dirRel))).filter((n) => n.includes('navette-old'));
+
+  it.each([450, 552])('RNTO refused with %i: the target is untouched (never deleted), typed error', async (code) => {
+    const s = await server({ security: 'plain', override: (verb, _arg, st) => (verb === 'RNTO' && isTemp(st.renameFrom) ? `${code} Refused (test)` : undefined) });
+    const session = await open(s, { security: 'plain' });
+    const { target, tmp } = await files('index.php');
+    const err = await errorOf(session.renameOver(tmp, target));
+    expect(await readFile(local(target), 'utf8').catch(() => 'missing')).toBe('previous version');
+    expect(await readFile(local(tmp), 'utf8')).toBe('new version');
+    expect(err).toBeInstanceOf(FtpCommandError);
+    expect(err).toMatchObject({ ftpCode: code, details: { target, temp: tmp } });
+    expect((err as Error).message).toContain(`${target} is unchanged`);
+    expect(s.commands.filter((c) => c.startsWith('DELE') || c.includes('navette-old'))).toEqual([]);
+    expect(session.alive).toBe(true);
+  });
+
+  it.each([{ mlsd: true }, { mlsd: false }])('RNTO refused because the target exists: moved aside, replaced, old copy deleted (MLSD: $mlsd)', async ({ mlsd }) => {
+    const s = await server({ security: 'plain', mlsd, override: (verb, arg, st) => (verb === 'RNTO' && isTemp(st.renameFrom) && existsSync(local(arg)) ? '553 Rename failed: file exists' : undefined) });
+    const session = await open(s, { security: 'plain' });
+    const { target, tmp } = await files('index.php');
+    expect(await session.renameOver(tmp, target)).toBeUndefined();
+    expect(await readFile(local(target), 'utf8')).toBe('new version');
+    expect(existsSync(local(tmp))).toBe(false);
+    expect(await leftovers()).toEqual([]);
+    // The target was renamed aside (never deleted while it was the only copy), the aside copy deleted last.
+    const aside = s.commands.find((c) => c.startsWith('RNTO') && c.includes('/.navette-old-'));
+    expect(aside).toMatch(/^RNTO \/public_html\/rn\/\.navette-old-[0-9a-f]{8}-index_php$/);
+    expect(s.commands).not.toContain(`DELE ${target}`);
+    expect(s.commands.at(-1)).toBe(`DELE ${aside!.slice(5)}`);
+    expect(s.commands).toContain(mlsd ? `MLST ${target}` : `SIZE ${target}`);
+  });
+
+  it('the second rename fails too: the previous version is put back, typed error', async () => {
+    const s = await server({
+      security: 'plain',
+      override: (verb, arg, st) => {
+        if (verb !== 'RNTO' || !isTemp(st.renameFrom)) return undefined;
+        return existsSync(local(arg)) ? '553 Rename failed: file exists' : '553 Permission denied';
+      },
+    });
+    const session = await open(s, { security: 'plain' });
+    const { target, tmp } = await files('style.css');
+    const err = await errorOf(session.renameOver(tmp, target));
+    expect(await readFile(local(target), 'utf8').catch(() => 'missing')).toBe('previous version');
+    expect(await readFile(local(tmp), 'utf8')).toBe('new version');
+    expect(err).toBeInstanceOf(FtpCommandError);
+    expect(err).toMatchObject({ ftpCode: 553, details: { target, temp: tmp } });
+    expect((err as Error).message).toContain(`${target} is unchanged`);
+    expect(await leftovers()).toEqual([]);
+    expect(s.commands).not.toContain(`DELE ${target}`);
+    expect(session.alive).toBe(true);
+  });
+
+  it('RNFR refused (source missing): no second try, the target is untouched', async () => {
+    const s = await server({ security: 'plain' });
+    const session = await open(s, { security: 'plain' });
+    const { target } = await files('index.php');
+    const err = await errorOf(session.renameOver(`${dirRel}/.gone.navette-0a1b2c3d.tmp`, target));
+    expect(await readFile(local(target), 'utf8').catch(() => 'missing')).toBe('previous version');
+    expect(err).toBeInstanceOf(FtpCommandError);
+    expect(s.commands.filter((c) => c.startsWith('DELE') || c.includes('navette-old'))).toEqual([]);
   });
 });

@@ -110,6 +110,8 @@ export async function startPhpHost(): Promise<PhpHost> {
         stat: statsOf,
         lstat: statsOf,
         lstatMaybe: async (p: string) => statsOf(p).catch(() => undefined),
+        /** FtpSession.absent (the FTP bridge tests use this fake too). */
+        absent: async (p: string) => (await statsOf(p).catch(() => undefined)) === undefined,
         async writeFileAtomic(p: string, data: Buffer, mode: number) {
           await writeFile(local(p), data, { mode });
         },

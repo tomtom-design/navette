@@ -14,6 +14,7 @@
  * a missing path is an error with code ENOENT (isMissingError); other server refusals are FtpCommandError.
  * The password is only held by basic-ftp for the login and never appears in an error.
  */
+import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
@@ -53,15 +54,28 @@ export interface FtpFeatures {
   mfmt: boolean;
 }
 
-/** A server refusal (4xx/5xx) of one command. */
+/** A server refusal (4xx/5xx) of one command (`details`: after a failed renameOver, what each name holds). */
 export class FtpCommandError extends Error {
+  readonly details?: Record<string, unknown>;
   constructor(
     message: string,
     readonly ftpCode: number,
+    details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'FtpCommandError';
+    if (details) this.details = details;
   }
+}
+
+/**
+ * renameOver left its target missing (the previous version could not be put back): where each version
+ * is. The caller keeps both files.
+ */
+export function renameLeftTargetMissing(err: unknown): { target: string; temp: string; previous: string } | undefined {
+  const d = (err as { details?: Record<string, unknown> } | undefined)?.details;
+  if (d?.targetMissing !== true || typeof d.target !== 'string' || typeof d.temp !== 'string' || typeof d.previous !== 'string') return undefined;
+  return { target: d.target, temp: d.temp, previous: d.previous };
 }
 
 /** The path does not exist (code ENOENT, as isMissingError expects). */
@@ -77,7 +91,22 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 /** Server answers meaning "this command is not implemented / not understood". */
 const NOT_IMPLEMENTED = new Set([500, 501, 502, 504]);
 
+/** RNTO refusals that may mean "the target exists" (the only case renameOver tries again). */
+const RNTO_EXISTS_CODES = new Set([550, 553]);
+
 type ListCommand = 'MLSD' | 'LIST -a' | 'LIST';
+
+/** The server's text of a refusal, without its code. */
+function ftpText(err: FTPError): string {
+  return err.message.replace(/^\d{3}[ -]?/, '').trim();
+}
+
+/** A unique hidden name next to `p` for its previous version while it is replaced (no extension: never run as PHP). */
+function asideNameFor(p: string): string {
+  const dir = path.posix.dirname(p);
+  const base = path.posix.basename(p).slice(0, 160).replace(/\./g, '_');
+  return `${dir === '/' ? '' : dir}/.navette-old-${randomBytes(4).toString('hex')}-${base}`;
+}
 
 function abortError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
@@ -121,6 +150,32 @@ class RawListClient extends Client {
   }
 }
 
+/** The verdict on one data connection's TLS (settled once: resolved when verified, rejected otherwise). */
+interface DataGate {
+  readonly promise: Promise<void>;
+  settle(err?: Error): void;
+}
+
+function dataGate(): DataGate {
+  let resolve!: () => void;
+  let reject!: (err: Error) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  promise.catch(() => undefined); // transfers that never wait on it (downloads, listings)
+  let settled = false;
+  return {
+    promise,
+    settle(err?: Error) {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve();
+    },
+  };
+}
+
 function entryStats(e: FtpListEntry): RemoteStatsLike {
   const typeBits = e.kind === 'dir' ? 0o040000 : e.kind === 'file' ? 0o100000 : e.kind === 'symlink' ? 0o120000 : 0;
   const perms = e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644);
@@ -145,6 +200,8 @@ export class FtpSession implements RemoteSession {
   /** How modification times are set: MFMT, `MDTM <time> <path>` (vsftpd), or not at all. */
   private mtimeMode: 'mfmt' | 'mdtm' | 'none' | undefined;
   private mtimeVerified = false;
+  /** Verdict on the current transfer's data connection (FTPS only; set by guardDataChannels). */
+  private dataGate: DataGate | undefined;
 
   private constructor(
     private readonly client: RawListClient,
@@ -158,6 +215,14 @@ export class FtpSession implements RemoteSession {
 
   get alive(): boolean {
     return !this.dead && !this.fatal && !this.client.closed;
+  }
+
+  /**
+   * True once listings come from a plain LIST (no MLSD, `LIST -a` refused): servers often leave dot-files
+   * (`.htaccess`...) out of those, so a listing says nothing about them.
+   */
+  get listingMayHideDotFiles(): boolean {
+    return this.listCommand === 'LIST';
   }
 
   /** True when listings give exact modification times (MLSD, or LIST completed by MDTM). */
@@ -297,8 +362,11 @@ export class FtpSession implements RemoteSession {
 
   /**
    * Every data connection opened from now on must be bound to the control connection's certificate,
-   * checked as soon as its TLS handshake completes (before basic-ftp writes to it; a download fails on a
-   * closed socket). basic-ftp swaps `prepareTransfer` after its first use: the setter keeps our wrapper.
+   * checked as soon as its TLS handshake completes. Its verdict settles the transfer's data gate: an
+   * upload hands no byte to the data socket before it (basic-ftp starts writing on the 150 reply as soon
+   * as the socket has a cipher, which a socket offering the control session for resumption has before its
+   * handshake). A download reads nothing before it either: the check runs before the first record is
+   * read. basic-ftp swaps `prepareTransfer` after its first use: the setter keeps our wrapper.
    */
   private guardDataChannels(control: { host: string; port: number; trust: FtpTlsTrust; cert: FtpCertificateInfo }): void {
     const client = this.client;
@@ -312,13 +380,33 @@ export class FtpSession implements RemoteSession {
         ftp.closeWithError(err);
         throw err;
       }
+      const gate = dataGate();
+      this.dataGate = gate;
       ds.once('secureConnect', () => {
+        // Runs inside the socket's event: nothing may throw from here.
         try {
           const fingerprint256 = (ds.getPeerCertificate() as { fingerprint256?: string }).fingerprint256;
           checkFtpDataChannel({ reused: ds.isSessionReused(), authorized: ds.authorized, fingerprint256 }, control);
+          gate.settle();
         } catch (err) {
-          this.fatal = err as Error;
-          ftp.closeWithError(err as Error);
+          const e = err instanceof Error ? err : new Error(errMessage(err));
+          this.fatal = e;
+          gate.settle(e);
+          // basic-ftp may have its own `secureConnect` listener still to run in this dispatch (an upload
+          // waiting for the handshake: it pipes the source into the socket, and Node's pipeline throws on a
+          // destroyed one). Then the socket is destroyed on the next tick: the rejected gate already keeps
+          // every byte from it. Otherwise it is destroyed now (a download reads nothing more).
+          const pending = ds.listenerCount('secureConnect') > 0;
+          if (!pending) ds.destroy();
+          // The context closes on the next tick too, so that listener still finds its data socket.
+          process.nextTick(() => {
+            try {
+              ds.destroy();
+              ftp.closeWithError(e);
+            } catch {
+              // already closed
+            }
+          });
         }
       });
       return res;
@@ -330,6 +418,19 @@ export class FtpSession implements RemoteSession {
         inner = strategy;
       },
     });
+  }
+
+  /** A transfer ended: a source still waiting for a verdict (lost connection) is released with an error. */
+  private releaseDataGate(): void {
+    this.dataGate?.settle(new NavetteError('FTP_DISCONNECTED', `FTP data connection to ${this.endpoint} closed before its TLS was verified`));
+  }
+
+  /** Resolves once the current transfer's data connection is verified (at once in plain FTP). */
+  private dataChannelVerified(): Promise<void> {
+    if (this.tls.security === 'plain') return Promise.resolve();
+    const gate = this.dataGate;
+    if (!gate) return Promise.reject(this.fatal ?? new NavetteError('FTP_TLS_UNSUPPORTED', `${this.endpoint}: a data connection was not checked`));
+    return gate.promise;
   }
 
   // -------------------------------------------------------------------------
@@ -356,7 +457,7 @@ export class FtpSession implements RemoteSession {
   private translate(err: unknown, what: string): unknown {
     if (this.fatal) return this.fatal;
     if (err instanceof NavetteError || err instanceof FtpPathMissingError || err instanceof FtpCommandError) return err;
-    if (err instanceof FTPError) return new FtpCommandError(`${what}: ${err.code} ${err.message.replace(/^\d{3}[ -]?/, '').trim()}`, err.code);
+    if (err instanceof FTPError) return new FtpCommandError(`${what}: ${err.code} ${ftpText(err)}`, err.code);
     if (this.client.closed) return new NavetteError('FTP_DISCONNECTED', `FTP connection to ${this.endpoint} lost (${errMessage(err)})`, { cause: err });
     return err;
   }
@@ -476,6 +577,28 @@ export class FtpSession implements RemoteSession {
   async lstatMaybe(p: string): Promise<RemoteStatsLike | undefined> {
     const e = await this.entry(p);
     return e ? entryStats(e) : undefined;
+  }
+
+  /**
+   * True only when `p` is confirmed gone: MLST says missing (a 550 may also be a refusal) AND the
+   * parent's listing has no such name. A listing that may hide dot-files cannot confirm a dot-file; a
+   * failed listing throws.
+   */
+  absent(p: string): Promise<boolean> {
+    return this.run(`Check ${p}`, async () => {
+      if (this.features.mlst) {
+        try {
+          await this.client.send(`MLST ${p}`);
+          return false;
+        } catch (err) {
+          if (!(err instanceof FTPError && err.code === 550)) throw err;
+        }
+      }
+      const name = path.posix.basename(p);
+      const entries = await this.listUnlocked(path.posix.dirname(p), false);
+      if (entries.some((e) => e.name === name)) return false;
+      return !(name.startsWith('.') && this.listingMayHideDotFiles);
+    });
   }
 
   async readlink(p: string): Promise<string> {
@@ -602,14 +725,108 @@ export class FtpSession implements RemoteSession {
     });
   }
 
-  /** Rename over an existing target (some servers refuse RNTO onto a file: delete it, then rename). */
-  async renameOver(from: string, to: string): Promise<void> {
-    try {
-      await this.rename(from, to);
-    } catch {
-      await this.unlinkMaybe(to);
-      await this.rename(from, to);
+  private async renameUnlocked(from: string, to: string): Promise<void> {
+    await this.client.send(`RNFR ${from}`);
+    await this.client.send(`RNTO ${to}`);
+  }
+
+  /**
+   * Whether `p` exists: MLST, else SIZE (files), else its parent's listing. Undefined when it cannot be
+   * told (a dot-file the listing may hide, a failed listing).
+   */
+  private async existsUnlocked(p: string): Promise<boolean | undefined> {
+    if (this.features.mlst) {
+      try {
+        await this.client.send(`MLST ${p}`);
+        return true;
+      } catch (err) {
+        if (!(err instanceof FTPError)) throw err;
+        return err.code === 550 ? false : undefined;
+      }
     }
+    try {
+      await this.client.send(`SIZE ${p}`);
+      return true;
+    } catch (err) {
+      if (!(err instanceof FTPError)) throw err;
+      if (!NOT_IMPLEMENTED.has(err.code)) return err.code === 550 ? false : undefined;
+    }
+    const name = path.posix.basename(p);
+    try {
+      const entries = await this.listUnlocked(path.posix.dirname(p), false);
+      if (entries.some((e) => e.name === name)) return true;
+      return name.startsWith('.') && this.listingMayHideDotFiles ? undefined : false;
+    } catch (err) {
+      if (err instanceof FTPError) return undefined;
+      throw err;
+    }
+  }
+
+  /** A failed rename as a typed error (FtpCommandError for a server refusal), with what each name holds. */
+  private renameError(err: unknown, message: string, details: Record<string, unknown>): unknown {
+    if (err instanceof FTPError) return new FtpCommandError(`${message} (${err.code} ${ftpText(err)})`, err.code, details);
+    const t = this.translate(err, message);
+    if (t instanceof NavetteError) return new NavetteError(t.code, `${message} (${t.message})`, { cause: t, details: { ...t.details, ...details } });
+    return t;
+  }
+
+  /**
+   * Rename `from` (a temp file) over the existing file `to`. Some servers refuse RNTO onto an existing
+   * file: only that case gets a second try (an "exists"-like refusal of RNTO, with `from` and `to` both
+   * still there); any other refusal (quota, busy, source missing...) is the answer, `to` untouched. The
+   * second try moves `to` aside to a unique hidden `.navette-old-…` name, renames `from` into place, then
+   * deletes the aside copy; if `from` cannot be renamed, the aside copy is renamed back. `to` is only
+   * missing if that fails too: the error then says which name holds which version (details
+   * `targetMissing`, `previous`), and both are kept.
+   *
+   * Returns the aside copy's path when it could not be deleted afterwards (undefined normally).
+   */
+  renameOver(from: string, to: string): Promise<string | undefined> {
+    const what = `Rename ${from} over ${to}`;
+    const details = { target: to, temp: from };
+    return this.run(what, async () => {
+      await this.client.send(`RNFR ${from}`).catch((err: unknown) => {
+        throw this.renameError(err, `${what}: refused, ${to} is unchanged`, details);
+      });
+      let refused: FTPError;
+      try {
+        await this.client.send(`RNTO ${to}`);
+        return undefined;
+      } catch (err) {
+        if (!(err instanceof FTPError)) throw this.renameError(err, `${what} failed, ${to} is unchanged`, details);
+        refused = err;
+      }
+      if (!RNTO_EXISTS_CODES.has(refused.code) || (await this.existsUnlocked(from)) !== true || (await this.existsUnlocked(to)) !== true) {
+        throw this.renameError(refused, `${what}: refused, ${to} is unchanged`, details);
+      }
+
+      const aside = asideNameFor(to);
+      try {
+        await this.renameUnlocked(to, aside);
+      } catch (err) {
+        throw this.renameError(err, `${what}: refused (${refused.code} ${ftpText(refused)}), and ${to} could not be moved aside: ${to} is unchanged`, details);
+      }
+      try {
+        await this.renameUnlocked(from, to);
+      } catch (err) {
+        try {
+          await this.renameUnlocked(aside, to);
+        } catch {
+          throw this.renameError(err, `${what} failed and ${to} could not be put back: ${to} is missing, its previous version is ${aside} and the new one ${from}`, {
+            ...details,
+            previous: aside,
+            targetMissing: true,
+          });
+        }
+        throw this.renameError(err, `${what}: refused even with ${to} moved aside, ${to} is unchanged (put back)`, details);
+      }
+      try {
+        await this.client.send(`DELE ${aside}`);
+        return undefined;
+      } catch {
+        return aside;
+      }
+    });
   }
 
   /**
@@ -618,7 +835,11 @@ export class FtpSession implements RemoteSession {
    */
   async upload(p: string, data: AsyncIterable<Buffer> | Iterable<Buffer>, signal?: AbortSignal, onBytes?: (n: number) => void): Promise<void> {
     let sourceError: unknown;
+    const verified = (): Promise<void> => this.dataChannelVerified();
     async function* guarded(): AsyncGenerator<Buffer> {
+      // Nothing is read from the source (so nothing reaches the data socket) before its TLS is verified;
+      // a refused data connection fails the transfer (its error is the session's fatal one).
+      await verified();
       try {
         for await (const chunk of data) {
           if (signal?.aborted) return;
@@ -629,7 +850,14 @@ export class FtpSession implements RemoteSession {
         sourceError = err;
       }
     }
-    await this.run(`Upload ${p}`, () => this.client.uploadFrom(Readable.from(guarded(), { objectMode: false }), p));
+    await this.run(`Upload ${p}`, async () => {
+      this.dataGate = undefined;
+      try {
+        await this.client.uploadFrom(Readable.from(guarded(), { objectMode: false }), p);
+      } finally {
+        this.releaseDataGate();
+      }
+    });
     if (sourceError !== undefined) throw sourceError instanceof Error ? sourceError : new Error(errMessage(sourceError));
     if (signal?.aborted) throw abortError(signal);
   }
@@ -687,6 +915,10 @@ export class FtpSession implements RemoteSession {
       await this.chmod(tmp, mode);
       await this.renameOver(tmp, p);
       renamed = true;
+    } catch (err) {
+      // `p` missing: the temp file is one of the two versions the error names.
+      if (renameLeftTargetMissing(err)) renamed = true;
+      throw err;
     } finally {
       if (!renamed && this.alive) await this.unlinkMaybe(tmp).catch(() => undefined);
     }
