@@ -67,6 +67,7 @@ describe('pnpm release (integration, all fakes)', { timeout: 60_000 }, () => {
     expect(fx.calls('codesign')).toEqual([]);
     expect(fx.calls('spctl')).toEqual([]);
     expect(fx.calls('xcrun')).toEqual([]);
+    expect(fx.calls('ditto')).toEqual([]);
     expect(fx.calls('fuses')).toEqual([[path.join(fx.repo, 'apps/desktop/release/mac-arm64/Navette.app')]]);
     const build = JSON.parse(fx.readLog('builder.log'));
     expect(build).toMatchObject({ mode: 'unsigned', CSC_IDENTITY_AUTO_DISCOVERY: 'false', CSC_NAME: null, APPLE_API_KEY: null });
@@ -182,15 +183,57 @@ describe('pnpm release (integration, all fakes)', { timeout: 60_000 }, () => {
     ]);
     expect(fx.calls('newfs_hfs')).toEqual([['-v', 'NavetteKey', '/dev/disk99']]);
     expect(fx.calls('diskutil')[0]!.slice(0, 4)).toEqual(['mount', '-mountOptions', 'nobrowse', '-mountPoint']);
-    expect(fx.calls('codesign')).toHaveLength(2);
+    const appPath = path.join(fx.repo, 'apps/desktop/release/mac-arm64/Navette.app');
+    const zipPath = path.join(fx.repo, 'apps/desktop/release/Navette-0.2.0-arm64.zip');
+
+    // codesign/spctl/stapler on the built app; never codesign on the dmg.
+    const codesignCalls = fx.calls('codesign');
+    expect(codesignCalls).toHaveLength(2);
+    expect(codesignCalls[0]).toEqual(['--verify', '--deep', '--strict', '--verbose=2', appPath]);
     expect(fx.calls('spctl')).toHaveLength(1);
-    expect(fx.calls('xcrun')).toEqual([['stapler', 'validate', path.join(fx.repo, 'apps/desktop/release/mac-arm64/Navette.app')]]);
+
+    // The zip is extracted with ditto into a fresh temp dir, which codesign/stapler also check, then it's removed.
+    const dittoCalls = fx.calls('ditto');
+    expect(dittoCalls).toHaveLength(1);
+    expect(dittoCalls[0]!.slice(0, 2)).toEqual(['-x', '-k']);
+    expect(dittoCalls[0]![2]).toBe(zipPath);
+    const extractDir = dittoCalls[0]![3]!;
+    const zipAppPath = path.join(extractDir, 'Navette.app');
+    expect(codesignCalls[1]).toEqual(['--verify', '--deep', '--strict', '--verbose=2', zipAppPath]);
+    expect(fx.calls('xcrun')).toEqual([
+      ['stapler', 'validate', appPath],
+      ['stapler', 'validate', zipAppPath],
+    ]);
+    expect(existsSync(extractDir)).toBe(false);
     expect(fx.calls('fuses')).toHaveLength(1);
 
     // Output: publish commands, no secret, no identity, no ref.
     expect(all).toContain('git push origin main\n  git push origin v0.2.0\n  gh release edit v0.2.0 --repo tomtom-design/navette --draft=false');
     expect(all).toContain('***');
     for (const s of SECRETS) expect(all, `leaked: ${s}`).not.toContain(s);
+  });
+
+  it('real mode: zip without Navette.app fails verification, nothing committed, files restored', async () => {
+    fx = createFixture({ signing: true });
+    fx.setConfig({ dittoNoApp: true });
+    const before = fx.snapshot();
+    const headBefore = head(fx);
+    const h = harness(fx, { env: fx.realEnv });
+
+    const code = await main(['0.2.0', '--yes'], h.deps);
+    const out = h.output();
+    expect(code).toBe(1);
+    expect(out).toContain('✗ zip does not contain Navette.app');
+
+    const dittoCalls = fx.calls('ditto');
+    expect(dittoCalls).toHaveLength(1);
+    const extractDir = dittoCalls[0]![3]!;
+    expect(existsSync(extractDir)).toBe(false);
+
+    expect(fx.snapshot()).toEqual(before);
+    expect(fx.git(['status', '--porcelain'])).toBe('');
+    expect(head(fx)).toBe(headBefore);
+    expect(ghWrites(fx)).toEqual([]);
   });
 
   it('real mode: a prerelease gets --prerelease', async () => {

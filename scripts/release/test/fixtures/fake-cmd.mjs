@@ -1,7 +1,7 @@
-// Fake gh / op / security / codesign / spctl / xcrun / hdiutil / diskutil / newfs_hfs for the release
-// tests. Each call appends its argv (JSON) to $FAKE_LOG_DIR/<name>.log; behaviour comes from the
-// JSON file at $FAKE_CONFIG. No network, no keychain, no 1Password, no disk images.
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+// Fake gh / op / security / codesign / spctl / xcrun / hdiutil / diskutil / newfs_hfs / ditto for the
+// release tests. Each call appends its argv (JSON) to $FAKE_LOG_DIR/<name>.log; behaviour comes from
+// the JSON file at $FAKE_CONFIG. No network, no keychain, no 1Password, no disk images.
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 const IDENTITIES = `Policy: Code Signing
@@ -57,6 +57,12 @@ export function run(name) {
     case 'diskutil':
     case 'newfs_hfs':
       return exit(0);
+    case 'ditto': {
+      // ditto -x -k <zip> <dest>
+      const dest = argv[argv.length - 1];
+      if (!cfg.dittoNoApp) mkdirSync(path.join(dest, 'Navette.app'), { recursive: true });
+      return exit(0);
+    }
     default:
       return exit(127, '', `fake: unknown command ${name}\n`);
   }

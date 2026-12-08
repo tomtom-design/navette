@@ -2,7 +2,7 @@
  * Desktop build (contract: .teams/shared/CONTRACTS.md#release) and artifact verification.
  */
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import type { BuildMode, Ctx } from './context.ts';
@@ -90,6 +90,10 @@ export async function runDesktopBuild(ctx: Ctx, mode: BuildMode, env: NodeJS.Pro
 /**
  * Check the artifacts and latest-mac.yml, read the fuses back, verify signature and notarization
  * (signed mode only) and hash the 5 uploads. Throws on the first problem.
+ *
+ * The dmg itself is unsigned by design (only the app is signed, notarized and stapled), so signed
+ * mode checks codesign/spctl/stapler on the built app, then extracts the zip with `ditto` and
+ * checks codesign/stapler on the app inside it too. No signature check runs on the dmg.
  */
 export async function verifyArtifacts(ctx: Ctx, version: string, mode: BuildMode): Promise<BuildOutput> {
   const releaseDir = path.join(ctx.deps.repoRoot, RELEASE_DIR);
@@ -109,10 +113,10 @@ export async function verifyArtifacts(ctx: Ctx, version: string, mode: BuildMode
   ctx.ok('fuses read back');
 
   const dmgPath = files[0]!;
+  const zipPath = files[2]!;
   if (mode === 'signed') {
     const checks: Array<[string, string[]]> = [
       ['codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath]],
-      ['codesign', ['--verify', '--deep', '--strict', '--verbose=2', dmgPath]],
       ['spctl', ['--assess', '--type', 'execute', '--verbose', appPath]],
       ['xcrun', ['stapler', 'validate', appPath]],
     ];
@@ -121,6 +125,27 @@ export async function verifyArtifacts(ctx: Ctx, version: string, mode: BuildMode
       const c = await ctx.run(cmd, args, { relay: true });
       if (c.code !== 0) throw new Error(`${short} failed (exit ${c.code})`);
       ctx.ok(short);
+    }
+
+    const extractDir = mkdtempSync(path.join(ctx.deps.tmpDir, 'navette-zip-'));
+    try {
+      const ditto = await ctx.run('ditto', ['-x', '-k', zipPath, extractDir], { relay: true });
+      if (ditto.code !== 0) throw new Error(`ditto -x -k ${path.basename(zipPath)} failed (exit ${ditto.code})`);
+      const zipAppPath = path.join(extractDir, 'Navette.app');
+      if (!existsSync(zipAppPath) || !statSync(zipAppPath).isDirectory()) throw new Error('zip does not contain Navette.app');
+
+      const zipChecks: Array<[string, string[]]> = [
+        ['codesign', ['--verify', '--deep', '--strict', '--verbose=2', zipAppPath]],
+        ['xcrun', ['stapler', 'validate', zipAppPath]],
+      ];
+      for (const [cmd, args] of zipChecks) {
+        const short = `${cmd} ${args.slice(0, -1).join(' ')} ${path.basename(args[args.length - 1]!)} (zip)`;
+        const c = await ctx.run(cmd, args, { relay: true });
+        if (c.code !== 0) throw new Error(`${short} failed (exit ${c.code})`);
+        ctx.ok(short);
+      }
+    } finally {
+      rmSync(extractDir, { recursive: true, force: true });
     }
   }
 

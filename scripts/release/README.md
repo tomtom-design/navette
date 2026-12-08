@@ -48,7 +48,7 @@ If you add one anyway (`pnpm release -- 0.2.0`), pnpm forwards it as is and the 
    - Deletes `apps/desktop/release/`, then runs `pnpm --filter desktop release:build` (`release:build:unsigned` for a dry run).
    - Checks that the 5 upload files and `mac-arm64/Navette.app` exist, and that `latest-mac.yml` has `version: X.Y.Z` and names the zip and the dmg.
    - Runs `pnpm --filter desktop fuses:check` on the app.
-   - Real mode only: `codesign --verify --deep --strict` on the app and the dmg, `spctl --assess --type execute` and `xcrun stapler validate` on the app.
+   - Real mode only: `codesign --verify --deep --strict`, `spctl --assess --type execute` and `xcrun stapler validate` on the app, then `ditto -x -k` to extract the zip to a temp dir and `codesign --verify --deep --strict` + `xcrun stapler validate` on the app inside it too. No signature check runs on the dmg: it is unsigned by design (a signed but un-notarized dmg is worse for Gatekeeper).
    - Prints the SHA-256 of the 5 upload files.
 7. **Commit, tag, draft** (real mode only).
    - `git add` and `git commit -m "Release vX.Y.Z" -- <the package.json files> CHANGELOG.md`.

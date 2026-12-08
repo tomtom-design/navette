@@ -16,7 +16,7 @@ const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtur
 export const FAKE_BUILDER = path.join(FIXTURES, 'fake-builder.mjs');
 export const FAKE_FUSES = path.join(FIXTURES, 'fake-fuses.mjs');
 const FAKE_CMD = path.join(FIXTURES, 'fake-cmd.mjs');
-const FAKE_NAMES = ['gh', 'op', 'security', 'codesign', 'spctl', 'xcrun', 'hdiutil', 'diskutil', 'newfs_hfs'];
+const FAKE_NAMES = ['gh', 'op', 'security', 'codesign', 'spctl', 'xcrun', 'hdiutil', 'diskutil', 'newfs_hfs', 'ditto'];
 
 export const REFS = {
   NAVETTE_NOTARY_KEY_REF: 'op://Example Vault/Example Notary Key/AuthKey.p8',
@@ -44,6 +44,8 @@ export interface FakeConfig {
   buildFail?: boolean;
   ymlVersion?: string;
   fusesExit?: number;
+  /** Fake ditto extracts an empty directory (no Navette.app), to exercise the zip-contents check. */
+  dittoNoApp?: boolean;
 }
 
 export interface Fixture {
