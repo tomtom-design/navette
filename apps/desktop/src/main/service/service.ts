@@ -69,6 +69,8 @@ import type { Backends } from './backends.js';
 import { createConnections } from './connections.js';
 import type { ChooseFile } from './connections.js';
 import { isSyncResult } from '../../shared/sync-view.js';
+import { activeSiteJobs, runtimeToggle } from '../../shared/site-jobs.js';
+import type { RuntimeToggle } from '../../shared/site-jobs.js';
 import { Emitter } from './emitter.js';
 import { JobHub } from './jobs.js';
 import type { JobMeta } from './jobs.js';
@@ -117,12 +119,16 @@ export interface CreateServiceOptions {
   updates?: { adapter?: UpdaterAdapter; disabledReasons?: UpdateDisabledReason[]; log?: (line: string) => void };
 }
 
-/** One item of a native context menu (sidebar rows). */
-export interface ContextMenuItem {
-  id: 'favorite-add' | 'favorite-remove';
-  label: string;
-  click: () => void;
-}
+/** One item of a native context menu (sidebar rows): an action that runs in main, or a separator. */
+export type ContextMenuItem =
+  | {
+      id: 'runtime-start' | 'runtime-stop' | 'runtime-busy' | 'favorite-add' | 'favorite-remove';
+      label: string;
+      /** False: shown greyed out (e.g. Start while another job holds the site). Default true. */
+      enabled?: boolean;
+      click: () => void;
+    }
+  | { id: 'separator'; type: 'separator' };
 
 /** The service plus main-process-only hooks (events, teardown). */
 export interface NavetteServiceHost extends NavetteService {
@@ -344,6 +350,20 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       if (snap.status !== 'succeeded') setStatus(site.id, await runtime.status(site).catch(() => ({ state: 'unknown' as const })));
     });
     return job.snapshot();
+  };
+
+  /** What the site's Start/Stop offers now (row context menu): its setup, runtime state and active jobs, as the renderer reads them. */
+  const siteRuntimeToggle = async (raw: Site): Promise<RuntimeToggle> => {
+    const setupState = await setup.state(raw).catch(() => undefined);
+    const status = statuses.get(raw.id) ?? (await runtime.status(await shown(raw)).catch(() => undefined));
+    return runtimeToggle({ setup: setupState, state: status?.state, jobs: activeSiteJobs(hub.list(), raw.id) });
+  };
+
+  /** A Start/Stop menu item, clicked: only if the site still offers it (nothing else started meanwhile). */
+  const runtimeFromMenu = async (raw: Site, action: 'start' | 'stop'): Promise<void> => {
+    const now = await siteRuntimeToggle(raw);
+    if (now.kind !== action || now.blockedBy) return;
+    await runtimeJob(raw.id, action);
   };
 
   /**
@@ -662,8 +682,24 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         const site = await requireSite(id);
         if (!opts.popupMenu) throw new NavetteError('MENU_UNAVAILABLE', 'No context menu here.');
         const favorite = (await loadSettings()).favoriteSites.includes(site.id);
-        // A fixed list: nothing from the renderer but the site id.
+        // A fixed list: nothing from the renderer but the site id. Start or Stop from the site's state in main (T57).
+        const toggle = await siteRuntimeToggle(site);
+        const runtimeItems: ContextMenuItem[] =
+          toggle.kind === 'none'
+            ? []
+            : [
+                toggle.kind === 'busy'
+                  ? { id: 'runtime-busy', label: `${toggle.verb}…`, enabled: false, click: () => undefined }
+                  : {
+                      id: toggle.kind === 'stop' ? 'runtime-stop' : 'runtime-start',
+                      label: toggle.kind === 'stop' ? 'Stop' : 'Start',
+                      enabled: !toggle.blockedBy,
+                      click: () => void runtimeFromMenu(site, toggle.kind).catch(() => undefined),
+                    },
+                { id: 'separator', type: 'separator' },
+              ];
         opts.popupMenu([
+          ...runtimeItems,
           {
             id: favorite ? 'favorite-remove' : 'favorite-add',
             label: favorite ? 'Remove from Favorites' : 'Add to Favorites',

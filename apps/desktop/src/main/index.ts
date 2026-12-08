@@ -13,7 +13,7 @@ import { debugSwitches, packagedDebugGuard } from './debug.js';
 import { withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
 import { launchMode } from './launch-mode.js';
-import { buildAppMenu } from './menu.js';
+import { buildAppMenu, contextMenuTemplate } from './menu.js';
 import { updateMenuKey } from './update-menu.js';
 import type { UpdateMenu } from './update-menu.js';
 import { createElectronUpdater, hasUpdateFeed } from './updater-electron.js';
@@ -360,10 +360,10 @@ async function main(): Promise<void> {
     },
     // Sidebar row context menu: the service's fixed items, shown at the pointer.
     popupMenu: (items) => {
-      const menu = Menu.buildFromTemplate(items.map((item) => ({ id: item.id, label: item.label, click: item.click })));
+      const menu = Menu.buildFromTemplate(contextMenuTemplate(items));
       // A native menu would pop up on screen: a background launch skips it (as if dismissed).
       if (background) {
-        console.warn(`[navette] background launch: context menu skipped (${items.map((i) => i.label).join(', ')})`);
+        console.warn(`[navette] background launch: context menu skipped (${items.map((i) => ('label' in i ? i.label : '—')).join(', ')})`);
         return;
       }
       const win = BrowserWindow.getFocusedWindow() ?? mainWindow;

@@ -65,6 +65,8 @@ export const SCREENSHOT_SCENES = [
   'env-ftp-untrusted',
   // Favorites (T47): two sites pinned at the top of the sidebar, the selected one's star on. Other scenes show none.
   'sidebar-favorites',
+  // Start/Stop on each sidebar row (T57): a running row under the pointer, its Stop button over the badge slot.
+  'sidebar-row-hover',
   // WP Engine environment suggestions (T49): the import's suggestions (strong preselected, possible, tie), the site
   // page's "Found on WP Engine" card, and its Settings hint when the API is not connected (the import scene shows
   // the import's hint).

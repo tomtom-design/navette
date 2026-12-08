@@ -212,17 +212,20 @@ describe('favorites: service', () => {
     expect((await t.service.settings.get()).favoriteSites).toEqual(['site_acme']);
   });
 
-  it('showMenu: a fixed item for the site, which acts in main; unknown sites and no menu support are refused', async () => {
+  it('showMenu: fixed items for the site, which act in main; unknown sites and no menu support are refused', async () => {
     const shown: ContextMenuItem[][] = [];
     const t = await service((items) => shown.push(items));
+    const favoriteItem = () => shown.at(-1)?.find((i) => i.id.startsWith('favorite-'));
     await expect(t.service.sites.showMenu('site_nope')).rejects.toMatchObject({ code: 'SITE_NOT_FOUND' });
     await t.service.sites.showMenu('site_acme');
-    expect(shown.at(-1)?.map(({ id, label }) => ({ id, label }))).toEqual([{ id: 'favorite-add', label: 'Add to Favorites' }]);
-    shown.at(-1)![0]!.click();
+    // Start / Stop first (T57: sidebar-runtime.test.ts), then the favorite item.
+    expect(favoriteItem()).toMatchObject({ id: 'favorite-add', label: 'Add to Favorites' });
+    expect(shown.at(-1)?.at(-1)).toBe(favoriteItem());
+    (favoriteItem() as Extract<ContextMenuItem, { label: string }>).click();
     await vi.waitFor(async () => expect((await t.service.settings.get()).favoriteSites).toEqual(['site_acme']));
     await t.service.sites.showMenu('site_acme');
-    expect(shown.at(-1)?.map(({ id, label }) => ({ id, label }))).toEqual([{ id: 'favorite-remove', label: 'Remove from Favorites' }]);
-    shown.at(-1)![0]!.click();
+    expect(favoriteItem()).toMatchObject({ id: 'favorite-remove', label: 'Remove from Favorites' });
+    (favoriteItem() as Extract<ContextMenuItem, { label: string }>).click();
     await vi.waitFor(async () => expect((await t.service.settings.get()).favoriteSites).toEqual([]));
 
     const bare = await service();

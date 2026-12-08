@@ -196,7 +196,7 @@ async function openFresh(sheet: NonNullable<ReturnType<typeof getState>['sheet']
 }
 
 function reset(): void {
-  setState({ sheet: undefined, quickOpen: false, quickQuery: undefined, activity: { open: false }, toasts: [], updateOverride: undefined });
+  setState({ sheet: undefined, quickOpen: false, quickQuery: undefined, activity: { open: false }, toasts: [], updateOverride: undefined, shotHoverSiteId: undefined });
   document.querySelector('main > div.overflow-y-auto')?.scrollTo({ top: 0 });
 }
 
@@ -691,6 +691,22 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     if (!(await ensureRunning(showcase))) return false;
     const favorites = () => [...document.querySelectorAll('[data-sidebar-section="Favorites"] [data-site]')].map((el) => el.getAttribute('data-site'));
     return waitFor(() => favorites().length === 2 && favorites().includes(showcase.id) && !!document.querySelector('[data-favorite="on"]'));
+  },
+
+  async 'sidebar-row-hover'() {
+    reset();
+    // A stopped site shown; the running showcase row (Running section) drawn as hovered: its Stop button shows.
+    const shown = shotSite('stopped');
+    const showcase = shotSite('showcase');
+    if (!shown || !showcase) return false;
+    if (!(await ensureRunning(showcase))) return false;
+    await show(shown);
+    setState({ shotHoverSiteId: showcase.id });
+    const stop = () => document.querySelector<HTMLElement>(`[data-sidebar-section="Running"] [data-site-row="${showcase.id}"][data-hover] [data-site-runtime="stop"]`);
+    return waitFor(() => {
+      const button = stop();
+      return !!button && getComputedStyle(button).opacity === '1';
+    });
   },
 };
 

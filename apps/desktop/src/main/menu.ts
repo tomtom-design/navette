@@ -1,6 +1,7 @@
 import { app, Menu } from 'electron';
 import type { MenuItemConstructorOptions } from 'electron';
 import type { MenuCommand } from '../shared/types.js';
+import type { ContextMenuItem } from './service/service.js';
 import { updateMenuItems } from './update-menu.js';
 import type { UpdateMenu } from './update-menu.js';
 
@@ -83,4 +84,11 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
     { role: 'windowMenu' },
   ];
   return Menu.buildFromTemplate(template);
+}
+
+/** Template of a sidebar row's native context menu (the service's fixed items; their clicks run in main). */
+export function contextMenuTemplate(items: readonly ContextMenuItem[]): MenuItemConstructorOptions[] {
+  return items.map((item) =>
+    'type' in item ? { type: 'separator' } : { id: item.id, label: item.label, enabled: item.enabled ?? true, click: item.click },
+  );
 }

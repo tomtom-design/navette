@@ -17,7 +17,8 @@ const toolbar = (page: Page, name: string) => main(page).getByRole('button', { n
 
 async function openSite(page: Page): Promise<void> {
   await resetUi(page);
-  await sidebar(page).getByRole('button', { name: SITE }).click();
+  // Exact: the row's own Start/Stop button is named "Start Atelier Nord" / "Stop Atelier Nord".
+  await sidebar(page).getByRole('button', { name: SITE, exact: true }).click();
   await expect(main(page).getByRole('heading', { level: 1, name: SITE })).toBeVisible();
 }
 
@@ -658,6 +659,95 @@ test('updates: Check for Updates… and the Settings controls exist; demo launch
   await expect(sheet).toBeHidden();
   // No update affordance in the window.
   await expect(page.locator('[data-update-pill]')).toHaveCount(0);
+});
+
+test('sidebar: Start/Stop on a row acts on that site and never selects it; keyboard; row context menu (T57)', async ({ page, navette }) => {
+  test.setTimeout(90_000);
+  const OTHER = 'Studio Lumen';
+  const row = (name: string) => sidebar(page).getByRole('button', { name, exact: true });
+  const toggle = (name: string) => sidebar(page).getByRole('button', { name: `${name} ${SITE}`, exact: true });
+  const running = () => sidebar(page).getByRole('group', { name: 'Running', exact: true }).getByRole('button', { name: SITE, exact: true });
+  const otherShown = () => expect(main(page).getByRole('heading', { level: 1, name: OTHER })).toBeVisible();
+  const awayFromSidebar = () => page.mouse.move(800, 700);
+
+  // Atelier Nord running; another site shown: a Local import not set up yet, whose row has no Start/Stop.
+  await ensureRuntime(page, 'running');
+  const sites = await bridge<Array<{ name: string }>>(page, 'sites.list', []);
+  if (!sites.some((s) => s.name === OTHER)) await bridge(page, 'import.applyLocal', [['e2eHarbor01', 'e2eLumen02']]);
+  await row(OTHER).click();
+  await otherShown();
+  await expect(sidebar(page).getByRole('button', { name: new RegExp(`^(Start|Stop) ${OTHER}`) })).toHaveCount(0);
+
+  // A named button at the row's right edge, shown on hover (no hover, no keyboard focus: transparent).
+  await awayFromSidebar();
+  await expect(toggle('Stop')).toHaveCSS('opacity', '0');
+  await row(SITE).hover();
+  await expect(toggle('Stop')).toHaveCSS('opacity', '1');
+  await expect(toggle('Stop')).toHaveAttribute('title', `Stop ${SITE}`);
+
+  // Mouse: Stop. The site stops (out of Running); the other site stays shown.
+  await toggle('Stop').click();
+  await expect(toggle('Start')).toBeEnabled({ timeout: 20_000 });
+  await expect(running()).toHaveCount(0);
+  await otherShown();
+  await awayFromSidebar();
+  await expect(toggle('Start')).toHaveCSS('opacity', '0');
+
+  // Keyboard: Tab from the row reaches its button (shown while focused); Enter starts the site. While it
+  // starts: a spinner, disabled, shown without hover or focus.
+  await row(SITE).focus();
+  await page.keyboard.press('Tab');
+  await expect(toggle('Start')).toBeFocused();
+  await expect(toggle('Start')).toHaveCSS('opacity', '1');
+  await page.keyboard.press('Enter');
+  const starting = sidebar(page).getByRole('button', { name: `Starting ${SITE}…`, exact: true });
+  await expect(starting).toBeDisabled();
+  await page.evaluate(() => (globalThis as unknown as { document: { activeElement: { blur?: () => void } | null } }).document.activeElement?.blur?.());
+  await expect(starting).toHaveCSS('opacity', '1');
+  await expect(toggle('Stop')).toBeEnabled({ timeout: 20_000 });
+  await expect(running()).toBeVisible();
+  await otherShown();
+
+  // Row context menu (main builds it from the site id): Stop or Start from the site's state, acting in main.
+  await navette.app.evaluate(({ Menu }) => {
+    const g = globalThis as { __e2eMenus?: unknown[]; __e2eBuild?: typeof Menu.buildFromTemplate };
+    g.__e2eMenus = [];
+    g.__e2eBuild ??= Menu.buildFromTemplate.bind(Menu);
+    Menu.buildFromTemplate = (template) => {
+      g.__e2eMenus!.push(template);
+      return g.__e2eBuild!(template);
+    };
+  });
+  const lastMenu = () =>
+    navette.app.evaluate(() => {
+      const menus = (globalThis as { __e2eMenus?: Array<Array<{ label?: string; type?: string }>> }).__e2eMenus ?? [];
+      return menus.at(-1)?.map((i) => (i.type === 'separator' ? '—' : i.label));
+    });
+  const clickLastMenu = (label: string) =>
+    navette.app.evaluate((_electron, l) => {
+      const menus = (globalThis as { __e2eMenus?: Array<Array<{ label?: string; click?: () => void }>> }).__e2eMenus ?? [];
+      const item = menus.at(-1)?.find((i) => i.label === l);
+      item?.click?.();
+      return !!item;
+    }, label);
+  try {
+    await row(SITE).click({ button: 'right' });
+    await expect.poll(lastMenu).toEqual(['Stop', '—', 'Add to Favorites']);
+    expect(await clickLastMenu('Stop')).toBe(true);
+    await expect(toggle('Start')).toBeEnabled({ timeout: 20_000 });
+    await row(SITE).click({ button: 'right' });
+    await expect.poll(lastMenu).toEqual(['Start', '—', 'Add to Favorites']);
+    expect(await clickLastMenu('Start')).toBe(true);
+    await expect(toggle('Stop')).toBeEnabled({ timeout: 20_000 });
+    await row(OTHER).click({ button: 'right' });
+    await expect.poll(lastMenu).toEqual(['Add to Favorites']);
+  } finally {
+    await navette.app.evaluate(({ Menu }) => {
+      const g = globalThis as { __e2eBuild?: typeof Menu.buildFromTemplate };
+      if (g.__e2eBuild) Menu.buildFromTemplate = g.__e2eBuild;
+    });
+  }
+  await otherShown();
 });
 
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {

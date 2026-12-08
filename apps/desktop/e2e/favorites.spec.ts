@@ -138,7 +138,7 @@ test('favorites: the header star pins a site at the top; search keeps it first; 
   const search = sidebar(page).getByPlaceholder('Search');
   await search.fill('r');
   await expect(sidebar(page).getByRole('group').first()).toHaveAccessibleName('Favorites');
-  await expect(section(page, 'Favorites').getByRole('button')).toHaveText([SITE]);
+  await expect(section(page, 'Favorites').locator('[data-site]')).toHaveText([SITE]);
   await search.fill('');
 
   // Quick Open (File › Quick Open…, ⌘K): the remove command, then the star is off and the section gone.
@@ -237,7 +237,7 @@ test('favorites: kept across a relaunch on the same data; ids of removed sites p
 
   current = await launch(scratch!);
   const { page } = current;
-  await expect(section(page, 'Favorites').getByRole('button')).toHaveText([SITE]);
+  await expect(section(page, 'Favorites').locator('[data-site]')).toHaveText([SITE]);
   await expect.poll(favorites).toEqual([atelier]);
   await row(page, SITE).click();
   await expect(star(page)).toHaveAttribute('aria-pressed', 'true');

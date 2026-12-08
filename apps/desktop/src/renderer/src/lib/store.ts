@@ -18,6 +18,7 @@ import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { UpdateStatus } from '../../../shared/updates';
 import type { WpeSiteSuggestionsView } from '../../../shared/wpe-suggest';
 import { describeSyncResult, isSyncResult } from '../../../shared/sync-view';
+import { isBackgroundJob } from '../../../shared/site-jobs';
 
 export type Sheet =
   | { kind: 'sync'; siteId: string; direction: SyncDirection; envId?: string; autoPreview?: boolean }
@@ -96,6 +97,8 @@ export interface State {
   update?: UpdateStatus;
   /** Screenshot mode only: a staged update status shown instead of `update` (lib/screenshot.ts). */
   updateOverride?: UpdateStatus;
+  /** Screenshot mode only: the sidebar row drawn as hovered (a hidden window has no pointer). */
+  shotHoverSiteId?: string;
 }
 
 export interface DeployRunsState {
@@ -236,10 +239,8 @@ export function jobSummary(s: Pick<State, 'sites'>, job: JobSnapshot): string | 
   return describeSyncResult(r, envName);
 }
 
-/** Preview / table-list / WP Engine API lookup jobs: shown inline where they were asked for, not as activity (unless they fail). */
-export function isBackgroundJob(job: Pick<JobSnapshot, 'kind'>): boolean {
-  return job.kind === 'sync.plan' || job.kind === 'sync.tables' || job.kind === 'deploy.plan' || job.kind.startsWith('wpe.') || job.kind.startsWith('sftp.') || job.kind.startsWith('ftp.');
-}
+/** Background jobs (previews, lookups, connection tests): shared with main's row context menu (shared/site-jobs.ts). */
+export { isBackgroundJob };
 
 export function isActive(job: JobSnapshot | undefined): boolean {
   return !!job && (job.status === 'queued' || job.status === 'running');
