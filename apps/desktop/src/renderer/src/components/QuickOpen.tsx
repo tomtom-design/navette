@@ -1,7 +1,8 @@
-import { Activity, ArrowDownToLine, ArrowUpFromLine, CornerDownLeft, Download, Globe, Play, Search, Settings, Square } from 'lucide-react';
+import { Activity, ArrowDownToLine, ArrowUpFromLine, CornerDownLeft, Download, Globe, Play, Search, Settings, Square, Star, StarOff } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { openShell, openSync, selectSite, siteUrl, toggleRuntime } from '../lib/actions';
+import { compareQuickOpenSites } from '../../../shared/favorites';
+import { openShell, openSync, selectSite, setFavorite, siteUrl, toggleRuntime } from '../lib/actions';
 import { hostOf } from '../lib/format';
 import { getState, setState, useStore } from '../lib/store';
 import { cx, Kbd, StatusDot } from './ui';
@@ -12,9 +13,13 @@ interface Item {
   title: string;
   subtitle?: string;
   dot?: 'running' | 'stopped';
+  /** A favorite site (small star after its name). */
+  favorite?: boolean;
   hint?: string;
   run: () => void;
 }
+
+const NO_FAVORITES: string[] = [];
 
 function score(text: string, q: string): number {
   const t = text.toLowerCase();
@@ -32,6 +37,7 @@ export function QuickOpen() {
   const sites = useStore((s) => s.sites);
   const statuses = useStore((s) => s.statuses);
   const selectedId = useStore((s) => s.selectedSiteId);
+  const favoriteIds = useStore((s) => s.settings?.favoriteSites ?? NO_FAVORITES);
   const [query, setQuery] = useState(() => getState().quickQuery ?? '');
   const [index, setIndex] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
@@ -39,6 +45,8 @@ export function QuickOpen() {
 
   const items = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const favorites = new Set(favoriteIds);
+    // Favorites first among the matching sites, then match quality, running sites, name.
     const siteItems: Array<Item & { s: number }> = sites
       .map((site) => {
         const running = statuses[site.id]?.state === 'running';
@@ -47,18 +55,22 @@ export function QuickOpen() {
           title: site.name,
           subtitle: hostOf(site.localUrl),
           dot: running ? ('running' as const) : ('stopped' as const),
+          favorite: favorites.has(site.id),
           hint: site.id === selectedId ? 'Current' : undefined,
           run: () => selectSite(site.id),
           s: Math.max(score(site.name, q), score(site.slug, q) * 0.9),
         };
       })
       .filter((i) => i.s > 0)
-      .sort((a, b) => b.s - a.s || Number(b.dot === 'running') - Number(a.dot === 'running') || a.title.localeCompare(b.title));
+      .sort((a, b) =>
+        compareQuickOpenSites({ favorite: a.favorite, score: a.s, running: a.dot === 'running', title: a.title }, { favorite: b.favorite, score: b.s, running: b.dot === 'running', title: b.title }),
+      );
 
     const current = sites.find((s) => s.id === selectedId);
     const commands: Item[] = [];
     if (current) {
       const running = statuses[current.id]?.state === 'running';
+      const favorite = favorites.has(current.id);
       commands.push(
         { id: 'cmd:toggle', icon: running ? Square : Play, title: `${running ? 'Stop' : 'Start'} ${current.name}`, hint: '⌘R', run: () => void toggleRuntime(current.id) },
         { id: 'cmd:pull', icon: ArrowDownToLine, title: `Pull into ${current.name}…`, hint: '⇧⌘P', run: () => openSync(current.id, 'pull') },
@@ -76,6 +88,13 @@ export function QuickOpen() {
           },
         });
       }
+      commands.push({
+        id: 'cmd:favorite',
+        icon: favorite ? StarOff : Star,
+        title: favorite ? `Remove ${current.name} from Favorites` : `Add ${current.name} to Favorites`,
+        hint: '⌘D',
+        run: () => void setFavorite(current.id, !favorite),
+      });
     }
     commands.push(
       { id: 'cmd:import', icon: Download, title: 'Import from Local…', hint: '⇧⌘I', run: () => setState({ sheet: { kind: 'import' } }) },
@@ -85,7 +104,7 @@ export function QuickOpen() {
     const q2 = query.trim().toLowerCase();
     const cmdItems = commands.filter((c) => !q2 || score(c.title, q2) > 0);
     return { sites: siteItems.slice(0, q ? 12 : 8), commands: cmdItems.slice(0, q ? 4 : 6) };
-  }, [sites, statuses, selectedId, query]);
+  }, [sites, statuses, selectedId, favoriteIds, query]);
 
   const flat = [...items.sites, ...items.commands];
   const active = Math.min(index, Math.max(0, flat.length - 1));
@@ -118,7 +137,12 @@ export function QuickOpen() {
         ) : Icon ? (
           <Icon className={cx('size-[17px]', i === active ? 'text-white' : 'text-fg-2')} strokeWidth={1.8} />
         ) : null}
-        <span className="min-w-0 flex-1 truncate text-[14px]">{item.title}</span>
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="truncate text-[14px]">{item.title}</span>
+          {item.favorite && (
+            <Star aria-label="Favorite" role="img" className={cx('size-3 shrink-0', i === active ? 'fill-white text-white' : 'fill-yellow-dot text-yellow')} strokeWidth={1.8} />
+          )}
+        </span>
         {item.subtitle && <span className={cx('truncate text-[12px]', i === active ? 'text-white/70' : 'text-fg-3')}>{item.subtitle}</span>}
         {item.hint && <span className={cx('shrink-0 text-[11.5px]', i === active ? 'text-white/80' : 'text-fg-3')}>{item.hint}</span>}
       </button>
@@ -127,7 +151,7 @@ export function QuickOpen() {
 
   return (
     <div className="anim-fade fixed inset-0 z-50 flex justify-center bg-black/10 pt-[14vh] dark:bg-black/30" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="anim-sheet flex h-fit max-h-[62vh] w-[620px] flex-col overflow-hidden rounded-[14px] border border-card-border bg-bg/95 shadow-[var(--sheet-shadow)] backdrop-blur-xl">
+      <div data-quick-open className="anim-sheet flex h-fit max-h-[62vh] w-[620px] flex-col overflow-hidden rounded-[14px] border border-card-border bg-bg/95 shadow-[var(--sheet-shadow)] backdrop-blur-xl">
         <div className="flex h-[54px] shrink-0 items-center gap-3 border-b border-sep px-4">
           <Search className="size-5 text-fg-3" strokeWidth={2} />
           <input

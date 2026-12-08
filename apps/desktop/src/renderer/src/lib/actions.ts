@@ -4,7 +4,7 @@ import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { isSyncResult } from '../../../shared/sync-view';
 import type { MenuCommand, ShellTarget, Site, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { api, errorMessage, onEvent } from './api';
-import { aboutSheet, activeJobForSite, addJobEvents, getState, isBackgroundJob, isSetUp, jobSummary, setState, toast, upsertJob } from './store';
+import { aboutSheet, activeJobForSite, addJobEvents, getState, isBackgroundJob, isFavorite, isSetUp, jobSummary, setState, toast, upsertJob } from './store';
 import type { Sheet } from './store';
 
 let booted = false;
@@ -291,6 +291,25 @@ export function openDeploy(siteId: string, envId: string): void {
   setState({ sheet: { kind: 'deploy', siteId, envId }, quickOpen: false });
 }
 
+/** Add a site to the favorites or remove it (main checks the site; settings-changed updates every window). */
+export async function setFavorite(siteId: string, favorite: boolean): Promise<void> {
+  try {
+    setState({ settings: await api.settings.setFavorite(siteId, favorite) });
+  } catch (err) {
+    toast({ kind: 'error', title: favorite ? 'Could not add to Favorites' : 'Could not remove from Favorites', message: errorMessage(err) });
+  }
+}
+
+/** The header star, Quick Open and Site › Toggle Favorite (⌘D). */
+export function toggleFavorite(siteId: string): Promise<void> {
+  return setFavorite(siteId, !isFavorite(getState(), siteId));
+}
+
+/** Sidebar row context menu: main shows it natively (the renderer sends only the site id). */
+export function showSiteMenu(siteId: string): void {
+  void api.sites.showMenu(siteId).catch(() => undefined);
+}
+
 export function openActivity(jobId?: string): void {
   setState((s) => ({ activity: { open: true, jobId: jobId ?? s.activity.jobId } }));
 }
@@ -359,6 +378,9 @@ export function runCommand(command: MenuCommand): void {
       return;
     case 'site.editor':
       void openShell({ kind: 'editor', siteId });
+      return;
+    case 'site.favorite':
+      void toggleFavorite(siteId);
       return;
   }
 }

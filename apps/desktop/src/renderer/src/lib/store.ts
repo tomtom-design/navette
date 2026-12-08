@@ -267,6 +267,11 @@ export function waitForJob(jobId: string, signal?: AbortSignal): Promise<JobSnap
 }
 
 /** True once the site may run (a Local import must be copied first). Unknown counts as set up. */
+/** The site is a favorite (pinned at the top of the sidebar, first in Quick Open). */
+export function isFavorite(s: Pick<State, 'settings'>, siteId: string): boolean {
+  return s.settings?.favoriteSites.includes(siteId) ?? false;
+}
+
 export function isSetUp(s: Pick<State, 'setup'>, siteId: string): boolean {
   const state = s.setup[siteId];
   return state === undefined || state === 'set-up';

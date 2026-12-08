@@ -31,6 +31,7 @@
   --red-dot: #ff3b30;
   --red-soft: rgb(255 59 48 / 0.1);
   --yellow: #a47b00;
+  --yellow-dot: #ffcc00;
   --yellow-soft: rgb(255 204 0 / 0.18);
   --purple: #8944ab;
   --purple-soft: rgb(175 82 222 / 0.12);
@@ -75,6 +76,7 @@
     --red-dot: #ff453a;
     --red-soft: rgb(255 69 58 / 0.17);
     --yellow: #ffd60a;
+    --yellow-dot: #ffd60a;
     --yellow-soft: rgb(255 214 10 / 0.14);
     --purple: #d08cf5;
     --purple-soft: rgb(191 90 242 / 0.18);
@@ -119,6 +121,7 @@
   --color-red-dot: var(--red-dot);
   --color-red-soft: var(--red-soft);
   --color-yellow: var(--yellow);
+  --color-yellow-dot: var(--yellow-dot);
   --color-yellow-soft: var(--yellow-soft);
   --color-purple: var(--purple);
   --color-purple-soft: var(--purple-soft);

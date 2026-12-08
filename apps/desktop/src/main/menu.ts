@@ -39,7 +39,7 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
       submenu: [
         cmd('New Site…', 'site.new', 'CmdOrCtrl+N'),
         { type: 'separator' },
-        cmd('Quick Open…', 'quick-open', 'CmdOrCtrl+K'),
+        { id: 'quick-open', ...cmd('Quick Open…', 'quick-open', 'CmdOrCtrl+K') },
         cmd('Import from Local…', 'import.local', 'CmdOrCtrl+Shift+I'),
         { type: 'separator' },
         { role: 'close' },
@@ -59,6 +59,9 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
         cmd('Open WP Admin', 'site.admin', 'CmdOrCtrl+Shift+A'),
         cmd('Show in Finder', 'site.reveal', 'CmdOrCtrl+Shift+F'),
         cmd('Open in Editor', 'site.editor', 'CmdOrCtrl+Shift+E'),
+        { type: 'separator' },
+        // ⌘D: Safari's "Add Bookmark"; free here (no Edit or Window menu item uses it).
+        { id: 'site-favorite', ...cmd('Toggle Favorite', 'site.favorite', 'CmdOrCtrl+D') },
       ],
     },
     {

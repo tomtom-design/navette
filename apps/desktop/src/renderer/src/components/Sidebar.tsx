@@ -1,22 +1,15 @@
 import { Activity, Download, Plus, Search, Settings, X } from 'lucide-react';
-import { useMemo, useRef } from 'react';
+import { useId, useMemo, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
+import { sidebarSections } from '../../../shared/favorites';
 import type { Site } from '../../../shared/types';
-import { openNewSite, selectSite } from '../lib/actions';
+import { openNewSite, selectSite, showSiteMenu } from '../lib/actions';
 import { activeJobForSite, isActive, isBackgroundJob, setState, useStore } from '../lib/store';
 import type { State } from '../lib/store';
 import { cx, IconButton, Kbd, StatusDot } from './ui';
 import { UpdatePill } from './Updates';
 
-function matches(site: Site, q: string): boolean {
-  if (!q) return true;
-  const needle = q.toLowerCase();
-  return (
-    site.name.toLowerCase().includes(needle) ||
-    site.slug.includes(needle) ||
-    site.environments.some((e) => e.host.type === 'wpengine' && e.host.install?.includes(needle))
-  );
-}
+const NO_FAVORITES: string[] = [];
 
 export function Sidebar() {
   const sites = useStore((s) => s.sites);
@@ -26,16 +19,17 @@ export function Sidebar() {
   const search = useStore((s) => s.search);
   const selected = useStore((s) => s.selectedSiteId);
   const activityOpen = useStore((s) => s.activity.open);
+  const favoriteIds = useStore((s) => s.settings?.favoriteSites ?? NO_FAVORITES);
   const runningJobs = useMemo(() => Object.values(jobs).filter((j) => isActive(j) && !isBackgroundJob(j)).length, [jobs]);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const filtered = useMemo(() => sites.filter((s) => matches(s, search.trim())), [sites, search]);
-  // Local sites not copied yet get their own section, last (they cannot start before the setup).
-  const notSetUp = filtered.filter((s) => setup[s.id] !== undefined && setup[s.id] !== 'set-up');
-  const ready = filtered.filter((s) => !notSetUp.includes(s));
-  const running = ready.filter((s) => statuses[s.id]?.state === 'running');
-  const rest = ready.filter((s) => statuses[s.id]?.state !== 'running');
-  const ordered = [...running, ...rest, ...notSetUp];
+  // Favorites first (alphabetical), then Running, Sites and Not Set Up (Local sites not copied yet: they cannot start before the setup).
+  const { favorites, running, rest, notSetUp } = useMemo(
+    () => sidebarSections(sites, { favorites: favoriteIds, statuses, setup, search }),
+    [sites, favoriteIds, statuses, setup, search],
+  );
+  const ordered = [...favorites, ...running, ...rest, ...notSetUp];
+  const isNotSetUp = (site: Site) => setup[site.id] !== undefined && setup[site.id] !== 'set-up';
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
@@ -81,25 +75,15 @@ export function Sidebar() {
       </div>
 
       <div ref={listRef} tabIndex={0} onKeyDown={onKeyDown} className="scroll-thin min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 focus:outline-none">
-        {running.length > 0 && (
-          <>
-            <SectionLabel count={running.length}>Running</SectionLabel>
-            {running.map((site) => (
-              <SiteRow key={site.id} site={site} selected={site.id === selected} />
-            ))}
-          </>
-        )}
-        {rest.length > 0 && (
-          <SectionLabel count={rest.length}>{search ? 'Results' : running.length || notSetUp.length ? 'Sites' : 'All Sites'}</SectionLabel>
-        )}
-        {rest.map((site) => (
-          <SiteRow key={site.id} site={site} selected={site.id === selected} />
-        ))}
-        {notSetUp.length > 0 && <SectionLabel count={notSetUp.length}>Not Set Up</SectionLabel>}
-        {notSetUp.map((site) => (
-          <SiteRow key={site.id} site={site} selected={site.id === selected} notSetUp />
-        ))}
-        {filtered.length === 0 && sites.length > 0 && <div className="px-2.5 py-2 text-[12px] text-fg-3">No site matches “{search}”.</div>}
+        <Section label="Favorites" sites={favorites} selected={selected} notSetUp={isNotSetUp} />
+        <Section label="Running" sites={running} selected={selected} />
+        <Section
+          label={search ? 'Results' : favorites.length || running.length || notSetUp.length ? 'Sites' : 'All Sites'}
+          sites={rest}
+          selected={selected}
+        />
+        <Section label="Not Set Up" sites={notSetUp} selected={selected} notSetUp={() => true} />
+        {ordered.length === 0 && sites.length > 0 && <div className="px-2.5 py-2 text-[12px] text-fg-3">No site matches “{search}”.</div>}
         {sites.length === 0 && <div className="px-2.5 py-2 text-[12px] text-fg-3">No sites yet.</div>}
       </div>
 
@@ -126,11 +110,19 @@ export function Sidebar() {
   );
 }
 
-function SectionLabel({ children, count }: { children: string; count: number }) {
+/** A titled group of rows (hidden when empty); its accessible name is the title, without the count. */
+function Section({ label, sites, selected, notSetUp }: { label: string; sites: Site[]; selected: string | undefined; notSetUp?: (site: Site) => boolean }) {
+  const id = useId();
+  if (sites.length === 0) return null;
   return (
-    <div className="flex items-center justify-between px-2.5 pt-3 pb-1 text-[11px] font-semibold text-fg-3">
-      <span>{children}</span>
-      <span className="tabular font-medium">{count}</span>
+    <div role="group" aria-labelledby={id} data-sidebar-section={label}>
+      <div className="flex items-center justify-between px-2.5 pt-3 pb-1 text-[11px] font-semibold text-fg-3">
+        <span id={id}>{label}</span>
+        <span className="tabular font-medium">{sites.length}</span>
+      </div>
+      {sites.map((site) => (
+        <SiteRow key={site.id} site={site} selected={site.id === selected} notSetUp={notSetUp?.(site)} />
+      ))}
     </div>
   );
 }
@@ -152,6 +144,11 @@ function SiteRow({ site, selected, notSetUp }: { site: Site; selected: boolean; 
       data-site={site.id}
       onClick={() => selectSite(site.id)}
       onDoubleClick={() => selectSite(site.id)}
+      // Right click (or VoiceOver's VO-⇧-M): Add to / Remove from Favorites, a native menu built in main. Keyboard: ⌘D, the header star, Quick Open.
+      onContextMenu={(e) => {
+        e.preventDefault();
+        showSiteMenu(site.id);
+      }}
       className={cx(
         'group flex h-[30px] w-full items-center gap-2.5 rounded-[6px] px-2.5 text-left',
         selected ? 'bg-selection text-white' : 'hover:bg-fill',

@@ -98,10 +98,22 @@ export interface CreateServiceOptions {
   /** Native file picker (Settings > Connections: Navette's SSH public key). Undefined when cancelled. */
   chooseFile?: ChooseFile;
   /**
+   * Native context menu at the pointer (main: Menu.popup; a background launch shows none). The service
+   * builds the items from a fixed list; a click runs in main.
+   */
+  popupMenu?: (items: ContextMenuItem[]) => void;
+  /**
    * Auto-update: the updater (release builds launched by a person) or why this launch has none.
    * Absent: disabled as `unpackaged`. Main calls `updater.start()` once the window is up.
    */
   updates?: { adapter?: UpdaterAdapter; disabledReasons?: UpdateDisabledReason[]; log?: (line: string) => void };
+}
+
+/** One item of a native context menu (sidebar rows). */
+export interface ContextMenuItem {
+  id: 'favorite-add' | 'favorite-remove';
+  label: string;
+  click: () => void;
 }
 
 /** The service plus main-process-only hooks (events, teardown). */
@@ -416,6 +428,29 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     return next;
   };
 
+  /** Favorites of sites no longer in the registry are dropped (first settings read, then whenever the site list changes). */
+  const pruneFavorites = async (): Promise<void> => {
+    const next = await settings.pruneFavorites(async () => (await registry.listSites()).map((s) => s.id));
+    if (next) applySettings(next);
+  };
+  let firstPrune: Promise<void> | undefined;
+  const loadSettings = async (): Promise<Settings> => {
+    // Best effort: an unreadable registry must not keep the settings (theme, window) from loading.
+    await (firstPrune ??= pruneFavorites().catch(() => undefined));
+    return settings.get();
+  };
+  events.on((e) => {
+    if (e.type === 'sites-changed') void pruneFavorites().catch(() => undefined);
+  });
+
+  const setFavorite = async (siteId: string, favorite: boolean): Promise<Settings> => {
+    await loadSettings();
+    const site = await registry.getSite(siteId);
+    // Only a site of the registry becomes a favorite; a gone one can still be removed.
+    if (favorite && !site) throw new NavetteError('SITE_NOT_FOUND', `No site "${siteId}"`);
+    return applySettings(await settings.setFavorite(site?.id ?? siteId, favorite));
+  };
+
   /** Settings > Connections: Navette's SSH identity (status from the backend, picker in main). */
   const connections = createConnections({
     settings,
@@ -447,7 +482,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     },
 
     settings: {
-      get: () => settings.get(),
+      get: loadSettings,
       update: async (patch) => applySettings(await settings.update(patch)),
       editors: () => Promise.resolve(shell.editors()),
       terminals: () => Promise.resolve(shell.terminals()),
@@ -466,6 +501,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         return applySettings(await settings.setSitesRoot(tildify(dir, home)));
       },
       resetSitesRoot: async () => applySettings(await settings.setSitesRoot(DEFAULT_SETTINGS.sitesRoot)),
+      setFavorite,
     },
 
     wpengine: {
@@ -532,6 +568,19 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       },
       hints: async (id) => local.hints(await requireSite(id)),
       theme: async (id) => themeInfo(await requireSite(id)),
+      showMenu: async (id) => {
+        const site = await requireSite(id);
+        if (!opts.popupMenu) throw new NavetteError('MENU_UNAVAILABLE', 'No context menu here.');
+        const favorite = (await loadSettings()).favoriteSites.includes(site.id);
+        // A fixed list: nothing from the renderer but the site id.
+        opts.popupMenu([
+          {
+            id: favorite ? 'favorite-remove' : 'favorite-add',
+            label: favorite ? 'Remove from Favorites' : 'Add to Favorites',
+            click: () => void setFavorite(site.id, !favorite).catch(() => undefined),
+          },
+        ]);
+      },
 
       newChoices: async () => {
         const choices = await newSiteBackend().choices();

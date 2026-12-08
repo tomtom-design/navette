@@ -620,7 +620,26 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     // Main sets NAVETTE_DEMO_SFTP=hostkey-changed: the server presents another key than the pinned one.
     return sftpEnvScene('[data-sftp-hostkey="changed"]');
   },
+  async 'sidebar-favorites'() {
+    reset();
+    // Two favorites with different rows: running, and stopped with the "needs install name" badge.
+    const showcase = shotSite('showcase');
+    const needsInstall = shotSite('needsInstall');
+    if (!showcase || !needsInstall) return false;
+    await setFavorites([showcase.id, needsInstall.id]);
+    await show(showcase);
+    if (!(await ensureRunning(showcase))) return false;
+    const favorites = () => [...document.querySelectorAll('[data-sidebar-section="Favorites"] [data-site]')].map((el) => el.getAttribute('data-site'));
+    return waitFor(() => favorites().length === 2 && favorites().includes(showcase.id) && !!document.querySelector('[data-favorite="on"]'));
+  },
 };
+
+/** Exactly these favorites (main's settings, then the store): the favorites scene sets two, every other scene none. */
+async function setFavorites(ids: string[]): Promise<void> {
+  const current = getState().settings?.favoriteSites ?? [];
+  for (const id of current) if (!ids.includes(id)) setState({ settings: await api.settings.setFavorite(id, false) });
+  for (const id of ids) if (!current.includes(id)) setState({ settings: await api.settings.setFavorite(id, true) });
+}
 
 /**
  * Save (or clear) the code deploy settings of the theme site's environments, from the demo's detection,
@@ -690,6 +709,8 @@ export function installScreenshotDriver(): void {
     try {
       // Main may have reset the demo engines (new theme pass): start from fresh sites, setup states and statuses.
       await refreshSites();
+      // Favorites persist in the scratch settings: only their own scene shows some.
+      if (scene !== 'sidebar-favorites') await setFavorites([]);
       ok = await run();
     } catch (err) {
       console.error(`[screenshots] scene ${scene} failed`, err);

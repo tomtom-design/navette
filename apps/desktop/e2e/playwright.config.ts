@@ -19,7 +19,8 @@ export default defineConfig({
   outputDir: path.join(tmpdir(), 'navette-e2e-results'),
   projects: [
     // screenshots.spec.ts: screenshot mode on fresh scratch data, every scene ready (about 50 s).
-    { name: 'smoke', testMatch: ['smoke.spec.ts', 'screenshots.spec.ts'] },
+    // favorites.spec.ts: its own app (its last test relaunches it on the same scratch data).
+    { name: 'smoke', testMatch: ['smoke.spec.ts', 'favorites.spec.ts', 'screenshots.spec.ts'] },
     { name: 'packaged', testMatch: 'packaged.spec.ts' },
   ],
 });

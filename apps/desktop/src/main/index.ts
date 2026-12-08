@@ -358,6 +358,17 @@ async function main(): Promise<void> {
       const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
       return res.canceled ? undefined : res.filePaths[0];
     },
+    // Sidebar row context menu: the service's fixed items, shown at the pointer.
+    popupMenu: (items) => {
+      const menu = Menu.buildFromTemplate(items.map((item) => ({ id: item.id, label: item.label, click: item.click })));
+      // A native menu would pop up on screen: a background launch skips it (as if dismissed).
+      if (background) {
+        console.warn(`[navette] background launch: context menu skipped (${items.map((i) => i.label).join(', ')})`);
+        return;
+      }
+      const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+      menu.popup(win ? { window: win } : {});
+    },
   });
   service = svc;
   applyTheme(await svc.settings.get());

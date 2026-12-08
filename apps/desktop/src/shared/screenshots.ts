@@ -59,6 +59,8 @@ export const SCREENSHOT_SCENES = [
   'env-sftp',
   'env-sftp-test-ok',
   'env-sftp-hostkey-changed',
+  // Favorites (T47): two sites pinned at the top of the sidebar, the selected one's star on. Other scenes show none.
+  'sidebar-favorites',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

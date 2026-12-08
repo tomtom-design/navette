@@ -136,7 +136,7 @@ In attach mode, main-process logs are not captured (they are in Simon's terminal
 ## E2E suite (Playwright for Electron)
 
 ```bash
-pnpm --filter desktop e2e            # builds core and the app, then e2e/smoke.spec.ts (about 40 s) and e2e/screenshots.spec.ts (about 90 s): about 2.5 min; keep new scenes cheap
+pnpm --filter desktop e2e            # builds core and the app, then e2e/smoke.spec.ts (about 40 s), e2e/favorites.spec.ts (about 5 s, relaunches its app) and e2e/screenshots.spec.ts (about 90 s): about 2.5 min; keep new scenes cheap
 pnpm --filter desktop e2e:packaged   # release:build:unsigned (dmg, zip, latest-mac.yml, fused ad hoc app), then launches it hidden: fuses, debug switches refused, no CDP
 pnpm --filter desktop exec playwright test -c e2e/playwright.config.ts --project smoke -g "import wizard"   # one test (build first)
 ```
@@ -156,7 +156,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 98 PNGs = 49 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 100 PNGs = 50 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 

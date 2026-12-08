@@ -1,7 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { atomicWriteFile, DEFAULT_SITES_ROOT, isNotFound } from '@navette/core';
+import { atomicWriteFile, DEFAULT_SITES_ROOT, IdSchema, isNotFound, NavetteError } from '@navette/core';
 import { z } from 'zod';
+import { MAX_FAVORITES, pruneFavorites, withFavorite } from '../../shared/favorites.js';
 import type { Settings, SettingsPatch, SshIdentitySettings } from '../../shared/types.js';
 import { claudeCommandProblem, DEFAULT_CLAUDE_COMMAND, normalizeClaudeCommand } from './theme.js';
 
@@ -46,6 +47,14 @@ const StoredSshIdentitySchema = z.object({
   agentSocket: SshPathSchema.optional().catch(undefined),
 });
 
+/**
+ * Favorite site ids. On read, entries that are not ids and repeats are dropped, the rest kept (a
+ * hand-edited file loses only its bad entries).
+ */
+const StoredFavoriteSitesSchema = z
+  .array(z.unknown())
+  .transform((ids) => [...new Set(ids.filter((v): v is string => IdSchema.safeParse(v).success))].slice(0, MAX_FAVORITES));
+
 export const SettingsSchema = z.object({
   theme: z.enum(['system', 'light', 'dark']),
   editor: z.enum(['auto', 'vscode', 'cursor']),
@@ -56,10 +65,14 @@ export const SettingsSchema = z.object({
   sitesRoot: SitesRootSchema,
   sshIdentity: StoredSshIdentitySchema,
   checkForUpdates: z.boolean(),
+  favoriteSites: StoredFavoriteSitesSchema,
 });
 
-/** What the renderer may patch: everything but sitesRoot and sshIdentity (paths never come from the renderer). */
-export const SettingsPatchSchema = SettingsSchema.omit({ sitesRoot: true, sshIdentity: true }).partial().strict();
+/**
+ * What the renderer may patch: everything but sitesRoot and sshIdentity (paths never come from the
+ * renderer) and favoriteSites (settings.setFavorite, checked against the registry in main).
+ */
+export const SettingsPatchSchema = SettingsSchema.omit({ sitesRoot: true, sshIdentity: true, favoriteSites: true }).partial().strict();
 
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system',
@@ -72,12 +85,16 @@ export const DEFAULT_SETTINGS: Settings = {
   sshIdentity: {},
   // Absent from files written before T38: read field by field, so they get this default.
   checkForUpdates: true,
+  // Absent from files written before T47: no favorites.
+  favoriteSites: [],
 };
 
 /** Desktop preferences, `<dataDir>/desktop-settings.json` (no secrets ever go here). */
 export class SettingsStore {
   readonly filePath: string;
   private cache: Settings | undefined;
+  /** Writes run one at a time (favorites are pruned in the background while the user changes settings). */
+  private writes: Promise<unknown> = Promise.resolve();
 
   constructor(dataDir: string) {
     this.filePath = path.join(dataDir, 'desktop-settings.json');
@@ -102,27 +119,62 @@ export class SettingsStore {
     return this.cache;
   }
 
-  async update(patch: SettingsPatch): Promise<Settings> {
-    const next = SettingsSchema.parse({ ...(await this.get()), ...SettingsPatchSchema.parse(patch) });
-    await atomicWriteFile(this.filePath, JSON.stringify(next, null, 2) + '\n');
-    this.cache = next;
-    return next;
+  update(patch: SettingsPatch): Promise<Settings> {
+    return this.write((current) => ({ ...current, ...SettingsPatchSchema.parse(patch) }));
   }
 
   /** Main only (folder picker / reset): `~/…` or absolute. */
-  async setSitesRoot(sitesRoot: string): Promise<Settings> {
-    const next = SettingsSchema.parse({ ...(await this.get()), sitesRoot: SitesRootSchema.parse(sitesRoot) });
-    await atomicWriteFile(this.filePath, JSON.stringify(next, null, 2) + '\n');
-    this.cache = next;
-    return next;
+  setSitesRoot(sitesRoot: string): Promise<Settings> {
+    return this.write((current) => ({ ...current, sitesRoot: SitesRootSchema.parse(sitesRoot) }));
   }
 
   /** Main only (Settings > Connections): `~/…` or absolute paths; an absent field means core's default. */
-  async setSshIdentity(sshIdentity: SshIdentitySettings): Promise<Settings> {
-    const next = SettingsSchema.parse({ ...(await this.get()), sshIdentity: SshIdentityInputSchema.parse(sshIdentity) });
-    await atomicWriteFile(this.filePath, JSON.stringify(next, null, 2) + '\n');
-    this.cache = next;
-    return next;
+  setSshIdentity(sshIdentity: SshIdentitySettings): Promise<Settings> {
+    return this.write((current) => ({ ...current, sshIdentity: SshIdentityInputSchema.parse(sshIdentity) }));
+  }
+
+  /** Main only, once it checked the site is in the registry: add (last) or remove a favorite. No change, no write. */
+  async setFavorite(siteId: string, favorite: boolean): Promise<Settings> {
+    const id = IdSchema.parse(siteId);
+    return this.write((current) => {
+      const ids = withFavorite(current.favoriteSites, id, favorite);
+      if (ids === current.favoriteSites) return undefined;
+      if (ids.length > MAX_FAVORITES) throw new NavetteError('FAVORITES_FULL', `Navette keeps at most ${MAX_FAVORITES} favorites.`);
+      return { ...current, favoriteSites: [...ids] };
+    });
+  }
+
+  /**
+   * Drop the favorites whose site is not in the registry (`knownIds`, read once this write's turn
+   * comes). Resolves with the new settings, or undefined when none was dropped.
+   */
+  async pruneFavorites(knownIds: () => Promise<Iterable<string>>): Promise<Settings | undefined> {
+    let changed = false;
+    const next = await this.write(async (current) => {
+      const ids = pruneFavorites(current.favoriteSites, new Set(await knownIds()));
+      if (ids === current.favoriteSites) return undefined;
+      changed = true;
+      return { ...current, favoriteSites: [...ids] };
+    });
+    return changed ? next : undefined;
+  }
+
+  /**
+   * One write at a time: `change` gets the current settings and returns the next ones (validated
+   * before anything is written), or undefined to leave the file alone.
+   */
+  private write(change: (current: Settings) => Settings | undefined | Promise<Settings | undefined>): Promise<Settings> {
+    const run = this.writes.then(async () => {
+      const current = await this.get();
+      const proposed = await change(current);
+      if (!proposed) return current;
+      const next = SettingsSchema.parse(proposed);
+      await atomicWriteFile(this.filePath, JSON.stringify(next, null, 2) + '\n');
+      this.cache = next;
+      return next;
+    });
+    this.writes = run.catch(() => undefined);
+    return run;
   }
 }
 

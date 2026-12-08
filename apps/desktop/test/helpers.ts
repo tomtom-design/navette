@@ -14,7 +14,7 @@ import { DemoSync } from '../src/main/service/demo/sync.js';
 import { DemoWpe } from '../src/main/service/demo/wpe.js';
 import type { DeployBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
 import { createNavetteService } from '../src/main/service/service.js';
-import type { NavetteServiceHost } from '../src/main/service/service.js';
+import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
 import type { ShellAdapter } from '../src/main/service/shell.js';
 
 export const T_LOCAL_PULL = Date.UTC(2026, 10, 20, 20, 37, 9);
@@ -146,6 +146,8 @@ export async function createTestService(
     sftp?: (demo: DemoSftp) => SftpBackend;
     /** Process env the demo SFTP backend reads (NAVETTE_DEMO_SFTP); default empty. */
     sftpEnv?: NodeJS.ProcessEnv;
+    /** Native context menu stand-in (sites.showMenu). */
+    popupMenu?: (items: ContextMenuItem[]) => void;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -180,6 +182,7 @@ export async function createTestService(
     now: () => clock.now,
     home: path.join(fx.base, 'home'),
     ...(opts.chooseFolder ? { chooseFolder: opts.chooseFolder } : {}),
+    ...(opts.popupMenu ? { popupMenu: opts.popupMenu } : {}),
   });
   return { fx, service, registry, shell, clock, sftp };
 }

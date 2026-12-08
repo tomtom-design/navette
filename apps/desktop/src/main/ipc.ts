@@ -168,6 +168,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'settings.terminals': none,
   'settings.chooseSitesRoot': none,
   'settings.resetSitesRoot': none,
+  // Favorites: a site id and a flag; main checks the site is in the registry before adding it.
+  'settings.setFavorite': z.tuple([IdSchema, z.boolean()]),
   // References only (op://, validated with core's parser); `keychain:` refs are generated in main.
   'wpengine.status': none,
   'wpengine.saveRefs': z.tuple([WpeRefsInputSchema]),
@@ -192,6 +194,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sites.update': z.tuple([IdSchema, SiteUpdateSchema]),
   'sites.hints': id,
   'sites.theme': id,
+  // Sidebar row context menu: the site id only (main builds the items and acts on the click).
+  'sites.showMenu': id,
   // New site: a draft without password or path; then the plan id main keeps, plus the password (once).
   'sites.newChoices': none,
   'sites.planNew': z.tuple([NewSiteDraftSchema]),

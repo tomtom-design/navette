@@ -104,10 +104,18 @@ export interface Settings {
   sshIdentity: SshIdentitySettings;
   /** Check for updates ~30 s after launch and every 6 h (release builds only; manual checks work either way). */
   checkForUpdates: boolean;
+  /**
+   * Favorite sites (ids), pinned at the top of the sidebar and first in Quick Open. Changed through
+   * settings.setFavorite only (main checks the site exists); ids of removed sites are pruned.
+   */
+  favoriteSites: string[];
 }
 
-/** What the renderer may change directly (sitesRoot goes through settings.chooseSitesRoot / resetSitesRoot). */
-export type SettingsPatch = Partial<Omit<Settings, 'sitesRoot' | 'sshIdentity'>>;
+/**
+ * What the renderer may change directly (sitesRoot goes through settings.chooseSitesRoot / resetSitesRoot,
+ * favorites through settings.setFavorite).
+ */
+export type SettingsPatch = Partial<Omit<Settings, 'sitesRoot' | 'sshIdentity' | 'favoriteSites'>>;
 
 export interface EditorInfo {
   id: EditorId;
@@ -332,6 +340,8 @@ export type MenuCommand =
   | 'site.admin'
   | 'site.reveal'
   | 'site.editor'
+  /** Site › Toggle Favorite (⌘D): the selected site. */
+  | 'site.favorite'
   | 'activity.toggle'
   | 'import.local'
   | 'settings.open'
@@ -372,6 +382,8 @@ export interface NavetteService {
     /** Folder picker shown by main; resolves with the settings (unchanged when cancelled). */
     chooseSitesRoot(): Promise<Settings>;
     resetSitesRoot(): Promise<Settings>;
+    /** Add a site to the favorites (it must be in the registry) or remove it; pushes settings-changed. */
+    setFavorite(siteId: string, favorite: boolean): Promise<Settings>;
   };
   /** WP Engine API: credentials (references only) and install lookup. No method ever returns a secret value. */
   wpengine: {
@@ -419,6 +431,11 @@ export interface NavetteService {
     hints(id: string): Promise<SiteHints>;
     /** Active theme (asks WordPress when the site runs) and what its buttons launch. */
     theme(id: string): Promise<SiteThemeInfo>;
+    /**
+     * Sidebar row context menu: main builds it from a fixed item list (Add to / Remove from Favorites)
+     * and shows it natively at the pointer; resolves once shown. A click acts in main.
+     */
+    showMenu(id: string): Promise<void>;
     /** New site: PHP / web server / database choices of the installed DDEV, and the defaults. */
     newChoices(): Promise<NewSiteChoicesView>;
     /** New site: read-only plan of a draft (no password, no path); kept in main under its `id`. */

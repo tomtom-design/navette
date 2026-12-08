@@ -15,6 +15,7 @@ import {
   RotateCw,
   Square,
   SquareTerminal,
+  Star,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useMemo } from 'react';
@@ -23,9 +24,9 @@ import type { SiteSetupState } from '../../../shared/adopt';
 import { RUNTIME_EDIT_TITLES, runtimeEditBlocker } from '../../../shared/runtime-edit';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { JobSnapshot, RuntimeSiteStatus, Site } from '../../../shared/types';
-import { loadTheme, openRuntimeEdit, openSetup, openShell, openSync, openTheme, restartRuntime, siteUrl, toggleRuntime } from '../lib/actions';
+import { loadTheme, openRuntimeEdit, openSetup, openShell, openSync, openTheme, restartRuntime, siteUrl, toggleFavorite, toggleRuntime } from '../lib/actions';
 import { hostOf, relativeTime, shortDate, tildify } from '../lib/format';
-import { activeJobForSite, setState, toast, useStore } from '../lib/store';
+import { activeJobForSite, isFavorite, setState, toast, useStore } from '../lib/store';
 import { EnvironmentCard } from './EnvironmentCard';
 import { RecentSyncs } from './RecentSyncs';
 import { Badge, Button, cx, Group, IconButton, Row, SectionTitle, Spinner, StatusDot } from './ui';
@@ -140,6 +141,7 @@ export function SiteView({ site }: { site: Site }) {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2.5">
             <h1 className="truncate text-[24px] leading-tight font-bold tracking-[-0.01em]">{site.name}</h1>
+            <FavoriteButton siteId={site.id} />
             <RuntimeBadge status={status} busy={!!runtimeJob || !!editJob} setup={setupState} settingUp={!!adoptJob} />
           </div>
           <div className="mt-1 flex items-center gap-1.5 text-[13px]">
@@ -458,6 +460,27 @@ function CopiedFromRow({ site }: { site: Site }) {
         </Button>
       </div>
     </Row>
+  );
+}
+
+/** The header's star: a toggle button (aria-pressed), same as Site › Toggle Favorite (⌘D). */
+function FavoriteButton({ siteId }: { siteId: string }) {
+  const favorite = useStore((s) => isFavorite(s, siteId));
+  return (
+    <button
+      type="button"
+      aria-pressed={favorite}
+      aria-label="Favorite"
+      title={favorite ? 'Remove from Favorites (⌘D)' : 'Add to Favorites (⌘D)'}
+      onClick={() => void toggleFavorite(siteId)}
+      data-favorite={favorite ? 'on' : 'off'}
+      className={cx(
+        '-mx-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-fill active:bg-fill-hover',
+        favorite ? 'text-yellow' : 'text-fg-3 hover:text-fg-2',
+      )}
+    >
+      <Star className={cx('size-[17px]', favorite && 'fill-yellow-dot')} strokeWidth={favorite ? 1.6 : 1.8} />
+    </button>
   );
 }
 
