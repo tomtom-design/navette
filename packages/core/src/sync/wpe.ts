@@ -61,7 +61,7 @@ export async function createWpeBackupPoint(steps: WpeApiSteps, scope: string, si
     const e = serializeError(err);
     throw new NavetteError('SYNC_BACKUP_FAILED', `WP Engine backup point failed: ${e.message} (push aborted: nothing was written)`, {
       cause: err,
-      ...(e.code ? { details: { code: e.code } } : {}),
+      ...(e.code || e.details ? { details: { ...(e.code ? { code: e.code } : {}), ...e.details } } : {}),
     });
   }
 }

@@ -282,6 +282,30 @@ describe('backups and cache purge', () => {
     expect(api.calls.filter((x) => x.path === '/installs')).toHaveLength(1);
   });
 
+  it('createBackup accepts a response with only an id, or an empty status (seen in production despite the docs)', async () => {
+    const onlyId = client(mockApi(byName, () => json(202, { id: 'bk-2' })));
+    expect(await onlyId.c.createBackup('acmeprod', 'x')).toEqual({ id: 'bk-2' });
+
+    const emptyStatus = client(mockApi(byName, () => json(202, { id: 'bk-3', status: '' })));
+    expect(await emptyStatus.c.createBackup('acmeprod', 'x')).toEqual({ id: 'bk-3' });
+  });
+
+  it('createBackup reads any non-string status (null, number, object) as requested: only the id matters', async () => {
+    for (const status of [null, 3, { state: 'x' }]) {
+      const { c } = client(mockApi(byName, () => json(202, { id: 'bk-9', status })));
+      await expect(c.createBackup('acmeprod', 'x')).resolves.toEqual({ id: 'bk-9' });
+    }
+  });
+
+  it('createBackup without an id → WPE_API_HTTP, details limited to field names and the issue path/code', async () => {
+    const { c } = client(mockApi(byName, () => json(202, { description: 'oops' })));
+    const err = await rejection(c.createBackup('acmeprod', 'x'));
+    const details = (err as { details?: Record<string, unknown> }).details;
+    expect(err).toMatchObject({ code: 'WPE_API_HTTP' });
+    expect(details).toEqual({ fields: ['description'], issues: [{ path: 'id', code: 'invalid_type' }] });
+    expect(err.message).not.toContain('oops');
+  });
+
   it('createBackup needs a notification email; unknown installs → WPE_API_NOT_FOUND', async () => {
     const api = mockApi(() => json(200, { next: null, results: [install('other')] }));
     const noEmail = client(api, { settings: { user: SETTINGS.user, password: SETTINGS.password } });
@@ -292,8 +316,8 @@ describe('backups and cache purge', () => {
     await expect(c.purgeCache('Bad Name', 'page')).rejects.toMatchObject({ code: 'WPE_API_NOT_FOUND' });
   });
 
-  it('waitForBackup polls until completed', async () => {
-    const statuses = ['requested', 'in_progress', 'completed'];
+  it('waitForBackup polls through an undocumented status until completed, logging each status once', async () => {
+    const statuses = ['requested', 'in_progress', 'queued_for_retry', 'completed'];
     const api = mockApi(byName, {
       sticky: (c) => {
         expect(c.path).toBe('/installs/id-acmeprod/backups/bk-1');
@@ -304,14 +328,30 @@ describe('backups and cache purge', () => {
     const ctx = createTestContext();
     const done = await c.waitForBackup('acmeprod', 'bk-1', { timeoutMs: 60_000, pollIntervalMs: 5000, ctx });
     expect(done).toMatchObject({ id: 'bk-1', status: 'completed' });
-    expect(sleeps).toEqual([5000, 5000]);
-    expect(ctx.lines.filter((l) => l.includes('bk-1'))).toHaveLength(3);
+    expect(sleeps).toEqual([5000, 5000, 5000]);
+    expect(ctx.lines.filter((l) => l.includes('bk-1'))).toHaveLength(4);
   });
 
-  it('waitForBackup: aborted → WPE_BACKUP_FAILED, too slow → WPE_BACKUP_TIMEOUT', async () => {
-    const aborted = client(mockApi(byName, () => json(200, { id: 'bk-1', status: 'aborted' })));
-    await expect(aborted.c.waitForBackup('acmeprod', 'bk-1', { timeoutMs: 60_000 })).rejects.toMatchObject({ code: 'WPE_BACKUP_FAILED' });
+  it('waitForBackup: a missing status is still-running, logged as "unknown", and does not crash the poll', async () => {
+    const bodies = [{ id: 'bk-1' }, { id: 'bk-1', status: '' }, { id: 'bk-1', status: 'completed' }];
+    const api = mockApi(byName, { sticky: () => json(200, bodies.shift()) });
+    const { c, sleeps } = client(api);
+    const ctx = createTestContext();
+    const done = await c.waitForBackup('acmeprod', 'bk-1', { timeoutMs: 60_000, pollIntervalMs: 5000, ctx });
+    expect(done).toMatchObject({ id: 'bk-1', status: 'completed' });
+    expect(sleeps).toEqual([5000, 5000]);
+    expect(ctx.lines.filter((l) => l.includes('bk-1') && l.includes('unknown'))).toHaveLength(1);
+  });
 
+  it.each(['aborted', 'failed', 'cancelled'])('waitForBackup: %s → WPE_BACKUP_FAILED with details', async (status) => {
+    const { c } = client(mockApi(byName, () => json(200, { id: 'bk-1', status })));
+    await expect(c.waitForBackup('acmeprod', 'bk-1', { timeoutMs: 60_000 })).rejects.toMatchObject({
+      code: 'WPE_BACKUP_FAILED',
+      details: { backupId: 'bk-1', status },
+    });
+  });
+
+  it('waitForBackup: too slow → WPE_BACKUP_TIMEOUT', async () => {
     let now = 0;
     const slow = client(mockApi(byName, { sticky: () => json(200, { id: 'bk-1', status: 'in_progress' }) }), {
       now: () => now,

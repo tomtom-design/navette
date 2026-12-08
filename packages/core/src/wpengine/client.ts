@@ -2,7 +2,12 @@
  * WP Engine Hosting Platform API client (https://api.wpengineapi.com/v1, HTTP basic auth).
  * Field names follow the public OpenAPI spec (api.wpengineapi.com/v1/swagger): `Installation`
  * {id, name, environment, site.id, primary_domain, cname, php_version, status}, pages {next, count, results}
- * with limit (max 100) / offset, `Backup` {id, status: requested|in_progress|completed|aborted}.
+ * with limit (max 100) / offset, `Backup` {id, status: requested|in_progress|completed|aborted} as documented at
+ * developers.wpengine.com/docs/managed-hosting-platform/api/reference/operations/{createbackup,showbackup}/.
+ * In production the create-backup response has been seen with `status` missing or empty despite being
+ * documented as required: treated as `requested`. A poll's `status` may likewise be missing/empty (treated
+ * as still running, logged as "unknown"); undocumented `failed` /
+ * `cancelled` are treated as a failed backup point (defensively), like the documented `aborted`.
  *
  * Methods take install NAMES; API paths use install ids, resolved through GET /installs (cached).
  * Credentials are secret references resolved lazily on the first call; they never appear in errors.
@@ -32,7 +37,7 @@ export type WpeApiErrorCode =
   | 'WPE_API_RATE_LIMITED'
   | 'WPE_API_HTTP'
   | 'WPE_API_NETWORK'
-  /** Additive to the contract: a backup point WP Engine reports as `aborted` (or cannot be requested). */
+  /** Additive to the contract: a backup point WP Engine reports as `aborted`/`failed`/`cancelled` (or cannot be requested). */
   | 'WPE_BACKUP_FAILED'
   /** Additive to the contract: backup point not completed within `timeoutMs`. */
   | 'WPE_BACKUP_TIMEOUT'
@@ -52,7 +57,7 @@ export class WpeApiError extends NavetteError {
 
 export type WpeEnvironmentName = 'production' | 'staging' | 'development';
 export type WpeCacheType = 'object' | 'page' | 'cdn';
-export type WpeBackupStatus = 'requested' | 'in_progress' | 'completed' | 'aborted';
+export type WpeBackupStatus = 'requested' | 'in_progress' | 'completed' | 'aborted' | 'failed' | 'cancelled' | 'unknown';
 
 export interface WpeInstall {
   id: string;
@@ -135,9 +140,22 @@ type RawInstall = z.infer<typeof RawInstallSchema>;
 
 const RawAccountSchema = z.object({ id: z.string() });
 
-const RawBackupSchema = z.object({
+/**
+ * POST /installs/{id}/backups (202 Accepted). Docs require `status`, but a real response has been seen
+ * with it missing or empty: default to the initial `requested` state rather than fail the push. `id` is
+ * documented as a string (uuid); a bare number is also accepted and converted, in case a differently
+ * configured account ever returns one.
+ */
+const RawCreateBackupSchema = z.object({
+  id: z.preprocess((v) => (typeof v === 'number' ? String(v) : v), z.string().min(1)),
+  // Only the id matters here: any other status shape (missing, null, empty, not a string) reads as `requested`.
+  status: z.unknown().optional().transform((s) => (typeof s === 'string' && s.length > 0 ? s : 'requested')),
+});
+
+/** GET /installs/{id}/backups/{backup_id}: same shape, but `status` is read as-is (see `toBackup`). */
+const RawBackupStatusSchema = z.object({
   id: z.string().min(1),
-  status: z.string().min(1),
+  status: optionalString,
   description: optionalString,
   create_time: optionalString,
   complete_time: optionalString,
@@ -227,7 +245,7 @@ class HttpWpeApiClient implements WpeApiClient {
     }
     const id = await this.installId(installName, opts);
     const body = { description: description.slice(0, 500), notification_emails: [email] };
-    const backup = await this.requestJson('POST', `/installs/${encodeURIComponent(id)}/backups`, RawBackupSchema, { ...opts, body });
+    const backup = await this.requestJson('POST', `/installs/${encodeURIComponent(id)}/backups`, RawCreateBackupSchema, { ...opts, body, isBackupBody: true });
     return { id: backup.id };
   }
 
@@ -238,16 +256,16 @@ class HttpWpeApiClient implements WpeApiClient {
     const deadline = this.now() + opts.timeoutMs;
     let lastStatus: string | undefined;
     for (;;) {
-      const raw = await this.getJson(`/installs/${encodeURIComponent(id)}/backups/${encodeURIComponent(backupId)}`, RawBackupSchema, opts);
+      const raw = await this.getJson(`/installs/${encodeURIComponent(id)}/backups/${encodeURIComponent(backupId)}`, RawBackupStatusSchema, opts, true);
       const backup = toBackup(raw);
       if (backup.status !== lastStatus) {
         opts.ctx?.info(`WP Engine backup point ${backup.id} on ${installName}: ${backup.status}`);
         lastStatus = backup.status;
       }
       if (backup.status === 'completed') return backup;
-      if (backup.status === 'aborted') {
-        throw new WpeApiError('WPE_BACKUP_FAILED', `WP Engine aborted backup point ${backup.id} of ${installName}: check the install in the WP Engine portal`, {
-          details: { backupId: backup.id },
+      if (BACKUP_FAILURE_STATUSES.has(backup.status)) {
+        throw new WpeApiError('WPE_BACKUP_FAILED', `WP Engine ${backup.status} backup point ${backup.id} of ${installName}: check the install in the WP Engine portal`, {
+          details: { backupId: backup.id, status: backup.status },
         });
       }
       const left = deadline - this.now();
@@ -321,15 +339,15 @@ class HttpWpeApiClient implements WpeApiClient {
     throw new WpeApiError('WPE_API_HTTP', `WP Engine API pagination did not end after ${MAX_PAGES} pages (GET ${path})`);
   }
 
-  private getJson<T extends z.ZodType>(pathQuery: string, schema: T, opts: WpeCallOptions): Promise<z.infer<T>> {
-    return this.requestJson('GET', pathQuery, schema, opts);
+  private getJson<T extends z.ZodType>(pathQuery: string, schema: T, opts: WpeCallOptions, isBackupBody = false): Promise<z.infer<T>> {
+    return this.requestJson('GET', pathQuery, schema, { ...opts, isBackupBody });
   }
 
   private async requestJson<T extends z.ZodType>(
     method: 'GET' | 'POST',
     pathQuery: string,
     schema: T,
-    opts: WpeCallOptions & { body?: unknown },
+    opts: WpeCallOptions & { body?: unknown; isBackupBody?: boolean },
   ): Promise<z.infer<T>> {
     const { text, label } = await this.request(method, pathQuery, opts);
     let json: unknown;
@@ -340,8 +358,7 @@ class HttpWpeApiClient implements WpeApiClient {
     }
     const parsed = schema.safeParse(json);
     if (!parsed.success) {
-      const where = parsed.error.issues[0]?.path.join('.') ?? '';
-      throw new WpeApiError('WPE_API_HTTP', `Unexpected response shape from the WP Engine API (${label}${where ? `: ${where}` : ''})`);
+      throw unexpectedShapeError(json, parsed.error, label, Boolean(opts.isBackupBody));
     }
     return parsed.data;
   }
@@ -422,12 +439,35 @@ export function wpeEnvironmentFor(envName: string): WpeEnvironmentName | undefin
   return undefined;
 }
 
-function toBackup(raw: z.infer<typeof RawBackupSchema>): WpeBackup {
-  const b: WpeBackup = { id: raw.id, status: raw.status };
+/** Statuses treated as a failed backup point: the documented `aborted`, plus `failed` / `cancelled` defensively (not documented). */
+const BACKUP_FAILURE_STATUSES = new Set(['aborted', 'failed', 'cancelled']);
+
+function toBackup(raw: z.infer<typeof RawBackupStatusSchema>): WpeBackup {
+  // A missing/empty status is still-running, not a parse failure: logged and polled as "unknown".
+  const status = raw.status && raw.status.length > 0 ? raw.status : 'unknown';
+  const b: WpeBackup = { id: raw.id, status };
   if (raw.description) b.description = raw.description;
   if (raw.create_time) b.createdAt = raw.create_time;
   if (raw.complete_time) b.completedAt = raw.complete_time;
   return b;
+}
+
+/**
+ * WPE_API_HTTP details for an unexpected response shape: field names and zod issue paths/codes only
+ * (never the body's values, which may hold personal data), plus the received `status` for a backup
+ * endpoint when it is a short string.
+ */
+function unexpectedShapeError(json: unknown, error: z.ZodError, label: string, isBackupBody: boolean): WpeApiError {
+  const where = error.issues[0]?.path.join('.') ?? '';
+  const details: Record<string, unknown> = { issues: error.issues.map((i) => ({ path: i.path.join('.'), code: i.code })) };
+  if (json && typeof json === 'object' && !Array.isArray(json)) {
+    details.fields = Object.keys(json);
+    if (isBackupBody) {
+      const status = (json as Record<string, unknown>).status;
+      if (typeof status === 'string' && status.length <= 40) details.status = status;
+    }
+  }
+  return new WpeApiError('WPE_API_HTTP', `Unexpected response shape from the WP Engine API (${label}${where ? `: ${where}` : ''})`, { details });
 }
 
 function signalOf(opts: WpeCallOptions): AbortSignal | undefined {
