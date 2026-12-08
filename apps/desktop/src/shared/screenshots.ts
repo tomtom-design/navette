@@ -83,6 +83,25 @@ export const SHOT_SITES = {
 
 export type ShotSiteRole = keyof typeof SHOT_SITES;
 
+/**
+ * Stand-in home of the synthetic sites, relative to the scratch data dir: their folders and the
+ * synthetic Local install live under it (`Sites/<slug>`, `Local Sites/<slug>`, `Library/…`).
+ */
+export const SHOT_HOME_DIR = 'screenshot-fixture/home';
+
+/**
+ * What screenshot mode shows instead of its scratch folders (display only, the renderer's `tildify`):
+ * the stand-in home as `~` and the data dir as the default one, so captures never show a scratch path.
+ * Longest prefix first. `dataDir`: absolute, as main resolved it (AppInfo.dataDir).
+ */
+export function shotPathAliases(dataDir: string): Array<{ prefix: string; label: string }> {
+  const root = dataDir.replace(/\/+$/, '');
+  return [
+    { prefix: `${root}/${SHOT_HOME_DIR}`, label: '~' },
+    { prefix: root, label: '~/Library/Application Support/Navette' },
+  ];
+}
+
 /** Quick Open query of the quick-open scene (matches two synthetic sites). */
 export const SHOT_QUICK_QUERY = 'sport';
 

@@ -51,8 +51,18 @@ export function clockTime(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
+/** Display aliases for `tildify`, longest prefix first (screenshot mode only: shotPathAliases). */
+let pathAliases: Array<{ prefix: string; label: string }> = [];
+
+/** Screenshot mode: show its scratch folders as `~/…` (display only; nothing else sets these). */
+export function setPathAliases(aliases: Array<{ prefix: string; label: string }>): void {
+  pathAliases = aliases.filter((a) => a.prefix.length > 1).sort((a, b) => b.prefix.length - a.prefix.length);
+}
+
 /** `/Users/me/LocalSites/x` → `~/LocalSites/x` (display only). */
 export function tildify(p: string): string {
+  const alias = pathAliases.find((a) => p === a.prefix || p.startsWith(`${a.prefix}/`));
+  if (alias) return alias.label + p.slice(alias.prefix.length);
   return p.replace(/^\/Users\/[^/]+/, '~');
 }
 

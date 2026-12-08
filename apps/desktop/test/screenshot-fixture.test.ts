@@ -2,12 +2,14 @@ import { existsSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { isPathInside } from '@navette/core';
+import { afterEach, describe, expect, it } from 'vitest';
+import { setPathAliases, tildify } from '../src/renderer/src/lib/format.js';
 import { assertScreenshotDataDir, stageScreenshotFixture } from '../src/main/screenshot-fixture.js';
 import { createBackends } from '../src/main/service/select.js';
 import { createNavetteService } from '../src/main/service/service.js';
 import type { NavetteServiceHost } from '../src/main/service/service.js';
-import { SHOT_SITES } from '../src/shared/screenshots.js';
+import { SHOT_HOME_DIR, SHOT_SITES, shotPathAliases } from '../src/shared/screenshots.js';
 import type { ShotSiteRole } from '../src/shared/screenshots.js';
 import { FakeShell } from './helpers.js';
 
@@ -31,6 +33,8 @@ async function staged() {
 }
 
 describe('screenshot mode data (synthetic sites)', () => {
+  afterEach(() => setPathAliases([]));
+
   it('adds every site once, with its folder and theme', async () => {
     const t = await staged();
     const slugs = Object.values(SHOT_SITES);
@@ -84,6 +88,33 @@ describe('screenshot mode data (synthetic sites)', () => {
     const plan = await t.service.import.planLocal();
     expect(plan.items).toHaveLength(8);
     expect(plan.items.filter((i) => i.action === 'create').map((i) => i.site.slug).sort()).toEqual(['patisserie-mireille', 'theatre-odyssee']);
+  });
+
+  it('keeps every folder under its stand-in home, which captures show as ~ (never the scratch path)', async () => {
+    const t = await staged();
+    expect(t.fixture.home).toBe(path.join(t.dataDir, SHOT_HOME_DIR));
+    setPathAliases(shotPathAliases(t.dataDir));
+
+    const sites = await t.service.registry.listSites();
+    for (const site of sites) {
+      expect(isPathInside(site.root, t.fixture.home)).toBe(true);
+      expect(existsSync(site.docroot)).toBe(true);
+    }
+    const shown = (slug: string) => tildify(sites.find((s) => s.slug === slug)!.docroot);
+    expect(shown(SHOT_SITES.theme)).toBe('~/Sites/atelier-nord/app/public');
+    expect(shown(SHOT_SITES.showcase)).toBe('~/Local Sites/club-sportif-laval/app/public');
+
+    const plan = await t.service.import.planLocal();
+    expect(tildify(plan.source.sitesJson)).toBe('~/Library/Application Support/Local/sites.json');
+    for (const item of plan.items) expect(tildify(item.site.root)).toMatch(/^~\/Local Sites\//);
+
+    const info = await t.service.app.info();
+    expect(tildify(info.dataDir)).toBe('~/Library/Application Support/Navette');
+    expect(tildify(path.join(info.dataDir, 'backups', 'x.sql'))).toBe('~/Library/Application Support/Navette/backups/x.sql');
+    expect(tildify(info.localDataDir)).toBe('~/Library/Application Support/Local');
+    // Only whole folder names match; the user's home stays `~` as before.
+    expect(tildify(`${t.dataDir}-other/x`)).toBe(`${t.dataDir}-other/x`);
+    expect(tildify('/Users/someone/LocalSites/_wordpress/x')).toBe('~/LocalSites/_wordpress/x');
   });
 
   it('refuses the real Navette data dir', () => {

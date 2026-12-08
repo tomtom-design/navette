@@ -10,11 +10,12 @@
  */
 import { adoptedFrom } from '../../../shared/adopt';
 import type { AdoptPlan } from '../../../shared/adopt';
-import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES } from '../../../shared/screenshots';
+import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES, shotPathAliases } from '../../../shared/screenshots';
 import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import { loadDeployRuns, loadHints, loadHistory, refreshSites, selectSite } from './actions';
 import { api } from './api';
+import { setPathAliases } from './format';
 import { getState, setState, waitForJob } from './store';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -600,7 +601,10 @@ function pullFraction(earlier: Set<string>): number {
 }
 
 export function installScreenshotDriver(): void {
-  if (!getState().info?.screenshotMode) return;
+  const info = getState().info;
+  if (!info?.screenshotMode) return;
+  // Captures show the stand-in home and data folder (`~/Sites/…`), never the scratch path.
+  setPathAliases(shotPathAliases(info.dataDir));
   document.documentElement.dataset.capture = '';
   window.__navetteScreenshot = async (scene: string) => {
     const run = (scenes as Partial<Record<string, () => Promise<boolean>>>)[scene];

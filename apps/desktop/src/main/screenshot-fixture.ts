@@ -2,8 +2,10 @@
  * Screenshot mode's own data (NAVETTE_SCREENSHOT_DIR, dev only). Before the window loads, the
  * synthetic sites of src/shared/screenshots.ts (SHOT_SITES) are added to the scratch registry when their
  * slug is missing, with minimal site folders (theme, index.php), and their demo launch states are
- * pinned. Every scene then finds the site and state it needs on any data dir: empty, the e2e /
- * driver seed, or a copy with other sites. When NAVETTE_LOCAL_DIR is unset, the import wizard reads a
+ * pinned. Their folders live under a stand-in home in the data dir (SHOT_HOME_DIR: `Sites/<slug>`,
+ * Local's `Local Sites/<slug>` and `Library/…`), which captures show as `~` (shotPathAliases). Every
+ * scene then finds the site and state it needs on any data dir: empty, the e2e / driver seed, or a
+ * copy with other sites. When NAVETTE_LOCAL_DIR is unset, the import wizard reads a
  * synthetic Local install written here too (never the user's real Local data).
  *
  * Refuses the user's real data dir: screenshot mode writes the registry and the WP Engine API
@@ -13,7 +15,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { defaultDataDir, isPathInside, SiteRegistry } from '@navette/core';
 import type { EnvironmentInput, Runtime, SiteInput } from '@navette/core';
-import { SHOT_NEW_SITES, SHOT_SITES } from '../shared/screenshots.js';
+import { SHOT_HOME_DIR, SHOT_NEW_SITES, SHOT_SITES } from '../shared/screenshots.js';
 import type { ShotSiteRole } from '../shared/screenshots.js';
 import type { DemoSetupPin } from './service/demo/setup.js';
 
@@ -156,6 +158,8 @@ export interface ScreenshotFixture {
   localLogsDir?: string;
   /** Sites added by this run (slugs). */
   added: string[];
+  /** Stand-in home holding the synthetic sites' folders (`<dataDir>/SHOT_HOME_DIR`). */
+  home: string;
 }
 
 /** Throws unless `dataDir` is a scratch folder (outside the user's real Navette data). */
@@ -171,16 +175,18 @@ export function assertScreenshotDataDir(dataDir: string, home?: string): void {
 const slugOf = (role: ShotSiteRole): string => SHOT_SITES[role];
 
 /**
- * Add the missing synthetic sites to the registry in `dataDir` and write their folders under
- * `<dataDir>/screenshot-fixture`. `localDirSet`: NAVETTE_LOCAL_DIR is set (its Local install is used as is).
+ * Add the missing synthetic sites to the registry in `dataDir` and write their folders under the
+ * stand-in home `<dataDir>/screenshot-fixture/home`. `localDirSet`: NAVETTE_LOCAL_DIR is set (its Local
+ * install is used as is).
  */
 export async function stageScreenshotFixture(opts: { dataDir: string; localDirSet: boolean; home?: string; now?: () => Date }): Promise<ScreenshotFixture> {
   assertScreenshotDataDir(opts.dataDir, opts.home);
-  const base = path.join(opts.dataDir, 'screenshot-fixture');
-  const localSites = path.join(base, 'local', 'sites');
+  const shotHome = path.join(opts.dataDir, SHOT_HOME_DIR);
+  // Local's default sites folder; sites created in Navette sit in ~/Sites.
+  const localSites = path.join(shotHome, 'Local Sites');
   const registry = new SiteRegistry({ dataDir: opts.dataDir });
   const importedAt = (opts.now?.() ?? new Date()).toISOString();
-  const fixture: ScreenshotFixture = { demo: { running: [], setup: {} }, added: [] };
+  const fixture: ScreenshotFixture = { demo: { running: [], setup: {} }, added: [], home: shotHome };
 
   // Sites a New Site scene created in an interrupted run (the demo reset removes them otherwise).
   for (const slug of [SHOT_NEW_SITES.blank.slug, SHOT_NEW_SITES.clone.slug]) await registry.removeSite(slug).catch(() => undefined);
@@ -189,7 +195,7 @@ export async function stageScreenshotFixture(opts: { dataDir: string; localDirSe
     const slug = slugOf(shot.role);
     let site = await registry.getSite(slug);
     if (!site) {
-      const root = shot.localId ? path.join(localSites, slug) : path.join(base, 'sites', slug);
+      const root = shot.localId ? path.join(localSites, slug) : path.join(shotHome, 'Sites', slug);
       await writeSiteFolder(root, slug, shot);
       const input: SiteInput = {
         slug,
@@ -209,8 +215,8 @@ export async function stageScreenshotFixture(opts: { dataDir: string; localDirSe
   }
 
   if (!opts.localDirSet) {
-    fixture.localDir = path.join(base, 'local', 'Local');
-    fixture.localLogsDir = path.join(base, 'local', 'Logs');
+    fixture.localDir = path.join(shotHome, 'Library', 'Application Support', 'Local');
+    fixture.localLogsDir = path.join(shotHome, 'Library', 'Logs');
     await writeLocalInstall(fixture.localDir, fixture.localLogsDir, localSites);
   }
   return fixture;
