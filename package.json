@@ -13,7 +13,8 @@
     "lint": "eslint .",
     "typecheck": "pnpm -r typecheck",
     "clean": "pnpm -r clean",
-    "privacy": "node scripts/privacy-check.mjs"
+    "privacy": "node scripts/privacy-check.mjs",
+    "release": "node scripts/release/src/cli.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

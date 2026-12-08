@@ -1,0 +1,11 @@
+{
+  "//": "Typecheck + typed-lint config. The sources run directly under Node's type stripping (no build): erasable syntax only, relative imports keep `.ts`.",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "rootDir": "."
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}
