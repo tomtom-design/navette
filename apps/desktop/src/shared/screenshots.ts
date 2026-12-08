@@ -1,0 +1,95 @@
+/*
+ * Screenshot mode (NAVETTE_SCREENSHOT_DIR, dev only): its scenes, and its synthetic sites by role.
+ * Main adds the sites to the scratch registry when missing and pins their demo states
+ * (src/main/screenshot-fixture.ts), then captures each scene (src/main/screenshots.ts); the renderer
+ * stages each scene on those sites by slug (src/renderer/src/lib/screenshot.ts), whatever else the
+ * data dir holds.
+ */
+
+/** Scenes, in capture order (the renderer implements every one: src/renderer/src/lib/screenshot.ts). */
+export const SCREENSHOT_SCENES = [
+  'site',
+  'site-theme',
+  'site-needs-install',
+  'site-not-set-up',
+  'setup-plan',
+  'setup-folder-taken',
+  'setup-progress',
+  'site-after-setup',
+  'push-preview',
+  'pull-stopped',
+  'activity',
+  'import',
+  'settings',
+  'settings-wpe-empty',
+  'settings-wpe-connected',
+  'settings-wpe-error',
+  'wpe-install-picker',
+  'settings-connections',
+  'settings-connections-missing',
+  'env-ssh-identity',
+  'sync-ssh-key-missing',
+  'runtime-php',
+  'runtime-database',
+  'runtime-url-admin',
+  'runtime-progress',
+  'runtime-failed',
+  'runtime-disabled',
+  'quick-open',
+  'new-site-blank',
+  'new-site-environment',
+  'new-site-folder-exists',
+  'new-site-progress',
+  'new-site-success',
+  'env-code-deploy',
+  'deploy-preview',
+  'deploy-running',
+  'deploy-failed',
+  'push-code-excluded',
+] as const;
+
+export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];
+
+/** Slug of each synthetic site (stable: scenes find their site by slug). */
+export const SHOT_SITES = {
+  /** Set up and running; protected WP Engine production, staging and development (site view, previews). */
+  showcase: 'club-sportif-laval',
+  /**
+   * Active theme with agent teams (the e2e / driver seed, scripts/seed-demo-site.js, registers the same site).
+   * Its theme deploys with GitHub Actions (demo detection): scenes showing it set or clear its environments'
+   * code deploy settings themselves.
+   */
+  theme: 'atelier-nord',
+  /** Set up, running, MySQL: the demo's MySQL → MariaDB change fails after its snapshot (runtime scenes). */
+  runtime: 'marche-lumiere',
+  /** Local site not set up yet (setup callout and plan, disabled runtime edits). */
+  notSetUp: 'cafe-du-port',
+  /** Not set up, and an earlier copy already holds its folder name in the sites folder. */
+  folderTaken: 'fondation-horizon',
+  /** Not set up: the setup-progress scene sets it up (in each theme pass, after the demo reset). */
+  toSetUp: 'sports-nautiques-nord',
+  /** WP Engine environments with a WP Engine site id from Local but no install name. */
+  needsInstall: 'galerie-boreale',
+  /** Set up, stopped, on a generic SSH host (pull offers "Start Site and Pull"). */
+  stopped: 'cabinet-tremblay',
+  /** Set up, stopped, on an SFTP-only host (the activity scene starts it for the job list). */
+  sftp: 'studio-pivot',
+} as const;
+
+export type ShotSiteRole = keyof typeof SHOT_SITES;
+
+/** Quick Open query of the quick-open scene (matches two synthetic sites). */
+export const SHOT_QUICK_QUERY = 'sport';
+
+/**
+ * Sites the New Site scenes create (names unlike the synthetic Local install's, which the import scene lists) (demo: added to the scratch registry, removed again by the demo
+ * reset before each theme pass, and at launch by the fixture if an interrupted run left one).
+ */
+export const SHOT_NEW_SITES = {
+  /** Blank WordPress form. */
+  blank: { name: 'Bluebird Pottery', slug: 'bluebird-pottery', locale: 'fr_CA' },
+  /** Copy of a WP Engine production install (form, progress, success). */
+  clone: { name: 'Lakeside Yoga', slug: 'lakeside-yoga', install: 'lakesideyoga' },
+  /** Its folder name is one the demo pretends is already in the sites folder (DEMO_EXISTING_FOLDERS). */
+  folderTaken: { name: 'Sandbox' },
+} as const;

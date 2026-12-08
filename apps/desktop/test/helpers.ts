@@ -1,0 +1,180 @@
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { SiteRegistry } from '@navette/core';
+import type { LocalTarget, Site, SiteInput } from '@navette/core';
+import type { SiteSetupState } from '../src/shared/adopt.js';
+import { DemoDeploy } from '../src/main/service/demo/deploy.js';
+import { DemoNewSite } from '../src/main/service/demo/new-site.js';
+import { DemoRuntimeEdit } from '../src/main/service/demo/runtime-edit.js';
+import { DemoRuntime } from '../src/main/service/demo/runtime.js';
+import { DemoSetup } from '../src/main/service/demo/setup.js';
+import { DemoSync } from '../src/main/service/demo/sync.js';
+import { DemoWpe } from '../src/main/service/demo/wpe.js';
+import type { DeployBackend, NewSiteBackend, WpeBackend } from '../src/main/service/backends.js';
+import { createNavetteService } from '../src/main/service/service.js';
+import type { NavetteServiceHost } from '../src/main/service/service.js';
+import type { ShellAdapter } from '../src/main/service/shell.js';
+
+export const T_LOCAL_PULL = Date.UTC(2026, 10, 20, 20, 37, 9);
+
+export interface Fixture {
+  base: string;
+  dataDir: string;
+  localDir: string;
+  sitesDir: string;
+  /** Local site ids. */
+  local: { acme: string; beta: string };
+}
+
+/** Temp Navette data dir + a tiny synthetic Local install (no real data). */
+export async function createFixture(): Promise<Fixture> {
+  const base = await mkdtemp(path.join(tmpdir(), 'navette-desktop-'));
+  const dataDir = path.join(base, 'Navette');
+  const localDir = path.join(base, 'Local');
+  const sitesDir = path.join(base, 'LocalSites');
+  const local = { acme: 'aaaAAA111', beta: 'bbbBBB222' };
+  for (const slug of ['acme', 'beta']) await mkdir(path.join(sitesDir, slug, 'app', 'public'), { recursive: true });
+  await mkdir(localDir, { recursive: true });
+  const record = (id: string, slug: string, name: string, env?: string) => ({
+    id,
+    name,
+    domain: `${slug}.local`,
+    path: path.join(sitesDir, slug),
+    phpVersion: '8.2.0',
+    database: 'mysql-8.4.0',
+    webServer: 'nginx-1.26.1',
+    services: {
+      php: { name: 'php', version: '8.2.29', role: 'php', type: 'lightning' },
+      mysql: { name: 'mysql', version: '8.4.0', role: 'db', type: 'lightning' },
+      nginx: { name: 'nginx', version: '1.26.1', role: 'http', type: 'lightning' },
+    },
+    hostConnections: env
+      ? [{ hostId: 'wpe', userId: 'u', accountId: 'acct', remoteSiteId: `wpe-${slug}`, remoteSiteEnv: env, database: true, databaseOnly: false, magicSync: true }]
+      : [],
+  });
+  await writeFile(
+    path.join(localDir, 'sites.json'),
+    JSON.stringify({ [local.acme]: record(local.acme, 'acme', 'Acme Corp', 'production'), [local.beta]: record(local.beta, 'beta', 'Beta') }),
+  );
+  await writeFile(
+    path.join(localDir, `connect-events-${local.acme}.json`),
+    JSON.stringify([{ timestamp: T_LOCAL_PULL, direction: 'pull', environment: 'production', remoteInstallName: 'Acme Corp!' }]),
+  );
+  return { base, dataDir, localDir, sitesDir, local };
+}
+
+export function siteInput(fx: Fixture, slug: string, envs: Site['environments'] = []): SiteInput & { id: string } {
+  const root = path.join(fx.sitesDir, slug);
+  return {
+    id: `site_${slug}`,
+    slug,
+    name: slug[0]!.toUpperCase() + slug.slice(1),
+    root,
+    docroot: path.join(root, 'app', 'public'),
+    localUrl: `https://${slug}.ddev.site:8443`,
+    runtime: { provider: 'ddev', php: '8.2', database: { type: 'mysql', version: '8.4' }, webserver: 'nginx-fpm' },
+    environments: envs,
+  };
+}
+
+export class FakeShell implements ShellAdapter {
+  calls: Array<[string, ...string[]]> = [];
+  existing = new Set<string>();
+  openExternal(url: string): Promise<void> {
+    this.calls.push(['openExternal', url]);
+    return Promise.resolve();
+  }
+  openFolder(dir: string): Promise<void> {
+    this.calls.push(['openFolder', dir]);
+    return Promise.resolve();
+  }
+  revealInFinder(p: string): void {
+    this.calls.push(['reveal', p]);
+  }
+  openWithApp(app: string, target: string): Promise<void> {
+    this.calls.push(['openWithApp', app, target]);
+    return Promise.resolve();
+  }
+  exists(p: string): boolean {
+    return this.existing.has(p) || (!p.endsWith('.app') && p.includes('navette-desktop-'));
+  }
+  /** Captured, never written: tests must not touch ~/.warp. */
+  written = new Map<string, string>();
+  writeFile(file: string, content: string): Promise<void> {
+    this.calls.push(['writeFile', file]);
+    this.written.set(file, content);
+    return Promise.resolve();
+  }
+  openUri(uri: string): Promise<void> {
+    this.calls.push(['openUri', uri]);
+    return Promise.resolve();
+  }
+}
+
+export interface ServiceFixture {
+  fx: Fixture;
+  service: NavetteServiceHost;
+  registry: SiteRegistry;
+  shell: FakeShell;
+  clock: { now: number };
+}
+
+/** Service wired to the demo backend at speed 0 (instant) over a temp registry. */
+export async function createTestService(
+  opts: {
+    speed?: number;
+    sites?: (fx: Fixture) => SiteInput[];
+    /** Gives the demo runtime a WP-CLI target for running sites (like the real DdevRuntime). */
+    localTarget?: (site: Site) => LocalTarget;
+    /** Site ids running from the start (default none; previews need the site running). */
+    running?: string[];
+    /** Demo setup states by site id (default: Local imports not set up, other sites set up). */
+    setup?: Record<string, SiteSetupState>;
+    /** Native folder picker stand-in (settings.chooseSitesRoot). */
+    chooseFolder?: (opts: { title: string; defaultPath?: string }) => Promise<string | undefined>;
+    /** WP Engine API backend (default: the demo one, which never runs op/security nor calls WP Engine). */
+    wpe?: (registry: SiteRegistry) => WpeBackend;
+    /** New-site backend (default: the demo one, which never touches the disk, DDEV or a server). */
+    newSite?: (runtime: DemoRuntime) => NewSiteBackend;
+    /** Git deploy backend (default: the demo one, which never runs git or gh). */
+    deploy?: () => DeployBackend;
+  } = {},
+): Promise<ServiceFixture> {
+  const fx = await createFixture();
+  const registry = new SiteRegistry({ dataDir: fx.dataDir });
+  if (opts.sites) await registry.addSites(opts.sites(fx));
+  const shell = new FakeShell();
+  const clock = { now: Date.UTC(2026, 11, 7, 12, 0, 0) };
+  const speed = opts.speed ?? 0;
+  const runtime = Object.assign(
+    new DemoRuntime({ listSites: () => registry.listSites(), speed, initiallyRunning: opts.running ?? [] }),
+    opts.localTarget ? { localTarget: opts.localTarget } : {},
+  );
+  const setup = new DemoSetup({ listSites: () => registry.listSites(), runtime, speed, initial: opts.setup ?? {}, now: () => clock.now, home: path.join(fx.base, 'home') });
+  const service = createNavetteService({
+    dataDir: fx.dataDir,
+    backends: {
+      kind: 'demo',
+      runtime,
+      // Wired like select.ts: a preview of a stopped site fails with SYNC_LOCAL_UNAVAILABLE.
+      sync: new DemoSync({ speed, now: () => clock.now, localStatus: (site) => runtime.status(site) }),
+      setup,
+      runtimeEdit: new DemoRuntimeEdit({ listSites: () => registry.listSites(), runtime, setupState: (site) => setup.state(site), speed, now: () => clock.now }),
+      wpe: opts.wpe ? opts.wpe(registry) : new DemoWpe({ listSites: () => registry.listSites(), speed }),
+      newSite: opts.newSite ? opts.newSite(runtime) : new DemoNewSite({ runtime, speed }),
+      deploy: opts.deploy ? opts.deploy() : new DemoDeploy({ speed }),
+    },
+    shell,
+    local: { dataDir: fx.localDir, logsDir: false },
+    app: { name: 'Navette', version: '0.0.0-test', electron: '', isDev: true, screenshotMode: false },
+    now: () => clock.now,
+    home: path.join(fx.base, 'home'),
+    ...(opts.chooseFolder ? { chooseFolder: opts.chooseFolder } : {}),
+  });
+  return { fx, service, registry, shell, clock };
+}
+
+export function wpeEnv(id: string, name: string, install?: string, extra: Partial<Site['environments'][number]> = {}): Site['environments'][number] {
+  return { id, name, host: { type: 'wpengine', ...(install ? { install } : {}) }, ...extra };
+}

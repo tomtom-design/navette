@@ -1,0 +1,5 @@
+.keys/
+.env
+connection.json
+.local-site/
+.sftp-local-site/

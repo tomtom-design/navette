@@ -1,0 +1,320 @@
+import { Cloud, Cpu, Monitor, Moon, Network, SlidersHorizontal, Sun } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import type { EditorInfo, PerformanceMode, Settings, SettingsPatch, TerminalInfo, ThemePreference } from '../../../shared/types';
+import { DEFAULT_SITES_ROOT } from '../../../shared/adopt';
+import { openShell } from '../lib/actions';
+import { api, errorMessage } from '../lib/api';
+import { tildify } from '../lib/format';
+import { setState, toast, useStore } from '../lib/store';
+import type { Sheet as SheetState } from '../lib/store';
+import { Badge, Button, CloseButton, cx, Group, Row, Segmented, Sheet, SheetFooter, StatusDot, Switch, TextField } from './ui';
+import { WpeApiSection } from './WpeApiSettings';
+import { ConnectionsTab } from './ConnectionsTab';
+
+type Tab = 'general' | 'runtime' | 'hosting' | 'connections';
+
+export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, { kind: 'settings' }>['tab'] }) {
+  const close = () => setState({ sheet: undefined });
+  const [tab, setTab] = useState<Tab>(initialTab ?? 'general');
+  const settings = useStore((s) => s.settings);
+  const info = useStore((s) => s.info);
+  const health = useStore((s) => s.health);
+  const [editors, setEditors] = useState<EditorInfo[]>([]);
+  const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
+
+  useEffect(() => {
+    api.settings.editors().then(setEditors, () => undefined);
+    api.settings.terminals().then(setTerminals, () => undefined);
+  }, []);
+
+  const update = async (patch: SettingsPatch) => {
+    try {
+      const next = await api.settings.update(patch);
+      setState({ settings: next });
+    } catch (err) {
+      toast({ kind: 'error', title: 'Could not save settings', message: errorMessage(err) });
+    }
+  };
+
+  const TABS: Array<{ id: Tab; label: string; icon: typeof Monitor }> = [
+    { id: 'general', label: 'General', icon: SlidersHorizontal },
+    { id: 'runtime', label: 'Runtime', icon: Cpu },
+    { id: 'hosting', label: 'Hosting', icon: Cloud },
+    { id: 'connections', label: 'Connections', icon: Network },
+  ];
+
+  return (
+    <Sheet onClose={close} width={640} label="Settings">
+      <div className="relative flex shrink-0 flex-col items-center border-b border-sep bg-group/60 pt-3 pb-2">
+        <div className="absolute top-2.5 right-3">
+          <CloseButton onClick={close} />
+        </div>
+        <div className="text-[13px] font-semibold">Settings</div>
+        <div className="mt-2.5 flex gap-1">
+          {TABS.map((t) => {
+            const Icon = t.icon;
+            return (
+              <button
+                key={t.id}
+                onClick={() => setTab(t.id)}
+                className={cx(
+                  'flex w-[76px] flex-col items-center gap-1 rounded-[7px] py-1.5 text-[11.5px]',
+                  tab === t.id ? 'bg-fill-hover text-accent' : 'text-fg-2 hover:bg-fill',
+                )}
+              >
+                <Icon className="size-[18px]" strokeWidth={1.8} />
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="scroll-thin min-h-[380px] flex-1 overflow-y-auto px-6 py-5">
+        {tab === 'general' && settings && (
+          <div className="space-y-5">
+            <Field label="Appearance">
+              <Segmented<ThemePreference>
+                size="lg"
+                value={settings.theme}
+                onChange={(theme) => void update({ theme })}
+                options={[
+                  { value: 'system', label: 'Auto', icon: Monitor },
+                  { value: 'light', label: 'Light', icon: Sun },
+                  { value: 'dark', label: 'Dark', icon: Moon },
+                ]}
+              />
+            </Field>
+            <Field
+              label="Startup"
+              hint={
+                info?.isDev
+                  ? 'Saved only: a development build never registers itself as a login item.'
+                  : 'Navette starts in the menu bar; open the window from there when you need it.'
+              }
+            >
+              <label className="flex w-fit items-center gap-2.5 pt-0.5">
+                <Switch checked={settings.openAtLogin} onChange={(openAtLogin) => void update({ openAtLogin })} />
+                <span className="text-[13px]">Open Navette at login</span>
+              </label>
+            </Field>
+            <Field label="Code editor" hint="Used by “Open in Editor” (⇧⌘E).">
+              <Segmented<Settings['editor']>
+                size="lg"
+                value={settings.editor}
+                onChange={(editor) => void update({ editor })}
+                options={[
+                  { value: 'auto', label: 'Automatic' },
+                  ...editors.map((e) => ({ value: e.id, label: e.installed ? e.name : `${e.name} (not installed)`, disabled: !e.installed })),
+                ]}
+              />
+            </Field>
+            <Field label="Terminal" hint="Opens the active theme folder and starts agent teams or Claude in a new tab.">
+              <div className="flex items-center gap-3">
+                <Segmented<Settings['terminal']>
+                  size="lg"
+                  value={settings.terminal}
+                  onChange={(terminal) => void update({ terminal })}
+                  options={(terminals.length ? terminals : [{ id: 'warp' as const, name: 'Warp', installed: true }]).map((t) => ({ value: t.id, label: t.name }))}
+                />
+                {terminals
+                  .filter((t) => t.id === settings.terminal)
+                  .map((t) => (
+                    <span key={t.id} className="inline-flex items-center gap-1.5 text-[12px] text-fg-2">
+                      <StatusDot state={t.installed ? 'running' : 'error'} className="size-[7px]" />
+                      {t.installed ? 'Installed' : 'Not found in Applications'}
+                    </span>
+                  ))}
+              </div>
+            </Field>
+            <ClaudeCommandField value={settings.claudeCommand} />
+            <SitesFolderField value={settings.sitesRoot} />
+            <Field label="Data folder" hint="Site registry and Navette preferences. Override with NAVETTE_DATA_DIR.">
+              <div className="flex items-center gap-2">
+                <div className="selectable min-w-0 flex-1 truncate rounded-[6px] bg-fill px-2 py-1 font-mono text-[12px]">{info ? tildify(info.dataDir) : ''}</div>
+                <Button onClick={() => void openShell({ kind: 'dataDir' })}>Reveal</Button>
+              </div>
+            </Field>
+            <Field label="Engines">
+              <div className="flex items-center gap-2 text-[12.5px]">
+                {info?.backend === 'demo' ? <Badge tone="orange">Demo</Badge> : <Badge tone="green">Live</Badge>}
+                <span className="text-fg-2">
+                  {info?.backend === 'demo'
+                    ? 'Start/stop, setup and push/pull are simulated (NAVETTE_BACKEND=demo). Sites and imports are real.'
+                    : 'DDEV runs the sites; push/pull use SSH + rsync + WP-CLI (NAVETTE_BACKEND=real).'}
+                </span>
+              </div>
+            </Field>
+          </div>
+        )}
+
+        {tab === 'runtime' && settings && (
+          <div className="space-y-5">
+            <Group>
+              <Row label="DDEV">
+                <span className="inline-flex items-center gap-1.5">
+                  <StatusDot state={health?.providerInstalled ? 'running' : 'error'} className="size-[7px]" />
+                  {health?.providerInstalled ? (health.providerVersion ?? 'Installed') : 'Not installed'}
+                </span>
+              </Row>
+              <Row label="Docker">
+                <span className="inline-flex items-center gap-1.5">
+                  <StatusDot state={health?.dockerRunning ? 'running' : 'error'} className="size-[7px]" />
+                  {health?.dockerRunning ? 'Running' : 'Not running'}
+                </span>
+              </Row>
+              <Row label="Router ports">
+                <span className="tabular">
+                  HTTP {health?.routerPorts?.http ?? '—'} · HTTPS {health?.routerPorts?.https ?? '—'}
+                </span>
+                <span className="ml-2 text-[11.5px] text-fg-3">8080/8443 while Local holds 80/443</span>
+              </Row>
+            </Group>
+            {health && health.problems.length > 0 && (
+              <div className="space-y-1.5">
+                {health.problems.map((p, i) => (
+                  <div key={i} className="rounded-[8px] bg-red-soft px-3 py-2 text-[12.5px]">
+                    {p.message}
+                    {p.fix && <div className="mt-0.5 font-mono text-[11.5px] text-fg-2">{p.fix}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+            <Field label="File sharing for new sites" hint="VirtioFS is simpler and lighter; Mutagen serves pages faster on very heavy sites at the cost of a synced copy.">
+              <Segmented<PerformanceMode>
+                size="lg"
+                value={settings.defaultPerformanceMode}
+                onChange={(defaultPerformanceMode) => void update({ defaultPerformanceMode })}
+                options={[
+                  { value: 'none', label: 'VirtioFS (recommended)' },
+                  { value: 'mutagen', label: 'Mutagen' },
+                ]}
+              />
+            </Field>
+          </div>
+        )}
+
+        {tab === 'hosting' && <HostingTab onOpenConnections={() => setTab('connections')} />}
+        {tab === 'connections' && <ConnectionsTab />}
+      </div>
+      <SheetFooter left={info ? `Navette ${info.version} · Electron ${info.electron}` : null}>
+        <Button size="lg" variant="primary" onClick={close}>
+          Done
+        </Button>
+      </SheetFooter>
+    </Sheet>
+  );
+}
+
+const DEFAULT_CLAUDE_COMMAND = 'claude --dangerously-skip-permissions';
+
+/** Saved on Enter or blur; main refuses anything but `claude` + plain flags. */
+function ClaudeCommandField({ value }: { value: string }) {
+  const [draft, setDraft] = useState(value);
+  const [error, setError] = useState<string>();
+  useEffect(() => setDraft(value), [value]);
+
+  const save = async (next: string) => {
+    if (next.trim() === value) {
+      setDraft(value);
+      setError(undefined);
+      return;
+    }
+    try {
+      setState({ settings: await api.settings.update({ claudeCommand: next }) });
+      setError(undefined);
+    } catch (err) {
+      // IPC validation: "settings.update: ✖ <message>\n  → at [0].claudeCommand": keep the message.
+      setError(errorMessage(err).replace(/^settings\.update:\s*/, '').replace(/^✖\s*/, '').split('\n')[0]);
+    }
+  };
+
+  return (
+    <Field label="Claude command" hint={error ? undefined : 'Runs in the theme folder when it has no agent teams (.teams/teams.json). claude followed by flags only.'}>
+      <div className="flex items-center gap-2">
+        <TextField
+          mono
+          aria-label="Claude command"
+          aria-invalid={!!error}
+          className={cx(error && 'border-red-dot')}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => void save(draft)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void save(draft);
+            if (e.key === 'Escape' && draft !== value) {
+              e.stopPropagation();
+              setDraft(value);
+              setError(undefined);
+            }
+          }}
+        />
+        {value !== DEFAULT_CLAUDE_COMMAND && (
+          <Button onClick={() => void save(DEFAULT_CLAUDE_COMMAND)} title={DEFAULT_CLAUDE_COMMAND}>
+            Reset
+          </Button>
+        )}
+      </div>
+      {error && <div className="mt-1.5 text-[11.5px] leading-snug text-red">{error}</div>}
+    </Field>
+  );
+}
+
+/** Picked in main (native folder dialog): the renderer never sends a path. */
+function SitesFolderField({ value }: { value: string }) {
+  const [busy, setBusy] = useState(false);
+  const act = async (fn: () => Promise<Settings>) => {
+    setBusy(true);
+    try {
+      setState({ settings: await fn() });
+    } catch (err) {
+      toast({ kind: 'error', title: 'Could not change the sites folder', message: errorMessage(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Field label="Sites folder" hint="Set Up in Navette copies Local sites here; Local’s folders stay untouched. Sites already set up keep their folder.">
+      <div className="flex items-center gap-2">
+        <div className="selectable min-w-0 flex-1 truncate rounded-[6px] bg-fill px-2 py-1 font-mono text-[12px]" data-sites-root>
+          {tildify(value)}
+        </div>
+        <Button onClick={() => void act(() => api.settings.chooseSitesRoot())} disabled={busy}>
+          Choose…
+        </Button>
+        {value !== DEFAULT_SITES_ROOT && (
+          <Button onClick={() => void act(() => api.settings.resetSitesRoot())} disabled={busy} title={DEFAULT_SITES_ROOT}>
+            Reset to Default
+          </Button>
+        )}
+      </div>
+    </Field>
+  );
+}
+
+function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+  return (
+    <div className="grid grid-cols-[150px_1fr] items-start gap-4">
+      <div className="pt-1 text-right text-[13px] text-fg-2">{label}</div>
+      <div className="min-w-0">
+        {children}
+        {hint && <div className="mt-1.5 text-[11.5px] leading-snug text-fg-3">{hint}</div>}
+      </div>
+    </div>
+  );
+}
+
+function HostingTab({ onOpenConnections }: { onOpenConnections: () => void }) {
+  return (
+    <div className="space-y-5">
+      <WpeApiSection />
+      <div className="rounded-[8px] bg-fill px-3 py-2.5 text-[12px] leading-snug text-fg-2" data-hosting-ssh-note>
+        SSH to WP Engine uses Navette’s own key by default, offered by 1Password’s SSH agent (Navette never copies a private key). Check it in{' '}
+        <button type="button" className="font-medium text-accent hover:underline" onClick={onOpenConnections}>
+          Connections
+        </button>
+        , and make sure its public key is registered in WP Engine’s User Portal › SSH Keys.
+      </div>
+    </div>
+  );
+}

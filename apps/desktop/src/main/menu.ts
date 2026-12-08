@@ -1,0 +1,79 @@
+import { app, Menu } from 'electron';
+import type { MenuItemConstructorOptions } from 'electron';
+import type { MenuCommand } from '../shared/types.js';
+
+/**
+ * Application menu. Site commands are forwarded to the renderer, which knows the selected site;
+ * accelerators live here so they work wherever focus is.
+ */
+export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev: boolean }): Menu {
+  const cmd = (label: string, command: MenuCommand, accelerator?: string): MenuItemConstructorOptions => ({
+    label,
+    ...(accelerator ? { accelerator } : {}),
+    click: () => send(command),
+  });
+
+  const template: MenuItemConstructorOptions[] = [
+    {
+      label: app.name,
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        cmd('Settings…', 'settings.open', 'CmdOrCtrl+,'),
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    },
+    {
+      label: 'File',
+      submenu: [
+        cmd('New Site…', 'site.new', 'CmdOrCtrl+N'),
+        { type: 'separator' },
+        cmd('Quick Open…', 'quick-open', 'CmdOrCtrl+K'),
+        cmd('Import from Local…', 'import.local', 'CmdOrCtrl+Shift+I'),
+        { type: 'separator' },
+        { role: 'close' },
+      ],
+    },
+    { role: 'editMenu' },
+    {
+      label: 'Site',
+      submenu: [
+        cmd('Start / Stop', 'site.toggle', 'CmdOrCtrl+R'),
+        cmd('Restart', 'site.restart', 'Alt+CmdOrCtrl+R'),
+        { type: 'separator' },
+        cmd('Pull…', 'site.pull', 'CmdOrCtrl+Shift+P'),
+        cmd('Push…', 'site.push', 'CmdOrCtrl+Shift+U'),
+        { type: 'separator' },
+        cmd('Open in Browser', 'site.open', 'CmdOrCtrl+O'),
+        cmd('Open WP Admin', 'site.admin', 'CmdOrCtrl+Shift+A'),
+        cmd('Show in Finder', 'site.reveal', 'CmdOrCtrl+Shift+F'),
+        cmd('Open in Editor', 'site.editor', 'CmdOrCtrl+Shift+E'),
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        cmd('Toggle Sidebar', 'sidebar.toggle', 'Ctrl+CmdOrCtrl+S'),
+        cmd('Activity', 'activity.toggle', 'CmdOrCtrl+J'),
+        { type: 'separator' },
+        ...(opts.isDev
+          ? ([
+              { role: 'reload', accelerator: 'CmdOrCtrl+Shift+R' },
+              { role: 'toggleDevTools' },
+              { type: 'separator' },
+            ] satisfies MenuItemConstructorOptions[])
+          : []),
+        { role: 'togglefullscreen' },
+      ],
+    },
+    { role: 'windowMenu' },
+  ];
+  return Menu.buildFromTemplate(template);
+}

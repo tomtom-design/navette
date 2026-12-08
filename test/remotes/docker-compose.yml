@@ -1,0 +1,108 @@
+name: navette-remotes
+
+x-wp: &wp
+  build: ./image
+  image: navette-remotes-wp:latest
+  restart: unless-stopped
+  environment: &wpenv
+    DB_HOST: placeholder
+  healthcheck:
+    test: ["CMD", "bash", "-c", "curl -s -o /dev/null http://127.0.0.1/ && exec 3<>/dev/tcp/127.0.0.1/22"]
+    interval: 3s
+    timeout: 5s
+    retries: 30
+    start_period: 3s
+
+services:
+  ssh-db:
+    image: mariadb:11
+    environment: &dbenv
+      MARIADB_ROOT_PASSWORD: root
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: wordpress
+    volumes: [ssh-db:/var/lib/mysql]
+    healthcheck: &dbhc
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  ssh-wp:
+    <<: *wp
+    depends_on: { ssh-db: { condition: service_healthy } }
+    ports: ["127.0.0.1:2222:22", "127.0.0.1:8081:80"]
+    environment:
+      ROLE: ssh
+      RUN_USER: testsite
+      DOCROOT: /sites/testsite
+      DB_HOST: ssh-db
+      SITE_URL: http://localhost:8081
+      SITE_TITLE: Navette SSH Remote
+      FLAVOR: ssh
+      # WP Engine gateway emulation: commands are shell-split once more before `bash -c` (wpe-gateway.sh).
+      SSH_GATEWAY: wpe
+    volumes:
+      - ./.keys:/keys:ro
+      - ssh-sites:/sites
+
+  sftp-db:
+    image: mariadb:11
+    environment: *dbenv
+    volumes: [sftp-db:/var/lib/mysql]
+    healthcheck: *dbhc
+    # intentionally no published ports
+
+  sftp-wp:
+    <<: *wp
+    depends_on: { sftp-db: { condition: service_healthy } }
+    ports: ["127.0.0.1:2223:22", "127.0.0.1:8082:80"]
+    environment:
+      ROLE: sftp
+      RUN_USER: sftpuser
+      DOCROOT: /home/sftpuser/public_html
+      DB_HOST: sftp-db
+      SITE_URL: http://localhost:8082
+      SITE_TITLE: Navette SFTP Remote
+      FLAVOR: sftp
+      SFTP_PASSWORD: ${SFTP_PASSWORD:?run ./up.sh first}
+    volumes:
+      - sftp-home:/home/sftpuser
+
+  local-db:
+    image: mariadb:11
+    environment: *dbenv
+    volumes: [local-db:/var/lib/mysql]
+    healthcheck: *dbhc
+    # intentionally no published ports
+
+  # Stand-in for the local DDEV site (LocalTarget tests): docroot bind-mounted from the host.
+  local-wp:
+    image: navette-remotes-wp:latest
+    build: ./image
+    entrypoint: ["docker-entrypoint.sh"]
+    command: ["apache2-foreground"]
+    restart: unless-stopped
+    depends_on: { local-db: { condition: service_healthy } }
+    ports: ["127.0.0.1:8083:80"]
+    environment:
+      WORDPRESS_DB_HOST: local-db
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress
+      WORDPRESS_DB_NAME: wordpress
+      WP_CLI_CACHE_DIR: /tmp/wpcli-cache
+    volumes:
+      - ./.local-site:/var/www/html
+    healthcheck:
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://127.0.0.1/"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+
+volumes:
+  local-db:
+  ssh-db:
+  sftp-db:
+  ssh-sites:
+  sftp-home:

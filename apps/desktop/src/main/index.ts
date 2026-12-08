@@ -1,0 +1,358 @@
+import { execFile } from 'node:child_process';
+import { mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { atomicWriteFile, defaultDataDir, defaultLocalDataDir, defaultLocalLogsDir } from '@navette/core';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, session, shell } from 'electron';
+import type { OpenDialogOptions } from 'electron';
+import { EVENT_CHANNEL } from '../shared/ipc.js';
+import type { MenuCommand, RendererEvent, Settings } from '../shared/types.js';
+import { Broadcaster } from './broadcast.js';
+import { debugSwitches } from './debug.js';
+import { withToolPaths } from './env.js';
+import { registerIpc } from './ipc.js';
+import { launchMode } from './launch-mode.js';
+import { buildAppMenu } from './menu.js';
+import { assertScreenshotDataDir, stageScreenshotFixture } from './screenshot-fixture.js';
+import { runScreenshots, screenshotSummary } from './screenshots.js';
+import { makeSenderCheck } from './security.js';
+import { backendFromEnv, createBackends } from './service/select.js';
+import { createNavetteService } from './service/service.js';
+import type { NavetteServiceHost } from './service/service.js';
+import { nodeExists } from './service/shell.js';
+import { NavetteTray } from './tray.js';
+import { restoreWindowState, trackWindowState, WindowStateStore } from './window-state.js';
+import { createMainWindow, MIN_WINDOW_SIZE, resolveWindowPaths } from './window.js';
+
+// Opened from Finder or at login, the app inherits launchd's minimal PATH: make Homebrew's tools
+// (ddev, docker, mkcert, ssh helpers) reachable for every child process.
+process.env.PATH = withToolPaths(process.env.PATH);
+
+const execFileAsync = promisify(execFile);
+const mainDir = path.dirname(fileURLToPath(import.meta.url));
+/** Bundled assets (inside app.asar once packaged). */
+const resource = (name: string) => path.join(mainDir, '../../resources', name);
+const isDev = !app.isPackaged;
+const launch = launchMode({ isPackaged: app.isPackaged, env: process.env });
+/** Dev-only: stage key screens, save PNGs there, quit. */
+const screenshotDir = launch.screenshotDir;
+/**
+ * Agent and test launches (NAVETTE_BACKGROUND=1, implied by screenshot mode): no Dock icon, no
+ * tray, never shown, raised or focused, no native dialogs, no window-state or login-item writes.
+ */
+const background = launch.background;
+if (launch.warning) console.warn(`[navette] ${launch.warning}`);
+if (screenshotDir) {
+  // Before anything touches the data dir (Chromium profile included): scratch data only.
+  try {
+    assertScreenshotDataDir(defaultDataDir());
+  } catch (err) {
+    console.error(`[screenshots] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(2);
+  }
+}
+if (background) stayInBackground();
+const windowState = new WindowStateStore(defaultDataDir());
+
+/**
+ * macOS: the app may never be activated (no Dock icon, no menu bar, never frontmost). Its hidden
+ * window still renders, so CDP snapshots, input and screenshots keep working. Applied now and
+ * again once NSApp exists (before it finishes launching), since the policy needs NSApp.
+ */
+function stayInBackground(): void {
+  if (process.platform !== 'darwin') return;
+  const apply = () => app.setActivationPolicy('prohibited');
+  apply();
+  app.once('will-finish-launching', apply);
+}
+
+app.setName('Navette');
+// Chromium's profile (caches, localStorage, the single-instance lock) lives in a subfolder of the
+// Navette data dir, not next to the site registry. Must be set before the app is ready.
+app.setPath('userData', path.join(defaultDataDir(), 'Electron'));
+// Dev-only CDP port for agents (NAVETTE_DEBUG_PORT, see debug.ts); never in a packaged build.
+const debug = debugSwitches({ isPackaged: app.isPackaged, env: process.env });
+for (const [name, value] of debug.switches) app.commandLine.appendSwitch(name, value);
+if (debug.warning) console.warn(`[navette] ${debug.warning}`);
+
+if (!screenshotDir && !app.requestSingleInstanceLock()) {
+  app.quit();
+}
+
+let mainWindow: BrowserWindow | undefined;
+let service: NavetteServiceHost | undefined;
+let tray: NavetteTray | undefined;
+let broadcaster: Broadcaster | undefined;
+/** Screenshot mode: back to the demo launch states before each theme pass. */
+let resetDemo: (() => Promise<void>) | undefined;
+
+function applyTheme(settings: Settings): void {
+  if (!screenshotDir) nativeTheme.themeSource = settings.theme;
+}
+
+/**
+ * Login item: only the packaged app registers itself (never the dev Electron binary); in dev the
+ * setting is just stored.
+ */
+function applyLoginItem(settings: Settings): void {
+  if (!app.isPackaged || process.platform !== 'darwin' || background) return;
+  if (app.getLoginItemSettings().openAtLogin === settings.openAtLogin) return;
+  try {
+    app.setLoginItemSettings({ openAtLogin: settings.openAtLogin });
+  } catch (err) {
+    console.warn('[navette] could not update the login item', err);
+  }
+}
+
+/**
+ * The user may have removed (or approved) the login item in System Settings since the last run:
+ * System Settings wins, except while it still waits for the user's approval.
+ */
+async function syncLoginItemSetting(svc: NavetteServiceHost): Promise<void> {
+  if (!app.isPackaged || process.platform !== 'darwin' || background) return;
+  const os = app.getLoginItemSettings();
+  if (os.status === 'requires-approval') return;
+  if ((await svc.settings.get()).openAtLogin !== os.openAtLogin) await svc.settings.update({ openAtLogin: os.openAtLogin });
+}
+
+function send(event: RendererEvent): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(EVENT_CHANNEL, event);
+  }
+}
+
+function sendCommand(command: MenuCommand): void {
+  const win = showWindow();
+  const post = () => broadcaster?.send({ type: 'menu', command });
+  // A window opened just now (tray → Settings… with no window) has no listener yet: wait for the
+  // page, plus a beat for the renderer to subscribe.
+  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', () => setTimeout(post, 300));
+  else post();
+}
+
+function showWindow(): BrowserWindow {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = openWindow();
+    return mainWindow;
+  }
+  // A background launch only makes sure the (hidden) window exists: never shows, raises or focuses it.
+  if (background) return mainWindow;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  return mainWindow;
+}
+
+function openWindow(): BrowserWindow {
+  const paths = resolveWindowPaths(mainDir);
+  // Screenshot mode and background launches never touch the saved state (scratch or the user's).
+  const restored = background
+    ? undefined
+    : restoreWindowState(
+        windowState.load(),
+        screen.getAllDisplays().map((d) => d.workArea),
+        MIN_WINDOW_SIZE,
+      );
+  const win = createMainWindow(paths, {
+    devTools: isDev,
+    ...(screenshotDir ? { size: { width: 1280, height: 800 } } : {}),
+    ...(background ? { alwaysRender: true } : {}),
+    ...(restored ? { bounds: restored } : {}),
+  });
+  if (!background) trackWindowState(win, (state) => windowState.save(state));
+  win.once('ready-to-show', () => {
+    if (screenshotDir) void captureAndQuit(win, screenshotDir);
+    if (background) return;
+    if (restored?.maximized) win.maximize();
+    win.show();
+    if (restored?.fullScreen) win.setFullScreen(true);
+  });
+  win.on('closed', () => {
+    if (mainWindow === win) mainWindow = undefined;
+  });
+  return win;
+}
+
+/** Background launch: a native open panel would pop up on screen, so it is skipped (as if cancelled). */
+function noDialog(title: string): Promise<undefined> {
+  console.warn(`[navette] background launch: "${title}" file dialog skipped (treated as cancelled)`);
+  return Promise.resolve(undefined);
+}
+
+async function captureAndQuit(win: BrowserWindow, dir: string): Promise<void> {
+  const log = (m: string) => console.log(`[screenshots] ${m}`);
+  let code = 0;
+  try {
+    // Let the renderer load sites and statuses first.
+    await new Promise((r) => setTimeout(r, 1500));
+    const run = await runScreenshots(win, dir, log, { beforePass: resetDemo });
+    log(`done: ${run.files.length} PNG(s) in ${dir}`);
+    // The line e2e/screenshots.spec.ts checks; a scene that did not report ready fails the run.
+    log(screenshotSummary(run));
+    if (run.notReady.length) code = 1;
+  } catch (err) {
+    console.error('[screenshots] failed', err);
+    code = 1;
+  } finally {
+    // app.quit() always exits 0: keep its cleanup (before-quit), then exit with the run's code.
+    if (code) {
+      app.once('will-quit', (e) => {
+        e.preventDefault();
+        app.exit(code);
+      });
+    }
+    app.quit();
+  }
+}
+
+/** Deny permission requests and any non-app network origin for the default session. */
+function hardenSession(isTrusted: (url: string) => boolean, devServerUrl: string | undefined): void {
+  const ses = session.defaultSession;
+  // Only clipboard writes (Copy Log / Copy URL) are allowed.
+  ses.setPermissionRequestHandler((_wc, permission, callback) => callback(permission === 'clipboard-sanitized-write'));
+  ses.setPermissionCheckHandler((_wc, permission) => permission === 'clipboard-sanitized-write');
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    const url = details.url;
+    const allowed =
+      url.startsWith('file://') ||
+      url.startsWith('devtools://') ||
+      url.startsWith('data:') ||
+      (devServerUrl !== undefined && (url.startsWith(devServerUrl) || url.startsWith(devServerUrl.replace(/^http/, 'ws')))) ||
+      isTrusted(url);
+    callback({ cancel: !allowed });
+  });
+}
+
+async function main(): Promise<void> {
+  await app.whenReady();
+  const paths = resolveWindowPaths(mainDir);
+  const isTrusted = makeSenderCheck(paths);
+  hardenSession((u) => isTrusted(u), paths.devServerUrl);
+
+  const dataDir = defaultDataDir();
+  // Screenshot mode drives start/pull/push on its own: always on the demo engines, on its own
+  // synthetic sites (added to the scratch registry; the real data dir is refused).
+  const backend = screenshotDir ? { kind: 'demo' as const } : backendFromEnv();
+  if (backend.warning) console.warn(`[navette] ${backend.warning}`);
+  const fixture = screenshotDir ? await stageScreenshotFixture({ dataDir, localDirSet: !!process.env.NAVETTE_LOCAL_DIR?.trim() }) : undefined;
+  // The runtime lists sites lazily through the service's registry (called after init).
+  const created = createBackends(backend.kind, {
+    listSites: () => svc.registry.listSites(),
+    dataDir,
+    ...(fixture ? { demoInitial: fixture.demo } : {}),
+  });
+  const { backends, warning } = created;
+  if (warning) console.warn(`[navette] ${warning}`);
+  if (screenshotDir) resetDemo = created.resetDemo;
+
+  const svc: NavetteServiceHost = createNavetteService({
+    dataDir,
+    backends,
+    // Screenshot mode without NAVETTE_LOCAL_DIR: its synthetic Local install, never the user's.
+    local: { dataDir: fixture?.localDir ?? defaultLocalDataDir(), logsDir: fixture?.localLogsDir ?? defaultLocalLogsDir() },
+    app: {
+      name: 'Navette',
+      version: app.getVersion(),
+      electron: process.versions.electron ?? '',
+      isDev,
+      screenshotMode: !!screenshotDir,
+    },
+    shell: {
+      openExternal: (url) => shell.openExternal(url, { activate: !background }),
+      openFolder: async (dir) => {
+        const err = await shell.openPath(dir);
+        if (err) throw new Error(err);
+      },
+      revealInFinder: (p) => shell.showItemInFolder(p),
+      openWithApp: async (appPath, target) => {
+        await execFileAsync('/usr/bin/open', ['-a', appPath, target]);
+      },
+      exists: nodeExists,
+      writeFile: async (file, content) => {
+        await mkdir(path.dirname(file), { recursive: true });
+        await atomicWriteFile(file, content);
+      },
+      openUri: async (uri) => {
+        await execFileAsync('/usr/bin/open', [uri]);
+      },
+    },
+    onSettings: (s) => {
+      applyTheme(s);
+      applyLoginItem(s);
+    },
+    // Settings > Sites folder: the picker runs here, so the renderer never sends a path.
+    chooseFolder: async ({ title, defaultPath }) => {
+      if (background) return noDialog(title);
+      const options: OpenDialogOptions = {
+        title,
+        message: 'Set Up in Navette copies Local sites into this folder.',
+        buttonLabel: 'Choose',
+        properties: ['openDirectory', 'createDirectory'],
+        ...(defaultPath ? { defaultPath } : {}),
+      };
+      const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+      const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      return res.canceled ? undefined : res.filePaths[0];
+    },
+    // Settings > Connections: Navette's SSH public key. The filter is a hint; the service re-validates the file.
+    chooseFile: async ({ title, message, defaultPath, extensions }) => {
+      if (background) return noDialog(title);
+      const options: OpenDialogOptions = {
+        title,
+        ...(message ? { message } : {}),
+        buttonLabel: 'Choose',
+        // ~/.navette is a hidden folder.
+        properties: ['openFile', 'showHiddenFiles'],
+        filters: [{ name: 'SSH Public Key', extensions }],
+        ...(defaultPath ? { defaultPath } : {}),
+      };
+      const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+      const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      return res.canceled ? undefined : res.filePaths[0];
+    },
+  });
+  service = svc;
+  applyTheme(await svc.settings.get());
+  await syncLoginItemSetting(svc).catch((err: unknown) => console.warn('[navette] could not read the login item', err));
+
+  broadcaster = new Broadcaster(send);
+  svc.onEvent((e) => broadcaster?.send(e));
+  registerIpc(ipcMain, svc, { isTrustedSender: (u) => isTrusted(u) });
+
+  Menu.setApplicationMenu(buildAppMenu(sendCommand, { isDev }));
+  // The packaged app gets its Dock icon from icon.icns; the dev Electron binary would show Electron's.
+  if (isDev && !background) app.dock?.setIcon(resource('icon.png'));
+  if (!background) {
+    tray = new NavetteTray(svc, resource('trayTemplate.png'), { showWindow, openSettings: () => sendCommand('settings.open') });
+  }
+  // Opened at login: stay in the menu bar until the user asks for the window.
+  const openedAtLogin = app.isPackaged && process.platform === 'darwin' && app.getLoginItemSettings().wasOpenedAtLogin;
+  if (background || !openedAtLogin) mainWindow = openWindow();
+
+  app.on('activate', () => {
+    showWindow();
+  });
+  app.on('second-instance', () => {
+    showWindow();
+  });
+}
+
+app.on('window-all-closed', () => {
+  // Stay in the menu bar on macOS; quit elsewhere. A background launch has no menu-bar item to come back from.
+  if (process.platform !== 'darwin' || background) app.quit();
+});
+
+app.on('before-quit', () => {
+  broadcaster?.dispose();
+  tray?.destroy();
+  // Running demo jobs end with the process; real jobs will need a "jobs still running" prompt.
+  for (const job of service?.hub.list() ?? []) if (job.status === 'running' || job.status === 'queued') service?.hub.cancel(job.id);
+  void service?.dispose(); // close SSH sessions kept for previews
+});
+
+main().catch((err: unknown) => {
+  console.error(err);
+  if (!background) dialog.showErrorBox('Navette could not start', err instanceof Error ? err.message : String(err));
+  app.exit(1);
+});

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.DS_Store
+.env
+test/remotes/.keys
+test/remotes/.env
+apps/desktop/release/
+.claude/worktrees/
+.privacy-tokens

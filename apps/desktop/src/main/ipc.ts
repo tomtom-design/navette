@@ -1,0 +1,286 @@
+/*
+ * IPC handlers: one `ipcMain.handle` per service method. Every call is checked (trusted sender,
+ * zod-validated arguments) before it reaches the service; results and errors travel as an
+ * IpcResult envelope so error codes survive the bridge. No Electron runtime import: testable in Node.
+ */
+import {
+  AbsolutePathSchema,
+  checkLocalHostname,
+  DDEV_RUNTIME_TABLES,
+  EnvironmentSchema,
+  IdSchema,
+  RuntimeChangeSchema,
+  serializeError,
+  SyncDirectionSchema,
+  SyncRequestSchema,
+} from '@navette/core';
+import type { SerializedError } from '@navette/core';
+import { z } from 'zod';
+import { FOLDER_NAME_MAX, FOLDER_NAME_RE, LOCAL_DB_SOURCES } from '../shared/adopt.js';
+import { NAME_MAX, PASSWORD_MAX, SLUG_RE } from '../shared/new-site.js';
+import { channelFor, SERVICE_METHODS } from '../shared/ipc.js';
+import type { MethodArgs, ServiceMethod } from '../shared/ipc.js';
+import type { IpcResult, NavetteService } from '../shared/types.js';
+import { SettingsPatchSchema } from './service/settings.js';
+import { NotificationEmailSchema, WpeKeychainInputSchema, WpeRefsInputSchema } from './service/wpe.js';
+
+// ---------------------------------------------------------------------------
+// Argument schemas
+// ---------------------------------------------------------------------------
+
+const EnvironmentInputSchema = EnvironmentSchema.omit({ id: true }).extend({ id: IdSchema.optional() }).strict();
+const EnvironmentPatchSchema = EnvironmentSchema.omit({ id: true }).partial().strict();
+
+export const SiteUpdateSchema = z
+  .object({
+    name: z.string().trim().min(1).max(120).optional(),
+    removeEnvironments: z.array(IdSchema).max(50).optional(),
+    updateEnvironments: z.array(z.object({ id: IdSchema, patch: EnvironmentPatchSchema }).strict()).max(50).optional(),
+    addEnvironments: z.array(EnvironmentInputSchema).max(50).optional(),
+  })
+  .strict();
+
+const EditorIdSchema = z.enum(['vscode', 'cursor']);
+
+export const ShellTargetSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('url'), siteId: IdSchema, url: z.string().min(1).max(2048) }).strict(),
+  z.object({ kind: z.literal('folder'), siteId: IdSchema, path: AbsolutePathSchema.optional() }).strict(),
+  z.object({ kind: z.literal('reveal'), siteId: IdSchema, path: AbsolutePathSchema.optional() }).strict(),
+  z.object({ kind: z.literal('editor'), siteId: IdSchema, editor: EditorIdSchema.optional() }).strict(),
+  z.object({ kind: z.literal('dbClient'), siteId: IdSchema }).strict(),
+  z.object({ kind: z.literal('localOriginal'), siteId: IdSchema }).strict(),
+  // A deploy job's GitHub Actions run: main reads the URL from the job and checks it (no URL from here).
+  z.object({ kind: z.literal('deployRun'), siteId: IdSchema, jobId: IdSchema }).strict(),
+  z.object({ kind: z.literal('dataDir') }).strict(),
+]);
+
+/** Setup choices: a folder name (not a path), a DB source, the reimport flag. sitesRoot comes from settings in main. */
+export const SetupOptionsSchema = z
+  .object({
+    folderName: z.string().max(FOLDER_NAME_MAX).regex(FOLDER_NAME_RE, 'lowercase letters, digits, - and _, starting with a letter or digit').optional(),
+    dbSource: z.enum(LOCAL_DB_SOURCES).optional(),
+    reimport: z.boolean().optional(),
+  })
+  .strict();
+
+/** Every PHP / database version some known DDEV release supports (the plan checks the installed one). */
+const KNOWN_VERSIONS = (() => {
+  const tables = Object.values(DDEV_RUNTIME_TABLES);
+  return {
+    php: new Set(tables.flatMap((t) => t.php)),
+    mysql: new Set(tables.flatMap((t) => [...t.mysql.amd64, ...t.mysql.arm64])),
+    mariadb: new Set(tables.flatMap((t) => [...t.mariadb.amd64, ...t.mariadb.arm64])),
+  };
+})();
+
+/**
+ * A runtime edit (core's RuntimeChangeSchema), refused at the boundary when it names a PHP or
+ * database version no known DDEV release has, or a hostname core's checkLocalHostname rejects
+ * (`.local`, a URL, invalid characters). Planning still checks it against the installed DDEV.
+ */
+export const RuntimeChangeInputSchema = RuntimeChangeSchema.superRefine((change, ctx) => {
+  switch (change.kind) {
+    case 'php':
+      if (!KNOWN_VERSIONS.php.has(change.php)) ctx.addIssue({ code: 'custom', path: ['php'], message: `unknown PHP version ${change.php}` });
+      break;
+    case 'database':
+      if (!KNOWN_VERSIONS[change.type].has(change.version)) {
+        ctx.addIssue({ code: 'custom', path: ['version'], message: `unknown ${change.type} version ${change.version}` });
+      }
+      break;
+    case 'localUrl': {
+      const check = checkLocalHostname(change.hostname);
+      if (!check.ok) ctx.addIssue({ code: 'custom', path: ['hostname'], message: check.reason });
+      break;
+    }
+  }
+});
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+/**
+ * A new site as the renderer describes it (core's NewSiteInput without the admin password: a
+ * `password` key is refused). A folder name, never a path: sitesRoot comes from the settings, in
+ * main. PHP / database versions must exist in some known DDEV release; core checks the rest and
+ * reports it as plan blockers.
+ */
+export const NewSiteDraftSchema = z
+  .object({
+    name: z.string().trim().min(1).max(NAME_MAX),
+    slug: z.string().regex(SLUG_RE, 'lowercase letters, digits and dashes (DNS label)').optional(),
+    folderName: z.string().max(FOLDER_NAME_MAX).regex(FOLDER_NAME_RE, 'lowercase letters, digits, - and _, starting with a letter or digit').optional(),
+    runtime: z
+      .object({
+        php: z
+          .string()
+          .refine((v) => KNOWN_VERSIONS.php.has(v), 'unknown PHP version')
+          .optional(),
+        webserver: z.enum(['nginx-fpm', 'apache-fpm']).optional(),
+        database: z
+          .object({ type: z.enum(['mysql', 'mariadb']), version: z.string() })
+          .strict()
+          .refine((d) => KNOWN_VERSIONS[d.type].has(d.version), { message: 'unknown database version', path: ['version'] })
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    source: z.discriminatedUnion('kind', [
+      z
+        .object({
+          kind: z.literal('blank'),
+          locale: z.string().min(1).max(32).optional(),
+          wpVersion: z.string().min(1).max(32).optional(),
+          admin: z.object({ user: z.string().max(60), email: z.string().max(254) }).strict(),
+        })
+        .strict(),
+      z.object({ kind: z.literal('environment'), environment: EnvironmentInputSchema }).strict(),
+    ]),
+  })
+  .strict();
+
+/** `sites.create` options: the admin password, sent once. Issue messages never quote it. */
+export const NewSiteCreateOptionsSchema = z
+  .object({
+    adminPassword: z
+      .string()
+      .min(1, 'the admin password is empty')
+      .max(PASSWORD_MAX, 'the admin password is too long')
+      .refine((v) => !CONTROL_RE.test(v), 'the admin password must be a single line')
+      .optional(),
+  })
+  .strict();
+
+const none = z.tuple([]);
+const id = z.tuple([IdSchema]);
+
+/** Argument schema per method; the mapped type ties each schema to the service signature. */
+export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
+  'app.info': none,
+  'settings.get': none,
+  'settings.update': z.tuple([SettingsPatchSchema]),
+  'settings.editors': none,
+  'settings.terminals': none,
+  'settings.chooseSitesRoot': none,
+  'settings.resetSitesRoot': none,
+  // References only (op://, validated with core's parser); `keychain:` refs are generated in main.
+  'wpengine.status': none,
+  'wpengine.saveRefs': z.tuple([WpeRefsInputSchema]),
+  'wpengine.saveKeychain': z.tuple([WpeKeychainInputSchema]),
+  'wpengine.setEmail': z.tuple([NotificationEmailSchema]),
+  'wpengine.remove': none,
+  'wpengine.test': none,
+  'wpengine.installs': z.tuple([IdSchema, IdSchema]),
+  'wpengine.listInstalls': none,
+  // Settings > Connections: no argument ever carries a path (the picker runs in main).
+  'connections.sshIdentity': none,
+  'connections.chooseSshPublicKey': none,
+  'connections.resetSshPublicKey': none,
+  'connections.resetSshAgentSocket': none,
+  'sites.list': none,
+  'sites.get': id,
+  'sites.update': z.tuple([IdSchema, SiteUpdateSchema]),
+  'sites.hints': id,
+  'sites.theme': id,
+  // New site: a draft without password or path; then the plan id main keeps, plus the password (once).
+  'sites.newChoices': none,
+  'sites.planNew': z.tuple([NewSiteDraftSchema]),
+  'sites.create': z.tuple([IdSchema, NewSiteCreateOptionsSchema.optional()]),
+  'import.planLocal': none,
+  'import.applyLocal': z.tuple([z.array(z.string().min(1).max(200)).min(1).max(500)]),
+  'setup.states': none,
+  'setup.plan': z.tuple([IdSchema, SetupOptionsSchema.optional()]),
+  'setup.run': z.tuple([IdSchema, SetupOptionsSchema.optional()]),
+  'runtime.health': none,
+  'runtime.statusAll': none,
+  'runtime.start': id,
+  'runtime.stop': id,
+  'runtime.restart': id,
+  // Runtime edits: the renderer sends a validated change, then the plan id main keeps (no paths).
+  'runtime.choices': id,
+  'runtime.planChange': z.tuple([IdSchema, RuntimeChangeInputSchema]),
+  'runtime.applyChange': z.tuple([IdSchema, IdSchema]),
+  'runtime.revertChange': z.tuple([IdSchema, IdSchema]),
+  'sync.plan': z.tuple([SyncRequestSchema]),
+  'sync.execute': z.tuple([IdSchema, z.object({ confirmation: z.string().max(200).optional() }).strict().optional()]),
+  'sync.tables': z.tuple([z.object({ siteId: IdSchema, envId: IdSchema, direction: SyncDirectionSchema }).strict()]),
+  'sync.history': id,
+  'sync.discard': id,
+  // Git deploy: ids only (main keeps the plan; repo, checkout and commands never come from the renderer).
+  'deploy.detect': id,
+  'deploy.plan': z.tuple([IdSchema, IdSchema]),
+  'deploy.run': z.tuple([IdSchema, z.object({ confirmation: z.string().max(200).optional() }).strict().optional()]),
+  'jobs.list': none,
+  'jobs.subscribe': none,
+  'jobs.events': z.tuple([IdSchema, z.number().int().nonnegative().optional()]),
+  'jobs.cancel': id,
+  'shell.open': z.tuple([ShellTargetSchema]),
+  'shell.openTheme': z.tuple([IdSchema, z.object({ target: z.enum(['finder', 'terminal']) }).strict()]),
+};
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+export interface IpcMainLike {
+  handle(channel: string, listener: (event: IpcEventLike, ...args: unknown[]) => unknown): void;
+  removeHandler(channel: string): void;
+}
+
+export interface IpcEventLike {
+  senderFrame?: { url: string } | null;
+}
+
+export interface RegisterIpcOptions {
+  /** Only our own renderer may call in (checked on every call). */
+  isTrustedSender(url: string | undefined): boolean;
+  /** Called with a method's first argument after a successful `jobs.subscribe` (per-window bookkeeping). */
+  onSubscribe?: (event: IpcEventLike) => void;
+}
+
+function validationError(message: string): SerializedError {
+  return { name: 'ValidationError', code: 'INVALID_INPUT', message };
+}
+
+/** Validate and run one call. Exported for tests. */
+export async function dispatch(
+  service: NavetteService,
+  method: ServiceMethod,
+  rawArgs: unknown[],
+): Promise<IpcResult<unknown>> {
+  const schema = ARG_SCHEMAS[method] as z.ZodType<unknown[]>;
+  const expected = schema instanceof z.ZodTuple ? (schema.def.items as unknown[]).length : rawArgs.length;
+  if (rawArgs.length > expected) {
+    return { ok: false, error: validationError(`${method}: expected at most ${expected} argument(s), got ${rawArgs.length}`) };
+  }
+  // Pad trailing optional arguments so tuples with optional elements validate.
+  const args = [...rawArgs, ...Array<undefined>(Math.max(0, expected - rawArgs.length)).fill(undefined)];
+  const parsed = schema.safeParse(args);
+  if (!parsed.success) {
+    return { ok: false, error: validationError(`${method}: ${z.prettifyError(parsed.error)}`) };
+  }
+  const [ns, name] = method.split('.') as [keyof NavetteService, string];
+  const target = service[ns] as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  try {
+    const value = await target[name]!(...parsed.data);
+    return { ok: true, value };
+  } catch (err) {
+    return { ok: false, error: serializeError(err) };
+  }
+}
+
+export function registerIpc(ipcMain: IpcMainLike, service: NavetteService, opts: RegisterIpcOptions): () => void {
+  for (const method of SERVICE_METHODS) {
+    ipcMain.handle(channelFor(method), async (event, ...args) => {
+      if (!opts.isTrustedSender(event.senderFrame?.url)) {
+        return { ok: false, error: { name: 'SecurityError', code: 'UNTRUSTED_SENDER', message: 'Untrusted IPC sender' } };
+      }
+      const result = await dispatch(service, method, args);
+      if (method === 'jobs.subscribe' && result.ok) opts.onSubscribe?.(event);
+      return result;
+    });
+  }
+  return () => {
+    for (const method of SERVICE_METHODS) ipcMain.removeHandler(channelFor(method));
+  };
+}

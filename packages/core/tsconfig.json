@@ -1,0 +1,10 @@
+{
+  "//": "Editor + typecheck + typed-lint config (src and tests, no emit). Builds use tsconfig.build.json.",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": ".",
+    "customConditions": ["@navette/source"]
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

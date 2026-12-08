@@ -1,0 +1,302 @@
+import { deployNoun } from '../../../shared/deploy';
+import type { DeployResultView } from '../../../shared/deploy';
+import type { RuntimeEditMode } from '../../../shared/runtime-edit';
+import { isSyncResult } from '../../../shared/sync-view';
+import type { MenuCommand, ShellTarget, Site, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
+import { api, errorMessage, onEvent } from './api';
+import { activeJobForSite, addJobEvents, getState, isBackgroundJob, isSetUp, jobSummary, setState, toast, upsertJob } from './store';
+
+let booted = false;
+
+/** Load everything, then keep it fresh from pushed events. */
+export async function bootstrap(): Promise<void> {
+  if (booted) return;
+  booted = true;
+  onEvent((e) => {
+    switch (e.type) {
+      case 'job-added':
+      case 'job-updated':
+        upsertJob(e.job);
+        if (e.type === 'job-updated') onJobFinished(e.job.id);
+        break;
+      case 'job-events':
+        addJobEvents(e.events);
+        break;
+      case 'runtime-status':
+        setState((s) => ({ statuses: { ...s.statuses, [e.siteId]: e.status } }));
+        break;
+      case 'sites-changed':
+        void refreshSites();
+        break;
+      case 'history-changed':
+        void loadHistory(e.siteId);
+        break;
+      case 'theme-changed':
+        setState((s) => ({ themes: { ...s.themes, [e.info.siteId]: e.info } }));
+        break;
+      case 'settings-changed':
+        setState({ settings: e.settings });
+        break;
+      case 'menu':
+        runCommand(e.command);
+        break;
+    }
+  });
+
+  const [info, settings, sites, replay, setup] = await Promise.all([
+    api.app.info(),
+    api.settings.get(),
+    api.sites.list(),
+    api.jobs.subscribe(),
+    api.setup.states().catch(() => ({})),
+  ]);
+  const jobs = Object.fromEntries(replay.jobs.map((j) => [j.id, j]));
+  setState({ info, settings, sites, setup, sitesLoaded: true, jobs });
+  addJobEvents(replay.events);
+  if (sites[0] && !getState().selectedSiteId) selectSite(firstSite(sites).id);
+  const [statuses, health] = await Promise.all([api.runtime.statusAll(), api.runtime.health()]);
+  setState({ statuses, health });
+}
+
+function firstSite(sites: Site[]): Site {
+  return [...sites].sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' }))[0]!;
+}
+
+export async function refreshSites(): Promise<void> {
+  const [sites, setup] = await Promise.all([api.sites.list(), api.setup.states().catch(() => getState().setup)]);
+  setState((s) => ({
+    sites,
+    setup,
+    selectedSiteId: s.selectedSiteId && sites.some((x) => x.id === s.selectedSiteId) ? s.selectedSiteId : sites[0]?.id,
+  }));
+  const statuses = await api.runtime.statusAll();
+  setState({ statuses });
+}
+
+export function selectSite(id: string): void {
+  setState({ selectedSiteId: id });
+  void loadHistory(id);
+  void loadHints(id);
+}
+
+export async function loadHistory(siteId: string): Promise<void> {
+  try {
+    const entries = await api.sync.history(siteId);
+    setState((s) => ({ history: { ...s.history, [siteId]: entries } }));
+  } catch {
+    // history is best effort
+  }
+}
+
+export async function loadHints(siteId: string): Promise<void> {
+  try {
+    const hints = await api.sites.hints(siteId);
+    setState((s) => ({ hints: { ...s.hints, [siteId]: hints } }));
+  } catch {
+    // hints are best effort
+  }
+}
+
+function onJobFinished(jobId: string): void {
+  const job = getState().jobs[jobId];
+  if (!job || job.status === 'queued' || job.status === 'running') return;
+  if (isBackgroundJob(job)) return;
+  const s = getState();
+  const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
+  if (job.kind === 'site.adopt' && s.sheet?.kind === 'setup' && s.sheet.siteId === siteId) return; // the sheet shows the outcome
+  if (job.kind === 'site.runtime' && s.sheet?.kind === 'runtime' && s.sheet.siteId === siteId) return;
+  if (job.kind === 'site.create' && s.sheet?.kind === 'new-site') return; // the sheet shows the outcome
+  if (job.kind === 'site.deploy' && s.sheet?.kind === 'deploy' && s.sheet.siteId === siteId) return; // the sheet shows the outcome
+  if (job.kind === 'site.deploy' && job.status === 'succeeded') {
+    const r = job.result as DeployResultView | undefined;
+    toast({ kind: 'success', title: job.title, message: `GitHub Actions deployed ${r?.pushedSha.slice(0, 7) ?? 'the commit'}${r?.demo ? ' · Demo backend: nothing was pushed' : ''}` });
+    return;
+  }
+  if (job.kind === 'site.create' && job.status === 'succeeded') {
+    const url = (job.result as { url?: unknown } | undefined)?.url;
+    toast({ kind: 'success', title: job.title, ...(typeof url === 'string' ? { message: `Running at ${url.replace(/^https?:\/\//, '')}` } : {}) });
+    return;
+  }
+  if (job.kind === 'site.runtime' && job.status === 'succeeded') {
+    toast({ kind: 'success', title: job.title });
+    return;
+  }
+  if (job.kind === 'site.adopt' && job.status === 'succeeded') {
+    const url = (job.result as { url?: unknown } | undefined)?.url;
+    toast({ kind: 'success', title: job.title, ...(typeof url === 'string' ? { message: `Running at ${url.replace(/^https?:\/\//, '')}` } : {}) });
+    return;
+  }
+  if (job.status === 'failed') {
+    toast({ kind: 'error', title: `${job.title} failed`, message: job.error?.message ?? 'See Activity for details.' }, 8000);
+  } else if (job.status === 'succeeded' && job.kind.startsWith('sync.')) {
+    const summary = jobSummary(getState(), job);
+    // A push to an environment whose code GitHub deploys left that code out: offer its deploy.
+    const env = job.kind === 'sync.push' && isSyncResult(job.result) ? s.sites.find((x) => x.id === siteId)?.environments.find((e) => e.id === job.meta?.envId) : undefined;
+    const cd = env?.codeDeploy;
+    const deployOffer =
+      siteId && env && cd ? { action: { label: `Deploy ${deployNoun(cd.paths)} Too`, run: () => openDeploy(siteId, env.id) } } : {};
+    toast({ kind: 'success', title: job.title, ...(summary ? { message: summary } : {}), ...deployOffer }, cd ? 15_000 : undefined);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Site actions
+// ---------------------------------------------------------------------------
+
+/** Open "Set Up in Navette" (or the database re-import of a site already set up). */
+export function openSetup(siteId: string, opts: { reimport?: boolean } = {}): void {
+  setState({ sheet: { kind: 'setup', siteId, ...(opts.reimport ? { reimport: true } : {}) }, quickOpen: false });
+}
+
+/** Open the New Site sheet (a sheet already open stays: ⌘N never discards a form or a running job). */
+export function openNewSite(mode?: 'blank' | 'environment'): void {
+  if (getState().sheet) return;
+  setState({ sheet: { kind: 'new-site', ...(mode ? { mode } : {}) }, quickOpen: false });
+}
+
+/** Open "Change PHP / Database / Local URL" on the given part. */
+export function openRuntimeEdit(siteId: string, mode: RuntimeEditMode): void {
+  setState({ sheet: { kind: 'runtime', siteId, mode }, quickOpen: false });
+}
+
+export async function loadSetupStates(): Promise<void> {
+  try {
+    setState({ setup: await api.setup.states() });
+  } catch {
+    // best effort: unknown states count as set up (the engine refuses a start that cannot work)
+  }
+}
+
+export async function toggleRuntime(siteId: string): Promise<void> {
+  const s = getState();
+  if (activeJobForSite(s, siteId, 'runtime.') || activeJobForSite(s, siteId, 'site.')) return;
+  // A Local site that was never copied cannot start: ⌘R opens the setup instead.
+  if (!isSetUp(s, siteId)) {
+    openSetup(siteId);
+    return;
+  }
+  const running = s.statuses[siteId]?.state === 'running';
+  try {
+    await (running ? api.runtime.stop(siteId) : api.runtime.start(siteId));
+  } catch (err) {
+    toast({ kind: 'error', title: running ? 'Could not stop the site' : 'Could not start the site', message: errorMessage(err) });
+  }
+}
+
+export async function restartRuntime(siteId: string): Promise<void> {
+  if (!isSetUp(getState(), siteId)) return;
+  try {
+    await api.runtime.restart(siteId);
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not restart the site', message: errorMessage(err) });
+  }
+}
+
+/** Active theme of a site and what its buttons launch (main asks WordPress when the site runs). */
+export async function loadTheme(siteId: string): Promise<void> {
+  try {
+    const info = await api.sites.theme(siteId);
+    setState((s) => ({ themes: { ...s.themes, [siteId]: info } }));
+  } catch {
+    // best effort: the theme card shows its empty state
+  }
+}
+
+export async function openTheme(siteId: string, target: ThemeOpenTarget): Promise<void> {
+  try {
+    await api.shell.openTheme(siteId, { target });
+  } catch (err) {
+    toast({ kind: 'error', title: target === 'finder' ? 'Could not open the theme folder' : 'Could not open the terminal', message: errorMessage(err) });
+  }
+}
+
+export async function openShell(target: ShellTarget): Promise<void> {
+  try {
+    await api.shell.open(target);
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not open', message: errorMessage(err) });
+  }
+}
+
+export function siteUrl(siteId: string, path = '/'): string | undefined {
+  const s = getState();
+  const site = s.sites.find((x) => x.id === siteId);
+  if (!site) return undefined;
+  const base = s.statuses[siteId]?.url ?? site.localUrl;
+  return new URL(path, base).toString();
+}
+
+export function openSync(siteId: string, direction: SyncDirection, envId?: string): void {
+  setState({ sheet: { kind: 'sync', siteId, direction, ...(envId ? { envId } : {}) }, quickOpen: false });
+}
+
+/** Open the Deploy sheet of an environment with code deploy settings (a sheet already open stays). */
+export function openDeploy(siteId: string, envId: string): void {
+  if (getState().sheet) return;
+  setState({ sheet: { kind: 'deploy', siteId, envId }, quickOpen: false });
+}
+
+export function openActivity(jobId?: string): void {
+  setState((s) => ({ activity: { open: true, jobId: jobId ?? s.activity.jobId } }));
+}
+
+// ---------------------------------------------------------------------------
+// Menu commands
+// ---------------------------------------------------------------------------
+
+export function runCommand(command: MenuCommand): void {
+  const s = getState();
+  const siteId = s.selectedSiteId;
+  if (s.sheet && command !== 'settings.open' && command !== 'import.local') return;
+  switch (command) {
+    case 'quick-open':
+      setState({ quickOpen: !s.quickOpen });
+      return;
+    case 'activity.toggle':
+      setState({ activity: { ...s.activity, open: !s.activity.open } });
+      return;
+    case 'sidebar.toggle':
+      setState({ sidebarHidden: !s.sidebarHidden });
+      return;
+    case 'import.local':
+      setState({ sheet: { kind: 'import' }, quickOpen: false });
+      return;
+    case 'site.new':
+      openNewSite();
+      return;
+    case 'settings.open':
+      setState({ sheet: { kind: 'settings' }, quickOpen: false });
+      return;
+  }
+  if (!siteId) return;
+  switch (command) {
+    case 'site.toggle':
+      void toggleRuntime(siteId);
+      return;
+    case 'site.restart':
+      void restartRuntime(siteId);
+      return;
+    case 'site.pull':
+      openSync(siteId, 'pull');
+      return;
+    case 'site.push':
+      openSync(siteId, 'push');
+      return;
+    case 'site.open': {
+      const url = siteUrl(siteId);
+      if (url) void openShell({ kind: 'url', siteId, url });
+      return;
+    }
+    case 'site.admin': {
+      const url = siteUrl(siteId, '/wp-admin/');
+      if (url) void openShell({ kind: 'url', siteId, url });
+      return;
+    }
+    case 'site.reveal':
+      void openShell({ kind: 'reveal', siteId });
+      return;
+    case 'site.editor':
+      void openShell({ kind: 'editor', siteId });
+      return;
+  }
+}

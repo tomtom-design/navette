@@ -1,0 +1,25 @@
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { defineConfig } from '@playwright/test';
+
+/*
+ * Electron e2e for the BUILT app (dist/): `pnpm --filter desktop e2e` builds core and the app, then
+ * runs the smoke project. Not part of `pnpm -r test` (vitest only collects test/**).
+ * `pnpm --filter desktop e2e:packaged` packages the app and checks the release build.
+ */
+export default defineConfig({
+  testDir: '.',
+  // One Electron app at a time: each spec file shares one app across its tests (worker fixture).
+  workers: 1,
+  fullyParallel: false,
+  timeout: 45_000,
+  expect: { timeout: 10_000 },
+  reporter: [['list']],
+  // Failure screenshots and traces go to the OS temp dir, never into the repo.
+  outputDir: path.join(tmpdir(), 'navette-e2e-results'),
+  projects: [
+    // screenshots.spec.ts: screenshot mode on fresh scratch data, every scene ready (about 50 s).
+    { name: 'smoke', testMatch: ['smoke.spec.ts', 'screenshots.spec.ts'] },
+    { name: 'packaged', testMatch: 'packaged.spec.ts' },
+  ],
+});

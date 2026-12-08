@@ -1,0 +1,111 @@
+/*
+ * Screenshot mode runner (NAVETTE_SCREENSHOT_DIR, dev only). Adding a scene:
+ *  1. append its name to SCREENSHOT_SCENES in src/shared/screenshots.ts (capture order);
+ *  2. implement it in src/renderer/src/lib/screenshot.ts (`scenes` is typed by that list, so a missing
+ *     one does not compile): stage its own state on a synthetic site (SHOT_SITES role; add a role and
+ *     its site in src/main/screenshot-fixture.ts when none fits), never on a state a previous scene left,
+ *     and return true only once the intended state is on screen;
+ *  3. guard: the run ends with "N/M scenes ready" and exits 1 if one is not ready; e2e/screenshots.spec.ts
+ *     (in `pnpm --filter desktop e2e`) fails then.
+ */
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { nativeTheme } from 'electron';
+import type { BrowserWindow } from 'electron';
+import { SCREENSHOT_SCENES } from '../shared/screenshots.js';
+import type { ScreenshotScene } from '../shared/screenshots.js';
+
+/** `NAVETTE_SCREENSHOT_ONLY=runtime-,site` stages only the scenes whose name starts with one of these (iteration). */
+function selectedScenes(): Array<[number, ScreenshotScene]> {
+  const only = process.env.NAVETTE_SCREENSHOT_ONLY?.split(',').map((x) => x.trim()).filter(Boolean);
+  return [...SCREENSHOT_SCENES.entries()].filter(([, scene]) => !only?.length || only.some((prefix) => scene.startsWith(prefix)));
+}
+
+const THEMES = ['light', 'dark'] as const;
+
+/** `NAVETTE_SCREENSHOT_THEMES=light` captures only the light pass (the e2e check, iteration). Default: both. */
+function selectedThemes(): Array<(typeof THEMES)[number]> {
+  const wanted = process.env.NAVETTE_SCREENSHOT_THEMES?.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  const themes = THEMES.filter((t) => !wanted?.length || wanted.includes(t));
+  return themes.length ? themes : [...THEMES];
+}
+
+/** Process env set while a scene is staged and captured (the demo engines read it on each call). */
+const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
+  // Demo SSH identity (service/demo/ssh-identity.ts): Navette's public key not exported yet.
+  'settings-connections-missing': { NAVETTE_DEMO_SSH_IDENTITY: 'missing' },
+  'sync-ssh-key-missing': { NAVETTE_DEMO_SSH_IDENTITY: 'missing' },
+  // Demo deploys (service/demo/deploy.ts): the GitHub Actions run fails in its deploy job (read when the job starts).
+  'deploy-running': { NAVETTE_DEMO_DEPLOY: 'run-fails' },
+  'deploy-failed': { NAVETTE_DEMO_DEPLOY: 'run-fails' },
+};
+
+function withSceneEnv(vars: Record<string, string> | undefined): () => void {
+  if (!vars) return () => undefined;
+  const saved = Object.keys(vars).map((k) => [k, process.env[k]] as const);
+  Object.assign(process.env, vars);
+  return () => {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+}
+
+export interface ScreenshotRun {
+  files: string[];
+  /** Scenes staged (every theme pass). */
+  total: number;
+  /** `<theme>/<scene>` of the scenes that did not report ready (captured as they were). */
+  notReady: string[];
+}
+
+/** `56/56 scenes ready`: the summary line main logs at the end (e2e/screenshots.spec.ts reads it). */
+export function screenshotSummary(run: Pick<ScreenshotRun, 'total' | 'notReady'>): string {
+  const ready = `${run.total - run.notReady.length}/${run.total} scenes ready`;
+  return run.notReady.length ? `${ready} (not ready: ${run.notReady.join(', ')})` : ready;
+}
+
+/**
+ * Dev-only capture mode (NAVETTE_SCREENSHOT_DIR): stage each scene in light then dark mode, save
+ * PNGs with capturePage(), then quit. `beforePass` runs before each theme pass (main: back to the
+ * demo launch states, so both passes stage the same sites).
+ */
+export async function runScreenshots(
+  win: BrowserWindow,
+  dir: string,
+  log: (m: string) => void,
+  opts: { beforePass?: (() => void | Promise<void>) | undefined } = {},
+): Promise<ScreenshotRun> {
+  await mkdir(dir, { recursive: true });
+  const files: string[] = [];
+  const notReady: string[] = [];
+  let total = 0;
+  for (const theme of selectedThemes()) {
+    await opts.beforePass?.();
+    nativeTheme.themeSource = theme;
+    await delay(300);
+    for (const [i, scene] of selectedScenes()) {
+      total++;
+      const restoreEnv = withSceneEnv(SCENE_ENV[scene]);
+      // Bounded: a renderer reload (e.g. Vite re-optimizing deps on a first dev run) must not hang the run.
+      const ok: unknown = await Promise.race([
+        win.webContents.executeJavaScript(`window.__navetteScreenshot ? window.__navetteScreenshot(${JSON.stringify(scene)}) : false`, true),
+        delay(30_000).then(() => 'timeout'),
+      ]);
+      if (ok !== true) {
+        notReady.push(`${theme}/${scene}`);
+        log(`scene ${scene} did not report ready${ok === 'timeout' ? ' (timed out)' : ''}`);
+      }
+      await delay(250);
+      const image = await win.webContents.capturePage();
+      restoreEnv();
+      const file = path.join(dir, `${theme}-${String(i + 1).padStart(2, '0')}-${scene}.png`);
+      await writeFile(file, image.toPNG());
+      files.push(file);
+      log(`saved ${file}`);
+    }
+  }
+  return { files, total, notReady };
+}

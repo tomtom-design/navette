@@ -1,0 +1,243 @@
+/*
+ * Smoke suite over the built app (demo engines, scratch data). Targets roles and accessible names
+ * only; each test sets up the state it needs, so tests can run alone (`-g`).
+ */
+import type { Page } from '@playwright/test';
+import { expect, resetUi, test } from './fixtures.ts';
+import { debugState } from './lib/app.ts';
+import { formatReport } from './lib/visibility.ts';
+
+const SITE = 'Atelier Nord';
+
+const sidebar = (page: Page) => page.getByRole('complementary');
+const main = (page: Page) => page.getByRole('main');
+/** Header toolbar buttons come first in the main region (environment cards repeat Pull/Push). */
+const toolbar = (page: Page, name: string) => main(page).getByRole('button', { name, exact: true }).first();
+
+async function openSite(page: Page): Promise<void> {
+  await resetUi(page);
+  await sidebar(page).getByRole('button', { name: SITE }).click();
+  await expect(main(page).getByRole('heading', { level: 1, name: SITE })).toBeVisible();
+}
+
+/** Bring the site's runtime to the wanted state through the toolbar (demo start/stop jobs). */
+async function ensureRuntime(page: Page, want: 'running' | 'stopped'): Promise<void> {
+  const [from, to] = want === 'running' ? ['Start', 'Stop'] : ['Stop', 'Start'];
+  await expect(toolbar(page, 'Start').or(toolbar(page, 'Stop'))).toBeVisible();
+  if (await toolbar(page, from).isVisible()) await toolbar(page, from).click();
+  await expect(toolbar(page, to)).toBeVisible({ timeout: 20_000 });
+}
+
+test.beforeEach(async ({ page }) => {
+  await openSite(page);
+});
+
+test('runs on scratch data with demo engines', async ({ page, navette }) => {
+  const state = await debugState<{ info: { dataDir: string; backend: string; isDev: boolean } }>(page);
+  expect(state?.info).toMatchObject({ dataDir: navette.scratch.dataDir, backend: 'demo', isDev: true });
+  await expect(page.getByText('Demo: nothing is real')).toBeVisible();
+  await expect.poll(() => page.title()).toBe('Navette (demo)');
+});
+
+test('site view shows the site and its environments', async ({ page }) => {
+  const view = main(page);
+  await expect(view.getByRole('heading', { name: 'Environments' })).toBeVisible();
+  await expect(view.getByRole('button', { name: 'ateliernord.example' })).toBeVisible();
+  await expect(view.getByRole('button', { name: 'ateliernordstg.wpenginepowered.com' })).toBeVisible();
+  await expect(view.getByText('Protected')).toBeVisible();
+  await expect(view.getByRole('heading', { name: 'Recent Syncs' })).toBeVisible();
+});
+
+test('theme card shows the active theme and its agent teams', async ({ page }) => {
+  // Never clicked: these open Finder / Warp on the host.
+  await expect(main(page).getByText('Active theme')).toBeVisible();
+  await expect(main(page).getByRole('button', { name: 'Theme Folder' })).toBeVisible();
+  await expect(main(page).getByRole('button', { name: 'Teams (resume) in Warp' })).toBeVisible();
+});
+
+test('push preview requires the typed confirmation for production', async ({ page }) => {
+  await ensureRuntime(page, 'running');
+  await toolbar(page, 'Push').click();
+  const sheet = page.getByRole('dialog', { name: `Push ${SITE}` });
+  await sheet.getByRole('button', { name: /^Production/ }).click();
+  await sheet.getByRole('button', { name: 'Preview Push' }).click();
+
+  const phrase = sheet.getByRole('textbox', { name: 'Confirmation phrase' });
+  const push = sheet.getByRole('button', { name: 'Push to Production' });
+  await expect(phrase).toBeVisible();
+  await expect(sheet.getByText('The production database will be REPLACED')).toBeVisible();
+  await expect(push).toBeDisabled();
+  await phrase.fill('ateliernord-typo');
+  await expect(push).toBeDisabled();
+  await phrase.fill('ateliernord');
+  await expect(push).toBeEnabled();
+
+  await push.click();
+  await expect(sheet).toBeHidden();
+  const activity = page.getByRole('region', { name: 'Activity' });
+  await expect(activity.getByRole('button', { name: /^Push Local → production/ })).toBeVisible();
+});
+
+test('start-then-pull: a stopped site starts, then the preview is built', async ({ page }) => {
+  await ensureRuntime(page, 'stopped');
+  await toolbar(page, 'Pull').click();
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  await expect(sheet.getByText(`${SITE} is stopped`)).toBeVisible();
+  await sheet.getByRole('button', { name: 'Start Site and Pull' }).click();
+
+  // The site starts (demo job), then the preview replaces the start progress.
+  await expect(sheet.getByRole('button', { name: /^Pull from / })).toBeEnabled({ timeout: 25_000 });
+  await expect(sheet.getByRole('button', { name: /^Show all \d+ tables$/ })).toBeVisible();
+  await sheet.getByRole('button', { name: 'Close' }).first().click();
+  await expect(sheet).toBeHidden();
+  await expect(toolbar(page, 'Stop')).toBeVisible();
+});
+
+test('activity drawer lists jobs with their log', async ({ page }) => {
+  await ensureRuntime(page, 'running');
+  await toolbar(page, 'Restart (⌥⌘R)').click();
+  await sidebar(page).getByRole('button', { name: 'Activity (⌘J)' }).click();
+  const activity = page.getByRole('region', { name: 'Activity' });
+  await expect(activity).toBeVisible();
+  await expect(activity.getByRole('radio', { name: 'All' })).toBeChecked();
+  await expect(activity.getByRole('button', { name: /Restart.*Atelier Nord/ }).first()).toBeVisible();
+  await expect(activity.getByRole('button', { name: 'Copy Log' })).toBeVisible();
+  await activity.getByRole('button', { name: 'Close (⌘J)' }).click();
+  await expect(activity).toBeHidden();
+});
+
+test('import wizard lists the synthetic Local sites and imports them', async ({ page }) => {
+  await sidebar(page).getByRole('button', { name: 'Import from Local' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Import from Local' });
+  const harbor = sheet.getByRole('row', { name: /^Harbor Bakery / });
+  await expect(harbor).toBeVisible();
+  await expect(harbor.getByRole('cell', { name: /harborbakery/ })).toBeVisible(); // install from Local's logs
+  await expect(sheet.getByRole('row', { name: /^Studio Lumen / })).toBeVisible();
+
+  await sheet.getByRole('button', { name: 'Import 2 Sites' }).click();
+  await expect(sheet.getByText('Imported 2 sites')).toBeVisible();
+  await sheet.getByRole('button', { name: 'Done' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(sidebar(page).getByRole('button', { name: /^Harbor Bakery/ })).toBeVisible();
+  await expect(sidebar(page).getByRole('button', { name: /^Studio Lumen/ })).toBeVisible();
+});
+
+test('settings: tabs, appearance and the scratch data folder', async ({ page, navette }) => {
+  await sidebar(page).getByRole('button', { name: 'Settings (⌘,)' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Settings' });
+  await expect(sheet.getByText(navette.scratch.dataDir)).toBeVisible();
+
+  await sheet.getByRole('radio', { name: 'Dark', exact: true }).click();
+  await expect(sheet.getByRole('radio', { name: 'Dark', exact: true })).toBeChecked();
+  await sheet.getByRole('radio', { name: 'Auto', exact: true }).click();
+  await expect(sheet.getByRole('radio', { name: 'Auto', exact: true })).toBeChecked();
+
+  for (const tab of ['Runtime', 'Hosting', 'General']) {
+    await sheet.getByRole('button', { name: tab, exact: true }).click();
+  }
+  await expect(sheet.getByRole('radio', { name: 'Auto', exact: true })).toBeVisible();
+  await sheet.getByRole('button', { name: 'Done' }).click();
+  await expect(sheet).toBeHidden();
+});
+
+test('settings › connections: Navette SSH key status and the per-environment identity toggle', async ({ page }) => {
+  await sidebar(page).getByRole('button', { name: 'Settings (⌘,)' }).click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  // Hosting points to the Connections tab (never click "Choose Public Key…": it opens a native dialog).
+  await settings.getByRole('button', { name: 'Hosting', exact: true }).click();
+  await settings.getByRole('button', { name: 'Connections', exact: true }).last().click();
+  await expect(settings.getByText('Navette SSH Key')).toBeVisible();
+  await expect(settings.getByText('Ready', { exact: true })).toBeVisible();
+  await expect(settings.getByText('~/.navette/ssh/wpengine.pub')).toBeVisible();
+  await expect(settings.getByRole('button', { name: 'Choose Public Key…' })).toBeVisible();
+  await settings.getByRole('button', { name: 'Done' }).click();
+  await expect(settings).toBeHidden();
+
+  // Staging (WP Engine): Navette's key by default; the toggle is saved on the environment.
+  const editStaging = async () => {
+    await main(page).getByRole('button', { name: 'Edit environment' }).nth(1).click();
+    return page.getByRole('dialog', { name: 'Edit environment' });
+  };
+  let sheet = await editStaging();
+  const toggle = sheet.getByRole('switch', { name: 'Use my ~/.ssh/config instead' });
+  await expect(toggle).not.toBeChecked();
+  await expect(sheet.getByText(/Connects with Navette’s own key/)).toBeVisible();
+  await toggle.click();
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(sheet).toBeHidden();
+
+  sheet = await editStaging();
+  await expect(sheet.getByRole('switch', { name: 'Use my ~/.ssh/config instead' })).toBeChecked();
+  await expect(sheet.getByText(/Connects like ssh in Terminal/)).toBeVisible();
+  // Back to Navette's key (leave the shared app state as found).
+  await sheet.getByRole('switch', { name: 'Use my ~/.ssh/config instead' }).click();
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(sheet).toBeHidden();
+});
+
+test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {
+  await sidebar(page).getByRole('button', { name: 'New Site… (⌘N)' }).click();
+  const sheet = page.getByRole('dialog', { name: 'New Site' });
+  await expect(sheet.getByRole('radio', { name: 'Blank WordPress' })).toBeChecked();
+  await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Maple Street Florist');
+  await expect(sheet.getByRole('textbox', { name: 'Slug' })).toHaveValue('maple-street-florist');
+  await expect(sheet.getByText('maple-street-florist.ddev.site:8443')).toBeVisible(); // the plan's URL
+  // The demo pretends `sandbox` is already in the sites folder: blocked, with a free name offered.
+  await sheet.getByRole('textbox', { name: 'Folder name' }).fill('sandbox');
+  await expect(sheet.getByRole('button', { name: 'Create Site' })).toBeDisabled();
+  await sheet.getByRole('button', { name: 'Use sandbox-2' }).click();
+  await expect(sheet.getByRole('textbox', { name: 'Folder name' })).toHaveValue('sandbox-2');
+
+  await expect(sheet.getByRole('button', { name: 'Create Site' })).toBeEnabled();
+  await sheet.getByRole('button', { name: 'Create Site' }).click();
+  await expect(sheet.getByText('Maple Street Florist is ready')).toBeVisible({ timeout: 30_000 });
+  await sheet.getByRole('button', { name: 'Show in Navette' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(main(page).getByRole('heading', { level: 1, name: 'Maple Street Florist' })).toBeVisible();
+});
+
+test('git deploy: the detected theme deploy is saved on staging, previewed and deployed (demo)', async ({ page }) => {
+  const editStaging = async () => {
+    await main(page).getByRole('button', { name: 'Edit environment' }).nth(1).click();
+    return page.getByRole('dialog', { name: 'Edit environment' });
+  };
+  let sheet = await editStaging();
+  await expect(sheet.getByText(/deploys with GitHub Actions/)).toBeVisible();
+  await sheet.getByRole('button', { name: 'Use It', exact: true }).click();
+  await expect(sheet.getByRole('textbox', { name: 'Repository' })).toHaveValue('example-studio/atelier-nord-theme');
+  await expect(sheet.getByRole('textbox', { name: 'Branch' })).toHaveValue('staging');
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(sheet).toBeHidden();
+
+  await main(page).getByRole('button', { name: 'Deploy Theme', exact: true }).click();
+  const deploy = page.getByRole('dialog', { name: `Deploy Theme · ${SITE}` });
+  await expect(deploy.getByText('Commits to deploy')).toBeVisible();
+  const run = deploy.getByRole('button', { name: 'Deploy to Staging' });
+  await expect(run).toBeEnabled(); // staging is not protected: no typed confirmation
+  await run.click();
+  await expect(deploy.getByText(/is deployed to Staging/)).toBeVisible({ timeout: 30_000 });
+  // Never clicked: it opens the run in the browser.
+  await expect(deploy.getByRole('button', { name: 'Open Run on GitHub' })).toBeVisible();
+  await deploy.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(deploy).toBeHidden();
+
+  // Leave the shared app state as found.
+  sheet = await editStaging();
+  await sheet.getByRole('button', { name: 'Remove', exact: true }).click();
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(sheet).toBeHidden();
+  await expect(main(page).getByRole('button', { name: 'Deploy Theme', exact: true })).toBeHidden();
+});
+
+test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {
+  // Sampled every 500 ms since launch (fixtures.ts), so across every test above when the file runs whole.
+  await navette.visibility.tick();
+  const report = navette.visibility.report();
+  expect(report.samples).toBeGreaterThan(1);
+  expect(report.findings, formatReport(report)).toEqual([]);
+  const native = await navette.app.evaluate(({ app, BrowserWindow }) => ({
+    dock: app.dock?.isVisible() ?? false,
+    windows: BrowserWindow.getAllWindows().map((w) => ({ visible: w.isVisible(), focused: w.isFocused() })),
+  }));
+  expect(native).toEqual({ dock: false, windows: [{ visible: false, focused: false }] });
+});

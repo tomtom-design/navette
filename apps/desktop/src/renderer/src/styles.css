@@ -1,0 +1,308 @@
+@import 'tailwindcss';
+
+/*
+ * Navette design tokens. Values follow macOS system colors; light/dark follow the OS
+ * (nativeTheme.themeSource drives prefers-color-scheme).
+ */
+:root {
+  --bg: #ffffff;
+  --bg-raised: #ffffff;
+  --sidebar-capture: #e9e8ed;
+  --card: #ffffff;
+  --card-border: rgb(0 0 0 / 0.085);
+  --card-shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 1px 1px rgb(0 0 0 / 0.02);
+  --group: #f5f5f7;
+  --fill: rgb(0 0 0 / 0.045);
+  --fill-hover: rgb(0 0 0 / 0.075);
+  --fill-strong: rgb(0 0 0 / 0.11);
+  --fg: rgb(0 0 0 / 0.86);
+  --fg-2: rgb(0 0 0 / 0.56);
+  --fg-3: rgb(0 0 0 / 0.36);
+  --sep: rgb(0 0 0 / 0.09);
+  --accent: #007aff;
+  --accent-soft: rgb(0 122 255 / 0.1);
+  --green: #28a745;
+  --green-dot: #34c759;
+  --green-soft: rgb(52 199 89 / 0.13);
+  --orange: #d96d00;
+  --orange-dot: #ff9500;
+  --orange-soft: rgb(255 149 0 / 0.13);
+  --red: #e0352b;
+  --red-dot: #ff3b30;
+  --red-soft: rgb(255 59 48 / 0.1);
+  --yellow: #a47b00;
+  --yellow-soft: rgb(255 204 0 / 0.18);
+  --purple: #8944ab;
+  --purple-soft: rgb(175 82 222 / 0.12);
+  --teal: #0f8fa8;
+  --teal-soft: rgb(48 176 199 / 0.13);
+  --selection: #0064e1;
+  --selection-inactive: rgb(0 0 0 / 0.08);
+  --overlay: rgb(0 0 0 / 0.18);
+  --sheet-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.16), 0 22px 70px rgb(0 0 0 / 0.26), 0 6px 18px rgb(0 0 0 / 0.1);
+  --log-bg: #fbfbfc;
+  --input-bg: #ffffff;
+  --input-border: rgb(0 0 0 / 0.14);
+  --kbd: rgb(0 0 0 / 0.06);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1e1f;
+    --bg-raised: #2a2a2c;
+    --sidebar-capture: #2c2b30;
+    --card: #262628;
+    --card-border: rgb(255 255 255 / 0.075);
+    --card-shadow: 0 1px 2px rgb(0 0 0 / 0.3);
+    --group: #252527;
+    --fill: rgb(255 255 255 / 0.065);
+    --fill-hover: rgb(255 255 255 / 0.1);
+    --fill-strong: rgb(255 255 255 / 0.15);
+    --fg: rgb(255 255 255 / 0.88);
+    --fg-2: rgb(255 255 255 / 0.56);
+    --fg-3: rgb(255 255 255 / 0.32);
+    --sep: rgb(255 255 255 / 0.085);
+    --accent: #0a84ff;
+    --accent-soft: rgb(10 132 255 / 0.18);
+    --green: #32d74b;
+    --green-dot: #30d158;
+    --green-soft: rgb(48 209 88 / 0.16);
+    --orange: #ffa53a;
+    --orange-dot: #ff9f0a;
+    --orange-soft: rgb(255 159 10 / 0.17);
+    --red: #ff6961;
+    --red-dot: #ff453a;
+    --red-soft: rgb(255 69 58 / 0.17);
+    --yellow: #ffd60a;
+    --yellow-soft: rgb(255 214 10 / 0.14);
+    --purple: #d08cf5;
+    --purple-soft: rgb(191 90 242 / 0.18);
+    --teal: #5ac8e0;
+    --teal-soft: rgb(64 200 224 / 0.16);
+    --selection: #0a5bd6;
+    --selection-inactive: rgb(255 255 255 / 0.1);
+    --overlay: rgb(0 0 0 / 0.4);
+    --sheet-shadow: 0 0 0 0.5px rgb(255 255 255 / 0.12), 0 22px 70px rgb(0 0 0 / 0.55), 0 6px 18px rgb(0 0 0 / 0.3);
+    --log-bg: #19191a;
+    --input-bg: rgb(255 255 255 / 0.05);
+    --input-border: rgb(255 255 255 / 0.12);
+    --kbd: rgb(255 255 255 / 0.1);
+    color-scheme: dark;
+  }
+}
+
+@theme inline {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, monospace;
+  --color-bg: var(--bg);
+  --color-raised: var(--bg-raised);
+  --color-card: var(--card);
+  --color-card-border: var(--card-border);
+  --color-group: var(--group);
+  --color-fill: var(--fill);
+  --color-fill-hover: var(--fill-hover);
+  --color-fill-strong: var(--fill-strong);
+  --color-fg: var(--fg);
+  --color-fg-2: var(--fg-2);
+  --color-fg-3: var(--fg-3);
+  --color-sep: var(--sep);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-green: var(--green);
+  --color-green-dot: var(--green-dot);
+  --color-green-soft: var(--green-soft);
+  --color-orange: var(--orange);
+  --color-orange-dot: var(--orange-dot);
+  --color-orange-soft: var(--orange-soft);
+  --color-red: var(--red);
+  --color-red-dot: var(--red-dot);
+  --color-red-soft: var(--red-soft);
+  --color-yellow: var(--yellow);
+  --color-yellow-soft: var(--yellow-soft);
+  --color-purple: var(--purple);
+  --color-purple-soft: var(--purple-soft);
+  --color-teal: var(--teal);
+  --color-teal-soft: var(--teal-soft);
+  --color-selection: var(--selection);
+  --color-log: var(--log-bg);
+  --color-input: var(--input-bg);
+  --color-input-border: var(--input-border);
+  --color-kbd: var(--kbd);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.38;
+  color: var(--fg);
+  background: transparent; /* the sidebar shows the window's vibrancy */
+  -webkit-font-smoothing: antialiased;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+  overflow: hidden;
+}
+
+/* Native apps don't use the pointer hand for controls. */
+button,
+[role='button'],
+label,
+summary {
+  cursor: default;
+}
+
+input,
+textarea,
+.selectable {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.drag {
+  -webkit-app-region: drag;
+}
+.no-drag,
+.drag button,
+.drag input,
+.drag a,
+.drag [role='button'] {
+  -webkit-app-region: no-drag;
+}
+
+:focus {
+  outline: none;
+}
+/* In the base layer so utilities (e.g. focus-visible:outline-none) can opt out. */
+@layer base {
+  :focus-visible {
+    outline: 3px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    outline-offset: 0;
+  }
+  [role='dialog']:focus-visible {
+    outline: none;
+  }
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Thin, unobtrusive scrollbars in scroll panes. */
+.scroll-thin::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 10px;
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+/* Like macOS overlay scrollbars: only visible while hovering the pane. */
+.scroll-thin:hover::-webkit-scrollbar-thumb {
+  background-color: var(--fill-strong);
+}
+.scroll-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* Screenshot capture: capturePage() cannot see native vibrancy or traffic lights. */
+html[data-capture] .sidebar-surface {
+  background: var(--sidebar-capture);
+}
+
+@keyframes sheet-in {
+  from {
+    transform: translateY(-14px) scale(0.985);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes drawer-in {
+  from {
+    transform: translateY(24px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes flow {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 24px 0;
+  }
+}
+@keyframes toast-in {
+  from {
+    transform: translateY(8px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}
+
+.anim-sheet {
+  animation: sheet-in 180ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.anim-fade {
+  animation: fade-in 160ms ease-out;
+}
+.anim-drawer {
+  animation: drawer-in 200ms cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.anim-toast {
+  animation: toast-in 180ms ease-out;
+}
+.dot-pulse {
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+html[data-capture] .anim-sheet,
+html[data-capture] .anim-fade,
+html[data-capture] .anim-drawer,
+html[data-capture] .anim-toast {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .anim-sheet,
+  .anim-fade,
+  .anim-drawer,
+  .anim-toast,
+  .dot-pulse {
+    animation: none;
+  }
+}

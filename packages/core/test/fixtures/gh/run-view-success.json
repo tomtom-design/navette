@@ -1,0 +1,24 @@
+{
+  "conclusion": "success",
+  "jobs": [
+    {
+      "completedAt": "2026-12-07T15:03:05Z",
+      "conclusion": "success",
+      "databaseId": 34567890123,
+      "name": "deploy",
+      "startedAt": "2026-12-07T15:02:20Z",
+      "status": "completed",
+      "steps": [
+        { "completedAt": "2026-12-07T15:02:22Z", "conclusion": "success", "name": "Set up job", "number": 1, "startedAt": "2026-12-07T15:02:20Z", "status": "completed" },
+        { "completedAt": "2026-12-07T15:02:24Z", "conclusion": "success", "name": "Run actions/checkout@v7", "number": 2, "startedAt": "2026-12-07T15:02:22Z", "status": "completed" },
+        { "completedAt": "2026-12-07T15:02:40Z", "conclusion": "success", "name": "Build assets", "number": 3, "startedAt": "2026-12-07T15:02:24Z", "status": "completed" },
+        { "completedAt": "2026-12-07T15:03:03Z", "conclusion": "success", "name": "Deploy to WP Engine (acmestg)", "number": 4, "startedAt": "2026-12-07T15:02:40Z", "status": "completed" },
+        { "completedAt": "2026-12-07T15:03:04Z", "conclusion": "success", "name": "Post Run actions/checkout@v7", "number": 5, "startedAt": "2026-12-07T15:03:03Z", "status": "completed" },
+        { "completedAt": "2026-12-07T15:03:05Z", "conclusion": "success", "name": "Complete job", "number": 6, "startedAt": "2026-12-07T15:03:04Z", "status": "completed" }
+      ],
+      "url": "https://github.com/acme/acme-theme/actions/runs/12345678901/job/34567890123"
+    }
+  ],
+  "status": "completed",
+  "url": "https://github.com/acme/acme-theme/actions/runs/12345678901"
+}

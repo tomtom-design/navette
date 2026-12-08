@@ -1,0 +1,465 @@
+/*
+ * Types shared by the main process, the preload bridge and the renderer.
+ * Type-only: nothing here may pull Node code into the renderer bundle.
+ */
+import type {
+  DbTableInfo,
+  EnvironmentInput,
+  EnvironmentPatch,
+  InstallCandidate,
+  JobEvent,
+  JobSnapshot,
+  LocalImportPlan,
+  RuntimeHealth,
+  RuntimeSiteStatus,
+  SerializedError,
+  Site,
+  SshIdentitySettings,
+  SyncDirection,
+  SyncPlan,
+  SyncRequest,
+} from '@navette/core';
+import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
+import type { CodeDeployDetection, DeployPlanView, DeployRunOptions } from './deploy.js';
+import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
+import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
+import type { SshIdentityView } from './ssh-identity.js';
+
+export type {
+  DbTableInfo,
+  Environment,
+  EnvironmentInput,
+  EnvironmentPatch,
+  Host,
+  InstallCandidate,
+  JobEvent,
+  JobSnapshot,
+  JobStatus,
+  LocalImportPlan,
+  LocalImportPlanItem,
+  LogLevel,
+  PlannedEnvironment,
+  RuntimeHealth,
+  RuntimeSiteStatus,
+  RuntimeState,
+  SerializedError,
+  Site,
+  SshIdentitySettings,
+  SyncDirection,
+  SyncPlan,
+  SyncRequest,
+  SyncResult,
+  FileChange,
+  FileChangeCounts,
+} from '@navette/core';
+
+// ---------------------------------------------------------------------------
+// App / settings
+// ---------------------------------------------------------------------------
+
+export type BackendKind = 'demo' | 'real';
+
+export interface AppInfo {
+  name: string;
+  version: string;
+  electron: string;
+  backend: BackendKind;
+  dataDir: string;
+  registryPath: string;
+  localDataDir: string;
+  isDev: boolean;
+  /** Set when NAVETTE_SCREENSHOT_DIR drives the window (dev-only capture mode). */
+  screenshotMode: boolean;
+}
+
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type EditorId = 'vscode' | 'cursor';
+export type PerformanceMode = 'none' | 'mutagen';
+/** Terminal app for the theme's agent button (Warp only for now). */
+export type TerminalId = 'warp';
+
+export interface Settings {
+  theme: ThemePreference;
+  /** Preferred editor; `auto` picks the first installed one. */
+  editor: EditorId | 'auto';
+  /** DDEV performance mode for new runtime projects (spike: VirtioFS `none` is the better default). */
+  defaultPerformanceMode: PerformanceMode;
+  /** Terminal the theme's agent button opens. */
+  terminal: TerminalId;
+  /** Run in the theme folder when it has no agent teams (`claude` + plain flags only). */
+  claudeCommand: string;
+  /** Register Navette as a macOS login item (packaged app only; dev just stores the choice). */
+  openAtLogin: boolean;
+  /**
+   * Where "Set Up in Navette" copies Local sites (`~/…` or absolute). Chosen with a folder picker in
+   * main only: never part of a renderer patch.
+   */
+  sitesRoot: string;
+  /**
+   * Navette's own SSH key (Settings > Connections): `~/…` or absolute paths, absent = core's
+   * default. Set in main only (file picker / resets): never part of a renderer patch.
+   */
+  sshIdentity: SshIdentitySettings;
+}
+
+/** What the renderer may change directly (sitesRoot goes through settings.chooseSitesRoot / resetSitesRoot). */
+export type SettingsPatch = Partial<Omit<Settings, 'sitesRoot' | 'sshIdentity'>>;
+
+export interface EditorInfo {
+  id: EditorId;
+  name: string;
+  installed: boolean;
+}
+
+export interface TerminalInfo {
+  id: TerminalId;
+  name: string;
+  installed: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// WP Engine API (credentials are references only: values never leave main)
+// ---------------------------------------------------------------------------
+
+/** Where the API password lives: a 1Password reference, a Keychain item Navette wrote, or nothing yet. */
+export type WpeCredentialSource = 'op' | 'keychain' | 'none';
+
+/** Everything the renderer learns about the stored credentials. Never a secret value. */
+export interface WpeCredentialStatus {
+  configured: boolean;
+  source: WpeCredentialSource;
+  /** API user: the plain user id, or its 1Password reference (`op://…`). */
+  user?: string;
+  /** The password's 1Password reference (source `op` only; a pointer, not the password). */
+  passwordRef?: string;
+  /** Address WP Engine emails when a backup point is ready (backup points need one). */
+  email?: string;
+}
+
+/** Save 1Password references (`op://vault/item/field`); validated in main. */
+export interface WpeRefsInput {
+  /** The plain API user id, or its 1Password reference. */
+  user: string;
+  /** 1Password reference of the API password. */
+  password: string;
+  /** Empty or absent: no backup points. */
+  notificationEmail?: string;
+}
+
+/** Keychain alternative: the password is typed once, sent to main, stored in the login keychain and never sent back. */
+export interface WpeKeychainInput {
+  /** Plain API user id (the Keychain account name). */
+  user: string;
+  password: string;
+  notificationEmail?: string;
+}
+
+export interface WpeTestResult {
+  accountCount: number;
+}
+
+/** One WP Engine install offered for an environment that has no install name yet. */
+export interface WpeInstallChoice {
+  name: string;
+  environment: 'production' | 'staging' | 'development' | null;
+  primaryDomain?: string;
+  /** WP Engine site name. */
+  siteName?: string;
+  /** Its environment matches the Navette environment's name (best candidate). */
+  recommended: boolean;
+  /** Name of another environment of this site already linked to this install. */
+  usedBy?: string;
+}
+
+export interface WpeInstallLookup {
+  /** WP Engine site id the installs were listed for; absent when the environment has none (nothing to list). */
+  wpeSiteId?: string;
+  installs: WpeInstallChoice[];
+}
+
+// ---------------------------------------------------------------------------
+// Sites
+// ---------------------------------------------------------------------------
+
+/** Changes applied by `sites.update`, in order: name, removals, updates, additions. */
+export interface SiteUpdate {
+  name?: string;
+  removeEnvironments?: string[];
+  updateEnvironments?: Array<{ id: string; patch: EnvironmentPatch }>;
+  addEnvironments?: EnvironmentInput[];
+}
+
+/** Read-only hints from Local's data for one environment (never applied automatically). */
+export interface EnvironmentHints {
+  candidates: InstallCandidate[];
+  urlHint?: string;
+}
+
+/** envId → hints. */
+export type SiteHints = Record<string, EnvironmentHints>;
+
+export interface ImportApplyResult {
+  created: Site[];
+  skipped: Array<{ localSiteId: string; slug: string; reason: string }>;
+}
+
+export type RuntimeStatusMap = Record<string, RuntimeSiteStatus>;
+
+// ---------------------------------------------------------------------------
+// Sync
+// ---------------------------------------------------------------------------
+
+// Sync: plans and results are core's own types (SyncPlan, SyncResult from @navette/core);
+// display helpers live in ./sync-view.ts.
+
+export interface SyncExecuteOptions {
+  confirmation?: string;
+}
+
+export interface SyncTablesRequest {
+  siteId: string;
+  envId: string;
+  direction: SyncDirection;
+}
+
+/** One row of a site's sync history: Navette's own syncs (core's history file) and Local's. */
+export interface SyncHistoryItem {
+  id: string;
+  siteId: string;
+  envId?: string;
+  envName: string;
+  direction: SyncDirection;
+  /** ISO date. */
+  at: string;
+  status: 'succeeded' | 'failed' | 'cancelled';
+  /** `local`: imported from Local's push/pull history. */
+  source: 'navette' | 'local';
+  scope?: { files: boolean; db: boolean };
+  jobId?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Jobs / shell
+// ---------------------------------------------------------------------------
+
+export interface JobsReplay {
+  jobs: JobSnapshot[];
+  /** Recent events of every retained job (bounded per job), oldest first. */
+  events: JobEvent[];
+}
+
+/** What the theme's terminal button launches (computed in main, display only in the renderer). */
+export interface ThemeLaunch {
+  kind: 'teams' | 'teams-resume' | 'claude';
+  /** Button label part: "Teams", "Teams (resume)", "Claude". */
+  label: string;
+  /** Command typed in the new tab. */
+  command: string;
+  /** Working directory of the tab (the theme folder, or the folder holding `.teams`). */
+  cwd: string;
+}
+
+export interface ThemeFolderInfo {
+  slug: string;
+  /** `Theme Name:` from style.css. */
+  name?: string;
+  path: string;
+}
+
+/** The site's active theme and what its two buttons do. */
+export interface SiteThemeInfo {
+  siteId: string;
+  theme?: ThemeFolderInfo & {
+    /** `wp-cli`: WordPress said so (live or cached); `heuristic`: guessed from the theme folders. */
+    source: 'wp-cli' | 'heuristic';
+    detectedAt?: string;
+    parent?: ThemeFolderInfo;
+    launch: ThemeLaunch;
+  };
+  terminal: TerminalInfo;
+}
+
+export type ThemeOpenTarget = 'finder' | 'terminal';
+
+/** Everything the renderer may ask the OS to open. Validated against the site in main. */
+export type ShellTarget =
+  | { kind: 'url'; siteId: string; url: string }
+  | { kind: 'folder'; siteId: string; path?: string }
+  | { kind: 'reveal'; siteId: string; path?: string }
+  | { kind: 'editor'; siteId: string; editor?: EditorId }
+  | { kind: 'dbClient'; siteId: string }
+  /** Reveal the Local folder a set-up site was copied from (path computed in main from the site). */
+  | { kind: 'localOriginal'; siteId: string }
+  /** The GitHub Actions run of a deploy job (URL computed and checked in main from the job). */
+  | { kind: 'deployRun'; siteId: string; jobId: string }
+  | { kind: 'dataDir' };
+
+// ---------------------------------------------------------------------------
+// Events pushed main → renderer
+// ---------------------------------------------------------------------------
+
+export type MenuCommand =
+  | 'quick-open'
+  | 'site.new'
+  | 'site.toggle'
+  | 'site.restart'
+  | 'site.pull'
+  | 'site.push'
+  | 'site.open'
+  | 'site.admin'
+  | 'site.reveal'
+  | 'site.editor'
+  | 'activity.toggle'
+  | 'import.local'
+  | 'settings.open'
+  | 'sidebar.toggle';
+
+export type ServiceEvent =
+  | { type: 'job-added'; job: JobSnapshot }
+  | { type: 'job-updated'; job: JobSnapshot }
+  | { type: 'job-events'; events: JobEvent[] }
+  | { type: 'runtime-status'; siteId: string; status: RuntimeSiteStatus }
+  | { type: 'sites-changed' }
+  | { type: 'history-changed'; siteId: string }
+  /** The active theme was detected again (e.g. after a pull replaced the local database). */
+  | { type: 'theme-changed'; info: SiteThemeInfo }
+  | { type: 'settings-changed'; settings: Settings };
+
+export type RendererEvent = ServiceEvent | { type: 'menu'; command: MenuCommand; siteId?: string };
+
+// ---------------------------------------------------------------------------
+// Service
+// ---------------------------------------------------------------------------
+
+/** The app's whole IPC surface. The preload exposes exactly this as `window.navette`. */
+export interface NavetteService {
+  app: {
+    info(): Promise<AppInfo>;
+  };
+  settings: {
+    get(): Promise<Settings>;
+    update(patch: SettingsPatch): Promise<Settings>;
+    editors(): Promise<EditorInfo[]>;
+    terminals(): Promise<TerminalInfo[]>;
+    /** Folder picker shown by main; resolves with the settings (unchanged when cancelled). */
+    chooseSitesRoot(): Promise<Settings>;
+    resetSitesRoot(): Promise<Settings>;
+  };
+  /** WP Engine API: credentials (references only) and install lookup. No method ever returns a secret value. */
+  wpengine: {
+    status(): Promise<WpeCredentialStatus>;
+    /** Store 1Password references (clears cached secret values). */
+    saveRefs(input: WpeRefsInput): Promise<WpeCredentialStatus>;
+    /** Write the password to the login keychain and store its `keychain:` reference. */
+    saveKeychain(input: WpeKeychainInput): Promise<WpeCredentialStatus>;
+    /** Change only the backup-point notification email (`''` removes it). */
+    setEmail(email: string): Promise<WpeCredentialStatus>;
+    /** Forget the credentials; deletes the Keychain item Navette wrote (source `keychain`). */
+    remove(): Promise<WpeCredentialStatus>;
+    /** Resolve the secrets in main and call GET /accounts. */
+    test(): Promise<WpeTestResult>;
+    /** Installs of the environment's WP Engine site, best match first (environments without an install name). */
+    installs(siteId: string, envId: string): Promise<WpeInstallLookup>;
+    /** Every install the API user can see (New Site › From an Environment › Find on WP Engine…). */
+    listInstalls(): Promise<WpeInstallChoice[]>;
+  };
+  /** Settings > Connections: Navette's SSH identity. Paths are picked or reset in main only. */
+  connections: {
+    /** Public key and agent socket, found or missing (fingerprint, or the command that exports the key). */
+    sshIdentity(): Promise<SshIdentityView>;
+    /** File picker shown by main (*.pub only, re-validated); resolves unchanged when cancelled. */
+    chooseSshPublicKey(): Promise<SshIdentityView>;
+    resetSshPublicKey(): Promise<SshIdentityView>;
+    resetSshAgentSocket(): Promise<SshIdentityView>;
+  };
+  sites: {
+    list(): Promise<Site[]>;
+    get(id: string): Promise<Site>;
+    update(id: string, patch: SiteUpdate): Promise<Site>;
+    hints(id: string): Promise<SiteHints>;
+    /** Active theme (asks WordPress when the site runs) and what its buttons launch. */
+    theme(id: string): Promise<SiteThemeInfo>;
+    /** New site: PHP / web server / database choices of the installed DDEV, and the defaults. */
+    newChoices(): Promise<NewSiteChoicesView>;
+    /** New site: read-only plan of a draft (no password, no path); kept in main under its `id`. */
+    planNew(draft: NewSiteDraft): Promise<NewSitePlanView>;
+    /** New site: queue a planned creation (job kind `site.create`); the admin password is sent here, once. */
+    create(planId: string, opts?: NewSiteCreateOptions): Promise<JobSnapshot>;
+  };
+  import: {
+    planLocal(): Promise<LocalImportPlan>;
+    /** `selectedIds` are Local site ids from the last plan. */
+    applyLocal(selectedIds: string[]): Promise<ImportApplyResult>;
+  };
+  /** "Set Up in Navette": copy a Local site into the sites folder and run it with DDEV. */
+  setup: {
+    /** Setup state of every site (filesystem only). */
+    states(): Promise<SetupStateMap>;
+    /** Dry run (read-only). */
+    plan(siteId: string, opts?: SetupOptions): Promise<AdoptPlan>;
+    /** Queue the adopt job (kind `site.adopt`). */
+    run(siteId: string, opts?: SetupOptions): Promise<JobSnapshot>;
+  };
+  runtime: {
+    health(): Promise<RuntimeHealth>;
+    statusAll(): Promise<RuntimeStatusMap>;
+    start(siteId: string): Promise<JobSnapshot>;
+    stop(siteId: string): Promise<JobSnapshot>;
+    restart(siteId: string): Promise<JobSnapshot>;
+    /** PHP versions, web servers and database versions the installed DDEV supports (runtime edits). */
+    choices(siteId: string): Promise<RuntimeChoicesView>;
+    /** Read-only plan of a PHP / database / local URL change; kept in main under its `id`. */
+    planChange(siteId: string, change: RuntimeChange): Promise<RuntimeChangePlanView>;
+    /** Queue a planned change (job kind `site.runtime`): snapshot first, then the change. */
+    applyChange(siteId: string, planId: string): Promise<JobSnapshot>;
+    /** After a failed change: config back to the plan's `from`, restore the pre-change snapshot (kept in main). */
+    revertChange(siteId: string, planId: string): Promise<JobSnapshot>;
+  };
+  sync: {
+    plan(request: SyncRequest): Promise<SyncPlan>;
+    execute(planId: string, opts?: SyncExecuteOptions): Promise<JobSnapshot>;
+    tables(request: SyncTablesRequest): Promise<DbTableInfo[]>;
+    history(siteId: string): Promise<SyncHistoryItem[]>;
+    /** Drop a preview that will not run (frees the engine's SSH session). */
+    discard(planId: string): Promise<boolean>;
+  };
+  /** Git deploy of an environment's code (theme via the WP Engine GitHub Action). No path or command from the renderer. */
+  deploy: {
+    /** GitHub Action deploys found in the site's git checkouts (read-only), matched to its environments. */
+    detect(siteId: string): Promise<CodeDeployDetection>;
+    /** Read-only plan (local git, `git fetch`, gh status); kept in main under its `id`. */
+    plan(siteId: string, envId: string): Promise<DeployPlanView>;
+    /** Queue a planned deploy (job kind `site.deploy`): push (fast-forward only), then follow the run. */
+    run(planId: string, opts?: DeployRunOptions): Promise<JobSnapshot>;
+  };
+  jobs: {
+    list(): Promise<JobSnapshot[]>;
+    subscribe(): Promise<JobsReplay>;
+    events(jobId: string, sinceSeq?: number): Promise<JobEvent[]>;
+    cancel(jobId: string): Promise<boolean>;
+  };
+  shell: {
+    open(target: ShellTarget): Promise<void>;
+    /** Open the active theme folder in Finder, or in the terminal app running Teams/Claude. Paths and commands are computed in main. */
+    openTheme(siteId: string, opts: { target: ThemeOpenTarget }): Promise<void>;
+  };
+}
+
+/**
+ * `window.navette` in the renderer: the service methods returning IpcResult envelopes (errors
+ * cross contextBridge as data so their `code` survives), plus the event subscription.
+ * The renderer's `api` module unwraps it back into a NavetteService.
+ */
+export type NavetteBridge = {
+  [NS in keyof NavetteService]: {
+    [M in keyof NavetteService[NS]]: NavetteService[NS][M] extends (...args: infer A) => Promise<infer R>
+      ? (...args: A) => Promise<IpcResult<R>>
+      : never;
+  };
+} & {
+  /** Subscribe to pushed events; returns an unsubscribe function. */
+  onEvent(listener: (event: RendererEvent) => void): () => void;
+};
+
+/** IPC envelope: errors cross the bridge as data so `code` survives. */
+export type IpcResult<T> = { ok: true; value: T } | { ok: false; error: SerializedError };

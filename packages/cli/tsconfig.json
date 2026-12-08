@@ -1,0 +1,10 @@
+{
+  "//": "Editor + typecheck + typed-lint config (src and tests, no emit). Resolves @navette/core to its TS source via the @navette/source condition, so it works without a build.",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "..",
+    "customConditions": ["@navette/source"]
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

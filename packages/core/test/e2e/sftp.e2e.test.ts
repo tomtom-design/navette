@@ -1,0 +1,357 @@
+/*
+ * SFTP transport e2e: sftp-wp (SFTP-only host, chrooted, DB reached through the temporary PHP bridge)
+ * <-> a dedicated local stand-in (test/remotes/docker-compose.sftp-local.yml, port 8084), so this suite
+ * never touches ssh-wp or local-wp. Gated by NAVETTE_E2E=1. Recreates only sftp-wp + sftp-db first
+ * (test/remotes/reset-sftp.sh) unless NAVETTE_E2E_NO_RESET=1; tears its stand-in down afterwards
+ * unless NAVETTE_E2E_KEEP=1. From a git worktree set NAVETTE_REMOTES_DIR=<main checkout>/test/remotes.
+ */
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { executeSync, inspectDumpFile, planSync, readSyncHistory, SiteSchema, sftpEndpointLabel, SftpTransport } from '../../src/index.js';
+import type { Environment, JobContext, Site, SftpHost, SftpTransportOptions, SyncDeps, SyncRequest } from '../../src/index.js';
+import { createTestContext } from '../helpers/fake-context.js';
+import { composeFile, localSiteFixture, resetLocalSite } from '../helpers/docker-local-target.js';
+import type { DockerLocalTarget, LocalStandIn } from '../helpers/docker-local-target.js';
+
+const run = promisify(execFile);
+const E2E = process.env.NAVETTE_E2E === '1';
+/** The running remotes (connection.json, shared compose file): NAVETTE_REMOTES_DIR or this checkout's test/remotes. */
+const REMOTES = path.dirname(composeFile);
+/** This checkout's test/remotes: the stand-in compose file and reset-sftp.sh (passed REMOTES through the env). */
+const OWN_REMOTES = path.resolve(import.meta.dirname, '../../../../test/remotes');
+const REMOTE_DOCROOT = '/home/sftpuser/public_html'; // inside the container; SFTP sees it as /public_html
+const REMOTE_URL = 'http://localhost:8082';
+const STAND_IN: LocalStandIn = {
+  composeFile: path.join(OWN_REMOTES, 'docker-compose.sftp-local.yml'),
+  docroot: path.join(OWN_REMOTES, '.sftp-local-site'),
+  url: 'http://localhost:8084',
+};
+const LOCAL_URL = STAND_IN.url;
+const docroot = STAND_IN.docroot;
+/** Bridge files and their request-state files (`.nvb-<hex>` in the docroot, `nvb-<hex>` in temp dirs). */
+const BRIDGE_RE = /^[a-z2-7]{32}\.php$|^\.?nvb-[a-f0-9]{32}$/;
+
+interface Conn {
+  sftpWp: { host: string; port: number; user: string; password: string; root: string; url: string };
+}
+
+/** Run a command in sftp-wp as the site user (independent of the code under test). */
+async function remote(cmd: string): Promise<string> {
+  const { stdout } = await run('docker', ['compose', '-f', composeFile, 'exec', '-T', '-u', 'sftpuser', 'sftp-wp', 'bash', '-c', cmd], {
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return stdout;
+}
+const remoteWp = (args: string): Promise<string> => remote(`cd ${REMOTE_DOCROOT} && wp ${args}`);
+
+/** Bridge files and request-state files left on the remote (docroot and temp dirs). */
+async function remoteLeftovers(): Promise<string[]> {
+  const out = await remote(`ls -A ${REMOTE_DOCROOT}; ls -A /tmp 2>/dev/null | grep '^nvb-' || true`);
+  return out
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => BRIDGE_RE.test(l));
+}
+const remoteTempFiles = async (): Promise<string> => (await remote(`find ${REMOTE_DOCROOT} -name '.*.navette-*.tmp' | wc -l`)).trim();
+
+async function remoteState(): Promise<string> {
+  const files = await remote(`cd ${REMOTE_DOCROOT} && find . -type f -print0 | sort -z | xargs -0 md5sum | md5sum`);
+  const tables = (await remoteWp('db tables --all-tables-with-prefix')).trim().split('\n').join(',');
+  return files + (await remoteWp(`db query "CHECKSUM TABLE ${tables}" --skip-column-names`));
+}
+
+async function localState(target: DockerLocalTarget): Promise<string> {
+  const h = createHash('sha256');
+  const walk = async (d: string): Promise<void> => {
+    for (const e of (await readdir(d, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (e.isFile()) h.update(p).update(await readFile(p));
+    }
+  };
+  await walk(docroot);
+  const tables = (await target.wp(['db', 'tables', '--all-tables-with-prefix'])).stdout.trim().split('\n').join(',');
+  return h.digest('hex') + (await target.wp(['db', 'query', `CHECKSUM TABLE ${tables}`, '--skip-column-names'])).stdout;
+}
+
+/** Aborts the job as soon as some bytes of a file transfer have moved. */
+function abortOnFirstBytes(ctx: JobContext & { abort(): void }): void {
+  ctx.progress = (current, _total, opts) => {
+    if (opts?.unit === 'bytes' && current > 0) ctx.abort();
+  };
+}
+
+describe.skipIf(!E2E)('SFTP transport e2e (sftp-wp <-> sftp local stand-in)', () => {
+  let site: Site;
+  let env: Environment;
+  let envProd: Environment;
+  let local: DockerLocalTarget;
+  let dataDir: string;
+  let password: string;
+  const resolved: string[] = [];
+  const timings: Record<string, number> = {};
+
+  const sftpOpts = (extra: Partial<SftpTransportOptions> = {}): SftpTransportOptions => ({
+    knownHostsFile: path.join(dataDir, 'sftp_known_hosts.json'),
+    bridgeJournalFile: path.join(dataDir, 'sftp_bridges.json'),
+    secretResolver: {
+      resolve: (ref) => {
+        resolved.push(ref);
+        return Promise.resolve(password);
+      },
+    },
+    ...extra,
+  });
+  const deps = (e: Environment, extra: Partial<SftpTransportOptions> = {}): SyncDeps => ({
+    site,
+    env: e,
+    local,
+    dataDir,
+    transportOptions: { sftp: sftpOpts(extra) },
+  });
+  const request = (e: Environment, direction: 'pull' | 'push', r: Partial<SyncRequest>): SyncRequest => ({ siteId: site.id, envId: e.id, direction, ...r });
+  const timed = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const t0 = Date.now();
+    try {
+      return await fn();
+    } finally {
+      timings[name] = Date.now() - t0;
+    }
+  };
+
+  beforeAll(async () => {
+    if (process.env.NAVETTE_E2E_NO_RESET !== '1') {
+      await timed('reset sftp remote', () => run(path.join(OWN_REMOTES, 'reset-sftp.sh'), { maxBuffer: 64 * 1024 * 1024, env: { ...process.env, NAVETTE_REMOTES_DIR: REMOTES } }));
+    }
+    const conn = JSON.parse(readFileSync(path.join(REMOTES, 'connection.json'), 'utf8')) as Conn;
+    password = process.env.NAVETTE_SFTP_PASSWORD ?? conn.sftpWp.password;
+    env = {
+      id: 'env-sftp',
+      name: 'staging',
+      host: {
+        type: 'sftp',
+        host: conn.sftpWp.host,
+        port: conn.sftpWp.port,
+        user: conn.sftpWp.user,
+        root: conn.sftpWp.root,
+        secretRef: 'keychain:navette-e2e/sftpuser',
+        publicUrl: conn.sftpWp.url,
+      },
+    };
+    envProd = { ...env, id: 'env-sftp-prod', name: 'production' };
+    site = SiteSchema.parse({ ...localSiteFixture(STAND_IN), environments: [env, envProd] });
+    dataDir = await mkdtemp(path.join(tmpdir(), 'navette-sftp-e2e-'));
+    local = await timed('reset local stand-in', () => resetLocalSite(STAND_IN));
+  });
+
+  afterAll(async () => {
+    console.log('sftp e2e timings (ms):', JSON.stringify(timings, null, 1));
+    if (dataDir) await rm(dataDir, { recursive: true, force: true });
+    if (process.env.NAVETTE_E2E_KEEP !== '1') {
+      await run('docker', ['compose', '-f', STAND_IN.composeFile, 'down', '-v', '--remove-orphans'], { maxBuffer: 16 * 1024 * 1024 }).catch(() => undefined);
+      await rm(docroot, { recursive: true, force: true });
+    }
+  });
+
+  it('pulls files + DB over SFTP and the PHP bridge', async () => {
+    const ctx = createTestContext();
+    const plan = await timed('plan pull', () => planSync(request(env, 'pull', { files: { paths: [] }, db: { mode: 'full' } }), deps(env), ctx));
+    expect(plan.blockers).toEqual([]);
+    expect(plan.remote.url).toBe(REMOTE_URL);
+    expect(plan.remote.absPath).toBe(REMOTE_DOCROOT);
+    expect(plan.local.url).toBe(LOCAL_URL);
+    expect(plan.files!.counts.add).toBeGreaterThanOrEqual(4);
+    expect(plan.files!.counts.delete).toBe(0);
+    expect(plan.files!.entries.some((e) => e.path === 'wp-content/themes/navette-test/style.css')).toBe(true);
+    expect(plan.files!.entries.some((e) => e.path === 'wp-config.php')).toBe(false);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//localhost:8082', to: '//localhost:8084', boundary: 'host' });
+    expect(plan.db!.searchReplace).toContainEqual({ from: REMOTE_DOCROOT, to: '/var/www/html' });
+    expect(JSON.parse(JSON.stringify(plan))).toEqual(plan);
+    expect(await remoteLeftovers()).toEqual([]);
+
+    const wpConfigBefore = await readFile(path.join(docroot, 'wp-config.php'), 'utf8');
+    const result = await timed('execute pull (files+db)', () => executeSync(plan, ctx, deps(env)));
+    expect(result.verification.ok).toBe(true);
+    expect(result.backups.map((b) => b.kind)).toContain('local-db-snapshot');
+    expect(result.files!.counts.add).toBe(plan.files!.counts.add);
+
+    expect(await (await fetch(`${LOCAL_URL}/`)).text()).toContain('SFTP Remote Gamma Post');
+    const ser = JSON.parse((await local.wp(['option', 'get', 'navette_serialized', '--format=json'])).stdout) as { url: string; nested: { a: string; b: unknown[] } };
+    expect(ser).toEqual({ url: LOCAL_URL, nested: { a: LOCAL_URL, b: [1, 2, LOCAL_URL] } });
+    expect((await local.wp(['option', 'get', 'home'])).stdout.trim()).toBe(LOCAL_URL);
+    expect((await local.wp(['option', 'get', 'navette_flavor'])).stdout.trim()).toBe('sftp');
+    expect(await readFile(path.join(docroot, 'wp-config.php'), 'utf8')).toBe(wpConfigBefore);
+    expect(existsSync(path.join(docroot, 'wp-content/themes/navette-test/index.php'))).toBe(true);
+
+    expect(await remoteLeftovers()).toEqual([]);
+    expect(resolved.length).toBeGreaterThan(0);
+    expect(ctx.lines.join('\n')).not.toContain(password);
+    const history = await readSyncHistory(dataDir, site.id);
+    expect(history[0]).toMatchObject({ status: 'succeeded', direction: 'pull', envName: 'staging' });
+
+    // mtimes preserved: nothing left to pull
+    const again = await planSync(request(env, 'pull', { files: { paths: [] } }), deps(env), ctx);
+    expect(again.files!.counts).toMatchObject({ add: 0, update: 0, delete: 0 });
+  });
+
+  it('pushes local changes (files + DB) with a pre-push backup', async () => {
+    const ctx = createTestContext();
+    await local.wp(['post', 'create', '--post_status=publish', '--post_title=Pushed Over SFTP Post', `--post_content=See ${LOCAL_URL}/about/`]);
+    const theme = path.join(docroot, 'wp-content/themes/navette-test');
+    await writeFile(path.join(theme, 'pushed.txt'), 'pushed from local\n');
+    await writeFile(path.join(theme, 'style.css'), '/*\nTheme Name: Navette Test\nVersion: 2.0\n*/\n');
+
+    const plan = await planSync(request(env, 'push', { files: { paths: ['wp-content/themes'] }, db: { mode: 'full' } }), deps(env), ctx);
+    expect(plan.requiresConfirmation).toBe(false);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//localhost:8084', to: '//localhost:8082', boundary: 'host' });
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: 'wp-content/themes/navette-test/pushed.txt', action: 'add' }));
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: 'wp-content/themes/navette-test/style.css', action: 'update' }));
+
+    // Small import chunks: many requests/connections, so dump transactions and session SETs span chunks.
+    const result = await timed('execute push (themes+db)', () => executeSync(plan, ctx, deps(env, { importChunkBytes: 16 * 1024 })));
+    const imported = ctx.lines.find((l) => l.includes('Remote database imported'));
+    expect(imported).toMatch(/imported \((?:[1-9]\d*) statements/);
+    expect(result.verification.ok).toBe(true);
+
+    expect(await (await fetch(`${REMOTE_URL}/`)).text()).toContain('Pushed Over SFTP Post');
+    expect((await remoteWp('option get home')).trim()).toBe(REMOTE_URL);
+    expect((await remoteWp('option get siteurl')).trim()).toBe(REMOTE_URL);
+    const ser = JSON.parse(await remoteWp('option get navette_serialized --format=json')) as unknown;
+    expect(ser).toEqual({ url: REMOTE_URL, nested: { a: REMOTE_URL, b: [1, 2, REMOTE_URL] } });
+    expect(await remoteWp('post list --title="Pushed Over SFTP Post" --field=post_content')).toContain(`${REMOTE_URL}/about/`);
+    expect(await remote(`cat ${REMOTE_DOCROOT}/wp-content/themes/navette-test/pushed.txt`)).toBe('pushed from local\n');
+
+    const dbBackup = result.backups.find((b) => b.kind === 'remote-db')!;
+    expect(dbBackup.path).toMatch(/-staging-pre-push\.sql\.gz$/);
+    expect(await inspectDumpFile(dbBackup.path!)).toMatchObject({ complete: true, hasCreateTable: true });
+    const filesBackup = result.backups.find((b) => b.kind === 'remote-files')!;
+    expect(await readFile(path.join(filesBackup.path!, 'wp-content/themes/navette-test/style.css'), 'utf8')).toContain('Version: 1.0');
+
+    expect(await remoteLeftovers()).toEqual([]);
+    expect(await remoteTempFiles()).toBe('0');
+  });
+
+  it('dry runs change nothing on either side (and leave no bridge)', async () => {
+    const ctx = createTestContext();
+    await writeFile(path.join(docroot, 'wp-content/themes/navette-test/local-only.txt'), 'x');
+    await remote(`echo y > ${REMOTE_DOCROOT}/wp-content/themes/navette-test/remote-only.txt`);
+    const beforeRemote = await remoteState();
+    const beforeLocal = await localState(local);
+    for (const direction of ['pull', 'push'] as const) {
+      for (const e of [env, envProd]) {
+        const plan = await planSync(request(e, direction, { files: { paths: [], delete: true }, db: { mode: 'full' }, dryRun: true }), deps(e), ctx);
+        expect(plan.files!.counts.delete).toBeGreaterThan(0);
+        await expect(executeSync(plan, ctx, deps(e))).rejects.toMatchObject({ code: 'SYNC_DRY_RUN' });
+      }
+    }
+    expect(await remoteState()).toBe(beforeRemote);
+    expect(await localState(local)).toBe(beforeLocal);
+    expect(await remoteLeftovers()).toEqual([]);
+  });
+
+  it('honours delete in both directions; wp-config.php is never touched', async () => {
+    const ctx = createTestContext();
+    const themeRel = 'wp-content/themes/navette-test';
+    let plan = await planSync(request(env, 'pull', { files: { paths: [themeRel], delete: true } }), deps(env), ctx);
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: `${themeRel}/local-only.txt`, action: 'delete' }));
+    await executeSync(plan, ctx, deps(env));
+    expect(existsSync(path.join(docroot, themeRel, 'local-only.txt'))).toBe(false);
+    expect(await readFile(path.join(docroot, themeRel, 'remote-only.txt'), 'utf8')).toBe('y\n');
+
+    await remote(`echo remote > ${REMOTE_DOCROOT}/${themeRel}/remote-extra.txt`);
+    plan = await planSync(request(env, 'push', { files: { paths: [themeRel], delete: true } }), deps(env), ctx);
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: `${themeRel}/remote-extra.txt`, action: 'delete' }));
+    const result = await executeSync(plan, ctx, deps(env));
+    expect((await remote(`test -e ${REMOTE_DOCROOT}/${themeRel}/remote-extra.txt && echo yes || echo no`)).trim()).toBe('no');
+    const dir = result.backups.find((b) => b.kind === 'remote-files')!.path!;
+    expect(await readFile(path.join(dir, themeRel, 'remote-extra.txt'), 'utf8')).toBe('remote\n');
+    expect((await remote(`test -e ${REMOTE_DOCROOT}/wp-config.php && echo yes`)).trim()).toBe('yes');
+  });
+
+  it('cancelling a push mid-file leaves no partial remote file', async () => {
+    const big = path.join(docroot, 'wp-content/uploads/navette-big.bin');
+    await mkdir(path.dirname(big), { recursive: true });
+    await writeFile(big, randomBytes(32 * 1024 * 1024));
+    const ctx = createTestContext();
+    const plan = await planSync(request(env, 'push', { files: { paths: ['wp-content/uploads'] } }), deps(env), ctx);
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: 'wp-content/uploads/navette-big.bin', action: 'add' }));
+    abortOnFirstBytes(ctx);
+    await expect(executeSync(plan, ctx, deps(env))).rejects.toThrow();
+    expect(await remoteTempFiles()).toBe('0');
+    expect((await remote(`test -e ${REMOTE_DOCROOT}/wp-content/uploads/navette-big.bin && echo yes || echo no`)).trim()).toBe('no');
+    expect((await readSyncHistory(dataDir, site.id, { limit: 1 }))[0]?.status).toBe('cancelled');
+    await rm(big, { force: true });
+  });
+
+  it('cancelling a pull mid-file leaves no partial local file', async () => {
+    await remote(`head -c 33554432 /dev/urandom > ${REMOTE_DOCROOT}/wp-content/uploads/navette-big-remote.bin`);
+    const ctx = createTestContext();
+    const plan = await planSync(request(env, 'pull', { files: { paths: ['wp-content/uploads'] } }), deps(env), ctx);
+    abortOnFirstBytes(ctx);
+    await expect(executeSync(plan, ctx, deps(env))).rejects.toThrow();
+    const uploads = path.join(docroot, 'wp-content/uploads');
+    expect((await readdir(uploads)).filter((n) => n.includes('navette-big-remote.bin'))).toEqual([]);
+    expect((await readdir(uploads, { recursive: true })).filter((n) => String(n).includes('.navette-'))).toEqual([]);
+    await remote(`rm -f ${REMOTE_DOCROOT}/wp-content/uploads/navette-big-remote.bin`);
+  });
+
+  it('cancelling while the DB bridge is deployed removes the bridge', async () => {
+    for (const direction of ['pull', 'push'] as const) {
+      const ctx = createTestContext();
+      const plan = await planSync(request(env, direction, { db: { mode: 'full' } }), deps(env), ctx);
+      let deployed = '';
+      const cancelling = deps(env, {
+        onBridgeDeployed: (p) => {
+          deployed = p;
+          ctx.abort();
+        },
+      });
+      await expect(executeSync(plan, ctx, cancelling)).rejects.toThrow();
+      expect(deployed).toMatch(/^\/public_html\/[a-z2-7]{32}\.php$/);
+      expect(await remoteLeftovers()).toEqual([]);
+    }
+    expect((await remoteWp('option get home')).trim()).toBe(REMOTE_URL);
+  });
+
+  it('transport-level DB export streams a complete dump and removes the bridge', async () => {
+    const ctx = createTestContext();
+    const t = new SftpTransport(env, sftpOpts());
+    const dest = path.join(dataDir, 'direct.sql.gz');
+    try {
+      const tables = await t.dbTables(ctx);
+      expect(tables.map((x) => x.name)).toContain('wp_options');
+      await timed('transport db export', () => t.dbExport(dest, ctx));
+      expect(t.leftoverBridges).toEqual([]);
+    } finally {
+      await t.close();
+    }
+    expect(await inspectDumpFile(dest)).toMatchObject({ complete: true, hasCreateTable: true });
+    expect(await remoteLeftovers()).toEqual([]);
+    // every bridge of the suite was verified deleted, so none is left in the local record
+    expect((JSON.parse(await readFile(path.join(dataDir, 'sftp_bridges.json'), 'utf8')) as { endpoints: object }).endpoints).toEqual({});
+  });
+
+  it('a bridge left behind by a crashed run is deleted at the next connection', async () => {
+    const name = 'a'.repeat(32);
+    const state = `.nvb-${'0'.repeat(32)}`;
+    await remote(`echo '<?php http_response_code(410);' > ${REMOTE_DOCROOT}/${name}.php && touch ${REMOTE_DOCROOT}/${state}`);
+    const journalFile = path.join(dataDir, 'crashed-run.json');
+    const entry = { path: `${(env.host as SftpHost).root}/${name}.php`, stateFile: state, expires: 1, pid: 999_999, recordedAt: '' };
+    await writeFile(journalFile, JSON.stringify({ version: 1, endpoints: { [sftpEndpointLabel(env.host as SftpHost)]: [entry] } }));
+    const ctx = createTestContext();
+    const t = new SftpTransport(env, sftpOpts({ bridgeJournalFile: journalFile }));
+    try {
+      await t.connect(ctx);
+    } finally {
+      await t.close();
+    }
+    expect(await remoteLeftovers()).toEqual([]);
+    expect(ctx.lines.join('\n')).toMatch(/Deleted a DB bridge left behind by an earlier run/);
+  });
+});

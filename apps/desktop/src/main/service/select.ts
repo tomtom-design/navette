@@ -1,0 +1,117 @@
+import { DdevRuntime } from '@navette/core';
+import type { Site } from '@navette/core';
+import type { BackendKind } from '../../shared/types.js';
+import type { Backends } from './backends.js';
+import { DemoDeploy } from './demo/deploy.js';
+import { DemoNewSite } from './demo/new-site.js';
+import { DemoRuntimeEdit } from './demo/runtime-edit.js';
+import { DemoRuntime } from './demo/runtime.js';
+import { DemoSetup } from './demo/setup.js';
+import type { DemoSetupPin } from './demo/setup.js';
+import { DemoSshIdentity } from './demo/ssh-identity.js';
+import { DemoSync } from './demo/sync.js';
+import { DemoWpe } from './demo/wpe.js';
+import { CoreSetupBackend } from './real/adopt.js';
+import { CoreDeployBackend } from './real/deploy.js';
+import { CoreNewSiteBackend } from './real/new-site.js';
+import { CoreRuntimeEditBackend } from './real/runtime-edit.js';
+import { CoreSshIdentity } from './real/ssh-identity.js';
+import { CoreSyncBackend } from './real/sync.js';
+import { createRealWpeBackend } from './real/wpe.js';
+
+export const NAVETTE_BACKEND_ENV = 'NAVETTE_BACKEND';
+
+export interface BackendSelection {
+  kind: BackendKind;
+  /** Set when the env value was neither empty, "demo" nor "real": the caller should log this and fall back to real. */
+  warning?: string;
+}
+
+/** `NAVETTE_BACKEND=real|demo` (default real; unset/empty and anything unrecognized fall back to real). */
+export function backendFromEnv(env: NodeJS.ProcessEnv = process.env): BackendSelection {
+  const raw = env[NAVETTE_BACKEND_ENV];
+  const normalized = raw?.trim().toLowerCase();
+  if (!normalized) return { kind: 'real' };
+  if (normalized === 'demo') return { kind: 'demo' };
+  if (normalized === 'real') return { kind: 'real' };
+  return { kind: 'real', warning: `unknown ${NAVETTE_BACKEND_ENV}=${JSON.stringify(raw)}: defaulting to real` };
+}
+
+export interface BackendDeps {
+  listSites: () => Promise<Site[]>;
+  /** Navette data dir (sync backups, history, locks). */
+  dataDir: string;
+  /** Demo delay multiplier (0 = instant). */
+  demoSpeed?: number;
+  /** Demo launch states by site id (screenshot mode's synthetic sites). Default: a mix seeded from the site list. */
+  demoInitial?: { running?: string[]; setup?: Record<string, DemoSetupPin> };
+}
+
+/**
+ * The single swap point between demo and real engines.
+ *  - demo: in-memory runtime + sync with realistic output; never touches Docker, DDEV or a server.
+ *  - real: core's DdevRuntime (constructing it runs nothing) + SyncSession through CoreSyncBackend,
+ *    core's secrets + WP Engine API client.
+ */
+export function createBackends(
+  kind: BackendKind,
+  deps: BackendDeps,
+): {
+  backends: Backends;
+  warning?: string;
+  /** Demo only: forget simulated runtime and setup changes and the sites it created, back to the launch states. */
+  resetDemo?: () => Promise<void>;
+} {
+  if (kind === 'real') {
+    const runtime = new DdevRuntime({ listSites: deps.listSites });
+    return {
+      backends: {
+        kind: 'real',
+        runtime,
+        sync: new CoreSyncBackend({ dataDir: deps.dataDir, localTarget: (site) => runtime.localTarget(site) }),
+        setup: new CoreSetupBackend(runtime),
+        // PHP / database / local URL edits: snapshot first; the admin dialog only for non-ddev.site hostnames.
+        runtimeEdit: new CoreRuntimeEditBackend(runtime),
+        // New site: a folder in the sites folder, DDEV, then wordpress.org or a full pull of an environment.
+        newSite: new CoreNewSiteBackend(runtime),
+        // 1Password (`op read`), Keychain (`security`) and the WP Engine API: only when an action needs them.
+        wpe: createRealWpeBackend(),
+        // Settings > Connections: stats the .pub / agent socket, fingerprints a Navette-owned .pub.
+        sshIdentity: new CoreSshIdentity(),
+        // Git deploys: local git, `git push` (fast-forward only) and gh, only when the user deploys.
+        deploy: new CoreDeployBackend(),
+      },
+    };
+  }
+  const speed = deps.demoSpeed !== undefined ? { speed: deps.demoSpeed } : {};
+  const initial = deps.demoInitial;
+  const runtime = new DemoRuntime({ listSites: deps.listSites, ...speed, ...(initial?.running ? { initiallyRunning: initial.running } : {}) });
+  const setup = new DemoSetup({ listSites: deps.listSites, runtime, ...speed, ...(initial?.setup ? { pinned: initial.setup } : {}) });
+  // Simulated identity (NAVETTE_DEMO_SSH_IDENTITY): no file is looked at.
+  const sshIdentity = new DemoSshIdentity();
+  // Simulated creation; the site it creates is added to the (demo data dir's) registry.
+  const newSite = new DemoNewSite({ runtime, ...speed, sshPreflight: (env, settings) => sshIdentity.preflight(env, settings) });
+  return {
+    backends: {
+      kind: 'demo',
+      runtime,
+      // Previews need the local site running, as with the real engine.
+      sync: new DemoSync({ ...speed, localStatus: (site) => runtime.status(site), sshPreflight: (env, settings) => sshIdentity.preflight(env, settings) }),
+      // Setup states and the adopt job are simulated in memory (nothing copied, registry untouched).
+      setup,
+      // Plans with core's rules, simulated jobs; results live in memory (no disk, DDEV, /etc/hosts or registry).
+      runtimeEdit: new DemoRuntimeEdit({ listSites: deps.listSites, runtime, setupState: (site) => setup.state(site), ...speed }),
+      // Fake API accounts and installs; never runs op/security nor calls WP Engine.
+      wpe: new DemoWpe({ listSites: deps.listSites, ...speed }),
+      sshIdentity,
+      newSite,
+      // Simulated detection, plans and GitHub Actions runs (NAVETTE_DEMO_DEPLOY picks a scenario); never runs git or gh.
+      deploy: new DemoDeploy(speed),
+    },
+    resetDemo: () => {
+      runtime.reset();
+      setup.reset();
+      return newSite.reset();
+    },
+  };
+}

@@ -1,0 +1,160 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { SiteRegistry } from '@navette/core';
+import type { Site } from '@navette/core';
+import { runCli } from '../src/program.js';
+import { syncCliDeps } from '../src/commands/sync.js';
+import type { CliIO } from '../src/io.js';
+import { FakeLocal, FakeTransport } from '../../core/test/helpers/fake-sync.js';
+
+let dir: string;
+let dataDir: string;
+let site: Site;
+let transport: FakeTransport;
+let prompts: string[];
+let answers: string[];
+
+function memoryIO(): CliIO & { stdout: () => string; stderr: () => string } {
+  const out: string[] = [];
+  const err: string[] = [];
+  return {
+    out: (t) => out.push(t),
+    err: (t) => err.push(t),
+    env: { NAVETTE_DATA_DIR: dataDir },
+    stdout: () => out.join('\n'),
+    stderr: () => err.join('\n'),
+  };
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'navette-sync-cli-'));
+  dataDir = path.join(dir, 'data');
+  const docroot = path.join(dir, 'acme', 'app', 'public');
+  await mkdir(path.join(docroot, 'wp-content/themes/acme'), { recursive: true });
+  await writeFile(path.join(docroot, 'wp-content/themes/acme/style.css'), 'x');
+  await writeFile(path.join(docroot, 'wp-content/themes/acme/old.php'), 'x');
+  const registry = new SiteRegistry({ dataDir });
+  site = await registry.addSite({
+    slug: 'acme',
+    name: 'Acme',
+    root: path.join(dir, 'acme'),
+    docroot,
+    localUrl: 'https://acme.ddev.site:8443',
+    runtime: { provider: 'ddev', php: '8.3', database: { type: 'mysql', version: '8.0' }, webserver: 'nginx-fpm' },
+    environments: [
+      { name: 'production', host: { type: 'wpengine', install: 'acmeprod' } },
+      { name: 'staging', host: { type: 'wpengine', install: 'acmestg' } },
+    ],
+  });
+  transport = new FakeTransport();
+  prompts = [];
+  answers = [];
+  syncCliDeps.localTarget = (s) => new FakeLocal(s, s.docroot);
+  syncCliDeps.transport = () => transport;
+  syncCliDeps.prompt = (q) => {
+    prompts.push(q);
+    return Promise.resolve(answers.shift() ?? '');
+  };
+});
+
+afterEach(async () => {
+  delete syncCliDeps.localTarget;
+  delete syncCliDeps.transport;
+  delete syncCliDeps.prompt;
+  await rm(dir, { recursive: true, force: true });
+});
+
+const ops = (): string[] => transport.calls.map((c) => c.split(':')[0]!);
+
+describe('navette pull/push', () => {
+  it('--dry-run prints a readable plan and changes nothing', async () => {
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--db', '--delete', '--dry-run'], io)).toBe(0);
+    const out = io.stdout();
+    expect(out).toContain('Pull staging → local  (acme)');
+    expect(out).toContain('1 to add, 1 to update, 1 to DELETE');
+    expect(out).toMatch(/- wp-content\/themes\/acme\/old\.php/);
+    expect(out).toMatch(/\/\/acme\.com {2}→ {2}\/\/acme\.ddev\.site:8443/);
+    expect(out).toContain('Dry run: nothing changed.');
+    expect(ops()).toEqual(['probe', 'planFiles', 'dbTables']);
+    expect(prompts).toEqual([]);
+  });
+
+  it('--dry-run shows step headers and the plan without --verbose, and keeps working with it', async () => {
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--db', '--dry-run'], io)).toBe(0);
+    expect(io.stderr()).toContain('==> Connect to staging');
+    expect(io.stderr()).toContain('==> Inspect database');
+
+    const verbose = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--db', '--dry-run', '--verbose'], verbose)).toBe(0);
+    expect(verbose.stderr()).toContain('==> Connect to staging');
+    expect(verbose.stdout()).toContain('Pull staging → local  (acme)');
+  });
+
+  it('refuses a protected push without --confirm when not interactive, and with a wrong phrase', async () => {
+    delete syncCliDeps.prompt;
+    const io = memoryIO();
+    expect(await runCli(['push', 'acme', 'production', '--db', '--yes'], io)).toBe(1);
+    expect(io.stderr()).toContain('pass --confirm acmeprod');
+    const io2 = memoryIO();
+    expect(await runCli(['push', 'acme', 'production', '--db', '--yes', '--confirm', 'production'], io2)).toBe(1);
+    expect(io2.stderr()).toMatch(/does not match "acmeprod"/);
+    expect(ops()).not.toContain('dbImport');
+    expect(ops()).not.toContain('dbExport');
+  });
+
+  it('pushes to production with the right phrase (typed at the prompt), after a backup', async () => {
+    answers = ['acmeprod'];
+    const io = memoryIO();
+    expect(await runCli(['push', 'acme', 'production', '--db'], io)).toBe(0);
+    expect(prompts[0]).toContain('Type "acmeprod"');
+    expect(ops().indexOf('dbExport')).toBeLessThan(ops().indexOf('dbImport'));
+    expect(io.stdout()).toMatch(/backup: .*production-pre-push\.sql\.gz/);
+    expect(io.stdout()).toContain('ok  remote home');
+  });
+
+  it('asks what to sync when neither --files nor --db is given', async () => {
+    answers = ['f'];
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging'], io)).toBe(0);
+    expect(prompts[0]).toMatch(/\[b\]oth \/ \[f\]iles \/ \[d\]atabase/);
+    expect(io.stdout()).toContain('Database (full');
+    expect(ops()).toContain('transferFiles');
+    expect(ops()).not.toContain('dbExport');
+  });
+
+  it('asks before running unless --yes, and --yes alone is rejected', async () => {
+    answers = ['n'];
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files'], io)).toBe(0);
+    expect(io.stdout()).toContain('Nothing done.');
+    expect(ops()).not.toContain('transferFiles');
+    const io2 = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--yes'], io2)).toBe(1);
+    expect(io2.stderr()).toContain('choose what to sync');
+  });
+
+  it('--json prints plan and result as JSON; history lists the sync', async () => {
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', 'wp-content/themes/acme', '--yes', '--json'], io)).toBe(0);
+    const docs = io.stdout().split('\n}\n');
+    const plan = JSON.parse(docs[0] + '\n}') as { files: { paths: string[] } };
+    expect(plan.files.paths).toEqual(['wp-content/themes/acme']);
+    const hist = memoryIO();
+    expect(await runCli(['sync', 'history', 'acme'], hist)).toBe(0);
+    expect(hist.stdout()).toMatch(/pull\s+staging\s+files\(1\)\s+succeeded\s+\+1 ~1 -1/);
+    const histJson = memoryIO();
+    expect(await runCli(['sync', 'history', 'acme', '--json'], histJson)).toBe(0);
+    expect((JSON.parse(histJson.stdout()) as unknown[]).length).toBe(1);
+    expect(site.id).toBeTruthy();
+  });
+
+  it('unknown environment lists the known ones', async () => {
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'nope', '--db', '--yes'], io)).toBe(1);
+    expect(io.stderr()).toContain('known: production, staging');
+  });
+});

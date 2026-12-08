@@ -1,0 +1,1087 @@
+import {
+  AlertOctagon,
+  AlertTriangle,
+  ArrowDownToLine,
+  ArrowRight,
+  ArrowUpFromLine,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Database,
+  FileMinus,
+  FilePen,
+  FilePlus,
+  Files,
+  FolderInput,
+  GitBranch,
+  Info,
+  Laptop,
+  Lock,
+  Play,
+  Power,
+  Replace,
+  RotateCw,
+  ShieldCheck,
+} from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { DbTableInfo, Environment, FileChange, JobSnapshot, Site, SyncDirection, SyncPlan, SyncRequest } from '../../../shared/types';
+import { backupDescription, codeDeployedView, excludePatterns, fileTotals, includedTables, listedFiles, planWarnings, wpeApiLine } from '../../../shared/sync-view';
+import type { WarningLevel } from '../../../shared/sync-view';
+import { openActivity, openSetup } from '../lib/actions';
+import { api, errorMessage } from '../lib/api';
+import { bytes, capitalize, count, hostOf, plural } from '../lib/format';
+import { localReadiness, StartThenPlan } from '../lib/start-then-plan';
+import type { StartThenPlanState } from '../lib/start-then-plan';
+import { activeJobForSite, getState, setState, useStore, waitForJob } from '../lib/store';
+import type { State } from '../lib/store';
+import { sshIdentityProblem } from '../../../shared/ssh-identity';
+import { ConfirmPhrase, phraseConfirmed } from './Confirmation';
+import { SshIdentityErrorBanner } from './ConnectionsTab';
+import { displayUrl, envDotClass, hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
+import { Button, Checkbox, CloseButton, cx, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch } from './ui';
+
+type Scope = 'all' | 'wp-content' | 'themes' | 'plugins' | 'uploads' | 'custom';
+
+const SCOPES: Array<{ value: Scope; label: string; paths: string[]; hint: string }> = [
+  { value: 'all', label: 'Whole site', paths: [], hint: 'WordPress core, wp-content and root files' },
+  { value: 'wp-content', label: 'wp-content', paths: ['wp-content'], hint: 'Themes, plugins, uploads' },
+  { value: 'themes', label: 'Themes', paths: ['wp-content/themes'], hint: 'wp-content/themes' },
+  { value: 'plugins', label: 'Plugins', paths: ['wp-content/plugins'], hint: 'wp-content/plugins' },
+  { value: 'uploads', label: 'Uploads', paths: ['wp-content/uploads'], hint: 'wp-content/uploads' },
+  { value: 'custom', label: 'Custom paths…', paths: [], hint: 'One path per line, relative to the docroot' },
+];
+
+const syncable = (e: Environment) => !(e.host.type === 'wpengine' && !e.host.install);
+
+/** A start or restart of the site in progress (a stop is not: a start would queue behind it). */
+function activeStartJob(s: State, siteId: string): JobSnapshot | undefined {
+  const job = activeJobForSite(s, siteId, 'runtime.');
+  return job && job.kind !== 'runtime.stop' ? job : undefined;
+}
+
+/** Latest step title or log line of a job (one-line live progress under a spinner). */
+function lastJobLine(s: State, jobId: string | undefined): string | undefined {
+  const events = jobId ? s.jobEvents[jobId] : undefined;
+  if (!events) return undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i]!;
+    if (e.type === 'log') return e.message;
+    if (e.type === 'step-start') return e.title;
+  }
+  return undefined;
+}
+
+function defaultEnv(site: Site, direction: SyncDirection): Environment | undefined {
+  const envs = site.environments.filter(syncable);
+  // Pull usually comes from production; push defaults to the least risky target.
+  const prefs = direction === 'pull' ? ['production', 'staging', 'development'] : ['staging', 'development', 'production'];
+  for (const p of prefs) {
+    const e = envs.find((x) => x.name === p);
+    if (e) return e;
+  }
+  return envs[0];
+}
+
+export function SyncSheet({
+  siteId,
+  direction: initialDirection,
+  envId: initialEnvId,
+  autoPreview,
+}: {
+  siteId: string;
+  direction: SyncDirection;
+  envId?: string;
+  /** Jump straight to the preview with the default scope (quick actions, screenshots). */
+  autoPreview?: boolean;
+}) {
+  const site = useStore((s) => s.sites.find((x) => x.id === siteId));
+  const hints = useStore((s) => s.hints[siteId]);
+  const runtimeState = useStore((s) => s.statuses[siteId]?.state);
+  const setupState = useStore((s) => s.setup[siteId]);
+  const startJob = useStore((s) => activeStartJob(s, siteId));
+  const close = () => setState({ sheet: undefined });
+
+  const [direction, setDirection] = useState<SyncDirection>(initialDirection);
+  const [envId, setEnvId] = useState<string | undefined>(() => {
+    const preset = site?.environments.find((e) => e.id === initialEnvId && syncable(e));
+    return (preset ?? (site ? defaultEnv(site, initialDirection) : undefined))?.id;
+  });
+  const [withFiles, setWithFiles] = useState(true);
+  const [scope, setScope] = useState<Scope>('wp-content');
+  const [customPaths, setCustomPaths] = useState('');
+  const [deleteExtra, setDeleteExtra] = useState(false);
+  const [withDb, setWithDb] = useState(true);
+  const [dbMode, setDbMode] = useState<'full' | 'tables'>('full');
+  const [tables, setTables] = useState<DbTableInfo[]>();
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  /** Last preview built (kept on Back so the engine's SSH session survives a re-preview). */
+  const [plan, setPlan] = useState<SyncPlan>();
+  const [running, setRunning] = useState(false);
+  /** Execution error (preview errors live in the flow state). */
+  const [error, setError] = useState<string>();
+  const [confirmation, setConfirmation] = useState('');
+
+  // Start-then-plan: the preview needs the local site running (see lib/start-then-plan.ts).
+  const [flow, setFlow] = useState<StartThenPlanState<SyncPlan>>({ phase: 'idle' });
+  const [flowCtl] = useState(
+    () =>
+      new StartThenPlan<SyncPlan>(
+        {
+          runtimeState: () => getState().statuses[siteId]?.state,
+          setupState: () => getState().setup[siteId],
+          start: () => api.runtime.start(siteId),
+          waitForJob: (jobId, signal) => waitForJob(jobId, signal),
+          activeStartJob: () => activeStartJob(getState(), siteId)?.id,
+        },
+        (s) => {
+          setFlow(s);
+          if (s.phase === 'ready') setPlan(s.plan);
+        },
+      ),
+  );
+  // Closing the sheet stops waiting; a start already queued keeps running (it shows in Activity).
+  useEffect(() => () => flowCtl.cancel(), [flowCtl]);
+
+  const ready = flow.phase === 'ready' ? flow.plan : undefined;
+  const step: 'configure' | 'preview' =
+    flow.phase === 'starting' || flow.phase === 'planning' || flow.phase === 'ready' || (flow.phase === 'error' && flow.stage === 'start') ? 'preview' : 'configure';
+  const readiness = localReadiness(runtimeState, setupState);
+  const cannotStart = readiness === 'cannot-start';
+  const needsStart = !cannotStart && (readiness === 'needs-start' || (flow.phase === 'needs-start' && flow.cause === 'unreachable'));
+  const planError = flow.phase === 'error' && flow.stage === 'plan' ? flow.error.message : undefined;
+  // Navette's SSH key missing / agent down (core's preflight): say how to fix it, not the raw message.
+  const identityProblem = flow.phase === 'error' && flow.stage === 'plan' ? sshIdentityProblem(flow.error) : undefined;
+
+  const env = site?.environments.find((e) => e.id === envId);
+
+  // A preview holds an SSH session on the engine side: drop it when it is replaced or the sheet
+  // closes without running it.
+  const executedPlan = useRef<string>(undefined);
+  useEffect(() => {
+    const id = plan?.id;
+    if (!id) return;
+    return () => {
+      if (executedPlan.current !== id) void api.sync.discard(id).catch(() => undefined);
+    };
+  }, [plan?.id]);
+
+  useEffect(() => {
+    if (!env || dbMode !== 'tables') return;
+    let live = true;
+    api.sync
+      .tables({ siteId, envId: env.id, direction })
+      .then((t) => {
+        if (!live) return;
+        setTables(t);
+        setPicked((prev) => (prev.size ? prev : new Set(t.filter((x) => !/actionscheduler|_logs?$/.test(x.name)).map((x) => x.name))));
+      })
+      .catch(() => live && setTables([]));
+    return () => {
+      live = false;
+    };
+  }, [siteId, env, direction, dbMode]);
+
+  const paths = useMemo(() => {
+    if (scope === 'custom') {
+      return customPaths
+        .split('\n')
+        .map((l) => l.trim().replace(/^\/+/, ''))
+        .filter(Boolean);
+    }
+    return SCOPES.find((s) => s.value === scope)!.paths;
+  }, [scope, customPaths]);
+
+  const customInvalid = scope === 'custom' && (paths.length === 0 || paths.some((p) => p.split('/').includes('..')));
+  const canPreview = !!env && (withFiles || withDb) && !(withFiles && customInvalid) && !(withDb && dbMode === 'tables' && picked.size === 0);
+
+  const request = (): SyncRequest | undefined => {
+    if (!env) return undefined;
+    const r: SyncRequest = { siteId, envId: env.id, direction };
+    if (withFiles) r.files = { paths, delete: deleteExtra };
+    if (withDb) r.db = dbMode === 'full' ? { mode: 'full' } : { mode: 'tables', include: [...picked] };
+    return r;
+  };
+
+  /** Build the preview; with `start`, start the local site first (only ever on a click). */
+  const preview = async (start = false) => {
+    const r = request();
+    if (!r || !canPreview) return;
+    setError(undefined);
+    setConfirmation('');
+    const buildPlan = () => api.sync.plan(r);
+    await (start ? flowCtl.startAndPlan(buildPlan) : flowCtl.preview(buildPlan));
+  };
+
+  const run = async () => {
+    if (!ready) return;
+    setRunning(true);
+    setError(undefined);
+    try {
+      executedPlan.current = ready.id;
+      const job = await api.sync.execute(ready.id, ready.requiresConfirmation ? { confirmation } : undefined);
+      close();
+      openActivity(job.id);
+    } catch (err) {
+      executedPlan.current = undefined;
+      setError(errorMessage(err));
+      setRunning(false);
+    }
+  };
+
+  useEffect(() => {
+    if (autoPreview) void preview();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- run once on open
+  }, []);
+
+  if (!site) return null;
+  const prot = env ? isProtected(env) : false;
+  const dangerous = direction === 'push' && prot;
+  const confirmed = !ready?.requiresConfirmation || phraseConfirmed(ready.confirmationPhrase, confirmation);
+  const blocked = !!ready?.blockers.length;
+  const envs = site.environments;
+  const starting = flow.phase === 'starting' || !!startJob;
+
+  return (
+    <Sheet onClose={close} width={720} label={`${capitalize(direction)} ${site.name}`}>
+      {/* Header: direction + route */}
+      <div className={cx('relative shrink-0 border-b border-sep px-5 pt-4 pb-4', dangerous ? 'bg-red-soft/50' : direction === 'push' ? 'bg-orange-soft/40' : 'bg-accent-soft/40')}>
+        <div className="flex items-center gap-3">
+          <Segmented<SyncDirection>
+            size="lg"
+            value={direction}
+            onChange={(d) => {
+              setDirection(d);
+              flowCtl.reset();
+              setPlan(undefined);
+              setTables(undefined);
+              setPicked(new Set());
+              if (!initialEnvId && site) setEnvId(defaultEnv(site, d)?.id);
+            }}
+            options={[
+              { value: 'pull', label: 'Pull', icon: ArrowDownToLine },
+              { value: 'push', label: 'Push', icon: ArrowUpFromLine },
+            ]}
+          />
+          <div className="min-w-0 flex-1 truncate text-[13px] text-fg-2">
+            {direction === 'pull' ? 'Bring a remote copy into your Mac' : 'Send your local work to a server'} · <span className="text-fg">{site.name}</span>
+          </div>
+          <CloseButton onClick={close} />
+        </div>
+        <Route
+          site={site}
+          env={env}
+          direction={direction}
+          dangerous={dangerous}
+          urlHint={env ? displayUrl(env, hints?.[env.id])?.url : undefined}
+          localState={starting ? 'starting' : cannotStart ? 'not-set-up' : needsStart ? (runtimeState === 'paused' ? 'paused' : 'stopped') : undefined}
+        />
+      </div>
+
+      {step === 'configure' ? (
+        <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {cannotStart ? (
+            <LocalNotice kind="cannot-start" siteName={site.name} direction={direction} />
+          ) : needsStart ? (
+            <LocalNotice
+              kind={starting ? 'starting' : flow.phase === 'needs-start' && flow.cause === 'unreachable' ? 'unreachable' : 'stopped'}
+              siteName={site.name}
+              direction={direction}
+              scope={{ files: withFiles, db: withDb }}
+              {...(flow.phase === 'needs-start' && flow.detail ? { detail: flow.detail } : {})}
+            />
+          ) : null}
+
+          {/* Environment picker */}
+          <Label>Environment</Label>
+          <div className="mb-5 flex flex-wrap gap-2">
+            {envs.map((e) => {
+              const ok = syncable(e);
+              const active = e.id === envId;
+              return (
+                <button
+                  key={e.id}
+                  disabled={!ok}
+                  onClick={() => {
+                    setEnvId(e.id);
+                    setTables(undefined);
+                    setPicked(new Set());
+                  }}
+                  title={ok ? undefined : 'Set the WP Engine install name first'}
+                  className={cx(
+                    'flex min-w-[150px] items-center gap-2.5 rounded-[8px] border px-3 py-2 text-left transition-colors disabled:opacity-45',
+                    active ? 'border-accent bg-accent-soft shadow-[0_0_0_1px_var(--accent)]' : 'border-card-border bg-card enabled:hover:bg-fill',
+                  )}
+                >
+                  <span className={cx('size-2 rounded-full', envDotClass(e.name))} />
+                  <span className="min-w-0">
+                    <span className="flex items-center gap-1 text-[13px] font-medium">
+                      {capitalize(e.name)}
+                      {isProtected(e) && <Lock className="size-3 text-fg-2" strokeWidth={2.2} />}
+                    </span>
+                    <span className="block truncate font-mono text-[11px] text-fg-2">{hostDetail(e) ?? 'install not set'}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            {/* Files */}
+            <OptionCard icon={Files} title="Files" checked={withFiles} onCheck={setWithFiles}>
+              <div className="space-y-0.5">
+                {SCOPES.map((s) => (
+                  <label key={s.value} className={cx('flex items-center gap-2 rounded-[6px] px-1.5 py-[3px]', !withFiles && 'opacity-45')}>
+                    <input
+                      type="radio"
+                      name="scope"
+                      disabled={!withFiles}
+                      checked={scope === s.value}
+                      onChange={() => setScope(s.value)}
+                      className="size-3.5 accent-[var(--accent)]"
+                    />
+                    <span className="text-[13px]">{s.label}</span>
+                  </label>
+                ))}
+              </div>
+              {scope === 'custom' && withFiles && (
+                <textarea
+                  value={customPaths}
+                  onChange={(e) => setCustomPaths(e.target.value)}
+                  placeholder={'wp-content/themes/my-theme\nwp-content/languages'}
+                  spellCheck={false}
+                  rows={3}
+                  className="mt-2 w-full resize-none rounded-[6px] border border-input-border bg-input px-2 py-1.5 font-mono text-[11.5px] text-fg placeholder:text-fg-3 focus:border-accent"
+                />
+              )}
+              <div className={cx('mt-3 flex items-start gap-2.5 border-t border-sep pt-3', !withFiles && 'opacity-45')}>
+                <Switch checked={deleteExtra} onChange={setDeleteExtra} disabled={!withFiles} tone="red" />
+                <div className="text-[12px] leading-snug">
+                  <div className="font-medium text-fg">Delete extraneous files</div>
+                  <div className="text-fg-2">
+                    Remove files on {direction === 'pull' ? 'your Mac' : env ? capitalize(env.name) : 'the server'} that don’t exist on{' '}
+                    {direction === 'pull' ? (env ? capitalize(env.name) : 'the server') : 'your Mac'}.
+                  </div>
+                </div>
+              </div>
+            </OptionCard>
+
+            {/* Database */}
+            <OptionCard icon={Database} title="Database" checked={withDb} onCheck={setWithDb}>
+              <Segmented<'full' | 'tables'>
+                value={dbMode}
+                onChange={setDbMode}
+                className="w-full"
+                options={[
+                  { value: 'full', label: 'Entire database', disabled: !withDb },
+                  { value: 'tables', label: 'Select tables', disabled: !withDb },
+                ]}
+              />
+              {dbMode === 'full' ? (
+                <p className={cx('mt-2.5 text-[12px] leading-snug text-fg-2', !withDb && 'opacity-45')}>
+                  Every table is replaced on {direction === 'pull' ? 'your Mac' : env ? capitalize(env.name) : 'the server'}. URLs are rewritten automatically
+                  (serialization-safe search-replace).
+                </p>
+              ) : (
+                <div className={cx('mt-2 max-h-[176px] overflow-y-auto rounded-[6px] border border-sep scroll-thin', !withDb && 'opacity-45')}>
+                  {!tables ? (
+                    <div className="flex items-center gap-2 px-2.5 py-2 text-[12px] text-fg-2">
+                      <Spinner /> Loading tables…
+                    </div>
+                  ) : (
+                    tables.map((t) => (
+                      <div key={t.name} className="flex items-center gap-2 border-b border-sep px-2 py-[3px] last:border-b-0">
+                        <Checkbox
+                          checked={picked.has(t.name)}
+                          disabled={!withDb}
+                          onChange={(v) =>
+                            setPicked((p) => {
+                              const n = new Set(p);
+                              if (v) n.add(t.name);
+                              else n.delete(t.name);
+                              return n;
+                            })
+                          }
+                          label={<span className="font-mono text-[11.5px]">{t.name}</span>}
+                          className="min-w-0 flex-1"
+                        />
+                        <span className="tabular text-[11px] text-fg-3">{bytes(t.bytes)}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+              {dbMode === 'tables' && tables && (
+                <div className="mt-1.5 flex items-center justify-between text-[11px] text-fg-2">
+                  <span>
+                    {picked.size} of {tables.length} selected
+                  </span>
+                  <span className="flex gap-2">
+                    <button className="text-accent hover:underline" onClick={() => setPicked(new Set(tables.map((t) => t.name)))}>
+                      All
+                    </button>
+                    <button className="text-accent hover:underline" onClick={() => setPicked(new Set())}>
+                      None
+                    </button>
+                  </span>
+                </div>
+              )}
+            </OptionCard>
+          </div>
+          {identityProblem ? (
+            <SshIdentityErrorBanner problem={identityProblem} className="mt-4" />
+          ) : (
+            planError && <Banner level="danger" message={planError} className="mt-4" />
+          )}
+        </div>
+      ) : flow.phase === 'starting' ? (
+        <StartProgress siteName={site.name} jobId={flow.jobId} />
+      ) : flow.phase === 'error' ? (
+        <StartFailed siteName={site.name} message={flow.error.message} jobId={flow.jobId} />
+      ) : (
+        <PlanPreview plan={ready} planning={flow.phase === 'planning'} afterStart={flow.phase === 'planning' && flow.afterStart} siteId={siteId} siteName={site.name} error={error} />
+      )}
+
+      <SheetFooter
+        left={
+          step === 'configure' ? (
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck className="size-3.5" strokeWidth={2} /> Nothing changes until you run the reviewed plan.
+            </span>
+          ) : flow.phase === 'starting' ? (
+            <span>The preview is built as soon as the site is running.</span>
+          ) : ready?.requiresConfirmation ? (
+            <ConfirmPhrase
+              phrase={ready.confirmationPhrase ?? ''}
+              value={confirmation}
+              onChange={setConfirmation}
+              onSubmit={() => {
+                if (!running) void run();
+              }}
+            />
+          ) : ready ? (
+            <span>
+              {plural(ready.files ? ready.files.counts.add + ready.files.counts.update + ready.files.counts.delete : 0, 'file change')}
+              {ready.db ? ` · ${plural(includedTables(ready.db).length, 'table')}` : ''}
+            </span>
+          ) : null
+        }
+      >
+        {step === 'configure' ? (
+          <>
+            <Button size="lg" onClick={close}>
+              Cancel
+            </Button>
+            {cannotStart ? (
+              <Button size="lg" variant="primary" onClick={() => openSetup(siteId)} data-autofocus>
+                Set Up in Navette…
+              </Button>
+            ) : needsStart ? (
+              <Button size="lg" variant="primary" icon={Play} disabled={!canPreview} onClick={() => void preview(true)} data-autofocus>
+                Start Site and {capitalize(direction)}
+              </Button>
+            ) : (
+              <Button size="lg" variant="primary" disabled={!canPreview} onClick={() => void preview()} data-autofocus>
+                Preview {capitalize(direction)}
+              </Button>
+            )}
+          </>
+        ) : flow.phase === 'error' ? (
+          <>
+            <Button size="lg" onClick={() => flowCtl.reset()}>
+              Back
+            </Button>
+            <Button size="lg" variant="primary" icon={RotateCw} onClick={() => void preview(true)} data-autofocus>
+              Retry
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button size="lg" onClick={() => flowCtl.reset()} disabled={running}>
+              Back
+            </Button>
+            <Button
+              size="lg"
+              variant={direction === 'pull' ? 'primary' : dangerous ? 'danger' : 'push'}
+              icon={direction === 'pull' ? ArrowDownToLine : ArrowUpFromLine}
+              disabled={!ready || !confirmed || blocked}
+              title={blocked ? 'This plan has blocking problems (see the preview)' : undefined}
+              loading={running}
+              onClick={() => void run()}
+            >
+              {direction === 'pull' ? `Pull from ${capitalize(env?.name ?? '')}` : `Push to ${capitalize(env?.name ?? '')}`}
+            </Button>
+          </>
+        )}
+      </SheetFooter>
+    </Sheet>
+  );
+}
+
+function Label({ children }: { children: string }) {
+  return <div className="mb-2 text-[11px] font-semibold tracking-[0.02em] text-fg-2 uppercase">{children}</div>;
+}
+
+function OptionCard({
+  icon: Icon,
+  title,
+  checked,
+  onCheck,
+  children,
+}: {
+  icon: LucideIcon;
+  title: string;
+  checked: boolean;
+  onCheck: (v: boolean) => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className={cx('rounded-[10px] border bg-card p-3 shadow-[var(--card-shadow)] transition-colors', checked ? 'border-card-border' : 'border-card-border')}>
+      <div className="mb-2.5 flex items-center gap-2">
+        <Checkbox checked={checked} onChange={onCheck} />
+        <Icon className="size-4 text-fg-2" strokeWidth={1.8} />
+        <span className="text-[13px] font-semibold">{title}</span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+type LocalState = 'stopped' | 'paused' | 'starting' | 'not-set-up';
+
+function Route({
+  site,
+  env,
+  direction,
+  dangerous,
+  urlHint,
+  localState,
+}: {
+  site: Site;
+  env?: Environment;
+  direction: SyncDirection;
+  dangerous: boolean;
+  urlHint?: string;
+  /** Shown on the Local endpoint when the site is not running. */
+  localState?: LocalState;
+}) {
+  const remote = (
+    <Endpoint
+      icon={Cloud}
+      caption={direction === 'pull' ? 'From' : 'To'}
+      title={env ? capitalize(env.name) : 'Choose an environment'}
+      subtitle={env ? `${hostTypeLabel(env)} · ${urlHint ? hostOf(urlHint) : (hostDetail(env) ?? '')}` : ''}
+      locked={!!env && isProtected(env)}
+      emphasis={direction === 'push'}
+      tone={dangerous ? 'red' : direction === 'push' ? 'orange' : 'neutral'}
+    />
+  );
+  const local = (
+    <Endpoint
+      icon={Laptop}
+      caption={direction === 'pull' ? 'To' : 'From'}
+      title="Local"
+      subtitle={hostOf(site.localUrl)}
+      emphasis={direction === 'pull'}
+      tone={direction === 'pull' ? 'accent' : 'neutral'}
+      {...(localState ? { status: <LocalStateLabel state={localState} /> } : {})}
+    />
+  );
+  const color = dangerous ? 'var(--red-dot)' : direction === 'push' ? 'var(--orange-dot)' : 'var(--accent)';
+  return (
+    <div className="mt-4 flex items-center gap-2">
+      {direction === 'pull' ? remote : local}
+      <div className="relative flex w-[64px] shrink-0 items-center justify-center">
+        <div
+          className="h-[2px] w-full rounded-full opacity-70"
+          style={{ backgroundImage: `repeating-linear-gradient(90deg, ${color} 0 8px, transparent 8px 12px)`, animation: 'flow 0.9s linear infinite', backgroundSize: '24px 2px' }}
+        />
+        <span className="absolute flex size-7 items-center justify-center rounded-full text-white shadow-[0_1px_3px_rgb(0_0_0/0.25)]" style={{ background: color }}>
+          <ArrowRight className="size-4" strokeWidth={2.4} />
+        </span>
+      </div>
+      {direction === 'pull' ? local : remote}
+    </div>
+  );
+}
+
+export function Endpoint({
+  icon: Icon,
+  caption,
+  title,
+  subtitle,
+  locked,
+  status,
+  emphasis,
+  tone,
+}: {
+  icon: LucideIcon;
+  caption: string;
+  title: string;
+  subtitle: string;
+  locked?: boolean;
+  /** Small state label after the title (e.g. the local site is stopped). */
+  status?: React.ReactNode;
+  emphasis: boolean;
+  tone: 'red' | 'orange' | 'accent' | 'neutral';
+}) {
+  return (
+    <div
+      className={cx(
+        'flex min-w-0 flex-1 items-center gap-3 rounded-[10px] border bg-card px-3 py-2.5 shadow-[var(--card-shadow)]',
+        emphasis && tone === 'red' && 'border-red-dot/70 shadow-[0_0_0_1px_var(--red-dot)]',
+        emphasis && tone === 'orange' && 'border-orange-dot/70',
+        emphasis && tone === 'accent' && 'border-accent/60',
+        !emphasis && 'border-card-border',
+      )}
+    >
+      <div
+        className={cx(
+          'flex size-9 shrink-0 items-center justify-center rounded-[9px]',
+          tone === 'red' ? 'bg-red-soft text-red' : tone === 'orange' ? 'bg-orange-soft text-orange' : tone === 'accent' ? 'bg-accent-soft text-accent' : 'bg-fill text-fg-2',
+        )}
+      >
+        <Icon className="size-[18px]" strokeWidth={1.8} />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="text-[10.5px] font-semibold tracking-[0.05em] text-fg-3 uppercase">{caption}</div>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate text-[14px] leading-[18px] font-semibold">{title}</span>
+          {locked && (
+            <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-semibold text-red" title="Protected: pushing requires a typed confirmation">
+              <Lock className="size-3" strokeWidth={2.4} />
+              Protected
+            </span>
+          )}
+          {status}
+        </div>
+        <div className="truncate text-[12px] text-fg-2">{subtitle}</div>
+      </div>
+    </div>
+  );
+}
+
+function LocalStateLabel({ state }: { state: LocalState }) {
+  const label = { stopped: 'Stopped', paused: 'Paused', starting: 'Starting…', 'not-set-up': 'Not set up' }[state];
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 text-[11px] font-semibold text-fg-2">
+      {state === 'starting' ? <Spinner className="size-3 text-orange" /> : <StatusDot state="stopped" />}
+      {label}
+    </span>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Local site not running: start-then-plan states
+// ---------------------------------------------------------------------------
+
+/** What the preview reads on the local side, in words ("its database and files"). */
+function scopeWords(scope: { files: boolean; db: boolean }): string {
+  if (scope.files && scope.db) return 'its database and files';
+  return scope.db ? 'its database' : 'its files';
+}
+
+/** Top of the configure step when the local site is not running (or cannot be started). */
+function LocalNotice({
+  kind,
+  siteName,
+  direction,
+  scope = { files: true, db: true },
+  detail,
+}: {
+  kind: 'stopped' | 'unreachable' | 'starting' | 'cannot-start';
+  siteName: string;
+  direction: SyncDirection;
+  scope?: { files: boolean; db: boolean };
+  detail?: string;
+}) {
+  const blocked = kind === 'cannot-start';
+  const title = {
+    stopped: `${siteName} is stopped`,
+    unreachable: `${siteName} isn’t running`,
+    starting: `${siteName} is starting…`,
+    'cannot-start': `${siteName} isn’t set up in Navette yet`,
+  }[kind];
+  return (
+    <div
+      data-local-notice={kind}
+      className="mb-5 flex items-start gap-3 rounded-[10px] border border-card-border bg-card px-3.5 py-3 shadow-[var(--card-shadow)]"
+    >
+      <div className={cx('flex size-8 shrink-0 items-center justify-center rounded-[8px]', blocked ? 'bg-accent-soft text-accent' : 'bg-orange-soft text-orange')}>
+        {kind === 'starting' ? (
+          <Spinner className="size-4 text-orange" />
+        ) : blocked ? (
+          <FolderInput className="size-4" strokeWidth={2} />
+        ) : (
+          <Power className="size-4" strokeWidth={2.2} />
+        )}
+      </div>
+      <div className="min-w-0 flex-1 pt-px">
+        <div className="text-[13px] leading-[18px] font-semibold">{title}</div>
+        <div className="mt-0.5 text-[12px] leading-snug text-fg-2">
+          {blocked
+            ? `Navette runs its own copy of the site, made from Local’s folder (which stays untouched). Set it up first, then ${direction}.`
+            : `Navette needs the local site running to read ${scopeWords(scope)}. It starts first, then the preview is built.`}
+        </div>
+        {detail && (
+          <div className="selectable mt-1.5 truncate font-mono text-[11px] text-fg-3" title={detail}>
+            {detail}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Two-step indicator for "start, then preview". */
+function StartSteps({ siteName, active }: { siteName: string; active: 'start' | 'plan' }) {
+  const item = (state: 'done' | 'active' | 'pending', label: string) => (
+    <span className={cx('inline-flex items-center gap-1.5', state === 'pending' ? 'text-fg-3' : 'text-fg-2')}>
+      {state === 'done' ? (
+        <span className="flex size-4 items-center justify-center rounded-full bg-green-soft text-green">
+          <Check className="size-2.5" strokeWidth={3.2} />
+        </span>
+      ) : state === 'active' ? (
+        <Spinner className="size-4 text-accent" />
+      ) : (
+        <span className="size-4 rounded-full border-[1.5px] border-fg-3/60" />
+      )}
+      {label}
+    </span>
+  );
+  return (
+    <div className="mt-6 flex items-center gap-3 text-[12px]">
+      {item(active === 'start' ? 'active' : 'done', `Start ${siteName}`)}
+      <span className="h-px w-8 bg-sep" />
+      {item(active === 'plan' ? 'active' : 'pending', 'Build preview')}
+    </div>
+  );
+}
+
+function StartProgress({ siteName, jobId }: { siteName: string; jobId?: string }) {
+  const line = useStore((s) => lastJobLine(s, jobId));
+  return (
+    <div className="flex min-h-[300px] flex-1 flex-col items-center justify-center gap-3 px-5 py-10 text-center" data-start-progress>
+      <Spinner className="size-6" />
+      <div className="text-[14px] font-semibold">Starting {siteName}…</div>
+      <div className="max-w-[460px] truncate font-mono text-[11.5px] text-fg-2">{line ?? 'Starting the DDEV containers'}</div>
+      <StartSteps siteName={siteName} active="start" />
+    </div>
+  );
+}
+
+function StartFailed({ siteName, message, jobId }: { siteName: string; message: string; jobId?: string }) {
+  return (
+    <div className="flex min-h-[300px] flex-1 flex-col items-center justify-center px-8 py-10 text-center" data-start-failed>
+      <div className="mb-3 flex size-11 items-center justify-center rounded-[12px] bg-red-soft text-red">
+        <AlertOctagon className="size-6" strokeWidth={1.9} />
+      </div>
+      <div className="text-[14px] font-semibold">Couldn’t start {siteName}</div>
+      <div className="selectable mt-1.5 max-w-[520px] text-[12.5px] leading-snug break-words whitespace-pre-wrap text-fg-2">{message}</div>
+      {jobId && (
+        <Button variant="plain" size="sm" className="mt-2" onClick={() => openActivity(jobId)}>
+          Show Log
+        </Button>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Preview
+// ---------------------------------------------------------------------------
+
+function PlanPreview({
+  plan,
+  planning,
+  afterStart,
+  siteId,
+  siteName,
+  error,
+}: {
+  plan?: SyncPlan;
+  planning: boolean;
+  /** The site was just started for this preview: show the second of the two steps. */
+  afterStart?: boolean;
+  siteId: string;
+  siteName: string;
+  error?: string;
+}) {
+  const planLine = useStore((s) => {
+    if (!planning) return undefined;
+    const job = Object.values(s.jobs)
+      .filter((j) => j.kind === 'sync.plan' && j.meta?.siteId === siteId)
+      .sort((a, b) => b.createdAt - a.createdAt)[0];
+    if (!job) return undefined;
+    const events = s.jobEvents[job.id] ?? [];
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i]!;
+      if (e.type === 'log') return e.message;
+      if (e.type === 'step-start') return e.title;
+    }
+    return undefined;
+  });
+
+  if (planning || !plan) {
+    return (
+      <div className="flex min-h-[300px] flex-1 flex-col items-center justify-center gap-3 px-5 py-10 text-center">
+        <Spinner className="size-6" />
+        <div className="text-[14px] font-semibold">Building preview…</div>
+        <div className="max-w-[460px] truncate font-mono text-[11.5px] text-fg-2">{planLine ?? 'Comparing both sides (dry run, nothing is changed)'}</div>
+        {afterStart && <StartSteps siteName={siteName} active="plan" />}
+      </div>
+    );
+  }
+
+  const f = plan.files;
+  const totals = f ? fileTotals(f) : undefined;
+  const changeCount = totals ? totals.add.count + totals.update.count + totals.delete.count : 0;
+  const listed = f ? listedFiles(f) : [];
+  const db = plan.db;
+  const tables = db ? includedTables(db) : [];
+  const warnings = planWarnings(plan);
+  const wpe = wpeApiLine(plan);
+  const code = codeDeployedView(plan);
+  return (
+    <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready>
+      {plan.blockers.length + warnings.length > 0 && (
+        <div className="mb-4 space-y-2">
+          {plan.blockers.map((b, i) => (
+            <Banner key={`b${i}`} level="danger" message={`Cannot run: ${b}`} />
+          ))}
+          {warnings.map((w, i) => (
+            <Banner key={i} level={w.level} message={w.message} />
+          ))}
+        </div>
+      )}
+
+      <div className="grid grid-cols-3 gap-2.5">
+        <Tile icon={FilePlus} tone="green" label="New files" value={totals ? count(totals.add.count) : '—'} sub={totals ? bytes(totals.add.bytes) : 'Files not included'} />
+        <Tile
+          icon={FilePen}
+          tone="accent"
+          label="Changed files"
+          value={totals ? count(totals.update.count) : '—'}
+          sub={totals ? bytes(totals.update.bytes) : 'Files not included'}
+        />
+        {db ? (
+          <Tile icon={Database} tone="purple" label="Database" value={plural(tables.length, 'table')} sub={bytes(db.includedBytes)} />
+        ) : (
+          <Tile icon={FileMinus} tone="red" label="Deleted files" value={totals ? count(totals.delete.count) : '—'} sub={f?.delete ? 'Delete extraneous files' : 'Delete is off'} />
+        )}
+      </div>
+
+      <div className="mt-3 flex items-center gap-2 rounded-[8px] bg-green-soft px-3 py-2 text-[12px]">
+        <ShieldCheck className="size-3.5 shrink-0 text-green" strokeWidth={2.2} />
+        <span className="text-fg">{backupDescription(plan)}</span>
+      </div>
+      {wpe && (
+        <div className={cx('mt-1.5 flex items-center gap-2 rounded-[8px] px-3 py-2 text-[12px]', wpe.state === 'on' ? 'bg-green-soft' : 'bg-fill')} data-wpe-plan={wpe.state}>
+          <Cloud className={cx('size-3.5 shrink-0', wpe.state === 'on' ? 'text-green' : 'text-fg-2')} strokeWidth={2.2} />
+          <span className={cx('min-w-0 flex-1', wpe.state === 'on' ? 'text-fg' : 'text-fg-2')}>{wpe.text}</span>
+          {wpe.settings && (
+            <button type="button" className="shrink-0 font-medium text-accent hover:underline" onClick={() => setState({ sheet: { kind: 'settings', tab: 'hosting' } })}>
+              Set Up…
+            </button>
+          )}
+        </div>
+      )}
+
+      {code && (
+        <div className="mt-1.5 rounded-[8px] bg-fill px-3 py-2 text-[12px]" data-code-deployed>
+          <div className="flex items-start gap-2">
+            <GitBranch className="mt-px size-3.5 shrink-0 text-fg-2" strokeWidth={2.2} />
+            <div className="min-w-0 flex-1">
+              <div className="text-fg">{code.title}</div>
+              <div className="selectable mt-0.5 font-mono text-[11px] leading-relaxed text-fg-2">{code.paths.join('  ')}</div>
+              <div className="mt-0.5 truncate text-[11.5px] text-fg-2" title={`${code.repo} · ${code.branch}`}>
+                From <span className="selectable font-mono text-[11px]">{code.repo}</span> ({code.branch}): use Deploy on the environment.
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {f && (
+        <Section
+          title="Files"
+          right={`${f.truncated ? `first ${count(listed.length)} of ${plural(changeCount, 'change')}` : plural(changeCount, 'change')} · ${f.paths.length ? f.paths.join(', ') : 'whole site'}`}
+        >
+          {listed.length === 0 ? (
+            <div className="px-3.5 py-3 text-[12px] text-fg-2">Both sides already match.</div>
+          ) : (
+            <>
+              <FileGroup action="update" files={listed} />
+              <FileGroup action="add" files={listed} />
+              <FileGroup action="delete" files={listed} />
+            </>
+          )}
+          <Excludes excludes={excludePatterns(f)} />
+        </Section>
+      )}
+
+      {db && (
+        <>
+          <Section title="Database" right={`${db.mode === 'full' ? 'Entire database' : 'Selected tables'} · ${bytes(db.includedBytes)}`}>
+            <TableList tables={tables} />
+            {db.dropLocalTables && db.dropLocalTables.length > 0 && (
+              <div className="border-t border-sep px-3.5 py-2 text-[11.5px] text-fg-2">
+                Local tables dropped (not on {plan.env.name}): <span className="selectable font-mono">{db.dropLocalTables.join(', ')}</span>
+              </div>
+            )}
+          </Section>
+          {db.searchReplace.length > 0 && (
+            <Section title="Search-replace" right={`${db.searchReplace.length} patterns`}>
+              <div className="px-3.5 py-2">
+                {db.searchReplace.map((p, i) => (
+                  <div key={i} className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 py-[3px] font-mono text-[11.5px]">
+                    <span className="selectable truncate text-fg-2" title={p.from}>
+                      {p.from}
+                    </span>
+                    <Replace className="size-3 text-fg-3" strokeWidth={2} />
+                    <span className="selectable truncate" title={p.to}>
+                      {p.to}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </Section>
+          )}
+        </>
+      )}
+
+      {error && <Banner level="danger" message={error} className="mt-4" />}
+    </div>
+  );
+}
+
+export function Banner({ level, message, className }: { level: WarningLevel; message: string; className?: string }) {
+  const Icon = level === 'danger' ? AlertOctagon : level === 'warn' ? AlertTriangle : Info;
+  return (
+    <div
+      className={cx(
+        'flex items-start gap-2.5 rounded-[8px] px-3 py-2 text-[12.5px] leading-snug',
+        level === 'danger' && 'bg-red-soft text-fg',
+        level === 'warn' && 'bg-yellow-soft text-fg',
+        level === 'info' && 'bg-fill text-fg-2',
+        className,
+      )}
+    >
+      <Icon className={cx('mt-px size-4 shrink-0', level === 'danger' ? 'text-red' : level === 'warn' ? 'text-yellow' : 'text-fg-2')} strokeWidth={2} />
+      <span>{message}</span>
+    </div>
+  );
+}
+
+function Tile({ icon: Icon, tone, label, value, sub }: { icon: LucideIcon; tone: 'green' | 'accent' | 'purple' | 'red'; label: string; value: string; sub: string }) {
+  const toneClass = { green: 'bg-green-soft text-green', accent: 'bg-accent-soft text-accent', purple: 'bg-purple-soft text-purple', red: 'bg-red-soft text-red' }[tone];
+  return (
+    <div className="rounded-[10px] border border-card-border bg-card px-3 py-2.5 shadow-[var(--card-shadow)]">
+      <div className="flex items-center gap-2 text-[12px] text-fg-2">
+        <span className={cx('flex size-5 items-center justify-center rounded-[5px]', toneClass)}>
+          <Icon className="size-3" strokeWidth={2.2} />
+        </span>
+        {label}
+      </div>
+      <div className="tabular mt-1.5 text-[20px] leading-none font-semibold">{value}</div>
+      <div className="mt-1 truncate text-[11.5px] text-fg-2">{sub}</div>
+    </div>
+  );
+}
+
+function Section({ title, right, children }: { title: string; right?: string; children: React.ReactNode }) {
+  return (
+    <div className="mt-5">
+      <div className="mb-1.5 flex items-baseline justify-between px-0.5">
+        <span className="text-[13px] font-semibold">{title}</span>
+        {right && <span className="text-[11.5px] text-fg-2">{right}</span>}
+      </div>
+      <div className="overflow-hidden rounded-[10px] border border-card-border bg-card shadow-[var(--card-shadow)]">{children}</div>
+    </div>
+  );
+}
+
+const ACTION_META = {
+  update: { label: 'Changed', icon: FilePen, cls: 'text-accent' },
+  add: { label: 'New', icon: FilePlus, cls: 'text-green' },
+  delete: { label: 'Deleted', icon: FileMinus, cls: 'text-red' },
+} as const;
+
+function FileGroup({ action, files: all_ }: { action: 'add' | 'update' | 'delete'; files: FileChange[] }) {
+  const files = useMemo(() => all_.filter((c) => c.action === action), [all_, action]);
+  const [open, setOpen] = useState(action !== 'delete' || files.length <= 12);
+  const [all, setAll] = useState(false);
+  if (files.length === 0) return null;
+  const meta = ACTION_META[action];
+  const shown = all ? files : files.slice(0, 6);
+  const Icon = meta.icon;
+  return (
+    <div className="border-b border-sep last:border-b-0">
+      <button className="flex h-[32px] w-full items-center gap-2 px-3.5 text-left hover:bg-fill/60" onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown className="size-3.5 text-fg-3" strokeWidth={2.2} /> : <ChevronRight className="size-3.5 text-fg-3" strokeWidth={2.2} />}
+        <Icon className={cx('size-3.5', meta.cls)} strokeWidth={2} />
+        <span className="text-[12.5px] font-medium">{meta.label}</span>
+        <span className="tabular text-[12px] text-fg-2">{count(files.length)}</span>
+        <span className="flex-1" />
+        <span className="tabular text-[11.5px] text-fg-3">{bytes(files.reduce((n, f) => n + f.bytes, 0))}</span>
+      </button>
+      {open && (
+        <div className="pb-1.5">
+          {shown.map((f) => (
+            <div key={f.path} className="flex h-[22px] items-center gap-2 pr-3.5 pl-[42px]">
+              <span className={cx('selectable min-w-0 flex-1 truncate font-mono text-[11.5px]', action === 'delete' && 'text-red line-through decoration-red/40')} title={f.path}>
+                {f.path}
+              </span>
+              <span className="tabular shrink-0 text-[11px] text-fg-3">{bytes(f.bytes)}</span>
+            </div>
+          ))}
+          {files.length > shown.length && (
+            <button className="ml-[42px] h-[22px] text-[12px] text-accent hover:underline" onClick={() => setAll(true)}>
+              Show all {count(files.length)}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TableList({ tables }: { tables: DbTableInfo[] }) {
+  const [all, setAll] = useState(false);
+  const sorted = useMemo(() => [...tables].sort((a, b) => b.bytes - a.bytes), [tables]);
+  const shown = all ? sorted : sorted.slice(0, 8);
+  const max = sorted[0]?.bytes ?? 1;
+  return (
+    <div className="py-1.5">
+      {shown.map((t) => (
+        <div key={t.name} className="grid h-[22px] grid-cols-[minmax(0,1fr)_120px_64px] items-center gap-3 px-3.5">
+          <span className="selectable truncate font-mono text-[11.5px]">{t.name}</span>
+          <span className="h-[4px] overflow-hidden rounded-full bg-fill">
+            <span className="block h-full rounded-full bg-purple/70" style={{ width: `${Math.max(3, (t.bytes / max) * 100)}%` }} />
+          </span>
+          <span className="tabular text-right text-[11px] text-fg-2">{bytes(t.bytes)}</span>
+        </div>
+      ))}
+      {sorted.length > shown.length && (
+        <button className="mx-3.5 h-[22px] text-[12px] text-accent hover:underline" onClick={() => setAll(true)}>
+          Show all {sorted.length} tables
+        </button>
+      )}
+    </div>
+  );
+}
+
+function Excludes({ excludes }: { excludes: string[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="border-t border-sep bg-group/40 px-3.5 py-2 text-[11.5px] text-fg-2">
+      <button className="flex items-center gap-1 hover:text-fg" onClick={() => setOpen(!open)}>
+        {open ? <ChevronDown className="size-3" strokeWidth={2.2} /> : <ChevronRight className="size-3" strokeWidth={2.2} />}
+        Always excluded: {excludes.slice(0, 3).join(', ')}
+        {excludes.length > 3 ? ` and ${excludes.length - 3} more` : ''}
+      </button>
+      {open && <div className="selectable mt-1.5 pl-4 font-mono leading-relaxed">{excludes.join('  ')}</div>}
+    </div>
+  );
+}

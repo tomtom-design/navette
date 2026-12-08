@@ -1,0 +1,43 @@
+{
+  "name": "desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Navette desktop app (Electron + React).",
+  "type": "module",
+  "main": "./dist/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "package": "install-electron && electron-vite build && electron-builder --config electron-builder.yml --mac dir --arm64",
+    "test": "vitest run",
+    "e2e": "pnpm --filter @navette/core build && electron-vite build && playwright test -c e2e/playwright.config.ts --project smoke",
+    "e2e:packaged": "pnpm run package && playwright test -c e2e/playwright.config.ts --project packaged",
+    "drive": "node e2e/drive.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p src/renderer/tsconfig.json --noEmit",
+    "screenshots": "electron-vite build && electron .",
+    "clean": "rm -rf dist release *.tsbuildinfo",
+    "icons": "node scripts/make-icons.js"
+  },
+  "devDependencies": {
+    "@navette/core": "workspace:*",
+    "@playwright/test": "1.65.2",
+    "@tailwindcss/vite": "4.3.5",
+    "@tanstack/react-virtual": "^3.14.32",
+    "@types/node": "^24.19.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0",
+    "electron-vite": "6.0.0",
+    "lucide-react": "^1.88.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "~6.0.3",
+    "vite": "8.4.1",
+    "vitest": "^5.1.2",
+    "zod": "^4.6.7"
+  }
+}

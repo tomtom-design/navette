@@ -1,0 +1,403 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  acquireSiteLock,
+  assertConfirmed,
+  confirmationPhrase,
+  executeSync,
+  Job,
+  JobManager,
+  planSync,
+  readSyncHistory,
+  requiresConfirmation,
+  siteJobKey,
+  SiteSchema,
+  SyncSession,
+  toDbPlan,
+  enqueueSync,
+} from '../src/index.js';
+import type { JobContext, Site, SyncDeps, SyncPlan } from '../src/index.js';
+import { createTestContext } from './helpers/fake-context.js';
+import { FakeLocal, FakeTransport } from './helpers/fake-sync.js';
+import { holdLockElsewhere, lockHolder } from './helpers/site-lock.js';
+
+let dir: string;
+let docroot: string;
+let site: Site;
+let transport: FakeTransport;
+let local: FakeLocal;
+
+const PROD = { id: 'env-prod', name: 'production', host: { type: 'wpengine' as const, install: 'acmeprod' } };
+const STG = { id: 'env-stg', name: 'staging', host: { type: 'wpengine' as const, install: 'acmestg' } };
+const DEV = { id: 'env-dev', name: 'dev', host: { type: 'ssh' as const, host: 'h', user: 'u', root: '/srv/acme' } };
+
+function deps(envId: string, extra: Partial<SyncDeps> = {}): SyncDeps {
+  const env = site.environments.find((e) => e.id === envId)!;
+  return { site, env, local, dataDir: path.join(dir, 'data'), transport, httpStatus: () => Promise.resolve(200), ...extra };
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'navette-engine-'));
+  docroot = path.join(dir, 'public');
+  await mkdir(path.join(docroot, 'wp-content/themes/acme'), { recursive: true });
+  await writeFile(path.join(docroot, 'wp-content/themes/acme/style.css'), 'old');
+  await writeFile(path.join(docroot, 'wp-content/themes/acme/old.php'), 'old');
+  site = SiteSchema.parse({
+    id: 'site-acme',
+    slug: 'acme',
+    name: 'Acme',
+    root: dir,
+    docroot,
+    localUrl: 'https://acme.ddev.site:8443',
+    runtime: { provider: 'ddev', php: '8.3', database: { type: 'mysql', version: '8.0' }, webserver: 'nginx-fpm' },
+    environments: [PROD, STG, DEV],
+  });
+  transport = new FakeTransport();
+  local = new FakeLocal(site, docroot);
+});
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+describe('confirmation logic', () => {
+  it('protects production pushes by default, with the install name (WPE) or site slug as phrase', () => {
+    const [prod, stg, dev] = site.environments;
+    expect(requiresConfirmation('push', prod!)).toBe(true);
+    expect(requiresConfirmation('pull', prod!)).toBe(false);
+    expect(requiresConfirmation('push', stg!)).toBe(false);
+    expect(requiresConfirmation('push', { ...stg!, protected: true })).toBe(true);
+    expect(requiresConfirmation('push', { ...prod!, protected: false })).toBe(false);
+    expect(confirmationPhrase(site, prod!)).toBe('acmeprod');
+    expect(confirmationPhrase(site, dev!)).toBe('acme');
+  });
+
+  it('assertConfirmed requires the exact phrase', () => {
+    const plan = { requiresConfirmation: true, confirmationPhrase: 'acmeprod', env: { name: 'production' } } as SyncPlan;
+    expect(() => assertConfirmed(plan, undefined)).toThrow(expect.objectContaining({ code: 'SYNC_CONFIRMATION_REQUIRED' }));
+    expect(() => assertConfirmed(plan, '')).toThrow(expect.objectContaining({ code: 'SYNC_CONFIRMATION_REQUIRED' }));
+    expect(() => assertConfirmed(plan, 'ACMEPROD')).toThrow(expect.objectContaining({ code: 'SYNC_CONFIRMATION_MISMATCH' }));
+    expect(() => assertConfirmed(plan, ' acmeprod ')).not.toThrow();
+    expect(() => assertConfirmed({ ...plan, requiresConfirmation: false }, undefined)).not.toThrow();
+  });
+});
+
+describe('planSync', () => {
+  it('builds a serializable pull plan with files, DB tables and search-replace pairs', async () => {
+    await writeFile(path.join(docroot, '.wpe-pull-ignore'), '*.log\n');
+    const ctx = createTestContext();
+    const plan = await planSync(
+      { siteId: site.id, envId: 'env-stg', direction: 'pull', files: { paths: ['wp-content/themes/acme'], delete: true }, db: { mode: 'full' } },
+      deps('env-stg'),
+      ctx,
+    );
+    expect(JSON.parse(JSON.stringify(plan))).toEqual(plan);
+    expect(plan).toMatchObject({
+      direction: 'pull',
+      source: { side: 'remote', url: 'https://acme.com' },
+      destination: { side: 'local', url: 'https://acme.ddev.site:8443' },
+      requiresConfirmation: false,
+      blockers: [],
+      env: { name: 'staging', hostType: 'wpengine', protected: false },
+    });
+    expect(plan.files!.ignoreFiles).toEqual(['.wpe-pull-ignore']);
+    expect(plan.files!.filters).toContainEqual({ type: 'exclude', pattern: '*.log', source: '.wpe-pull-ignore' });
+    expect(plan.files!.counts).toEqual({ add: 1, update: 1, delete: 1, dirsAdded: 0, dirsDeleted: 0 });
+    expect(plan.files!.bytesByAction).toEqual({ add: 20, update: 10 });
+    expect(plan.files!.entries[0]!.action).toBe('delete');
+    expect(plan.warnings.some((w) => /1 file\(s\) will be DELETED on the local site/.test(w))).toBe(true);
+    expect(plan.db!.tables).toEqual([
+      { name: 'wp_options', bytes: 100, included: true },
+      { name: 'wp_posts', bytes: 200, included: true },
+    ]);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//acme.com', to: '//acme.ddev.site:8443', boundary: 'host' });
+    expect(plan.db!.searchReplace).toContainEqual({ from: '/nas/content/live/acme', to: '/var/www/html' });
+    expect(transport.calls).toEqual(['probe', 'planFiles:pull:true', 'dbTables']);
+  });
+
+  it('push to production requires confirmation and warns about the DB replacement', async () => {
+    const plan = await planSync({ siteId: site.id, envId: 'env-prod', direction: 'push', db: { mode: 'full' } }, deps('env-prod'), createTestContext());
+    expect(plan.requiresConfirmation).toBe(true);
+    expect(plan.confirmationPhrase).toBe('acmeprod');
+    expect(plan.warnings.join('\n')).toMatch(/production database will be REPLACED/);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//acme.ddev.site:8443', to: '//acme.com', boundary: 'host' });
+    expect(plan.db!.tables).toEqual([{ name: 'wp_options', bytes: 50, included: true }]); // local tables
+  });
+
+  it('blocks DB syncs on table prefix mismatch or multisite', async () => {
+    local.prefix = 'abc_';
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    expect(plan.blockers.join()).toMatch(/prefix mismatch/);
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
+    transport.info.multisite = true;
+    local.prefix = 'wp_';
+    const plan2 = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    expect(plan2.blockers.join()).toMatch(/Multisite/);
+  });
+
+  it('blocks an SFTP plan when the WordPress the bridge found is not the site of the public URL', async () => {
+    const sftpEnv = {
+      id: 'env-sftp',
+      name: 'sftp-staging',
+      host: { type: 'sftp' as const, host: 'ftp.acme.com', user: 'u', root: '/public_html', secretRef: 'keychain:navette.sftp/u@ftp.acme.com:22', publicUrl: 'https://staging.acme.com' },
+    };
+    const s2 = SiteSchema.parse({ ...site, environments: [...site.environments, sftpEnv] });
+    const env = s2.environments.find((e) => e.id === 'env-sftp')!;
+    const plan = await planSync({ siteId: site.id, envId: 'env-sftp', direction: 'push', db: { mode: 'full' } }, deps('env-stg', { site: s2, env }), createTestContext());
+    expect(plan.blockers.join('\n')).toMatch(/home URL on acme\.com, but this environment's public URL is on staging\.acme\.com/);
+    await expect(executeSync(plan, createTestContext(), deps('env-stg', { site: s2, env }))).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
+
+    const same = { ...env, host: { ...sftpEnv.host, publicUrl: 'https://ACME.com/' } };
+    const ok = await planSync({ siteId: site.id, envId: 'env-sftp', direction: 'push', db: { mode: 'full' } }, deps('env-stg', { site: s2, env: same }), createTestContext());
+    expect(ok.blockers).toEqual([]);
+  });
+
+  it('refuses requests for another site/env and environments without an install', async () => {
+    await expect(planSync({ siteId: 'other', envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext())).rejects.toMatchObject({
+      code: 'SYNC_BAD_REQUEST',
+    });
+    const s2 = SiteSchema.parse({ ...site, environments: [{ id: 'env-x', name: 'staging', host: { type: 'wpengine' } }] });
+    await expect(
+      planSync({ siteId: site.id, envId: 'env-x', direction: 'pull', db: { mode: 'full' } }, { ...deps('env-stg'), site: s2, env: s2.environments[0]! }, createTestContext()),
+    ).rejects.toMatchObject({ code: 'SYNC_NEEDS_INSTALL' });
+  });
+
+  it('toDbPlan selects tables', () => {
+    const tables = [
+      { name: 'wp_options', bytes: 1 },
+      { name: 'wp_posts', bytes: 2 },
+      { name: 'wp_users', bytes: 4 },
+    ];
+    const warnings: string[] = [];
+    const p = toDbPlan({ mode: 'tables', include: ['wp_posts', 'wp_users', 'wp_nope'], exclude: ['wp_users'] }, tables, [], warnings);
+    expect(p.tables.filter((t) => t.included).map((t) => t.name)).toEqual(['wp_posts']);
+    expect(p).toMatchObject({ exportTables: ['wp_posts', 'wp_users'], excludeTables: ['wp_users'], totalBytes: 7, includedBytes: 2 });
+    expect(warnings).toEqual(['Table wp_nope does not exist on the source']);
+    expect(() => toDbPlan({ mode: 'tables', include: ['nope'] }, tables, [], [])).toThrow(/None of the requested tables/);
+  });
+});
+
+describe('executeSync', () => {
+  it('refuses a protected push without the phrase before touching anything', async () => {
+    const plan = await planSync({ siteId: site.id, envId: 'env-prod', direction: 'push', db: { mode: 'full' } }, deps('env-prod'), createTestContext());
+    transport.calls = [];
+    await expect(executeSync(plan, createTestContext(), deps('env-prod'))).rejects.toMatchObject({ code: 'SYNC_CONFIRMATION_REQUIRED' });
+    await expect(executeSync({ ...plan, requiresConfirmation: false }, createTestContext(), deps('env-prod'))).rejects.toMatchObject({
+      code: 'SYNC_CONFIRMATION_REQUIRED',
+    });
+    expect(transport.calls).toEqual([]);
+    expect(await readSyncHistory(path.join(dir, 'data'), site.id)).toEqual([]);
+  });
+
+  it('push: backs up the remote DB and touched files BEFORE transferring, then imports and flushes caches', async () => {
+    const plan = await planSync(
+      { siteId: site.id, envId: 'env-prod', direction: 'push', files: { paths: [], delete: true }, db: { mode: 'full' } },
+      deps('env-prod'),
+      createTestContext(),
+    );
+    transport.calls = [];
+    const result = await executeSync(plan, createTestContext(), { ...deps('env-prod'), confirmation: 'acmeprod' });
+    const order = transport.calls.map((c) => c.split(':')[0]);
+    expect(order).toEqual(['probe', 'planFiles', 'dbExport', 'downloadFiles', 'transferFiles', 'dbImport', 'flushCaches', 'probe', 'close'].filter((c) => c !== 'close'));
+    expect(transport.calls.find((c) => c.startsWith('downloadFiles'))).toMatch(
+      /^downloadFiles:wp-content\/themes\/acme\/style\.css,wp-content\/themes\/acme\/old\.php:\d{8}T\d{6}Z-production-pre-push-files$/,
+    );
+    expect(transport.imported.startsWith('/*M!999999')).toBe(false); // sandbox line stripped before upload
+    expect(transport.imported).toContain('-- Dump completed');
+    expect(local.calls).toContain(`exportWithReplacements:${plan.db!.searchReplace.length}`);
+    const backup = result.backups.find((b) => b.kind === 'remote-db')!;
+    expect(backup.path).toMatch(/backups\/acme\/\d{8}T\d{6}Z-production-pre-push\.sql\.gz$/);
+    expect(result.verification.ok).toBe(true);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'succeeded', direction: 'push', envName: 'production', db: { mode: 'full', tables: 1 } });
+  });
+
+  it('pull: snapshots, tars touched local files, imports, search-replaces, verifies', async () => {
+    const plan = await planSync(
+      { siteId: site.id, envId: 'env-stg', direction: 'pull', files: { paths: [], delete: true }, db: { mode: 'full' } },
+      deps('env-stg'),
+      createTestContext(),
+    );
+    const result = await executeSync(plan, createTestContext(), deps('env-stg'));
+    expect(local.calls.filter((c) => !c.startsWith('wp '))).toEqual([
+      expect.stringMatching(/^snapshot:navette-\d{8}T\d{6}Z-pre-pull$/),
+      'dbImport',
+      `searchReplace:${plan.db!.searchReplace.length}`,
+    ]);
+    const tar = result.backups.find((b) => b.kind === 'local-files')!.path!;
+    const { execFileSync } = await import('node:child_process');
+    expect(execFileSync('tar', ['-tzf', tar], { encoding: 'utf8' }).split('\n').sort()).toEqual(
+      ['', 'wp-content/themes/acme/old.php', 'wp-content/themes/acme/style.css'],
+    );
+    expect(result.files!.counts.delete).toBe(1);
+  });
+
+  it('full pull: plans and drops local tables with the site prefix that the remote lacks, keeps other prefixes', async () => {
+    local.tables = ['wp_options', 'wp_posts', 'wp_stale_plugin', 'legacy_posts'];
+    transport.tables = [
+      { name: 'wp_options', bytes: 1 },
+      { name: 'wp_posts', bytes: 1 },
+    ];
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    expect(plan.db).toMatchObject({ dropLocalTables: ['wp_stale_plugin'], keptLocalTables: ['legacy_posts'] });
+    expect(plan.warnings.join('\n')).toMatch(/1 local table\(s\) not on staging will be DROPPED \(snapshot kept\): wp_stale_plugin/);
+    expect(plan.warnings.join('\n')).toMatch(/another prefix .* kept: legacy_posts/);
+    const result = await executeSync(plan, createTestContext(), deps('env-stg'));
+    expect(local.queries).toEqual(['DROP TABLE IF EXISTS `wp_stale_plugin`']);
+    expect(result.db?.droppedTables).toEqual(['wp_stale_plugin']);
+    // dropped after the snapshot and the import, before search-replace
+    const order = local.calls.filter((c) => !c.startsWith('wp ') || c.startsWith('wp db DROP'));
+    expect(order.map((c) => c.split(':')[0])).toEqual(['snapshot', 'dbImport', 'wp db DROP TABLE', 'searchReplace']);
+  });
+
+  it('tables-mode pull imports only and never drops local tables', async () => {
+    local.tables = ['wp_options', 'wp_posts', 'wp_stale_plugin'];
+    const plan = await planSync(
+      { siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'tables', include: ['wp_options'] } },
+      deps('env-stg'),
+      createTestContext(),
+    );
+    expect(plan.db!.dropLocalTables).toBeUndefined();
+    await executeSync(plan, createTestContext(), deps('env-stg'));
+    expect(local.queries).toEqual([]);
+  });
+
+  it('full pull: does not drop anything when the dump has no options table', async () => {
+    local.tables = ['wp_options', 'wp_stale'];
+    transport.dumpOverride = '-- dump\nCREATE TABLE `other_options` (id int);\n-- Dump completed on x\n';
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    const result = await executeSync(plan, createTestContext(), deps('env-stg'));
+    expect(local.queries).toEqual([]);
+    expect(result.warnings.join()).toMatch(/no wp_options table: stale local tables were NOT dropped/);
+  });
+
+  it('pull: restores the snapshot when the local import fails and records the failure', async () => {
+    local.failImport = true;
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toThrow(/local import failed/);
+    expect(local.calls.some((c) => c.startsWith('restore:navette-'))).toBe(true);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'failed', error: { message: 'local import failed' } });
+  });
+
+  it('pull: a cancel during the import still restores the snapshot (with a live signal)', async () => {
+    const ctx = createTestContext();
+    let restoreSignalAborted: boolean | undefined;
+    local.dbImport = () => {
+      ctx.abort();
+      return Promise.reject(new Error('aborted'));
+    };
+    local.restoreSnapshot = (_name: string, c?: JobContext) => {
+      restoreSignalAborted = c?.signal.aborted;
+      return Promise.resolve();
+    };
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    await expect(executeSync(plan, ctx, deps('env-stg'))).rejects.toThrow('aborted');
+    expect(restoreSignalAborted).toBe(false);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry?.status).toBe('cancelled');
+  });
+
+  it('refuses dry-run plans and stale plans', async () => {
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' }, dryRun: true }, deps('env-stg'), createTestContext());
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toMatchObject({ code: 'SYNC_DRY_RUN' });
+    const real = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    transport.info.home = 'https://moved.acme.com';
+    await expect(executeSync(real, createTestContext(), deps('env-stg'))).rejects.toMatchObject({ code: 'SYNC_PLAN_STALE' });
+  });
+
+  it('reports failed verification without failing the sync', async () => {
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', files: { paths: [] } }, deps('env-stg'), createTestContext());
+    const result = await executeSync(plan, createTestContext(), deps('env-stg', { httpStatus: () => Promise.resolve(500) }));
+    expect(result.verification.ok).toBe(false);
+    expect(result.warnings).toContain('Verification failed: check the site');
+  });
+});
+
+describe('site lock and job key', () => {
+  it('one operation per site across processes; stale locks are taken over', async () => {
+    const data = path.join(dir, 'data');
+    const lock = await acquireSiteLock(data, 'site-1');
+    await expect(acquireSiteLock(data, 'site-1')).rejects.toMatchObject({ code: 'SYNC_SITE_BUSY' });
+    await lock.release();
+    const again = await acquireSiteLock(data, 'site-1');
+    await again.release();
+    await mkdir(path.join(data, 'locks'), { recursive: true });
+    await writeFile(path.join(data, 'locks', 'site-1.lock'), JSON.stringify({ pid: 999_999_99 }));
+    const taken = await acquireSiteLock(data, 'site-1');
+    await taken.release();
+  });
+
+  it('SYNC_SITE_BUSY names the holder: operation, pid (or this process), since when; details.holder', async () => {
+    const data = path.join(dir, 'data');
+    const lock = await acquireSiteLock(data, 'site-1', { op: 'adopt', jobId: 'job_1' });
+    expect(lock).toMatchObject({ siteId: 'site-1', file: path.join(data, 'locks', 'site-1.lock') });
+    const err = await acquireSiteLock(data, 'site-1', { op: 'sync' }).catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'SYNC_SITE_BUSY',
+      message: expect.stringMatching(/^Another operation \(adopt, this process, since 20\d\d-[^)]+\) is already running on this site$/),
+      details: { holder: { pid: process.pid, op: 'adopt', jobId: 'job_1' } },
+    });
+    await lock.release();
+
+    const pid = await holdLockElsewhere(data, 'site-1', 'runtime');
+    await expect(acquireSiteLock(data, 'site-1', { op: 'sync' })).rejects.toMatchObject({
+      code: 'SYNC_SITE_BUSY',
+      message: `Another operation (runtime, pid ${pid}, since 2026-12-07T10:00:00.000Z) is running on this site`,
+      details: { holder: { pid, op: 'runtime', at: '2026-12-07T10:00:00.000Z', jobId: 'job_elsewhere' } },
+    });
+  });
+
+  it('execute holds the lock as op "sync" while it runs, and releases it', async () => {
+    const data = path.join(dir, 'data');
+    let during: Record<string, unknown> | undefined;
+    const d = deps('env-stg', { httpStatus: async () => ((during = await lockHolder(data, site.id)), 200) });
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', files: { paths: [] } }, d, createTestContext());
+    await executeSync(plan, createTestContext(), d);
+    expect(during).toMatchObject({ pid: process.pid, op: 'sync', jobId: 'test-job', planId: plan.id, direction: 'pull' });
+    expect(await lockHolder(data, site.id)).toBeUndefined();
+  });
+
+  it('execute runs under a lock its caller already holds (siteLock): neither takes nor releases it', async () => {
+    const data = path.join(dir, 'data');
+    let during: Record<string, unknown> | undefined;
+    const session = new SyncSession(deps('env-stg', { httpStatus: async () => ((during = await lockHolder(data, site.id)), 200) }));
+    const plan = await session.plan({ siteId: site.id, envId: 'env-stg', direction: 'pull', files: { paths: [] } }, createTestContext());
+
+    const held = await acquireSiteLock(data, site.id, { op: 'create', jobId: 'job_create' });
+    const result = await session.execute(plan, createTestContext(), { siteLock: held });
+    expect(result.verification.ok).toBe(true);
+    expect(during).toMatchObject({ op: 'create', jobId: 'job_create' });
+    expect(await lockHolder(data, site.id)).toMatchObject({ op: 'create' }); // still the caller's
+    // without it, the same process is refused
+    await expect(session.execute(plan, createTestContext())).rejects.toMatchObject({ code: 'SYNC_SITE_BUSY', message: expect.stringContaining('(create, this process') });
+    await held.release();
+
+    // a lock of another site, or of this site in another data dir, is not accepted
+    const other = await acquireSiteLock(data, 'site-other', { op: 'create' });
+    await expect(session.execute(plan, createTestContext(), { siteLock: other })).rejects.toMatchObject({ code: 'SYNC_BAD_REQUEST' });
+    await other.release();
+    const elsewhere = await acquireSiteLock(path.join(dir, 'other-data'), site.id, { op: 'create' });
+    await expect(session.execute(plan, createTestContext(), { siteLock: elsewhere })).rejects.toMatchObject({ code: 'SYNC_BAD_REQUEST' });
+    await elsewhere.release();
+    expect(transport.calls.filter((c) => c === 'transferFiles:pull')).toHaveLength(1); // only the run under the held lock
+  });
+
+  it('enqueueSync uses the per-site exclusive key', async () => {
+    expect(siteJobKey('site-acme')).toBe('site:site-acme');
+    const jobs = new JobManager();
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', files: { paths: [] } }, deps('env-stg'), createTestContext());
+    let releaseOther!: () => void;
+    const other = jobs.enqueue('runtime', () => new Promise<void>((r) => (releaseOther = r)), { exclusiveKey: siteJobKey(site.id) });
+    const job = enqueueSync(jobs, plan, deps('env-stg'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(job.status).toBe('queued');
+    releaseOther();
+    await other.done;
+    const snap = await job.done;
+    expect(snap.status).toBe('succeeded');
+    expect(job.title).toBe('Pull files from staging');
+    expect(job).toBeInstanceOf(Job);
+  });
+});

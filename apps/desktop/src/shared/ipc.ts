@@ -1,0 +1,94 @@
+/*
+ * IPC channel names. Shared by main (handlers) and preload (bridge); no runtime deps so the
+ * sandboxed preload can bundle it.
+ */
+import type { NavetteService } from './types.js';
+
+type MethodPaths<T> = {
+  [NS in keyof T & string]: {
+    [M in keyof T[NS] & string]: `${NS}.${M}`;
+  }[keyof T[NS] & string];
+}[keyof T & string];
+
+/** `'sites.list' | 'sync.plan' | ...` */
+export type ServiceMethod = MethodPaths<NavetteService>;
+
+type MethodOf<P extends ServiceMethod> = P extends `${infer NS}.${infer M}`
+  ? NS extends keyof NavetteService
+    ? M extends keyof NavetteService[NS]
+      ? NavetteService[NS][M]
+      : never
+    : never
+  : never;
+
+export type MethodArgs<P extends ServiceMethod> = MethodOf<P> extends (...args: infer A) => unknown ? A : never;
+export type MethodResult<P extends ServiceMethod> = MethodOf<P> extends (...args: never[]) => Promise<infer R> ? R : never;
+
+/** Every invokable method. The `satisfies` clause keeps this list in sync with NavetteService. */
+const METHOD_TABLE = {
+  'app.info': true,
+  'settings.get': true,
+  'settings.update': true,
+  'settings.editors': true,
+  'settings.terminals': true,
+  'settings.chooseSitesRoot': true,
+  'settings.resetSitesRoot': true,
+  'wpengine.status': true,
+  'wpengine.saveRefs': true,
+  'wpengine.saveKeychain': true,
+  'wpengine.setEmail': true,
+  'wpengine.remove': true,
+  'wpengine.test': true,
+  'wpengine.installs': true,
+  'wpengine.listInstalls': true,
+  'connections.sshIdentity': true,
+  'connections.chooseSshPublicKey': true,
+  'connections.resetSshPublicKey': true,
+  'connections.resetSshAgentSocket': true,
+  'sites.list': true,
+  'sites.get': true,
+  'sites.update': true,
+  'sites.hints': true,
+  'sites.theme': true,
+  'sites.newChoices': true,
+  'sites.planNew': true,
+  'sites.create': true,
+  'import.planLocal': true,
+  'import.applyLocal': true,
+  'setup.states': true,
+  'setup.plan': true,
+  'setup.run': true,
+  'runtime.health': true,
+  'runtime.statusAll': true,
+  'runtime.start': true,
+  'runtime.stop': true,
+  'runtime.restart': true,
+  'runtime.choices': true,
+  'runtime.planChange': true,
+  'runtime.applyChange': true,
+  'runtime.revertChange': true,
+  'sync.plan': true,
+  'sync.execute': true,
+  'sync.tables': true,
+  'sync.history': true,
+  'sync.discard': true,
+  'deploy.detect': true,
+  'deploy.plan': true,
+  'deploy.run': true,
+  'jobs.list': true,
+  'jobs.subscribe': true,
+  'jobs.events': true,
+  'jobs.cancel': true,
+  'shell.open': true,
+  'shell.openTheme': true,
+} as const satisfies Record<ServiceMethod, true>;
+
+export const SERVICE_METHODS = Object.keys(METHOD_TABLE) as ServiceMethod[];
+
+export const CHANNEL_PREFIX = 'navette:';
+/** Main → renderer push channel (ServiceEvent | menu commands). */
+export const EVENT_CHANNEL = 'navette:event';
+
+export function channelFor(method: ServiceMethod): string {
+  return CHANNEL_PREFIX + method;
+}

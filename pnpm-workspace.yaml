@@ -1,0 +1,18 @@
+packages:
+  - packages/*
+  - apps/*
+
+# pnpm 11 build-script allowlist: only these dependencies may run install scripts.
+allowBuilds:
+  # Electron (apps/desktop). 45.x fetches its binary on first use (or `pnpm --filter desktop exec install-electron`).
+  electron: true
+  # Windows installer pulled in by electron-builder (apps/desktop packaging); never needed on macOS.
+  electron-winstaller: false
+  # ssh2 (@navette/core SFTP transport): optional native crypto addon, not built: ssh2 falls back to
+  # Node's crypto, which keeps Electron free of a native module to rebuild.
+  ssh2: false
+
+# ssh2's optional CPU probe is a native addon that the desktop's single-file main bundle cannot include
+# (ssh2 loads it in a try/catch and works without it).
+ignoredOptionalDependencies:
+  - cpu-features

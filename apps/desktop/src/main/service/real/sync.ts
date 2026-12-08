@@ -1,0 +1,172 @@
+/*
+ * Real sync backend: core's SyncSession behind the desktop SyncBackend contract.
+ *
+ * One SyncSession = one ssh master = one authentication (e.g. one 1Password approval), shared by
+ * the table picker, the preview and the execution of the same site + environment. Sessions are
+ * closed after execute, when a preview is discarded, when idle, and on quit.
+ */
+import { NavetteError, readSyncHistory, SyncSession } from '@navette/core';
+import type {
+  DbTableInfo,
+  Environment,
+  JobContext,
+  LocalTarget,
+  Site,
+  SshIdentitySettings,
+  SyncDeps,
+  SyncDirection,
+  SyncHistoryEntry,
+  SyncPlan,
+  SyncRequest,
+  SyncResult,
+} from '@navette/core';
+import type { SyncBackend, SyncPlanInput, SyncTablesInput, WpeApiHandle } from '../backends.js';
+
+/** The part of SyncSession this backend uses (a fake in tests). */
+export interface SyncSessionLike {
+  plan(request: SyncRequest, ctx: JobContext): Promise<SyncPlan>;
+  execute(plan: SyncPlan, ctx: JobContext, opts?: { confirmation?: string }): Promise<SyncResult>;
+  sourceTables(direction: SyncDirection, ctx: JobContext): Promise<DbTableInfo[]>;
+  close(): Promise<void>;
+}
+
+export interface CoreSyncBackendOptions {
+  /** Navette data dir (backups, history, locks). */
+  dataDir: string;
+  /** DdevRuntime.localTarget */
+  localTarget: (site: Site) => LocalTarget;
+  createSession?: (deps: SyncDeps) => SyncSessionLike;
+  /** Close sessions unused for this long (ms), default 5 min (the ssh master dies at 300 s anyway). */
+  idleMs?: number;
+  now?: () => number;
+}
+
+interface PooledSession {
+  key: string;
+  session: SyncSessionLike;
+  deps: SyncDeps;
+  lastUsed: number;
+  /** Calls in flight (a long dry run must not be swept as idle). */
+  busy: number;
+}
+
+interface PlanEntry {
+  key: string;
+  deps: SyncDeps;
+  core: SyncPlan;
+}
+
+export class CoreSyncBackend implements SyncBackend {
+  private readonly pool = new Map<string, PooledSession>();
+  private readonly plans = new Map<string, PlanEntry>();
+  private readonly now: () => number;
+  private readonly idle: number;
+  private readonly createSession: (deps: SyncDeps) => SyncSessionLike;
+
+  constructor(private readonly opts: CoreSyncBackendOptions) {
+    this.now = opts.now ?? Date.now;
+    this.idle = opts.idleMs ?? 5 * 60_000;
+    this.createSession = opts.createSession ?? ((deps) => new SyncSession(deps));
+  }
+
+  async tables(input: SyncTablesInput, ctx: JobContext): Promise<DbTableInfo[]> {
+    const pooled = await this.acquire(input.site, input.env, input.wpeApi, input.sshIdentity);
+    return this.using(pooled, () => pooled.session.sourceTables(input.direction, ctx));
+  }
+
+  async plan(input: SyncPlanInput, ctx: JobContext): Promise<SyncPlan> {
+    const pooled = await this.acquire(input.site, input.env, input.wpeApi, input.sshIdentity);
+    const plan = await this.using(pooled, () => pooled.session.plan(input.request, ctx));
+    this.plans.set(plan.id, { key: pooled.key, deps: pooled.deps, core: plan });
+    return plan;
+  }
+
+  async execute(plan: SyncPlan, ctx: JobContext, opts: { confirmation?: string }): Promise<SyncResult> {
+    const entry = this.plans.get(plan.id);
+    if (!entry) throw new NavetteError('PLAN_NOT_FOUND', 'This preview is no longer available. Build a new one.');
+    this.plans.delete(plan.id);
+    // The session may have been closed as idle since the preview: a fresh one re-authenticates.
+    const pooled = this.pool.get(entry.key) ?? { key: entry.key, session: this.createSession(entry.deps), deps: entry.deps, lastUsed: this.now(), busy: 0 };
+    this.pool.delete(entry.key);
+    try {
+      return await pooled.session.execute(entry.core, ctx, opts.confirmation !== undefined ? { confirmation: opts.confirmation } : {});
+    } finally {
+      this.dropPlansFor(entry.key);
+      await pooled.session.close().catch(() => undefined);
+    }
+  }
+
+  async discard(planId: string): Promise<void> {
+    const entry = this.plans.get(planId);
+    if (!entry) return;
+    this.plans.delete(planId);
+    if ([...this.plans.values()].some((p) => p.key === entry.key)) return;
+    await this.closeKey(entry.key);
+  }
+
+  history(site: Site, limit: number): Promise<SyncHistoryEntry[]> {
+    return readSyncHistory(this.opts.dataDir, site.id, { limit });
+  }
+
+  async dispose(): Promise<void> {
+    this.plans.clear();
+    await Promise.all([...this.pool.keys()].map((k) => this.closeKey(k)));
+  }
+
+  /** Number of open sessions (tests, diagnostics). */
+  get openSessions(): number {
+    return this.pool.size;
+  }
+
+  private async acquire(site: Site, env: Environment, wpeApi?: WpeApiHandle, sshIdentity?: SshIdentitySettings): Promise<PooledSession> {
+    await this.sweep();
+    // The key covers everything a session is built from: an edited environment or changed WP Engine
+    // API settings (non-secret fingerprint) get a new session.
+    // Changed SSH identity settings (Settings > Connections) also get a new session.
+    const key = JSON.stringify([site.id, site.docroot, env, wpeApi?.key ?? null, sshIdentity ?? null]);
+    let pooled = this.pool.get(key);
+    if (!pooled) {
+      const deps: SyncDeps = {
+        site,
+        env,
+        local: this.opts.localTarget(site),
+        dataDir: this.opts.dataDir,
+        // Core plans a WP Engine backup point + cache purge for pushes (plan.wpeApi) when this is set.
+        ...(wpeApi ? { wpeApi: wpeApi.client } : {}),
+        // Navette's own key for environments in `navette` identity mode (core preflights it: SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE).
+        ...(sshIdentity ? { transportOptions: { ssh: { identity: sshIdentity } } } : {}),
+      };
+      pooled = { key, session: this.createSession(deps), deps, lastUsed: this.now(), busy: 0 };
+      this.pool.set(key, pooled);
+    }
+    pooled.lastUsed = this.now();
+    return pooled;
+  }
+
+  /** Mark the session busy for the duration of a call; idle time counts from the end of the last call. */
+  private async using<T>(pooled: PooledSession, fn: () => Promise<T>): Promise<T> {
+    pooled.busy++;
+    try {
+      return await fn();
+    } finally {
+      pooled.busy--;
+      pooled.lastUsed = this.now();
+    }
+  }
+
+  private async sweep(): Promise<void> {
+    const cutoff = this.now() - this.idle;
+    const stale = [...this.pool.entries()].filter(([, p]) => p.busy === 0 && p.lastUsed < cutoff).map(([k]) => k);
+    await Promise.all(stale.map((k) => this.closeKey(k)));
+  }
+
+  private async closeKey(key: string): Promise<void> {
+    const pooled = this.pool.get(key);
+    this.pool.delete(key);
+    if (pooled) await pooled.session.close().catch(() => undefined);
+  }
+
+  private dropPlansFor(key: string): void {
+    for (const [id, p] of this.plans) if (p.key === key) this.plans.delete(id);
+  }
+}

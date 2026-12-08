@@ -1,0 +1,471 @@
+import {
+  buildFilterRules,
+  buildSearchReplacePairs,
+  CancelledError,
+  codePathSelected,
+  confirmationPhrase,
+  isEnvironmentProtected,
+  NavetteError,
+  newId,
+  normalizeSelectedPaths,
+  PLAN_MAX_ENTRIES,
+  planWpeApi,
+  requiresConfirmation,
+  serializeError,
+  SYNC_PLAN_VERSION,
+  toDbPlan,
+  WPE_PURGE_CACHE_TYPES,
+} from '@navette/core';
+import type {
+  DbTableInfo,
+  Environment,
+  FileChange,
+  FilePlan,
+  JobContext,
+  RuntimeSiteStatus,
+  Site,
+  SyncDirection,
+  SyncEndpointInfo,
+  SshIdentitySettings,
+  SyncHistoryEntry,
+  SyncPlan,
+  SyncResult,
+} from '@navette/core';
+import type { SyncBackend, SyncPlanInput } from '../backends.js';
+import { demoFileChanges, demoTables, int, rng } from './fixtures.js';
+import type { DemoTable } from './fixtures.js';
+import { sleep } from './sleep.js';
+
+export interface DemoSyncOptions {
+  /** Delay multiplier (0 = instant, for tests). */
+  speed?: number;
+  now?: () => number;
+  /**
+   * Runtime state of the local site (the demo runtime's). When given, a preview of a site that is
+   * not running fails like core's engine does (SYNC_LOCAL_UNAVAILABLE). Omitted: always reachable.
+   */
+  localStatus?: (site: Site) => Promise<RuntimeSiteStatus>;
+  /**
+   * Core's SSH identity preflight (`navette` mode), simulated: when given, connecting fails like the
+   * real transport does (SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE). Omitted: always connects.
+   */
+  sshPreflight?: (env: Environment, settings: SshIdentitySettings | undefined) => Promise<void>;
+}
+
+/**
+ * Fake sync engine: returns core's SyncPlan / SyncResult / SyncHistoryEntry (built with core's own
+ * filter, search-replace and DB-plan helpers) and streams rsync / WP-CLI-like output.
+ * Never connects anywhere and never writes a file; history is kept in memory.
+ */
+export class DemoSync implements SyncBackend {
+  private readonly speed: number;
+  private readonly now: () => number;
+  private readonly localStatus: DemoSyncOptions['localStatus'];
+  private readonly sshPreflight: DemoSyncOptions['sshPreflight'];
+  private readonly historyBySite = new Map<string, SyncHistoryEntry[]>();
+
+  constructor(opts: DemoSyncOptions = {}) {
+    this.speed = opts.speed ?? 1;
+    this.now = opts.now ?? Date.now;
+    this.localStatus = opts.localStatus;
+    this.sshPreflight = opts.sshPreflight;
+  }
+
+  async tables(input: { site: Site; env: Environment; direction: SyncDirection; sshIdentity?: SshIdentitySettings }): Promise<DbTableInfo[]> {
+    await this.sshPreflight?.(input.env, input.sshIdentity);
+    return demoTables(input.site.id, `${input.env.id}:${input.direction}`).map(({ name, bytes }) => ({ name, bytes }));
+  }
+
+  history(site: Site, limit: number): Promise<SyncHistoryEntry[]> {
+    return Promise.resolve((this.historyBySite.get(site.id) ?? []).slice(0, limit));
+  }
+
+  async plan(input: SyncPlanInput, ctx: JobContext): Promise<SyncPlan> {
+    const { request, site, env } = input;
+    const d = (ms: number) => sleep(ms * this.speed, ctx.signal);
+    const direction = request.direction;
+    const label = hostLabel(env);
+    const seed = `${site.id}:${env.id}:${direction}`;
+    const warnings: string[] = [];
+
+    const remote = await ctx.step(`Connect to ${env.name}`, async () => {
+      await this.sshPreflight?.(env, input.sshIdentity);
+      ctx.log('info', `ssh -o BatchMode=yes ${label} (demo)`, { stream: 'system' });
+      await d(350);
+      ctx.log('info', 'WordPress 6.9.1 · PHP 8.2.29 · wp-cli 2.12.0', { stream: 'stdout' });
+      return remoteEndpoint(env, input.remoteUrlHint);
+    });
+    const local = await ctx.step('Read local site', async () => {
+      await d(150);
+      // Same place, code and wording as core's probeLocal (wp-cli in a stopped DDEV project fails).
+      const state = this.localStatus ? (await this.localStatus(site)).state : 'running';
+      if (state !== 'running') {
+        ctx.log('error', `ddev exec wp option get home: project ${site.slug} is not running (${state})`, { stream: 'stderr' });
+        throw new NavetteError('SYNC_LOCAL_UNAVAILABLE', `Cannot reach the local site's WordPress (is it running?): project ${site.slug} is ${state}`);
+      }
+      return localEndpoint(site);
+    });
+
+    let files: FilePlan | undefined;
+    if (request.files) {
+      const req = request.files;
+      files = await ctx.step('Compare files (dry run)', async () => {
+        await d(600);
+        const paths = normalizeSelectedPaths(req.paths);
+        // git-deployed envs, as core's sync/code-deploy.ts: pushes exclude the code paths, pulls warn.
+        const code = demoCodeDeploy(site, env, direction, paths);
+        if (code) warnings.push(...code.warnings);
+        const exclude = code?.exclude ?? [];
+        const filters = buildFilterRules({ direction, ignoreFiles: [], paths, codePaths: exclude });
+        const demo = demoFileChanges(site, { seed, scope: paths, direction, delete: req.delete === true });
+        const scanned = demo.scanned;
+        const changes = demo.changes.filter((c) => !exclude.some((p) => c.path === p || c.path.startsWith(`${p}/`)));
+        const counts = { add: 0, update: 0, delete: 0, dirsAdded: 0, dirsDeleted: 0 };
+        const bytesByAction = { add: 0, update: 0 };
+        for (const c of changes) {
+          counts[c.action]++;
+          if (c.action !== 'delete') bytesByAction[c.action] += c.bytes;
+        }
+        const bytes = bytesByAction.add + bytesByAction.update;
+        ctx.info(`${scanned.toLocaleString('en-US')} files compared: ${counts.add} new, ${counts.update} changed, ${counts.delete} to delete`);
+        const order = { delete: 0, update: 1, add: 2 } as const;
+        const sorted = [...changes].sort((a, b) => order[a.action] - order[b.action] || a.path.localeCompare(b.path));
+        return {
+          paths,
+          delete: req.delete === true,
+          filters,
+          ignoreFiles: [],
+          counts,
+          bytes,
+          bytesByAction,
+          entries: sorted.slice(0, PLAN_MAX_ENTRIES),
+          truncated: sorted.length > PLAN_MAX_ENTRIES,
+          ...(code ? { codeDeployed: code.codeDeployed } : {}),
+        };
+      });
+      if (files.counts.delete > 0) warnings.push(`${files.counts.delete} file(s) will be DELETED on ${direction === 'pull' ? 'the local site' : env.name}`);
+    }
+
+    let db: SyncPlan['db'];
+    if (request.db) {
+      const reqDb = request.db;
+      db = await ctx.step('Inspect database', async () => {
+        await d(450);
+        const tables = demoTables(site.id, `${env.id}:${direction}`).map(({ name, bytes }) => ({ name, bytes }));
+        const [from, to] = direction === 'pull' ? [remote, local] : [local, remote];
+        const pairs = buildSearchReplacePairs(
+          { home: from.url, siteUrl: from.siteUrl, absPath: from.absPath },
+          { home: to.url, siteUrl: to.siteUrl, absPath: to.absPath },
+        );
+        const plan = toDbPlan(reqDb, tables, pairs, warnings);
+        ctx.info(`${plan.tables.filter((t) => t.included).length} tables, ${(plan.includedBytes / 1_048_576).toFixed(1)} MB`);
+        return plan;
+      });
+      if (direction === 'push' && isEnvironmentProtected(env)) warnings.push(`The ${env.name} database will be REPLACED (a backup is downloaded first)`);
+    }
+
+    const needsConfirm = requiresConfirmation(direction, env);
+    const plan: SyncPlan = {
+      version: SYNC_PLAN_VERSION,
+      id: newId('plan'),
+      createdAt: new Date(this.now()).toISOString(),
+      request,
+      direction,
+      site: { id: site.id, slug: site.slug, name: site.name },
+      env: { id: env.id, name: env.name, hostType: env.host.type, protected: isEnvironmentProtected(env), label },
+      local: { ...local, docroot: site.docroot },
+      remote: { ...remote, root: remoteRoot(env), wpVersion: '6.9.1' },
+      source: direction === 'pull' ? { side: 'remote', url: remote.url } : { side: 'local', url: local.url },
+      destination: direction === 'pull' ? { side: 'local', url: local.url } : { side: 'remote', url: remote.url },
+      transport: { kind: env.host.type === 'sftp' ? 'sftp' : 'ssh', label },
+      warnings,
+      blockers: [],
+      requiresConfirmation: needsConfirm,
+    };
+    if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
+    const wpeApi = planWpeApi(direction, env, input.wpeApi?.client);
+    if (wpeApi) plan.wpeApi = wpeApi;
+    if (files) plan.files = files;
+    if (db) plan.db = db;
+    return plan;
+  }
+
+  async execute(plan: SyncPlan, ctx: JobContext): Promise<SyncResult & { demo: true }> {
+    const started = this.now();
+    const historyId = newId('sync');
+    const record = (status: SyncHistoryEntry['status'], extra: Partial<SyncHistoryEntry> = {}) => {
+      const ended = this.now();
+      const entry: SyncHistoryEntry = {
+        id: historyId,
+        planId: plan.id,
+        jobId: ctx.jobId,
+        siteId: plan.site.id,
+        siteSlug: plan.site.slug,
+        envId: plan.env.id,
+        envName: plan.env.name,
+        direction: plan.direction,
+        status,
+        startedAt: new Date(started).toISOString(),
+        endedAt: new Date(ended).toISOString(),
+        durationMs: ended - started,
+        ...(plan.files ? { files: { paths: plan.files.paths, delete: plan.files.delete, counts: plan.files.counts, bytes: plan.files.bytes } } : {}),
+        ...(plan.db ? { db: { mode: plan.db.mode, tables: plan.db.tables.filter((t) => t.included).length } } : {}),
+        backups: [],
+        warnings: [],
+        ...extra,
+      };
+      const list = this.historyBySite.get(plan.site.id) ?? [];
+      list.unshift(entry);
+      this.historyBySite.set(plan.site.id, list);
+    };
+    try {
+      const result = await this.run(plan, ctx, started, historyId);
+      record('succeeded', { backups: result.backups, warnings: result.warnings });
+      return result;
+    } catch (err) {
+      const e = serializeError(err);
+      record(err instanceof CancelledError ? 'cancelled' : 'failed', { error: { ...(e.code ? { code: e.code } : {}), message: e.message } });
+      throw err;
+    }
+  }
+
+  private async run(plan: SyncPlan, ctx: JobContext, started: number, historyId: string): Promise<SyncResult & { demo: true }> {
+    const d = (ms: number) => sleep(ms * this.speed, ctx.signal);
+    const r = rng(`${plan.id}:run`);
+    const pull = plan.direction === 'pull';
+    const env = plan.env;
+    const stamp = new Date(this.now()).toISOString().replace(/[-:]/g, '').slice(0, 15);
+    const backups: SyncResult['backups'] = [];
+    const listed = plan.files ? plan.files.entries.filter((e) => e.kind !== 'dir') : [];
+
+    await ctx.step('Preflight', async () => {
+      ctx.log('info', `ssh -o BatchMode=yes ${env.label} 'wp option get home'`, { stream: 'system' });
+      await d(500);
+      ctx.log('info', plan.remote.url, { stream: 'stdout' });
+      ctx.info(`${pull ? 'Pulling' : 'Pushing'} ${pull ? 'from' : 'to'} ${env.name} (${env.label})`);
+    });
+
+    if (plan.files) {
+      await ctx.step('Refresh file list', () => d(400));
+    }
+
+    await ctx.step('Back up destination', async () => {
+      const touched = listed.filter((c) => c.action !== 'add').length;
+      if (pull) {
+        if (plan.db) {
+          const name = `navette-${stamp}-pre-pull`;
+          ctx.log('info', `ddev snapshot --name ${name}`, { stream: 'system' });
+          await d(900);
+          ctx.log('info', `Created database snapshot ${name} (3.4 MB, zstd)`, { stream: 'stdout' });
+          backups.push({ kind: 'local-db-snapshot', name, description: 'Local database before the pull' });
+        }
+        if (touched) backups.push({ kind: 'local-files', description: `${touched} local file(s) that the pull overwrites or deletes` });
+      } else {
+        if (plan.db) {
+          const file = `backups/${plan.site.slug}/${stamp}-${env.name}-pre-push.sql.gz`;
+          ctx.log('info', `wp db export - --single-transaction | gzip  (on ${env.label})`, { stream: 'system' });
+          for (let i = 1; i <= 4; i++) {
+            await d(380);
+            ctx.progress(i * 25, 100, { unit: '%', message: 'Downloading backup' });
+          }
+          ctx.log('info', `Saved ${file} (${(int(r, 8, 40) / 2).toFixed(1)} MB)`, { stream: 'stdout' });
+          backups.push({ kind: 'remote-db', path: file, description: `${env.name} database before the push` });
+        }
+        if (touched) backups.push({ kind: 'remote-files', description: `${touched} remote file(s) that the push overwrites or deletes` });
+      }
+    });
+
+    // Core's step after Navette's own backup: a WP Engine backup point through the API (simulated).
+    const install = env.hostType === 'wpengine' ? env.label.split('@')[0] : undefined;
+    if (!pull && install && plan.wpeApi?.backupPoint) {
+      const backup = await ctx.step('WP Engine backup point', async () => {
+        ctx.info(`Requesting a WP Engine backup point of ${install}`);
+        await d(500);
+        const id = `${int(r, 10_000_000, 99_999_999)}`;
+        for (const status of ['requested', 'in_progress', 'completed']) {
+          ctx.info(`WP Engine backup point ${id} on ${install}: ${status}`);
+          await d(status === 'completed' ? 100 : 1100);
+        }
+        ctx.info(`WP Engine backup point ${id} of ${install} completed`);
+        return { kind: 'wpe-backup-point' as const, name: id, description: `WP Engine backup point of ${install} before the push` };
+      });
+      backups.push(backup);
+    }
+
+    if (plan.files) {
+      const files = plan.files;
+      const moving = listed.filter((c) => c.action !== 'delete');
+      await ctx.step('Transfer files', async () => {
+        const src = pull ? `${env.label}:${plan.remote.root}/` : `${plan.local.docroot}/`;
+        ctx.log('info', `rsync -az --itemize-changes ${files.delete ? '--delete ' : ''}${src} …`, { stream: 'system' });
+        await d(300);
+        let sent = 0;
+        for (const c of moving) {
+          ctx.log('info', `${itemize(c)} ${c.path}`, { stream: 'stdout' });
+          sent += c.bytes;
+          ctx.progress(sent, files.bytes, { unit: 'bytes' });
+          await d(Math.min(260, 30 + c.bytes / 40_000));
+        }
+        for (const c of listed.filter((x) => x.action === 'delete')) {
+          ctx.log('warn', `*deleting   ${c.path}`, { stream: 'stdout' });
+          await d(40);
+        }
+        ctx.log('info', `sent ${fmtBytes(pull ? 48_213 : sent)}  received ${fmtBytes(pull ? sent : 51_877)}`, { stream: 'stdout' });
+      });
+    }
+
+    if (plan.db) {
+      const db = plan.db;
+      const tables = db.tables.filter((t) => t.included);
+      const rows = new Map(demoTables(plan.site.id, `${env.id}:${plan.direction}`).map((t: DemoTable) => [t.name, t.rows]));
+      await ctx.step('Database', async () => {
+        if (pull) {
+          ctx.log('info', `wp db export - --tables=${tables.map((t) => t.name).slice(0, 4).join(',')},… | gzip`, { stream: 'system' });
+          for (const [i, t] of tables.entries()) {
+            ctx.log('debug', `Exporting ${t.name} (${(rows.get(t.name) ?? 0).toLocaleString('en-US')} rows)`, { stream: 'stdout' });
+            ctx.progress(i + 1, tables.length, { unit: 'tables' });
+            await d(90);
+          }
+          await d(800);
+          ctx.log('info', `Imported ${tables.length} tables (${fmtBytes(db.includedBytes)})`, { stream: 'stdout' });
+          await this.searchReplace(db.searchReplace, ctx, d, r);
+        } else {
+          await this.searchReplace(db.searchReplace, ctx, d, r);
+          for (let i = 1; i <= 5; i++) {
+            await d(420);
+            ctx.progress(i * 20, 100, { unit: '%', message: 'Uploading and importing' });
+          }
+          ctx.log('info', "Success: Imported from 'STDIN'.", { stream: 'stdout' });
+        }
+      });
+    }
+
+    if (!pull) {
+      await ctx.step('Flush caches', async () => {
+        await d(400);
+        ctx.log('info', 'Success: The cache was flushed.', { stream: 'stdout' });
+        if (env.hostType === 'wpengine') ctx.log('info', 'Success: WP Engine page cache purged.', { stream: 'stdout' });
+      });
+    }
+    if (!pull && install && plan.wpeApi?.purgeCache) {
+      await ctx.step('Purge WP Engine cache', async () => {
+        for (const type of WPE_PURGE_CACHE_TYPES) {
+          await d(300);
+          ctx.info(`Purged the WP Engine ${type} cache of ${install}`);
+        }
+      });
+    }
+
+    const checks = await ctx.step('Verify', async () => {
+      await d(300);
+      const url = pull ? plan.local.url : plan.remote.url;
+      ctx.log('info', `GET ${url}/ → 200`, { stream: 'stdout' });
+      return [{ name: 'Home page responds', ok: true, detail: `${url}/ returned 200` }];
+    });
+
+    ctx.info('Demo backend: nothing was copied/changed');
+
+    const ended = this.now();
+    const result: SyncResult & { demo: true } = {
+      planId: plan.id,
+      siteId: plan.site.id,
+      envId: plan.env.id,
+      direction: plan.direction,
+      startedAt: new Date(started).toISOString(),
+      endedAt: new Date(ended).toISOString(),
+      durationMs: ended - started,
+      backups,
+      verification: { ok: true, checks },
+      warnings: [],
+      historyId,
+      demo: true,
+    };
+    if (plan.files) result.files = { counts: plan.files.counts, bytes: plan.files.bytes };
+    if (plan.db) result.db = { tables: plan.db.tables.filter((t) => t.included).length, searchReplacePairs: plan.db.searchReplace.length };
+    return result;
+  }
+
+  private async searchReplace(
+    pairs: Array<{ from: string; to: string }>,
+    ctx: JobContext,
+    d: (ms: number) => Promise<void>,
+    r: () => number,
+  ): Promise<void> {
+    for (const p of pairs) {
+      ctx.log('info', `wp search-replace '${p.from}' '${p.to}' --all-tables --skip-columns=guid --precise`, { stream: 'system' });
+      await d(350);
+      const n = p.from.startsWith('https://') ? int(r, 400, 2_400) : int(r, 0, 40);
+      ctx.log('info', `Success: Made ${n.toLocaleString('en-US')} replacements.`, { stream: 'stdout' });
+    }
+  }
+}
+
+/**
+ * Core's planCodeDeployFiles for the demo: the code paths are the environment's, else the demo
+ * theme checkout (wp-content/themes/<slug>), whatever is on disk. Same warnings as core.
+ */
+export function demoCodeDeploy(
+  site: Site,
+  env: Environment,
+  direction: SyncDirection,
+  selected: readonly string[],
+): { codeDeployed: NonNullable<FilePlan['codeDeployed']>; exclude: string[]; warnings: string[] } | undefined {
+  const cd = env.codeDeploy;
+  if (!cd) return undefined;
+  const paths = cd.paths?.length ? [...cd.paths] : [`wp-content/themes/${site.slug}`];
+  const where = `${cd.repo}@${cd.branch}`;
+  const touched = paths.filter((p) => codePathSelected(p, selected));
+  const list = touched.join(', ');
+  const codeDeployed = { repo: cd.repo, branch: cd.branch, paths };
+  if (direction === 'push') {
+    return { codeDeployed, exclude: paths, warnings: touched.length ? [`Code deployed through git (${where}) is excluded from this push: ${list} (deploy it with git)`] : [] };
+  }
+  const warnings = touched.length ? [`Git-managed code (${where}) will be overwritten by the ${env.name} copy: ${list} (commit or stash local changes first)`] : [];
+  return { codeDeployed, exclude: [], warnings };
+}
+
+export function hostLabel(env: Environment): string {
+  switch (env.host.type) {
+    case 'wpengine':
+      return env.host.install ? `${env.host.install}@${env.host.install}.ssh.wpengine.net` : 'WP Engine (install not set)';
+    case 'ssh':
+      return `${env.host.user}@${env.host.host}${env.host.port && env.host.port !== 22 ? `:${env.host.port}` : ''}`;
+    case 'sftp':
+      return `sftp://${env.host.user}@${env.host.host}${env.host.port && env.host.port !== 22 ? `:${env.host.port}` : ''}`;
+  }
+}
+
+function remoteRoot(env: Environment): string {
+  if (env.host.type === 'wpengine') return `/sites/${env.host.install ?? 'unknown'}`;
+  return env.host.root;
+}
+
+function remoteEndpoint(env: Environment, hint?: string): SyncEndpointInfo {
+  let url = hint ?? env.url;
+  if (!url && env.host.type === 'wpengine' && env.host.install) url = `https://${env.host.install}.wpenginepowered.com`;
+  if (!url && env.host.type === 'sftp') url = env.host.publicUrl;
+  if (!url && env.host.type === 'ssh') url = `https://${env.host.host}`;
+  const home = (url ?? 'https://example.invalid').replace(/\/+$/, '');
+  return { url: home, siteUrl: home, absPath: `${remoteRoot(env)}/`, tablePrefix: 'wp_', multisite: false };
+}
+
+function localEndpoint(site: Site): SyncEndpointInfo {
+  const home = site.localUrl.replace(/\/+$/, '');
+  return { url: home, siteUrl: home, absPath: '/var/www/html/', tablePrefix: 'wp_', multisite: false };
+}
+
+function itemize(c: FileChange): string {
+  return c.action === 'add' ? '>f+++++++++' : '>f.st......';
+}
+
+export function fmtBytes(n: number): string {
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
+}

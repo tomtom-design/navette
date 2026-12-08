@@ -1,0 +1,916 @@
+import { homedir } from 'node:os';
+import path from 'node:path';
+import {
+  applyLocalImportPlan,
+  confirmationPhrase,
+  DEFAULT_DB,
+  DEFAULT_PHP,
+  defaultLocalHostname,
+  describeRuntimeChange,
+  detectActiveTheme,
+  environmentNeedsInstall,
+  expandHome,
+  GH_PROBLEM_PREFIX,
+  isPathInside,
+  NavetteError,
+  newId,
+  requiresConfirmation,
+  revertSteps,
+  RUNTIME_JOB_KIND,
+  sameThemeCache,
+  SiteRegistry,
+  siteJobKey,
+  themeCacheEntry,
+  tildify,
+} from '@navette/core';
+import type {
+  ActiveTheme,
+  DeployPlan,
+  Environment,
+  JobContext,
+  JobSnapshot,
+  LocalImportPlan,
+  NewSiteInput,
+  NewSitePlan,
+  RuntimeChangePlan,
+  RuntimeEndpoint,
+  RuntimeSiteStatus,
+  Site,
+  SyncHistoryEntry,
+  SyncPlan,
+  SyncRequest,
+} from '@navette/core';
+import { adoptedFrom } from '../../shared/adopt.js';
+import { DEPLOY_JOB_KIND, DEPLOY_PLAN_JOB_KIND, deployRunUrl } from '../../shared/deploy.js';
+import type { CodeDeployDetection, DeployPlanView } from '../../shared/deploy.js';
+import type { SetupOptions, SetupStateMap, SiteSetupState } from '../../shared/adopt.js';
+import { hostnameOf, restorableSnapshot } from '../../shared/runtime-edit.js';
+import type { RuntimeChangePlanView } from '../../shared/runtime-edit.js';
+import type { NewSiteDraft, NewSitePlanView } from '../../shared/new-site.js';
+import type {
+  AppInfo,
+  ImportApplyResult,
+  NavetteService,
+  RuntimeStatusMap,
+  ServiceEvent,
+  Settings,
+  SiteHints,
+  SiteThemeInfo,
+  SiteUpdate,
+  SyncHistoryItem,
+} from '../../shared/types.js';
+import type { Backends } from './backends.js';
+import { createConnections } from './connections.js';
+import type { ChooseFile } from './connections.js';
+import { isSyncResult } from '../../shared/sync-view.js';
+import { Emitter } from './emitter.js';
+import { JobHub } from './jobs.js';
+import type { JobMeta } from './jobs.js';
+import { LocalData } from './local-data.js';
+import { DEFAULT_SETTINGS, SettingsStore } from './settings.js';
+import { ShellService } from './shell.js';
+import type { ShellAdapter } from './shell.js';
+import { themeLaunch } from './theme.js';
+import { WpeCredentials, WpeSettingsStore } from './wpe.js';
+
+export interface CreateServiceOptions {
+  dataDir: string;
+  backends: Backends;
+  shell: ShellAdapter;
+  local: { dataDir: string; logsDir: string | false };
+  app: Omit<AppInfo, 'backend' | 'dataDir' | 'registryPath' | 'localDataDir'>;
+  /** Called after settings change (main applies the theme). */
+  onSettings?: (s: Awaited<ReturnType<SettingsStore['get']>>) => void;
+  now?: () => number;
+  /** How long a preview may be executed after it was built (default 15 min). */
+  planTtlMs?: number;
+  /** Home folder (Warp tab configs, ~/Applications, `~` in the sites folder). Default: os.homedir(). */
+  home?: string;
+  /** Native folder picker (main: dialog.showOpenDialog). Resolves with the chosen folder, or undefined when cancelled. */
+  chooseFolder?: (opts: { title: string; defaultPath?: string }) => Promise<string | undefined>;
+  /** Native file picker (Settings > Connections: Navette's SSH public key). Undefined when cancelled. */
+  chooseFile?: ChooseFile;
+}
+
+/** The service plus main-process-only hooks (events, teardown). */
+export interface NavetteServiceHost extends NavetteService {
+  onEvent(listener: (e: ServiceEvent) => void): () => void;
+  /** Release engine resources (open SSH sessions). */
+  dispose(): Promise<void>;
+  readonly registry: SiteRegistry;
+  readonly hub: JobHub;
+}
+
+const HISTORY_LIMIT = 50;
+
+/** Stands in for the admin password while planning (core requires one; a plan never contains it). */
+const PLAN_PASSWORD_PLACEHOLDER = 'navette-plan-placeholder';
+
+/** Core history entry → a row of the site's history. */
+function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
+  return {
+    id: h.id,
+    siteId: h.siteId,
+    envId: h.envId,
+    envName: h.envName,
+    direction: h.direction,
+    at: h.endedAt,
+    status: h.status,
+    source: 'navette',
+    scope: { files: !!h.files, db: !!h.db },
+    ...(h.jobId ? { jobId: h.jobId } : {}),
+  };
+}
+
+export function createNavetteService(opts: CreateServiceOptions): NavetteServiceHost {
+  const now = opts.now ?? Date.now;
+  const events = new Emitter<ServiceEvent>();
+  const registry = new SiteRegistry({ dataDir: opts.dataDir });
+  const hub = new JobHub(events);
+  const settings = new SettingsStore(opts.dataDir);
+  const shell = new ShellService(opts.shell, ...(opts.home ? [opts.home] : []));
+  const local = new LocalData({ localDir: opts.local.dataDir, logsDir: opts.local.logsDir });
+  const { runtime, sync, setup } = opts.backends;
+  const home = opts.home ?? homedir();
+
+  /** Previews that may still run (single use, expire after planTtl). */
+  const plans = new Map<string, { plan: SyncPlan; expiresAt: number }>();
+  const planTtl = opts.planTtlMs ?? 15 * 60_000;
+  const statuses = new Map<string, RuntimeSiteStatus>();
+  /** Runtime-edit previews (single use, expire after planTtl), and failed changes that can be reverted. */
+  const runtimePlans = new Map<string, { plan: RuntimeChangePlan; expiresAt: number }>();
+  const runtimeReverts = new Map<string, { plan: RuntimeChangePlan; snapshot: string; jobId?: string }>();
+  let lastImportPlan: LocalImportPlan | undefined;
+  /** New-site previews (single use, expire after planTtl): the draft (no password) and the sites folder they were planned for. */
+  const newSitePlans = new Map<string, { plan: NewSitePlan; draft: NewSiteDraft; sitesRoot: string; expiresAt: number }>();
+  /** Git deploy previews (single use, expire after planTtl). */
+  const deployPlans = new Map<string, { plan: DeployPlan; expiresAt: number }>();
+  /** WP Engine API credentials: references in `<dataDir>/wpengine-api.json`, values only ever in main. */
+  const wpe = new WpeCredentials(new WpeSettingsStore(opts.dataDir), opts.backends.wpe);
+  /** Last active-theme detection per site (the buttons reuse it for a while instead of asking WordPress again). */
+  const themes = new Map<string, { theme: ActiveTheme | undefined; at: number }>();
+  const THEME_REUSE_MS = 2 * 60_000;
+
+  const requireSite = async (id: string): Promise<Site> => {
+    const site = await registry.getSite(id);
+    if (!site) throw new NavetteError('SITE_NOT_FOUND', `No site "${id}"`);
+    return site;
+  };
+
+  /** The site as the UI sees it (the demo's simulated setup / runtime edits overlay it; real: as stored). */
+  const shown = async (site: Site): Promise<Site> => {
+    const copied = setup.view ? await setup.view(site) : site;
+    return opts.backends.runtimeEdit?.view ? opts.backends.runtimeEdit.view(copied) : copied;
+  };
+
+  /** Expanded sites folder from the settings (where setup copies Local sites). */
+  const sitesRoot = async (): Promise<string> => expandHome((await settings.get()).sitesRoot, home);
+
+  /**
+   * A Local import runs from its copy only: starting it before setup would make DDEV write into
+   * Local's folder.
+   */
+  const requireSetUp = async (site: Site): Promise<void> => {
+    if (!site.importedFrom?.localDomain) return;
+    const state = await setup.state(site);
+    if (state !== 'set-up') {
+      throw new NavetteError('SITE_NOT_SET_UP', `${site.name} isn’t set up in Navette yet. Set it up first: Navette copies it from Local, whose folder stays untouched.`);
+    }
+  };
+
+  const requireEnv = (site: Site, envId: string): Environment => {
+    const env = site.environments.find((e) => e.id === envId);
+    if (!env) throw new NavetteError('ENV_NOT_FOUND', `${site.name} has no environment "${envId}"`);
+    return env;
+  };
+
+  const setStatus = (siteId: string, status: RuntimeSiteStatus) => {
+    statuses.set(siteId, status);
+    events.emit({ type: 'runtime-status', siteId, status });
+  };
+
+  const runtimeEdit = () => {
+    if (!opts.backends.runtimeEdit) {
+      throw new NavetteError('RUNTIME_EDIT_UNAVAILABLE', 'Changing PHP, the database or the local URL is not available here.');
+    }
+    return opts.backends.runtimeEdit;
+  };
+
+  const deployBackend = () => {
+    if (!opts.backends.deploy) throw new NavetteError('DEPLOY_UNAVAILABLE', 'Git deploys are not available here.');
+    return opts.backends.deploy;
+  };
+
+  const newSiteBackend = () => {
+    if (!opts.backends.newSite) throw new NavetteError('NEW_SITE_UNAVAILABLE', 'Creating a site is not available here.');
+    return opts.backends.newSite;
+  };
+
+  /**
+   * Core's input from a renderer draft. Planning passes a placeholder password (core validates a
+   * non-empty one; a plan never contains it); creating passes the one typed, sent once.
+   */
+  const newSiteInput = (draft: NewSiteDraft, adminPassword: string): NewSiteInput => {
+    const { source, ...rest } = draft;
+    return { ...rest, source: source.kind === 'blank' ? { ...source, admin: { ...source.admin, password: adminPassword } } : source };
+  };
+
+  /** Core's plan without the site (the renderer has it): main keeps the plan under `id`. */
+  const runtimePlanView = (id: string, plan: RuntimeChangePlan): RuntimeChangePlanView => {
+    const { site: _site, ...rest } = plan;
+    return { ...rest, id, revertSteps: revertSteps(plan), ...(opts.backends.kind === 'demo' ? { demo: true } : {}) };
+  };
+
+  /** The site still has the runtime / URL the plan starts from (no other change landed since). */
+  const sameAsPlanned = (site: Site, from: RuntimeEndpoint): boolean =>
+    site.runtime.php === from.php &&
+    site.runtime.webserver === from.webserver &&
+    site.runtime.database.type === from.database.type &&
+    site.runtime.database.version === from.database.version &&
+    hostnameOf(site.localUrl) === hostnameOf(from.localUrl);
+
+  /** After a runtime edit or its revert: the registry may have changed (core), and the runtime did. */
+  const afterRuntimeEdit = async (siteId: string): Promise<void> => {
+    events.emit({ type: 'sites-changed' });
+    const fresh = await registry.getSite(siteId);
+    if (fresh) setStatus(siteId, await runtime.status(await shown(fresh)).catch(() => ({ state: 'unknown' as const })));
+  };
+
+  const runtimeJob = async (siteId: string, action: 'start' | 'stop' | 'restart'): Promise<JobSnapshot> => {
+    const raw = await requireSite(siteId);
+    if (action !== 'stop') await requireSetUp(raw);
+    const site = await shown(raw);
+    const verb = { start: 'Start', stop: 'Stop', restart: 'Restart' }[action];
+    const job = hub.run(
+      {
+        kind: `runtime.${action}`,
+        title: `${verb} ${site.name}`,
+        meta: { siteId: site.id, action },
+        exclusiveKey: siteJobKey(site.id),
+      },
+      async (ctx) => {
+        if (action === 'stop') {
+          await runtime.stop(site, ctx);
+          const status = await runtime.status(site);
+          setStatus(site.id, status);
+          return { state: status.state };
+        }
+        const status = action === 'start' ? await runtime.start(site, ctx) : await runtime.restart(site, ctx);
+        setStatus(site.id, status);
+        return { state: status.state, url: status.url };
+      },
+    );
+    // A failed start leaves the runtime in an unknown state: refresh it.
+    void job.done.then(async (snap) => {
+      if (snap.status !== 'succeeded') setStatus(site.id, await runtime.status(site).catch(() => ({ state: 'unknown' as const })));
+    });
+    return job.snapshot();
+  };
+
+  /**
+   * Active theme: WordPress when the site runs (real engine only; the answer is cached on the site
+   * so a stopped site keeps it), else the cache, else the folder heuristic. Read-only on the site.
+   */
+  const activeTheme = async (site: Site, maxAgeMs = 0): Promise<ActiveTheme | undefined> => {
+    const last = themes.get(site.id);
+    if (last && maxAgeMs > 0 && now() - last.at <= maxAgeMs) return last.theme;
+    const status = statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined));
+    const target = status?.state === 'running' ? runtime.localTarget?.(site) : undefined;
+    const theme = await detectActiveTheme(site, target);
+    const cache = themeCacheEntry(theme);
+    if (cache && !sameThemeCache(cache, site.theme)) await registry.updateSite(site.id, { theme: cache }).catch(() => undefined);
+    themes.set(site.id, { theme, at: now() });
+    return theme;
+  };
+
+  const themeInfo = async (site: Site, maxAgeMs = 0): Promise<SiteThemeInfo> => {
+    const [theme, s] = await Promise.all([activeTheme(site, maxAgeMs), settings.get()]);
+    const terminal = shell.terminals().find((t) => t.id === s.terminal) ?? { id: s.terminal, name: s.terminal, installed: false };
+    if (!theme) return { siteId: site.id, terminal };
+    const folder = (f: { slug: string; name?: string; path: string }) => ({ slug: f.slug, path: f.path, ...(f.name ? { name: f.name } : {}) });
+    return {
+      siteId: site.id,
+      terminal,
+      theme: {
+        ...folder(theme),
+        source: theme.source,
+        ...(theme.detectedAt ? { detectedAt: theme.detectedAt } : {}),
+        ...(theme.parent ? { parent: folder(theme.parent) } : {}),
+        launch: themeLaunch(theme.path, site.root, s.claudeCommand),
+      },
+    };
+  };
+
+  /**
+   * A pull that imported the database replaced wp_options (`stylesheet` / `template`): the cached
+   * answer may be stale. Ask WordPress again, ignoring the cache; without a fresh answer (engine
+   * cannot reach WordPress) drop the cache rather than keep a value that predates the import.
+   */
+  const refreshThemeAfterDbImport = async (siteId: string): Promise<void> => {
+    themes.delete(siteId);
+    const site = await registry.getSite(siteId);
+    if (!site) return;
+    const { theme: _stale, ...uncached } = site;
+    const theme = await activeTheme(uncached);
+    if (site.theme && theme?.source !== 'wp-cli') await registry.updateSite(site.id, { theme: undefined });
+    events.emit({ type: 'theme-changed', info: await themeInfo((await registry.getSite(siteId)) ?? site, THEME_REUSE_MS) });
+  };
+
+  /** Forget a preview (and let the engine close its SSH session). */
+  const dropPlan = (planId: string) => {
+    plans.delete(planId);
+    void sync.discard?.(planId).catch(() => undefined);
+  };
+
+  /** WP Engine API client for a sync of this environment (WP Engine only, when configured). */
+  const wpeApiFor = async (env: Environment) => (env.host.type === 'wpengine' ? await wpe.handle().catch(() => undefined) : undefined);
+
+  /**
+   * A WP Engine API call as a background job (it may wait for Touch ID; cancellable; the resolved
+   * credentials are registered as job secrets). Errors reach the renderer as code + message only.
+   */
+  const wpeJob = async <R>(kind: 'wpe.test' | 'wpe.installs', title: string, meta: JobMeta, task: (ctx: JobContext) => Promise<R>): Promise<R> => {
+    await wpe.requireConfigured(); // before any job: "not connected" is not an activity
+    const job = hub.run({ kind, title, meta }, task);
+    const snap = await job.done;
+    if (snap.status !== 'succeeded' || job.result === undefined) {
+      throw wpe.sanitize(new NavetteError(snap.error?.code ?? 'WPE_API_FAILED', snap.error?.message ?? 'The WP Engine API call failed'));
+    }
+    return job.result;
+  };
+
+  const applySettings = (next: Settings): Settings => {
+    opts.onSettings?.(next);
+    events.emit({ type: 'settings-changed', settings: next });
+    return next;
+  };
+
+  /** Settings > Connections: Navette's SSH identity (status from the backend, picker in main). */
+  const connections = createConnections({
+    settings,
+    ...(opts.backends.sshIdentity ? { backend: opts.backends.sshIdentity } : {}),
+    home,
+    ...(opts.chooseFile ? { chooseFile: opts.chooseFile } : {}),
+    onChange: applySettings,
+  });
+
+  const service: NavetteServiceHost = {
+    registry,
+    hub,
+    onEvent: (listener) => events.on(listener),
+    dispose: () => sync.dispose?.() ?? Promise.resolve(),
+
+    app: {
+      info: () =>
+        Promise.resolve({
+          ...opts.app,
+          backend: opts.backends.kind,
+          dataDir: opts.dataDir,
+          registryPath: registry.filePath,
+          localDataDir: opts.local.dataDir,
+        }),
+    },
+
+    settings: {
+      get: () => settings.get(),
+      update: async (patch) => applySettings(await settings.update(patch)),
+      editors: () => Promise.resolve(shell.editors()),
+      terminals: () => Promise.resolve(shell.terminals()),
+      chooseSitesRoot: async () => {
+        const current = await settings.get();
+        if (!opts.chooseFolder) throw new NavetteError('DIALOG_UNAVAILABLE', 'No folder picker in this context.');
+        const picked = await opts.chooseFolder({ title: 'Choose the Sites Folder', defaultPath: expandHome(current.sitesRoot, home) });
+        if (!picked) return current;
+        const dir = path.resolve(picked);
+        // Never inside a site (Local's folder or a copy) nor Local's own data.
+        const sites = await registry.listSites();
+        const inside = sites.find((site) => isPathInside(dir, site.root) || isPathInside(dir, adoptedFrom(site)?.localRoot ?? site.root));
+        if (inside) throw new NavetteError('SITES_ROOT_INVALID', `The sites folder can’t be inside ${inside.name}’s folder.`);
+        if (isPathInside(dir, opts.local.dataDir)) throw new NavetteError('SITES_ROOT_INVALID', 'The sites folder can’t be inside Local’s data.');
+        // Stored as ~/… when inside the home folder.
+        return applySettings(await settings.setSitesRoot(tildify(dir, home)));
+      },
+      resetSitesRoot: async () => applySettings(await settings.setSitesRoot(DEFAULT_SETTINGS.sitesRoot)),
+    },
+
+    wpengine: {
+      status: () => wpe.status(),
+      saveRefs: (input) => wpe.saveRefs(input),
+      saveKeychain: async (input) => {
+        try {
+          return await wpe.saveKeychain(input);
+        } catch (err) {
+          throw wpe.sanitize(err); // `security` failures: never echo what was typed
+        }
+      },
+      setEmail: (email) => wpe.setEmail(email),
+      remove: async () => {
+        try {
+          return await wpe.remove();
+        } catch (err) {
+          throw wpe.sanitize(err);
+        }
+      },
+      test: () => wpeJob('wpe.test', 'Test WP Engine API connection', { action: 'wpe-test' }, (ctx) => wpe.test(ctx)),
+      installs: async (siteId, envId) => {
+        const site = await requireSite(siteId);
+        const env = requireEnv(site, envId);
+        return wpeJob('wpe.installs', `Find WP Engine installs for ${env.name}`, { siteId: site.id, envId: env.id, action: 'wpe-installs' }, (ctx) =>
+          wpe.installs(site, env, ctx),
+        );
+      },
+      listInstalls: async () => {
+        const sites = await registry.listSites();
+        return wpeJob('wpe.installs', 'List WP Engine installs', { action: 'wpe-installs' }, (ctx) => wpe.allInstalls(sites, ctx));
+      },
+    },
+
+    connections,
+
+    sites: {
+      list: async () =>
+        (await Promise.all((await registry.listSites()).map(shown))).sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' })),
+      get: async (id) => shown(await requireSite(id)),
+      update: async (id, patch: SiteUpdate) => {
+        const site = await requireSite(id);
+        if (patch.name !== undefined) await registry.updateSite(site.id, { name: patch.name });
+        for (const envId of patch.removeEnvironments ?? []) await registry.removeEnvironment(site.id, envId);
+        for (const u of patch.updateEnvironments ?? []) await registry.updateEnvironment(site.id, u.id, u.patch);
+        for (const e of patch.addEnvironments ?? []) await registry.addEnvironment(site.id, e);
+        events.emit({ type: 'sites-changed' });
+        return requireSite(site.id);
+      },
+      hints: async (id) => local.hints(await requireSite(id)),
+      theme: async (id) => themeInfo(await requireSite(id)),
+
+      newChoices: async () => {
+        const choices = await newSiteBackend().choices();
+        return { ...choices, defaults: { php: DEFAULT_PHP, webserver: 'nginx-fpm', database: { ...DEFAULT_DB } } };
+      },
+
+      planNew: async (draft) => {
+        const backend = newSiteBackend();
+        const root = await sitesRoot();
+        const plan = await backend.plan(newSiteInput(draft, PLAN_PASSWORD_PLACEHOLDER), { sitesRoot: root, registry });
+        for (const [id, p] of newSitePlans) if (p.expiresAt < now()) newSitePlans.delete(id);
+        // The sheet plans again while the user types: keep only the most recent previews.
+        while (newSitePlans.size >= 50) newSitePlans.delete(newSitePlans.keys().next().value!);
+        const id = newId('nsplan');
+        newSitePlans.set(id, { plan, draft, sitesRoot: root, expiresAt: now() + planTtl });
+        const view: NewSitePlanView = { ...plan, id, ...(opts.backends.kind === 'demo' ? { demo: true } : {}) };
+        return view;
+      },
+
+      create: async (planId, createOpts = {}) => {
+        const backend = newSiteBackend();
+        const entry = newSitePlans.get(planId);
+        if (!entry) throw new NavetteError('PLAN_NOT_FOUND', 'This preview is no longer available. Check the new site again.');
+        if (entry.expiresAt < now()) {
+          newSitePlans.delete(planId);
+          throw new NavetteError('PLAN_EXPIRED', 'This preview is out of date. Check the new site again.');
+        }
+        const { plan, draft } = entry;
+        if (plan.blockers.length) throw new NavetteError('SITE_CREATE_BLOCKED', `This site cannot be created: ${plan.blockers.join('; ')}`);
+        const password = createOpts.adminPassword;
+        if (draft.source.kind === 'blank' && !password) throw new NavetteError('SITE_CREATE_BAD_INPUT', 'Enter the WordPress admin password.');
+        if (draft.source.kind === 'environment' && password !== undefined) {
+          throw new NavetteError('SITE_CREATE_BAD_INPUT', 'A copy of an environment keeps its own WordPress users: it takes no admin password.');
+        }
+        newSitePlans.delete(planId); // single use
+        const input = newSiteInput(draft, password ?? '');
+        const { sshIdentity } = await settings.get();
+        const job = hub.run(
+          {
+            kind: 'site.create',
+            title: plan.source.kind === 'environment' ? `Create ${plan.name} from ${plan.source.envName}` : `Create ${plan.name}`,
+            meta: { siteId: plan.siteId, action: 'create', source: plan.source.kind, planId },
+            exclusiveKey: siteJobKey(plan.siteId),
+            // Registered before the job starts: masked in every log line, step and error.
+            ...(password ? { secrets: [password] } : {}),
+          },
+          // Core adds the site to the registry only after success; a failure removes what it created.
+          (ctx) => backend.create(plan, input, ctx, { registry, sitesRoot: entry.sitesRoot, sshIdentity }),
+        );
+        void job.done.then(async (snap) => {
+          events.emit({ type: 'sites-changed' });
+          if (snap.status !== 'succeeded') return;
+          const site = await registry.getSite(plan.siteId);
+          if (site) setStatus(site.id, await runtime.status(await shown(site)).catch(() => ({ state: 'unknown' as const })));
+        });
+        return job.snapshot();
+      },
+    },
+
+    import: {
+      planLocal: async () => {
+        lastImportPlan = await local.plan(await registry.listSites());
+        return lastImportPlan;
+      },
+      applyLocal: async (selectedIds): Promise<ImportApplyResult> => {
+        const plan = lastImportPlan ?? (await local.plan(await registry.listSites()));
+        const wanted = new Set(selectedIds);
+        const unknown = selectedIds.filter((id) => !plan.items.some((i) => i.localSiteId === id));
+        if (unknown.length) throw new NavetteError('IMPORT_UNKNOWN_SITE', `Not in the import plan: ${unknown.join(', ')}`);
+        const result = await applyLocalImportPlan({ ...plan, items: plan.items.filter((i) => wanted.has(i.localSiteId)) }, registry);
+        lastImportPlan = undefined;
+        if (result.created.length) events.emit({ type: 'sites-changed' });
+        return {
+          created: result.created,
+          skipped: result.skipped.map((s) => ({ localSiteId: s.item.localSiteId, slug: s.item.site.slug, reason: s.reason })),
+        };
+      },
+    },
+
+    setup: {
+      states: async () => {
+        const out: SetupStateMap = {};
+        await Promise.all(
+          (await registry.listSites()).map(async (site) => {
+            const state: SiteSetupState | undefined = await setup.state(site).catch(() => undefined);
+            if (state) out[site.id] = state;
+          }),
+        );
+        return out;
+      },
+      plan: async (siteId, o: SetupOptions = {}) => {
+        const site = await requireSite(siteId);
+        return setup.plan(site, {
+          sitesRoot: await sitesRoot(),
+          localDir: opts.local.dataDir,
+          ...(o.folderName ? { folderName: o.folderName } : {}),
+          ...(o.dbSource ? { dbSource: o.dbSource } : {}),
+        });
+      },
+      run: async (siteId, o: SetupOptions = {}) => {
+        const site = await requireSite(siteId);
+        const root = await sitesRoot();
+        const job = hub.run(
+          {
+            kind: 'site.adopt',
+            title: o.reimport ? `Re-import ${site.name} database from Local` : `Set up ${site.name} in Navette`,
+            meta: { siteId: site.id, action: 'adopt', reimport: !!o.reimport },
+            exclusiveKey: siteJobKey(site.id),
+          },
+          // Core updates the registry (root, docroot, localUrl, importedFrom) after the rewrite step.
+          (ctx) =>
+            setup.adopt(site, ctx, {
+              sitesRoot: root,
+              localDir: opts.local.dataDir,
+              registry,
+              ...(o.folderName ? { folderName: o.folderName } : {}),
+              ...(o.dbSource ? { dbSource: o.dbSource } : {}),
+              ...(o.reimport ? { reimport: true } : {}),
+            }),
+        );
+        void job.done.then(async (snap) => {
+          // The site may now run from its copy: reload sites, setup states and the runtime status.
+          events.emit({ type: 'sites-changed' });
+          const fresh = await registry.getSite(site.id);
+          if (fresh) setStatus(site.id, await runtime.status(await shown(fresh)).catch(() => ({ state: 'unknown' as const })));
+          if (snap.status === 'succeeded') await refreshThemeAfterDbImport(site.id).catch(() => undefined);
+        });
+        return job.snapshot();
+      },
+    },
+
+    runtime: {
+      health: () => runtime.health(),
+      statusAll: async () => {
+        const map = await runtime.statusAll();
+        const out: RuntimeStatusMap = {};
+        for (const site of await registry.listSites()) {
+          const status = map.get(site.id) ?? { state: 'missing' };
+          statuses.set(site.id, status);
+          out[site.id] = status;
+        }
+        return out;
+      },
+      start: (siteId) => runtimeJob(siteId, 'start'),
+      stop: (siteId) => runtimeJob(siteId, 'stop'),
+      restart: (siteId) => runtimeJob(siteId, 'restart'),
+
+      choices: async (siteId) => {
+        const site = await shown(await requireSite(siteId));
+        const choices = await runtimeEdit().choices(site);
+        return { ...choices, siteId: site.id, defaultHostname: defaultLocalHostname(site.slug), currentHostname: hostnameOf(site.localUrl) };
+      },
+
+      planChange: async (siteId, change) => {
+        const site = await shown(await requireSite(siteId));
+        const plan = await runtimeEdit().plan(site, change);
+        for (const [id, p] of runtimePlans) if (p.expiresAt < now()) runtimePlans.delete(id);
+        // The sheet re-plans while the user picks: keep only the most recent previews.
+        while (runtimePlans.size >= 50) runtimePlans.delete(runtimePlans.keys().next().value!);
+        const id = newId('rtplan');
+        runtimePlans.set(id, { plan, expiresAt: now() + planTtl });
+        return runtimePlanView(id, plan);
+      },
+
+      applyChange: async (siteId, planId) => {
+        const backend = runtimeEdit();
+        const entry = runtimePlans.get(planId);
+        if (!entry || entry.plan.siteId !== siteId) throw new NavetteError('PLAN_NOT_FOUND', 'This preview is no longer available. Check the change again.');
+        if (entry.expiresAt < now()) {
+          runtimePlans.delete(planId);
+          throw new NavetteError('PLAN_EXPIRED', 'This preview is out of date. Check the change again.');
+        }
+        const { plan } = entry;
+        if (plan.blockers.length) throw new NavetteError('RUNTIME_CHANGE_BLOCKED', `This change cannot run: ${plan.blockers.join('; ')}`);
+        const site = await shown(await requireSite(siteId));
+        if (!sameAsPlanned(site, plan.from)) {
+          runtimePlans.delete(planId);
+          throw new NavetteError('PLAN_EXPIRED', `${site.name} changed since this preview. Check the change again.`);
+        }
+        runtimePlans.delete(planId); // single use
+        const job = hub.run(
+          {
+            kind: RUNTIME_JOB_KIND,
+            title: `${site.name}: ${describeRuntimeChange(plan)}`,
+            meta: { siteId: site.id, action: 'runtime-change', change: plan.change, planId },
+            exclusiveKey: siteJobKey(site.id),
+          },
+          // Core snapshots first and updates site.runtime / site.localUrl itself once verified.
+          (ctx) => backend.apply(plan, ctx, { registry }),
+        );
+        void job.done.then(async (snap) => {
+          // A failed (or stopped) change after the snapshot can be reverted while the app runs.
+          const snapshot = snap.status === 'succeeded' ? undefined : restorableSnapshot(snap.error);
+          if (snapshot) runtimeReverts.set(planId, { plan, snapshot });
+          await afterRuntimeEdit(site.id);
+        });
+        return job.snapshot();
+      },
+
+      revertChange: async (siteId, planId) => {
+        const backend = runtimeEdit();
+        const entry = runtimeReverts.get(planId);
+        if (!entry || entry.plan.siteId !== siteId) {
+          throw new NavetteError('RUNTIME_NO_SNAPSHOT', 'Nothing to restore for this change: Navette keeps the snapshot of a failed change only while the app runs.');
+        }
+        const running = entry.jobId ? hub.manager.get(entry.jobId) : undefined;
+        if (running && hub.isActive(running.snapshot())) return running.snapshot();
+        const site = await shown(await requireSite(siteId));
+        const { plan, snapshot } = entry;
+        const job = hub.run(
+          {
+            kind: RUNTIME_JOB_KIND,
+            title: `${site.name}: revert ${describeRuntimeChange(plan)}`,
+            meta: { siteId: site.id, action: 'runtime-revert', change: plan.change, planId, snapshot, revert: true },
+            exclusiveKey: siteJobKey(site.id),
+          },
+          (ctx) => backend.revert(plan, snapshot, ctx, { registry }),
+        );
+        entry.jobId = job.id;
+        void job.done.then(async (snap) => {
+          if (snap.status === 'succeeded') runtimeReverts.delete(planId);
+          await afterRuntimeEdit(site.id);
+        });
+        return job.snapshot();
+      },
+    },
+
+    sync: {
+      plan: async (request: SyncRequest) => {
+        const site = await requireSite(request.siteId);
+        const env = requireEnv(site, request.envId);
+        if (environmentNeedsInstall(env)) {
+          throw new NavetteError('ENV_NEEDS_INSTALL', `Set the WP Engine install name for ${env.name} first.`);
+        }
+        // Demo only: Local's log hint stands in for the remote home URL (the real engine probes it).
+        const hints: SiteHints = await local.hints(site).catch(() => ({}));
+        const remoteUrlHint = env.url ?? hints[env.id]?.urlHint;
+        const wpeApi = await wpeApiFor(env);
+        const { sshIdentity } = await settings.get();
+        const job = hub.run(
+          {
+            kind: 'sync.plan',
+            title: `Preview ${request.direction} ${request.direction === 'pull' ? 'from' : 'to'} ${env.name}`,
+            meta: { siteId: site.id, envId: env.id, action: 'plan', direction: request.direction },
+          },
+          (ctx) => sync.plan({ request, site, env, ...(remoteUrlHint ? { remoteUrlHint } : {}), ...(wpeApi ? { wpeApi } : {}), sshIdentity }, ctx),
+        );
+        const snap = await job.done;
+        if (snap.status !== 'succeeded' || !job.result) {
+          throw new NavetteError(snap.error?.code ?? 'SYNC_PLAN_FAILED', snap.error?.message ?? 'Could not build the preview');
+        }
+        const plan = job.result;
+        // Never let an engine lower protection: core's rule decides.
+        if (requiresConfirmation(request.direction, env)) {
+          plan.requiresConfirmation = true;
+          plan.confirmationPhrase = confirmationPhrase(site, env);
+        }
+        for (const [id, p] of plans) if (p.expiresAt < now()) dropPlan(id);
+        plans.set(plan.id, { plan, expiresAt: now() + planTtl });
+        return plan;
+      },
+
+      execute: async (planId, execOpts) => {
+        const entry = plans.get(planId);
+        if (!entry) throw new NavetteError('PLAN_NOT_FOUND', 'This preview is no longer available. Build a new one.');
+        const plan = entry.plan;
+        if (entry.expiresAt < now()) {
+          dropPlan(planId);
+          throw new NavetteError('PLAN_EXPIRED', 'This preview is out of date. Build a new one.');
+        }
+        if (plan.blockers.length) {
+          throw new NavetteError('SYNC_BLOCKED', `This ${plan.direction} cannot run: ${plan.blockers.join('; ')}`);
+        }
+        // Re-check protection against the registry as it is now, not as it was at preview time.
+        const site = await requireSite(plan.site.id);
+        const env = requireEnv(site, plan.env.id);
+        if (requiresConfirmation(plan.direction, env)) {
+          const phrase = confirmationPhrase(site, env);
+          if (execOpts?.confirmation !== phrase) {
+            throw new NavetteError('CONFIRMATION_REQUIRED', `Type "${phrase}" to push to ${env.name}.`);
+          }
+        }
+        plans.delete(planId); // single use (the backend forgets it once executed)
+        const job = hub.run(
+          {
+            kind: `sync.${plan.direction}`,
+            title:
+              plan.direction === 'pull' ? `Pull ${env.name} → Local · ${site.name}` : `Push Local → ${env.name} · ${site.name}`,
+            meta: { siteId: site.id, envId: env.id, action: plan.direction, planId },
+            exclusiveKey: siteJobKey(site.id),
+          },
+          (ctx) => sync.execute(plan, ctx, execOpts?.confirmation !== undefined ? { confirmation: execOpts.confirmation } : {}),
+        );
+        // The engine writes the history entry; the UI reloads it.
+        void job.done.then(async (snap) => {
+          events.emit({ type: 'history-changed', siteId: site.id });
+          if (plan.direction === 'pull' && snap.status === 'succeeded' && isSyncResult(snap.result) && snap.result.db) {
+            await refreshThemeAfterDbImport(site.id).catch(() => undefined);
+          }
+        });
+        return job.snapshot();
+      },
+
+      tables: async (req) => {
+        const site = await requireSite(req.siteId);
+        const env = requireEnv(site, req.envId);
+        const wpeApi = await wpeApiFor(env);
+        const { sshIdentity } = await settings.get();
+        // A job like any other engine call (it may open the SSH session): hidden in the Activity list.
+        const job = hub.run(
+          { kind: 'sync.tables', title: `List ${req.direction === 'pull' ? env.name : 'local'} tables`, meta: { siteId: site.id, envId: env.id, action: 'tables' } },
+          (ctx) => sync.tables({ site, env, direction: req.direction, ...(wpeApi ? { wpeApi } : {}), sshIdentity }, ctx),
+        );
+        const snap = await job.done;
+        if (snap.status !== 'succeeded' || !job.result) {
+          throw new NavetteError(snap.error?.code ?? 'SYNC_TABLES_FAILED', snap.error?.message ?? 'Could not list the tables');
+        }
+        return job.result;
+      },
+
+      history: async (siteId) => {
+        const site = await requireSite(siteId);
+        const fromLocal = await local.history(site).catch(() => []);
+        const fromNavette = (await sync.history(site, HISTORY_LIMIT).catch(() => [])).map(historyItem);
+        return [...fromNavette, ...fromLocal].sort((a, b) => b.at.localeCompare(a.at)).slice(0, HISTORY_LIMIT);
+      },
+
+      discard: (planId) => {
+        const known = plans.has(planId);
+        if (known) dropPlan(planId);
+        return Promise.resolve(known);
+      },
+    },
+
+    deploy: {
+      detect: async (siteId): Promise<CodeDeployDetection> => {
+        const backend = deployBackend();
+        const site = await shown(await requireSite(siteId));
+        const warnings: string[] = [];
+        const candidates = await backend.detect(site, { onWarning: (w) => warnings.push(w) });
+        return { siteId: site.id, candidates, warnings, ...(opts.backends.kind === 'demo' ? { demo: true } : {}) };
+      },
+
+      plan: async (siteId, envId): Promise<DeployPlanView> => {
+        const backend = deployBackend();
+        const raw = await requireSite(siteId);
+        // A Local import deploys from its copy only (git fetch writes into the checkout's .git).
+        await requireSetUp(raw);
+        const site = await shown(raw);
+        const env = requireEnv(site, envId);
+        if (!env.codeDeploy) throw new NavetteError('DEPLOY_NOT_CONFIGURED', `${env.name} has no code deploy settings: set them in the environment first.`);
+        const job = hub.run(
+          { kind: DEPLOY_PLAN_JOB_KIND, title: `Check the deploy to ${env.name}`, meta: { siteId: site.id, envId: env.id, action: 'deploy-plan' } },
+          (ctx) => backend.plan(site, env, ctx),
+        );
+        const snap = await job.done;
+        if (snap.status !== 'succeeded' || !job.result) {
+          throw new NavetteError(snap.error?.code ?? 'DEPLOY_PLAN_FAILED', snap.error?.message ?? 'Could not check the deploy', {
+            ...(snap.error?.details ? { details: snap.error.details } : {}),
+          });
+        }
+        const plan = job.result;
+        // Never let an engine lower protection: core's rule decides (same as a push).
+        if (requiresConfirmation('push', env)) {
+          plan.requiresConfirmation = true;
+          plan.confirmationPhrase = confirmationPhrase(site, env);
+        }
+        for (const [id, p] of deployPlans) if (p.expiresAt < now()) deployPlans.delete(id);
+        while (deployPlans.size >= 20) deployPlans.delete(deployPlans.keys().next().value!);
+        const id = newId('dplan');
+        deployPlans.set(id, { plan, expiresAt: now() + planTtl });
+        return { ...plan, id, envName: env.name, ...(opts.backends.kind === 'demo' ? { demo: true } : {}) };
+      },
+
+      run: async (planId, runOpts = {}) => {
+        const backend = deployBackend();
+        const entry = deployPlans.get(planId);
+        if (!entry) throw new NavetteError('PLAN_NOT_FOUND', 'This deploy check is no longer available. Check the deploy again.');
+        if (entry.expiresAt < now()) {
+          deployPlans.delete(planId);
+          throw new NavetteError('PLAN_EXPIRED', 'This deploy check is out of date. Check the deploy again.');
+        }
+        const { plan } = entry;
+        if (plan.blockers.length) {
+          const code = plan.behind > 0 ? 'DEPLOY_NOT_FAST_FORWARD' : plan.blockers.every((b) => b.startsWith(GH_PROBLEM_PREFIX)) ? 'DEPLOY_GH_UNAVAILABLE' : 'DEPLOY_BLOCKED';
+          throw new NavetteError(code, `This deploy cannot run: ${plan.blockers.join('; ')}`);
+        }
+        // Re-checked against the registry as it is now, not as it was when the plan was built.
+        const raw = await requireSite(plan.siteId);
+        await requireSetUp(raw);
+        const site = await shown(raw);
+        const env = requireEnv(site, plan.envId);
+        const cd = env.codeDeploy;
+        if (!cd || cd.branch !== plan.branch) {
+          deployPlans.delete(planId);
+          throw new NavetteError('PLAN_EXPIRED', `The code deploy settings of ${env.name} changed since this check. Check the deploy again.`);
+        }
+        if (requiresConfirmation('push', env)) {
+          const phrase = confirmationPhrase(site, env);
+          if (runOpts.confirmation?.trim() !== phrase) throw new NavetteError('CONFIRMATION_REQUIRED', `Type "${phrase}" to deploy to ${env.name}.`);
+        }
+        deployPlans.delete(planId); // single use
+        const job = hub.run(
+          {
+            kind: DEPLOY_JOB_KIND,
+            title: `Deploy ${plan.branch} to ${env.name} · ${site.name}`,
+            meta: { siteId: site.id, envId: env.id, action: 'deploy', planId, repo: plan.repo, branch: plan.branch, sha: plan.localSha },
+            exclusiveKey: siteJobKey(site.id),
+          },
+          // Core re-checks protection and the settings against this live site / environment.
+          (ctx) => backend.deploy(plan, ctx, { site, env, ...(runOpts.confirmation !== undefined ? { confirmation: runOpts.confirmation } : {}) }),
+        );
+        return job.snapshot();
+      },
+    },
+
+    jobs: {
+      list: () => Promise.resolve(hub.list()),
+      subscribe: () => Promise.resolve(hub.replay()),
+      events: (jobId, sinceSeq) => Promise.resolve(hub.events(jobId, sinceSeq)),
+      cancel: (jobId) => Promise.resolve(hub.cancel(jobId)),
+    },
+
+    shell: {
+      open: async (target) => {
+        const s = await settings.get();
+        if (target.kind === 'dataDir') {
+          await shell.open(target, { editorPreference: s.editor, dataDir: opts.dataDir });
+          return;
+        }
+        const site = await requireSite(target.siteId);
+        if (target.kind === 'localOriginal') {
+          // Computed here from the site: the renderer sends its id only.
+          const from = adoptedFrom(await shown(site));
+          if (!from) throw new NavetteError('SHELL_NO_ORIGINAL', `${site.name} was not copied from Local.`);
+          await shell.open(target, { site, localRoot: from.localRoot, editorPreference: s.editor, dataDir: opts.dataDir });
+          return;
+        }
+        if (target.kind === 'deployRun') {
+          // The URL comes from the deploy job itself (result, error details or log), never from the renderer.
+          const snap = hub.manager.get(target.jobId)?.snapshot();
+          if (!snap || snap.kind !== DEPLOY_JOB_KIND || snap.meta?.siteId !== site.id) throw new NavetteError('SHELL_NO_RUN', 'Unknown deploy.');
+          const repo = typeof snap.meta.repo === 'string' ? snap.meta.repo : '';
+          const url = deployRunUrl(snap, hub.events(snap.id), repo);
+          if (!url) throw new NavetteError('SHELL_NO_RUN', 'GitHub has not started a run for this deploy yet.');
+          await shell.open(target, { site, deployRun: { url, repo }, editorPreference: s.editor, dataDir: opts.dataDir });
+          return;
+        }
+        const status = statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined));
+        const hints: SiteHints = target.kind === 'url' ? await local.hints(site).catch(() => ({})) : {};
+        const extraUrls = Object.values(hints)
+          .map((h) => h.urlHint)
+          .filter((u): u is string => !!u);
+        await shell.open(target, {
+          site,
+          ...(status ? { status } : {}),
+          extraUrls,
+          editorPreference: s.editor,
+          dataDir: opts.dataDir,
+        });
+      },
+      openTheme: async (siteId, { target }) => {
+        const site = await requireSite(siteId);
+        // Recomputed here (or reused from the view's recent detection): the renderer sends no path or command.
+        const info = await themeInfo(site, THEME_REUSE_MS);
+        if (!info.theme) throw new NavetteError('THEME_NOT_FOUND', `${site.name} has no theme folder in wp-content/themes.`);
+        await shell.openTheme(target, { site, theme: info.theme, terminal: info.terminal.id });
+      },
+    },
+  };
+  return service;
+}

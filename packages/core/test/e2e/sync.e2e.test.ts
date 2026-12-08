@@ -1,0 +1,427 @@
+/*
+ * Sync engine e2e against test/remotes (ssh-wp = fake WP Engine / SSH host, local-wp = local site).
+ * Gated by NAVETTE_E2E=1. Resets the fake remotes first (./reset.sh) unless NAVETTE_E2E_NO_RESET=1.
+ */
+import { execFile } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { executeSync, inspectDumpFile, planSync, readSyncHistory, SiteSchema, SshTransport, SyncSession } from '../../src/index.js';
+import type { Environment, Site, SyncDeps, SyncPlan, SyncRequest } from '../../src/index.js';
+import { createTestContext } from '../helpers/fake-context.js';
+import { composeFile, localDocroot, localSiteFixture, resetLocalSite } from '../helpers/docker-local-target.js';
+import type { DockerLocalTarget } from '../helpers/docker-local-target.js';
+
+const run = promisify(execFile);
+const E2E = process.env.NAVETTE_E2E === '1';
+const REMOTES = path.dirname(composeFile);
+const REMOTE_ROOT = '/sites/testsite';
+const REMOTE_URL = 'http://localhost:8081';
+const LOCAL_URL = 'http://localhost:8083';
+
+interface Conn {
+  sshWp: { host: string; port: number; user: string; keyPath: string; root: string; url: string };
+}
+
+/** Run a command in ssh-wp as the site user (independent of the code under test). */
+async function remote(cmd: string): Promise<string> {
+  const { stdout } = await run('docker', ['compose', '-f', composeFile, 'exec', '-T', '-u', 'testsite', 'ssh-wp', 'bash', '-c', cmd], {
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return stdout;
+}
+const remoteWp = (args: string): Promise<string> => remote(`cd ${REMOTE_ROOT} && wp ${args}`);
+
+async function remoteState(): Promise<string> {
+  const files = await remote(`cd ${REMOTE_ROOT} && find . -type f ! -path './_wpeprivate/*' -print0 | sort -z | xargs -0 md5sum | md5sum`);
+  const tables = (await remoteWp('db tables --all-tables-with-prefix')).trim().split('\n').join(',');
+  const db = await remoteWp(`db query "CHECKSUM TABLE ${tables}" --skip-column-names`);
+  return files + db;
+}
+
+async function localFilesHash(dir: string): Promise<string> {
+  const h = createHash('sha256');
+  const walk = async (d: string): Promise<void> => {
+    const entries = (await readdir(d, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (e.isFile()) h.update(p).update(await readFile(p));
+    }
+  };
+  await walk(dir);
+  return h.digest('hex');
+}
+
+async function localState(target: DockerLocalTarget): Promise<string> {
+  const tables = (await target.wp(['db', 'tables', '--all-tables-with-prefix'])).stdout.trim().split('\n').join(',');
+  const db = (await target.wp(['db', 'query', `CHECKSUM TABLE ${tables}`, '--skip-column-names'])).stdout;
+  return (await localFilesHash(localDocroot)) + db;
+}
+
+async function processesUsing(marker: string): Promise<string[]> {
+  try {
+    const { stdout } = await run('pgrep', ['-fl', marker]);
+    return stdout.trim().split('\n').filter(Boolean);
+  } catch {
+    return []; // pgrep exits 1 when nothing matches
+  }
+}
+
+describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
+  let site: Site;
+  let envWpe: Environment;
+  let envSsh: Environment;
+  let envProd: Environment;
+  let local: DockerLocalTarget;
+  let dataDir: string;
+  let controlDir: string;
+  const timings: Record<string, number> = {};
+
+  const deps = (env: Environment, extra: Partial<SyncDeps> = {}): SyncDeps => ({
+    site,
+    env,
+    local,
+    dataDir,
+    transportOptions: { ssh: { controlDir, tmpDir: path.join(dataDir, 'scratch') } },
+    ...extra,
+  });
+  const request = (env: Environment, direction: 'pull' | 'push', r: Partial<SyncRequest>): SyncRequest => ({
+    siteId: site.id,
+    envId: env.id,
+    direction,
+    ...r,
+  });
+  const timed = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const t0 = Date.now();
+    try {
+      return await fn();
+    } finally {
+      timings[name] = Date.now() - t0;
+    }
+  };
+
+  beforeAll(async () => {
+    if (process.env.NAVETTE_E2E_NO_RESET !== '1') {
+      await timed('reset remotes', () => run(path.join(REMOTES, 'reset.sh'), { maxBuffer: 64 * 1024 * 1024 }));
+    }
+    const conn = JSON.parse(readFileSync(path.join(REMOTES, 'connection.json'), 'utf8')) as Conn;
+    const ssh = {
+      identityFile: conn.sshWp.keyPath,
+      options: { IdentityAgent: 'none', StrictHostKeyChecking: 'no', UserKnownHostsFile: '/dev/null' },
+    };
+    envWpe = {
+      id: 'env-wpe',
+      name: 'staging',
+      url: REMOTE_URL,
+      host: { type: 'wpengine', install: 'testsite', gateway: { host: conn.sshWp.host, port: conn.sshWp.port, user: conn.sshWp.user }, ssh },
+    };
+    envSsh = {
+      id: 'env-ssh',
+      name: 'development',
+      host: { type: 'ssh', host: conn.sshWp.host, port: conn.sshWp.port, user: conn.sshWp.user, root: conn.sshWp.root, ssh },
+    };
+    envProd = { ...envWpe, id: 'env-prod', name: 'production' };
+    site = SiteSchema.parse({ ...localSiteFixture(), environments: [envWpe, envSsh, envProd] });
+    dataDir = await mkdtemp(path.join(tmpdir(), 'navette-sync-e2e-'));
+    controlDir = await mkdtemp(path.join(tmpdir(), 'nvcm-'));
+    local = await timed('reset local', () => resetLocalSite());
+  });
+
+  afterAll(async () => {
+    console.log('e2e timings (ms):', JSON.stringify(timings, null, 1));
+    await rm(dataDir, { recursive: true, force: true });
+    await rm(controlDir, { recursive: true, force: true });
+  });
+
+  it('pulls files + DB through the wpengine host type (gateway override)', async () => {
+    const ctx = createTestContext();
+    // Look-alike hosts next to the real one, in a serialized option: host-boundary search-replace (T2).
+    const lookalike = {
+      real: `${REMOTE_URL}/x`,
+      json: 'http:\\/\\/localhost:8081\\/j',
+      alike: ['http://localhost:80812/x', '//localhost:8081.nip.io/y', 'http://localhost:8081-old/z'],
+    };
+    await remoteWp(`option update navette_lookalike '${JSON.stringify(lookalike)}' --format=json`);
+    const plan = await timed('plan pull wpe', () =>
+      planSync(request(envWpe, 'pull', { files: { paths: [] }, db: { mode: 'full' } }), deps(envWpe), ctx),
+    );
+    expect(plan.blockers).toEqual([]);
+    expect(plan.remote.root).toBe(REMOTE_ROOT);
+    expect(plan.remote.url).toBe(REMOTE_URL);
+    expect(plan.local.url).toBe(LOCAL_URL);
+    // WP core is identical on both sides (same image, same mtimes): only theme + uploads differ.
+    expect(plan.files!.counts.add).toBeGreaterThanOrEqual(4);
+    expect(plan.files!.counts.delete).toBe(0);
+    expect(plan.files!.entries.some((e) => e.path === 'wp-content/themes/navette-test/style.css')).toBe(true);
+    expect(plan.files!.entries.some((e) => e.path === 'wp-config.php')).toBe(false);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//localhost:8081', to: '//localhost:8083', boundary: 'host' });
+    expect(plan.db!.searchReplace).toContainEqual({ from: REMOTE_ROOT, to: '/var/www/html' });
+    expect(plan.requiresConfirmation).toBe(false);
+    expect(JSON.parse(JSON.stringify(plan))).toEqual(plan); // serializable
+
+    const wpConfigBefore = await readFile(path.join(localDocroot, 'wp-config.php'), 'utf8');
+    const result = await timed('execute pull wpe (files+db)', () => executeSync(plan, ctx, deps(envWpe)));
+    expect(result.verification.ok).toBe(true);
+    expect(result.backups.map((b) => b.kind)).toContain('local-db-snapshot');
+    expect(result.files!.counts.add).toBe(plan.files!.counts.add);
+
+    const html = await (await fetch(`${LOCAL_URL}/`)).text();
+    expect(html).toContain('SSH Remote Alpha Post');
+    const ser = JSON.parse((await local.wp(['option', 'get', 'navette_serialized', '--format=json'])).stdout) as {
+      url: string;
+      nested: { a: string; b: unknown[] };
+    };
+    expect(ser.url).toBe(LOCAL_URL);
+    expect(ser.nested.a).toBe(LOCAL_URL);
+    expect(ser.nested.b[2]).toBe(LOCAL_URL);
+    const alike = JSON.parse((await local.wp(['option', 'get', 'navette_lookalike', '--format=json'])).stdout) as typeof lookalike;
+    expect(alike).toEqual({ real: `${LOCAL_URL}/x`, json: 'http:\\/\\/localhost:8083\\/j', alike: lookalike.alike });
+    const markers = await local.wp(['db', 'query', "SELECT COUNT(*) FROM wp_options WHERE LOCATE('__NAVETTE_SR_', option_value) > 0", '--skip-column-names']);
+    expect(markers.stdout.trim()).toBe('0');
+    expect((await local.wp(['option', 'get', 'home'])).stdout.trim()).toBe(LOCAL_URL);
+    expect((await local.wp(['option', 'get', 'siteurl'])).stdout.trim()).toBe(LOCAL_URL);
+    expect(await readFile(path.join(localDocroot, 'wp-config.php'), 'utf8')).toBe(wpConfigBefore);
+    expect(existsSync(path.join(localDocroot, 'wp-content/themes/navette-test/style.css'))).toBe(true);
+
+    const history = await readSyncHistory(dataDir, site.id);
+    expect(history[0]).toMatchObject({ status: 'succeeded', direction: 'pull', envName: 'staging' });
+    expect(await processesUsing(controlDir)).toEqual([]);
+    expect(await readdir(controlDir)).toEqual([]);
+  });
+
+  it('pulls selected paths + DB through the ssh host type', async () => {
+    local = await resetLocalSite();
+    const ctx = createTestContext();
+    const plan = await planSync(
+      request(envSsh, 'pull', { files: { paths: ['wp-content/themes/navette-test'] }, db: { mode: 'full' } }),
+      deps(envSsh),
+      ctx,
+    );
+    expect(plan.files!.entries.every((e) => e.path.startsWith('wp-content/'))).toBe(true);
+    expect(plan.files!.counts.add).toBe(3);
+    const result = await timed('execute pull ssh (theme+db)', () => executeSync(plan, ctx, deps(envSsh)));
+    expect(result.verification.ok).toBe(true);
+    expect(await (await fetch(`${LOCAL_URL}/`)).text()).toContain('SSH Remote Alpha Post');
+    expect(existsSync(path.join(localDocroot, 'wp-content/themes/navette-test/index.php'))).toBe(true);
+    expect(result.files!.counts).toMatchObject({ add: 3, update: 0, delete: 0 });
+  });
+
+  it('a full DB pull drops local tables with the site prefix that the remote lacks; tables mode leaves them', async () => {
+    const localTablesNow = async (): Promise<string[]> => (await local.wp(['db', 'tables', '--all-tables'])).stdout.trim().split('\n');
+    await local.wp(['db', 'query', 'CREATE TABLE wp_navette_stale (id int); CREATE TABLE legacy_navette_keep (id int);']);
+    const ctx = createTestContext();
+    const plan = await planSync(request(envSsh, 'pull', { db: { mode: 'full' } }), deps(envSsh), ctx);
+    expect(plan.blockers).toEqual([]);
+    expect(plan.db).toMatchObject({ dropLocalTables: ['wp_navette_stale'], keptLocalTables: ['legacy_navette_keep'] });
+    expect(plan.warnings.join('\n')).toMatch(/will be DROPPED \(snapshot kept\): wp_navette_stale/);
+    const result = await timed('execute full DB pull with a stale table', () => executeSync(plan, ctx, deps(envSsh)));
+    expect(result.verification.ok).toBe(true);
+    expect(result.db!.droppedTables).toEqual(['wp_navette_stale']);
+    let tables = await localTablesNow();
+    expect(tables).not.toContain('wp_navette_stale');
+    expect(tables).toContain('legacy_navette_keep');
+    expect(tables.filter((t) => t.startsWith('wp_')).sort()).toEqual(
+      (await remoteWp('db tables --all-tables-with-prefix')).trim().split('\n').sort(),
+    );
+
+    // tables mode: import only, other local tables untouched
+    await local.wp(['db', 'query', 'CREATE TABLE wp_navette_stale (id int)']);
+    const plan2 = await planSync(request(envSsh, 'pull', { db: { mode: 'tables', include: ['wp_options'] } }), deps(envSsh), ctx);
+    expect(plan2.db!.dropLocalTables).toBeUndefined();
+    await executeSync(plan2, ctx, deps(envSsh));
+    tables = await localTablesNow();
+    expect(tables).toContain('wp_navette_stale');
+    await local.wp(['db', 'query', 'DROP TABLE wp_navette_stale, legacy_navette_keep']);
+  });
+
+  it('pushes local changes (files + DB) back with a pre-push backup', async () => {
+    const ctx = createTestContext();
+    // Local is a copy of the remote (previous test). Make local changes.
+    await local.wp(['post', 'create', '--post_status=publish', '--post_title=Pushed From Local Post', `--post_content=See ${LOCAL_URL}/about/`]);
+    const theme = path.join(localDocroot, 'wp-content/themes/navette-test');
+    await writeFile(path.join(theme, 'pushed.txt'), 'pushed from local\n');
+    await writeFile(path.join(theme, 'style.css'), '/*\nTheme Name: Navette Test\nVersion: 2.0\n*/\n');
+
+    const plan = await planSync(request(envSsh, 'push', { files: { paths: ['wp-content/themes'] }, db: { mode: 'full' } }), deps(envSsh), ctx);
+    expect(plan.requiresConfirmation).toBe(false);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//localhost:8083', to: '//localhost:8081', boundary: 'host' });
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: 'wp-content/themes/navette-test/pushed.txt', action: 'add' }));
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: 'wp-content/themes/navette-test/style.css', action: 'update' }));
+
+    const result = await timed('execute push ssh (themes+db)', () => executeSync(plan, ctx, deps(envSsh)));
+    expect(result.verification.ok).toBe(true);
+
+    const html = await (await fetch(`${REMOTE_URL}/`)).text();
+    expect(html).toContain('Pushed From Local Post');
+    expect((await remoteWp('option get home')).trim()).toBe(REMOTE_URL);
+    expect((await remoteWp('option get siteurl')).trim()).toBe(REMOTE_URL);
+    const ser = JSON.parse(await remoteWp('option get navette_serialized --format=json')) as { url: string; nested: { b: unknown[] } };
+    expect(ser.url).toBe(REMOTE_URL);
+    expect(ser.nested.b[2]).toBe(REMOTE_URL);
+    const content = await remoteWp('post list --title="Pushed From Local Post" --field=post_content');
+    expect(content).toContain(`${REMOTE_URL}/about/`);
+    expect(await remote(`cat ${REMOTE_ROOT}/wp-content/themes/navette-test/pushed.txt`)).toBe('pushed from local\n');
+
+    const dbBackup = result.backups.find((b) => b.kind === 'remote-db')!;
+    expect(dbBackup.path).toMatch(/-development-pre-push\.sql\.gz$/);
+    const info = await inspectDumpFile(dbBackup.path!);
+    expect(info).toMatchObject({ complete: true, hasCreateTable: true });
+    const filesBackup = result.backups.find((b) => b.kind === 'remote-files')!;
+    expect(await readFile(path.join(filesBackup.path!, 'wp-content/themes/navette-test/style.css'), 'utf8')).toContain('Theme Name: Navette Test');
+    // no remote temp files left
+    expect((await remote(`ls -A /home/testsite/.navette-tmp 2>/dev/null || true`)).trim()).toBe('');
+  });
+
+  it('dry runs change nothing on either side', async () => {
+    const ctx = createTestContext();
+    await writeFile(path.join(localDocroot, 'wp-content/themes/navette-test/local-only.txt'), 'x');
+    await remote(`echo y > ${REMOTE_ROOT}/wp-content/themes/navette-test/remote-only.txt`);
+    const beforeRemote = await remoteState();
+    const beforeLocal = await localState(local);
+    for (const direction of ['pull', 'push'] as const) {
+      for (const env of [envSsh, envProd]) {
+        const plan = await planSync(
+          request(env, direction, { files: { paths: [], delete: true }, db: { mode: 'full' }, dryRun: true }),
+          deps(env),
+          ctx,
+        );
+        expect(plan.files!.counts.delete).toBeGreaterThan(0);
+        await expect(executeSync(plan, ctx, deps(env))).rejects.toMatchObject({ code: 'SYNC_DRY_RUN' });
+      }
+    }
+    expect(await remoteState()).toBe(beforeRemote);
+    expect(await localState(local)).toBe(beforeLocal);
+  });
+
+  it('refuses a push to a protected environment without the exact phrase', async () => {
+    const ctx = createTestContext();
+    const plan = await planSync(request(envProd, 'push', { db: { mode: 'full' } }), deps(envProd), ctx);
+    expect(plan.requiresConfirmation).toBe(true);
+    expect(plan.confirmationPhrase).toBe('testsite');
+    const before = await remoteState();
+    await expect(executeSync(plan, ctx, deps(envProd))).rejects.toMatchObject({ code: 'SYNC_CONFIRMATION_REQUIRED' });
+    await expect(executeSync(plan, ctx, { ...deps(envProd), confirmation: 'production' })).rejects.toMatchObject({
+      code: 'SYNC_CONFIRMATION_MISMATCH',
+    });
+    // A tampered plan cannot lower the protection.
+    const tampered: SyncPlan = { ...plan, requiresConfirmation: false };
+    await expect(executeSync(tampered, ctx, deps(envProd))).rejects.toMatchObject({ code: 'SYNC_CONFIRMATION_REQUIRED' });
+    expect(await remoteState()).toBe(before);
+  });
+
+  it('honours --delete in both directions and backs up what it deletes', async () => {
+    const ctx = createTestContext();
+    const themeRel = 'wp-content/themes/navette-test';
+    // pull without delete keeps local-only files
+    let plan = await planSync(request(envSsh, 'pull', { files: { paths: [themeRel] } }), deps(envSsh), ctx);
+    expect(plan.files!.counts.delete).toBe(0);
+    await executeSync(plan, ctx, deps(envSsh));
+    expect(existsSync(path.join(localDocroot, themeRel, 'local-only.txt'))).toBe(true);
+    expect(existsSync(path.join(localDocroot, themeRel, 'remote-only.txt'))).toBe(true);
+
+    // pull with delete removes them and keeps a tar.gz backup
+    await writeFile(path.join(localDocroot, themeRel, 'local-only.txt'), 'local only');
+    plan = await planSync(request(envSsh, 'pull', { files: { paths: [themeRel], delete: true } }), deps(envSsh), ctx);
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: `${themeRel}/local-only.txt`, action: 'delete' }));
+    let result = await executeSync(plan, ctx, deps(envSsh));
+    expect(existsSync(path.join(localDocroot, themeRel, 'local-only.txt'))).toBe(false);
+    const tarball = result.backups.find((b) => b.kind === 'local-files')!.path!;
+    const { stdout: listing } = await run('tar', ['-tzf', tarball]);
+    expect(listing).toContain(`${themeRel}/local-only.txt`);
+
+    // push with delete removes remote-only files and downloads them first
+    await remote(`echo remote > ${REMOTE_ROOT}/${themeRel}/remote-extra.txt`);
+    plan = await planSync(request(envSsh, 'push', { files: { paths: [themeRel], delete: true } }), deps(envSsh), ctx);
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: `${themeRel}/remote-extra.txt`, action: 'delete' }));
+    result = await executeSync(plan, ctx, deps(envSsh));
+    expect((await remote(`test -e ${REMOTE_ROOT}/${themeRel}/remote-extra.txt && echo yes || echo no`)).trim()).toBe('no');
+    const dir = result.backups.find((b) => b.kind === 'remote-files')!.path!;
+    expect(await readFile(path.join(dir, themeRel, 'remote-extra.txt'), 'utf8')).toBe('remote\n');
+    // wp-config.php and _wpeprivate are never deleted
+    expect((await remote(`test -e ${REMOTE_ROOT}/wp-config.php && echo yes`)).trim()).toBe('yes');
+  });
+
+  it('shares one ssh master between plan and execute in a session', async () => {
+    const ctx = createTestContext();
+    const session = new SyncSession(deps(envSsh));
+    try {
+      const plan = await session.plan(request(envSsh, 'pull', { files: { paths: ['wp-content/themes/navette-test'] } }), ctx);
+      expect((await readdir(controlDir)).length).toBe(1);
+      await session.execute(plan, ctx);
+      expect(ctx.lines.filter((l) => l.includes('Connecting to')).length).toBe(1);
+    } finally {
+      await session.close();
+    }
+    expect(await readdir(controlDir)).toEqual([]);
+  });
+
+  it('cancelling a push mid-transfer leaves no processes and no remote temp files', async () => {
+    const big = path.join(localDocroot, 'wp-content/uploads/navette-big.bin');
+    await mkdir(path.dirname(big), { recursive: true });
+    await writeFile(big, randomBytes(24 * 1024 * 1024));
+    const ctx = createTestContext();
+    const slow = { transportOptions: { ssh: { controlDir, tmpDir: path.join(dataDir, 'scratch'), extraRsyncArgs: ['--bwlimit=1000'] } } };
+    const plan = await planSync(request(envSsh, 'push', { files: { paths: ['wp-content/uploads'] }, db: { mode: 'full' } }), deps(envSsh, slow), ctx);
+    const running = executeSync(plan, ctx, deps(envSsh, slow));
+    // wait until rsync is actually sending the big file
+    const t0 = Date.now();
+    while (Date.now() - t0 < 60_000) {
+      const tmpFiles = await remote(`find ${REMOTE_ROOT}/wp-content/uploads -name '.navette-big.bin.*' | wc -l`).catch(() => '0');
+      if (Number(tmpFiles.trim()) > 0) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    ctx.abort();
+    await expect(running).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(await processesUsing(controlDir)).toEqual([]);
+    expect((await remote(`find ${REMOTE_ROOT} -name '.navette-big.bin.*' | wc -l`)).trim()).toBe('0');
+    expect((await remote(`test -e ${REMOTE_ROOT}/wp-content/uploads/navette-big.bin && echo yes || echo no`)).trim()).toBe('no');
+    expect((await remote(`ls -A /home/testsite/.navette-tmp 2>/dev/null; ls -A ${REMOTE_ROOT}/_wpeprivate 2>/dev/null; ps -eo args | grep -c '[r]sync --server' || true`)).trim()).toBe('0');
+    const history = await readSyncHistory(dataDir, site.id, { limit: 1 });
+    expect(history[0]?.status).toBe('cancelled');
+    expect(await stat(path.join(dataDir, 'tmp')).then((s) => s.isDirectory())).toBe(true);
+    expect(await readdir(path.join(dataDir, 'tmp'))).toEqual([]);
+    await rm(big, { force: true });
+  });
+
+  it('cancelling a pull mid-transfer leaves no processes and no partial local files', async () => {
+    await remote(`head -c 25165824 /dev/urandom > ${REMOTE_ROOT}/wp-content/uploads/navette-big-remote.bin`);
+    const ctx = createTestContext();
+    const slow = { transportOptions: { ssh: { controlDir, tmpDir: path.join(dataDir, 'scratch'), extraRsyncArgs: ['--bwlimit=1000'] } } };
+    const plan = await planSync(request(envSsh, 'pull', { files: { paths: ['wp-content/uploads'] } }), deps(envSsh, slow), ctx);
+    const uploads = path.join(localDocroot, 'wp-content/uploads');
+    const running = executeSync(plan, ctx, deps(envSsh, slow));
+    const partial = async (): Promise<string[]> => (await readdir(uploads).catch(() => [])).filter((n) => n.startsWith('.navette-big-remote.bin'));
+    const t0 = Date.now();
+    while (Date.now() - t0 < 60_000 && (await partial()).length === 0) await new Promise((r) => setTimeout(r, 200));
+    expect((await partial()).length).toBe(1); // rsync's temp file exists mid-transfer
+    ctx.abort();
+    await expect(running).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 1500));
+    expect(await processesUsing(controlDir)).toEqual([]);
+    expect(await partial()).toEqual([]);
+    expect(existsSync(path.join(uploads, 'navette-big-remote.bin'))).toBe(false);
+    expect((await remote(`ps -eo args | grep -c '[r]sync --server' || true`)).trim()).toBe('0');
+    await remote(`rm -f ${REMOTE_ROOT}/wp-content/uploads/navette-big-remote.bin`);
+  });
+
+  it('restricted-shell fallback: DB export through a private remote file, removed afterwards', async () => {
+    const ctx = createTestContext();
+    const t = new SshTransport(envWpe, { controlDir, tmpDir: path.join(dataDir, 'scratch'), dbExportStrategy: 'file' });
+    const dest = path.join(dataDir, 'fallback.sql.gz');
+    try {
+      await timed('db export via _wpeprivate file', () => t.dbExport(dest, ctx));
+    } finally {
+      await t.close();
+    }
+    expect(await inspectDumpFile(dest)).toMatchObject({ complete: true, hasCreateTable: true });
+    expect(ctx.lines.join('\n')).toMatch(/exported through \/sites\/testsite\/_wpeprivate\/navette-/);
+    expect((await remote(`ls -A ${REMOTE_ROOT}/_wpeprivate`)).trim()).toBe('');
+    expect(await processesUsing(controlDir)).toEqual([]);
+  });
+});

@@ -1,0 +1,220 @@
+/*
+ * Pluggable engines behind the desktop service: `demo` (in-memory, ./demo) or `real` (core's
+ * DdevRuntime + SyncSession, ./real). Selected in ./select.ts. Both speak core's types
+ * (SyncPlan, SyncResult, SyncHistoryEntry), so swapping is a wiring change only.
+ */
+import type {
+  AdoptPlan,
+  AdoptResult,
+  CodeDeployCandidate,
+  DbTableInfo,
+  DeployPlan,
+  DeployResult,
+  Environment,
+  JobContext,
+  LocalDbSource,
+  LocalTarget,
+  NewSiteInput,
+  NewSitePlan,
+  NewSiteResult,
+  RuntimeChange,
+  RuntimeChangePlan,
+  RuntimeChangeResult,
+  RuntimeChoices,
+  RuntimeProvider,
+  Site,
+  SiteRegistry,
+  SiteSetupState,
+  SshIdentitySettings,
+  SshIdentityStatus,
+  SyncDirection,
+  SyncHistoryEntry,
+  SyncPlan,
+  SyncRequest,
+  SyncResult,
+  WpeApiClient,
+  WpeApiSettings,
+} from '@navette/core';
+import type { BackendKind } from '../../shared/types.js';
+
+/** The part of core's RuntimeProvider the desktop uses (DdevRuntime satisfies it as is). */
+export type RuntimeBackend = Pick<RuntimeProvider, 'health' | 'status' | 'statusAll' | 'start' | 'stop' | 'restart'> & {
+  /** WP-CLI on a running site (active theme detection). The demo runtime has none: its sites never really run. */
+  localTarget?(site: Site): LocalTarget;
+};
+
+export interface SyncPlanInput {
+  request: SyncRequest;
+  site: Site;
+  env: Environment;
+  /** Demo only (env.url, else Local's log hint). The real engine probes the remote's home URL. */
+  remoteUrlHint?: string;
+  /** WP Engine API client when credentials are configured (WP Engine environments only): plan.wpeApi, backup point, purge. */
+  wpeApi?: WpeApiHandle;
+  /** Navette's SSH identity from the settings (environments in `navette` identity mode). Absent: core's defaults. */
+  sshIdentity?: SshIdentitySettings;
+}
+
+/** A WP Engine API client plus a non-secret fingerprint of the settings it was built from (session pool key). */
+export interface WpeApiHandle {
+  client: WpeApiClient;
+  key: string;
+}
+
+export interface SyncTablesInput {
+  site: Site;
+  env: Environment;
+  direction: SyncDirection;
+  /** Same as SyncPlanInput.wpeApi: the session these tables open is reused by the preview. */
+  wpeApi?: WpeApiHandle;
+  /** Same as SyncPlanInput.sshIdentity. */
+  sshIdentity?: SshIdentitySettings;
+}
+
+export interface SyncBackend {
+  /** Build the preview (SyncSession.plan). Must not change anything on either side. */
+  plan(input: SyncPlanInput, ctx: JobContext): Promise<SyncPlan>;
+  /** Run a plan returned by `plan` (SyncSession.execute). The engine re-checks the confirmation. */
+  execute(plan: SyncPlan, ctx: JobContext, opts: { confirmation?: string }): Promise<SyncResult & { demo?: boolean }>;
+  /** Tables of the source database of a direction (SyncSession.sourceTables). */
+  tables(input: SyncTablesInput, ctx: JobContext): Promise<DbTableInfo[]>;
+  /** Sync history of a site, newest first (readSyncHistory). */
+  history(site: Site, limit: number): Promise<SyncHistoryEntry[]>;
+  /** Forget a plan that will not run (closes its SSH session). */
+  discard?(planId: string): Promise<void>;
+  /** Close open sessions (app quit). */
+  dispose?(): Promise<void>;
+}
+
+export interface SetupPlanInput {
+  /** Expanded (absolute) sites folder from the settings. */
+  sitesRoot: string;
+  /** Local's data folder (sites.json, run/): read only. */
+  localDir?: string;
+  folderName?: string;
+  dbSource?: LocalDbSource;
+}
+
+export interface SetupRunInput extends SetupPlanInput {
+  /** Core updates root / docroot / localUrl / importedFrom itself after the rewrite step. */
+  registry: Pick<SiteRegistry, 'updateSite'>;
+  reimport?: boolean;
+}
+
+/** "Set Up in Navette" (core: siteSetupState, planAdoptLocalSite, adoptLocalSite). */
+export interface SetupBackend {
+  /** Filesystem only: never calls DDEV or Docker. */
+  state(site: Site): Promise<SiteSetupState>;
+  /** Dry run: writes nothing, starts nothing. */
+  plan(site: Site, input: SetupPlanInput): Promise<AdoptPlan>;
+  /** The adopt job body (copy, configure, start, import, rewrite, verify). */
+  adopt(site: Site, ctx: JobContext, input: SetupRunInput): Promise<AdoptResult & { demo?: boolean }>;
+  /**
+   * Demo only: the site as the simulated setup left it (copy path, importedFrom.localRoot). Nothing
+   * is written anywhere; the real backend lets core update the registry instead.
+   */
+  view?(site: Site): Promise<Site>;
+}
+
+/**
+ * WP Engine API credentials (core secrets/ + wpengine/). Real: 1Password `op`, macOS `security`, HTTPS.
+ * Demo: fake accounts and installs, an in-memory "keychain"; never runs op/security nor calls the API.
+ */
+export interface WpeBackend {
+  /** API client for stored settings (secrets are resolved lazily, on the first call). */
+  createClient(settings: WpeApiSettings): WpeApiClient;
+  keychainSetPassword(service: string, account: string, password: string): Promise<void>;
+  /** Resolves false when no such item existed. */
+  keychainDeletePassword(service: string, account: string): Promise<boolean>;
+  /** Forget cached secret values (references changed). */
+  clearSecretCache(): void;
+  /** Mask any secret value this backend resolved (defence in depth: core never puts one in a message). */
+  redact(text: string): string;
+}
+
+/**
+ * Navette's SSH identity for Settings > Connections. Real: core's `sshIdentityStatus` (stats the
+ * .pub and the agent socket, fingerprints a Navette-owned .pub). Demo: simulated, never touches the filesystem.
+ */
+export interface SshIdentityBackend {
+  status(settings: SshIdentitySettings): Promise<SshIdentityStatus>;
+}
+
+export interface RuntimeEditInput {
+  /** Core updates `site.runtime` / `site.localUrl` itself once the change is verified (real backend). */
+  registry: Pick<SiteRegistry, 'updateSite'>;
+}
+
+/**
+ * PHP / database / local URL edits of a set-up site (core: runtimeChoices, planRuntimeChange,
+ * applyRuntimeChange, revertRuntimeChange). Demo: simulated in memory, shown through `view()`.
+ */
+export interface RuntimeEditBackend {
+  /** What the installed DDEV supports (static table per DDEV version). */
+  choices(site: Site): Promise<RuntimeChoices>;
+  /** Read-only: starts nothing, writes nothing. */
+  plan(site: Site, change: RuntimeChange): Promise<RuntimeChangePlan>;
+  /** The `site.runtime` job body: snapshot first; a failure carries `error.details.snapshot`. */
+  apply(plan: RuntimeChangePlan, ctx: JobContext, input: RuntimeEditInput): Promise<RuntimeChangeResult & { demo?: boolean }>;
+  /** Undo a failed change with its pre-change snapshot (config back to `plan.from`, restore). */
+  revert(plan: RuntimeChangePlan, snapshot: string, ctx: JobContext, input: RuntimeEditInput): Promise<{ site: Site; demo?: boolean }>;
+  /** Demo only: the site with its simulated runtime / local URL (the registry is never written). */
+  view?(site: Site): Promise<Site>;
+}
+
+export interface NewSitePlanInput {
+  /** Expanded (absolute) sites folder from the settings. */
+  sitesRoot: string;
+  /** Slug checks (plan); core adds the site to it only once everything succeeded (create). */
+  registry: SiteRegistry;
+}
+
+export interface NewSiteRunInput extends NewSitePlanInput {
+  /** Navette's SSH identity from the settings (clone of an environment in `navette` identity mode). */
+  sshIdentity?: SshIdentitySettings;
+}
+
+/**
+ * New site (core: runtimeChoices, planNewSite, createSite). Real: a folder in the sites folder,
+ * DDEV, wordpress.org or a full pull. Demo: simulated, never touches the disk, DDEV or a server;
+ * the site it "creates" is added to the registry like a real one (demo data dir).
+ */
+export interface NewSiteBackend {
+  /** What the installed DDEV supports (static table per DDEV version). */
+  choices(): Promise<RuntimeChoices>;
+  /** Read-only: writes nothing, starts nothing, never connects to the environment. */
+  plan(input: NewSiteInput, opts: NewSitePlanInput): Promise<NewSitePlan>;
+  /** The `site.create` job body. The admin password (blank sites) is in `input`: a job secret. */
+  create(plan: NewSitePlan, input: NewSiteInput, ctx: JobContext, opts: NewSiteRunInput): Promise<NewSiteResult & { demo?: boolean }>;
+}
+
+/**
+ * Git deploy of an environment's code (core: detectCodeDeploy, planDeploy, deploy). Real: local git,
+ * `git push` (fast-forward only) and the GitHub CLI. Demo: simulated, never runs git or gh, nor touches
+ * the network.
+ */
+export interface DeployBackend {
+  /** Read-only scan of the site's git checkouts; scan-level problems go to `onWarning`. */
+  detect(site: Site, opts: { onWarning: (warning: string) => void }): Promise<CodeDeployCandidate[]>;
+  /** Read-only plan (`git fetch origin <branch>` at most, `gh auth status`): nothing is pushed. */
+  plan(site: Site, env: Environment, ctx: JobContext): Promise<DeployPlan>;
+  /** The `site.deploy` job body. `site` / `env` are the live ones: protection and settings are re-checked. */
+  deploy(plan: DeployPlan, ctx: JobContext, opts: { confirmation?: string; site: Site; env: Environment }): Promise<DeployResult & { demo?: boolean }>;
+}
+
+export interface Backends {
+  kind: BackendKind;
+  runtime: RuntimeBackend;
+  sync: SyncBackend;
+  setup: SetupBackend;
+  /** Absent (tests): runtime edits report RUNTIME_EDIT_UNAVAILABLE; nothing is called. */
+  runtimeEdit?: RuntimeEditBackend;
+  /** Absent (tests): new sites report NEW_SITE_UNAVAILABLE; nothing is called. */
+  newSite?: NewSiteBackend;
+  /** Absent (tests): every WP Engine API action reports the API as unavailable; nothing is called. */
+  wpe?: WpeBackend;
+  /** Absent (tests): Settings > Connections reports the identity status as unavailable. */
+  sshIdentity?: SshIdentityBackend;
+  /** Absent (tests): git deploys report DEPLOY_UNAVAILABLE; nothing is called. */
+  deploy?: DeployBackend;
+}

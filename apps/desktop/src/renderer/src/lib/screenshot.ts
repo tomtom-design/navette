@@ -1,0 +1,549 @@
+/*
+ * Dev-only screenshot driver (NAVETTE_SCREENSHOT_DIR). The main process calls
+ * window.__navetteScreenshot(scene) and captures the window once it resolves.
+ *
+ * Each scene stages what it needs on screenshot mode's synthetic sites (src/shared/screenshots.ts,
+ * added by main whatever the data dir holds): it picks its site by slug, starts or stops it, saves the
+ * demo WP Engine references, … and reports ready only once the intended state is on screen. Main resets
+ * the demo engines before each theme pass, so both passes stage the same sites. A thrown error counts as
+ * not ready. Adding a scene: see the header of src/main/screenshots.ts.
+ */
+import { adoptedFrom } from '../../../shared/adopt';
+import type { AdoptPlan } from '../../../shared/adopt';
+import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES } from '../../../shared/screenshots';
+import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
+import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
+import { loadHints, loadHistory, refreshSites, selectSite } from './actions';
+import { api } from './api';
+import { getState, setState, waitForJob } from './store';
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(pred: () => boolean, timeoutMs = 8000): Promise<boolean> {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (pred()) return true;
+    await wait(50);
+  }
+  return false;
+}
+
+// rAF stalls while the window is occluded: never wait on it alone.
+const frame = () => Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), wait(120)]);
+const isRunning = (s: Site) => getState().statuses[s.id]?.state === 'running';
+const isProtected = (e: Environment) => e.protected ?? e.name === 'production';
+const hasInstall = (e: Environment) => e.host.type !== 'wpengine' || !!e.host.install;
+const wpeInstall = (e: Environment) => e.host.type === 'wpengine' && !!e.host.install;
+
+/** The synthetic site of a role (main adds them all before the window loads). */
+const shotSite = (role: ShotSiteRole): Site | undefined => getState().sites.find((s) => s.slug === SHOT_SITES[role]);
+const planOf = (s: Site): Promise<AdoptPlan | undefined> => api.setup.plan(s.id).catch(() => undefined);
+/** Adopt job the setup-progress scene started (site-after-setup shows its outcome). */
+let setUpByScene: { siteId: string; jobId: string } | undefined;
+
+/** Click an enabled element in the open sheet. */
+function clickIn(selector: string, text?: string): boolean {
+  const el = [...document.querySelectorAll<HTMLButtonElement>(`[role="dialog"] ${selector}`)].find((b) => !b.disabled && (text === undefined || b.textContent?.trim() === text));
+  el?.click();
+  return !!el;
+}
+
+const runtimePlan = () => document.querySelector('[data-runtime-plan]')?.getAttribute('data-runtime-plan');
+
+/** Runtime sheet on `mode`, then `pick` (clicks) and wait for the plan of the picked change. */
+async function runtimeScene(mode: 'php' | 'database' | 'localUrl', pick: (site: Site) => Promise<boolean>): Promise<Site | undefined> {
+  reset();
+  // Set up, on MySQL: the demo's MySQL → MariaDB change fails after its snapshot and leaves the site as it was.
+  const site = shotSite('runtime');
+  if (!site) return undefined;
+  await show(site);
+  if (!(await ensureRunning(site))) return undefined;
+  await openFresh({ kind: 'runtime', siteId: site.id, mode });
+  if (!(await waitFor(() => !!document.querySelector('[role="dialog"] [data-runtime-mode]') && !document.querySelector('[role="dialog"] .animate-spin')))) return undefined;
+  if (!(await pick(site))) return undefined;
+  await wait(50);
+  return (await waitFor(() => runtimePlan() === 'ready')) ? site : undefined;
+}
+
+/** MariaDB 11.8 (a version this demo DDEV offers on Apple silicon). */
+async function pickMariaDb(): Promise<boolean> {
+  if (!clickIn('[role="radio"]', 'MariaDB')) return false;
+  if (!(await waitFor(() => !!document.querySelector('[role="dialog"] [data-version="11.8"]')))) return false;
+  return clickIn('[data-version="11.8"]');
+}
+
+function clickButton(label: string): boolean {
+  const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === label && !b.disabled);
+  button?.click();
+  return !!button;
+}
+
+/** Fraction of the copy step done in an adopt job (from its file progress events). */
+function copyFraction(jobId: string | undefined): number {
+  const events = jobId ? getState().jobEvents[jobId] : undefined;
+  const last = events?.filter((e) => e.type === 'progress' && e.unit === 'file').at(-1);
+  return last && last.type === 'progress' && last.total ? last.current / last.total : 0;
+}
+
+const adoptJobOf = (siteId: string) =>
+  Object.values(getState().jobs)
+    .filter((j) => j.kind === 'site.adopt' && j.meta?.siteId === siteId)
+    .sort((a, b) => b.createdAt - a.createdAt)[0];
+
+/** Start the site (demo start job) unless it runs; true once it does. Previews need it running. */
+async function ensureRunning(site: Site): Promise<boolean> {
+  if (isRunning(site)) return true;
+  const job = await api.runtime.start(site.id);
+  await Promise.race([waitForJob(job.id), wait(15_000)]);
+  return waitFor(() => isRunning(site), 2000);
+}
+
+/** Stop the site (demo stop job) if it runs; true once it is stopped. */
+async function ensureStopped(site: Site): Promise<boolean> {
+  if (!isRunning(site)) return true;
+  const job = await api.runtime.stop(site.id);
+  await Promise.race([waitForJob(job.id), wait(15_000)]);
+  return waitFor(() => !isRunning(site), 2000);
+}
+
+async function show(site: Site | undefined): Promise<void> {
+  if (!site) return;
+  selectSite(site.id);
+  await Promise.all([loadHistory(site.id), loadHints(site.id)]);
+  // The theme card loads on its own: wait until it has an answer.
+  await waitFor(() => !!document.querySelector('[data-theme-card]:not([data-theme-card="loading"])'), 4000);
+}
+
+/** Demo WP Engine API references (the demo never runs `op`): a typo in the field name is its failure path. */
+const WPE_REFS: WpeRefsInput = {
+  user: 'op://Private/WP Engine API/username',
+  password: 'op://Private/WP Engine API/credential',
+  notificationEmail: 'you@example.com',
+};
+const wpeSection = () => document.querySelector('[data-wpe-api]')?.getAttribute('data-wpe-api');
+
+/** Settings › Hosting with the given references saved, then Test Connection clicked; resolves once the result shows. */
+async function wpeTestScene(refs: WpeRefsInput, expect: 'ok' | 'error'): Promise<boolean> {
+  reset();
+  await api.wpengine.saveRefs(refs);
+  await openFresh({ kind: 'settings', tab: 'hosting' });
+  if (!(await waitFor(() => wpeSection() === 'op'))) return false;
+  await wait(100);
+  if (!clickButton('Test Connection')) return false;
+  return waitFor(() => !!document.querySelector(`[data-wpe-test="${expect}"]`));
+}
+
+/** Open a sheet as a fresh mount (reset + reopen of the same kind in one tick would reuse the mounted sheet). */
+async function openFresh(sheet: NonNullable<ReturnType<typeof getState>['sheet']>): Promise<void> {
+  await waitFor(() => !document.querySelector('[role="dialog"]'), 1500);
+  setState({ sheet });
+}
+
+function reset(): void {
+  setState({ sheet: undefined, quickOpen: false, quickQuery: undefined, activity: { open: false }, toasts: [] });
+  document.querySelector('main > div.overflow-y-auto')?.scrollTo({ top: 0 });
+}
+
+/** The site's setup sheet with its dry run shown. */
+async function setupSheet(site: Site): Promise<boolean> {
+  await show(site);
+  await openFresh({ kind: 'setup', siteId: site.id });
+  return waitFor(() => !!document.querySelector('[data-setup-plan="ready"]'));
+}
+
+const notSetUp = (site: Site | undefined): site is Site => !!site && getState().setup[site.id] === 'not-set-up';
+
+const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
+  async site() {
+    reset();
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    return ensureRunning(site);
+  },
+  async 'site-theme'() {
+    reset();
+    // Both environments deploy the theme with GitHub Actions (their cards offer Deploy Theme).
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    if (!site) return false;
+    await show(site);
+    return waitFor(() => !!document.querySelector('[data-theme-card^="teams"]'), 4000);
+  },
+  async 'site-needs-install'() {
+    reset();
+    const site = shotSite('needsInstall');
+    if (!site) return false;
+    await show(site);
+    return waitFor(() => !!document.querySelector('[data-find-install]'));
+  },
+  async 'site-not-set-up'() {
+    reset();
+    const site = shotSite('notSetUp');
+    if (!notSetUp(site)) return false;
+    await show(site);
+    return waitFor(() => !!document.querySelector('[data-setup-callout="not-set-up"]'));
+  },
+  async 'setup-plan'() {
+    reset();
+    const site = shotSite('notSetUp');
+    return notSetUp(site) && setupSheet(site);
+  },
+  async 'setup-folder-taken'() {
+    reset();
+    // The demo pretends an earlier copy of this site already holds its folder name.
+    const site = shotSite('folderTaken');
+    if (!notSetUp(site) || !(await planOf(site))?.copy?.destinationExists) return false;
+    return setupSheet(site);
+  },
+  async 'setup-progress'() {
+    reset();
+    // Set up again in each theme pass (main resets the demo engines in between).
+    setUpByScene = undefined;
+    const site = shotSite('toSetUp');
+    if (!notSetUp(site) || !(await setupSheet(site))) return false;
+    await wait(200);
+    const id = site.id;
+    const previous = adoptJobOf(id)?.id; // the other theme pass's job
+    if (!clickButton('Set Up Site')) return false;
+    const started = () => {
+      const job = adoptJobOf(id);
+      return job && job.id !== previous ? job : undefined;
+    };
+    if (!(await waitFor(() => copyFraction(started()?.id) >= 0.45, 12000))) return false;
+    setUpByScene = { siteId: id, jobId: started()!.id };
+    return true;
+  },
+  async 'site-after-setup'() {
+    reset();
+    const site = shotSite('toSetUp');
+    if (!site) return false;
+    const id = site.id;
+    // Run alone (NAVETTE_SCREENSHOT_ONLY), the setup-progress scene did not set it up: do it here.
+    let jobId = setUpByScene?.siteId === id ? setUpByScene.jobId : undefined;
+    if (!jobId && notSetUp(site)) jobId = (await api.setup.run(id)).id;
+    if (!jobId) return false;
+    await waitFor(() => !!getState().jobs[jobId], 2000);
+    await Promise.race([waitForJob(jobId), wait(15_000)]);
+    await refreshSites();
+    const ok = await waitFor(() => {
+      const s = getState().sites.find((x) => x.id === id);
+      return !!s && !!adoptedFrom(s) && getState().setup[id] === 'set-up';
+    });
+    await show(getState().sites.find((s) => s.id === id));
+    setState({ toasts: [] });
+    await wait(150);
+    document.querySelector('[data-copied-from]')?.scrollIntoView({ block: 'nearest' });
+    return ok && !!document.querySelector('[data-copied-from]');
+  },
+  async 'push-preview'() {
+    reset();
+    // With WP Engine API credentials, the preview lists the backup point and cache purge.
+    await api.wpengine.saveRefs(WPE_REFS);
+    const site = shotSite('showcase');
+    const env = site?.environments.find((e) => isProtected(e) && wpeInstall(e));
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'push', envId: env.id, autoPreview: true });
+    return waitFor(() => !!document.querySelector('[aria-label="Confirmation phrase"]') || !!document.querySelector('[data-plan-ready]'));
+  },
+  async 'pull-stopped'() {
+    reset();
+    // A stopped site with a pullable environment: the sheet offers "Start Site and Pull".
+    const site = shotSite('stopped');
+    if (!site || !site.environments.some(hasInstall)) return false;
+    await show(site);
+    if (!(await ensureStopped(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull' });
+    return waitFor(() => !!document.querySelector('[data-local-notice="stopped"]'));
+  },
+  async activity() {
+    reset();
+    // A real demo job: pull from a non-protected environment, captured mid-flight.
+    const target = shotSite('showcase');
+    const env = target?.environments.find((e) => !isProtected(e) && wpeInstall(e));
+    if (!target || !env) return false;
+    await show(target);
+    if (!(await ensureRunning(target))) return false;
+    // Something to show in the job list too.
+    const other = shotSite('sftp');
+    if (other && !isRunning(other)) await api.runtime.start(other.id).catch(() => undefined);
+    const plan = await api.sync.plan({ siteId: target.id, envId: env.id, direction: 'pull', files: { paths: ['wp-content'] }, db: { mode: 'full' } });
+    const job = await api.sync.execute(plan.id, plan.confirmationPhrase ? { confirmation: plan.confirmationPhrase } : undefined);
+    setState({ activity: { open: true, jobId: job.id }, toasts: [] });
+    const ok = await waitFor(() => (getState().jobEvents[job.id]?.filter((e) => e.type === 'log').length ?? 0) > 26, 12000);
+    setState({ toasts: [] });
+    return ok;
+  },
+  async import() {
+    reset();
+    await openFresh({ kind: 'import' });
+    return waitFor(() => !!document.querySelector('table tbody tr'));
+  },
+  async settings() {
+    reset();
+    await openFresh({ kind: 'settings', tab: 'general' });
+    return waitFor(() => !!document.querySelector('[role="dialog"]'));
+  },
+  async 'settings-wpe-empty'() {
+    reset();
+    await api.wpengine.remove().catch(() => undefined);
+    await openFresh({ kind: 'settings', tab: 'hosting' });
+    return waitFor(() => wpeSection() === 'none');
+  },
+  'settings-wpe-connected'() {
+    return wpeTestScene(WPE_REFS, 'ok');
+  },
+  'settings-wpe-error'() {
+    return wpeTestScene({ ...WPE_REFS, password: 'op://Private/WP Engine API/credentail' }, 'error');
+  },
+  async 'wpe-install-picker'() {
+    reset();
+    await api.wpengine.saveRefs(WPE_REFS);
+    // WP Engine environments with no install name but a WP Engine site id (from Local).
+    const site = shotSite('needsInstall');
+    if (!site?.environments.some((e) => e.host.type === 'wpengine' && !e.host.install && !!e.host.wpeSiteId)) return false;
+    await show(site);
+    if (!(await waitFor(() => !!document.querySelector('[data-find-install]')))) return false;
+    document.querySelector<HTMLButtonElement>('[data-find-install]')?.click();
+    return waitFor(() => !!document.querySelector('[data-install-picker="ready"] [role="radio"]'));
+  },
+  async 'settings-connections'() {
+    reset();
+    await openFresh({ kind: 'settings', tab: 'connections' });
+    return waitFor(() => !!document.querySelector('[data-ssh-identity="ready"]'));
+  },
+  async 'settings-connections-missing'() {
+    reset();
+    // Main sets NAVETTE_DEMO_SSH_IDENTITY=missing for this scene.
+    await openFresh({ kind: 'settings', tab: 'connections' });
+    return waitFor(() => !!document.querySelector('[data-ssh-identity="missing"] [data-ssh-fix]'));
+  },
+  async 'env-ssh-identity'() {
+    reset();
+    const site = shotSite('showcase');
+    const env = site?.environments.find(wpeInstall);
+    if (!site || !env) return false;
+    await show(site);
+    await openFresh({ kind: 'env', siteId: site.id, envId: env.id });
+    return waitFor(() => !!document.querySelector('[role="dialog"] [role="switch"]'));
+  },
+  async 'sync-ssh-key-missing'() {
+    reset();
+    // Main sets NAVETTE_DEMO_SSH_IDENTITY=missing: the demo preview fails like core's preflight.
+    const site = shotSite('showcase');
+    const env = site?.environments.find((e) => wpeInstall(e) && !isProtected(e));
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id, autoPreview: true });
+    if (!(await waitFor(() => !!document.querySelector('[data-ssh-identity-error] [data-ssh-fix]')))) return false;
+    await wait(450); // smooth scroll to the banner
+    return true;
+  },
+  async 'runtime-php'() {
+    const site = await runtimeScene('php', (s) => Promise.resolve(clickIn(`[data-version="${s.runtime.php === '8.4' ? '8.3' : '8.4'}"]`)));
+    return !!site;
+  },
+  async 'runtime-database'() {
+    return !!(await runtimeScene('database', pickMariaDb));
+  },
+  async 'runtime-url-admin'() {
+    // `<slug>.test`: outside ddev.site, so the plan announces the macOS administrator dialog.
+    const site = await runtimeScene('localUrl', (s) => Promise.resolve(clickIn('button', `Use ${s.slug}.test`)));
+    return !!site && waitFor(() => !!document.querySelector('[data-runtime-what]'));
+  },
+  async 'runtime-progress'() {
+    const site = await runtimeScene('database', pickMariaDb);
+    if (!site) return false;
+    await wait(100);
+    if (!clickButton('Apply Change')) return false;
+    return waitFor(() => !!document.querySelector('[data-runtime-phase="running"] [data-step="start"][data-step-state="active"]'), 15_000);
+  },
+  async 'runtime-failed'() {
+    // The progress scene's change fails while the database imports (demo: MySQL 8 collations); the sheet stays open.
+    // Run alone (NAVETTE_SCREENSHOT_ONLY), start that change here.
+    if (!document.querySelector('[role="dialog"] [data-runtime-phase]') && !(await scenes['runtime-progress']())) return false;
+    return waitFor(() => !!document.querySelector('[data-runtime-phase="failed"]') && !!document.querySelector('[data-runtime-restore]'), 20_000);
+  },
+  async 'runtime-disabled'() {
+    reset();
+    const site = shotSite('notSetUp');
+    if (!notSetUp(site)) return false;
+    await show(site);
+    const edit = document.querySelector<HTMLButtonElement>('[data-runtime-edit="php"]');
+    edit?.scrollIntoView({ block: 'center' });
+    await wait(100);
+    return !!edit?.disabled;
+  },
+  async 'quick-open'() {
+    reset();
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    setState({ quickOpen: true, quickQuery: SHOT_QUICK_QUERY });
+    return waitFor(() => document.querySelector<HTMLInputElement>('input[placeholder^="Jump to a site"]')?.value === SHOT_QUICK_QUERY);
+  },
+  async 'new-site-blank'() {
+    const { name, locale } = SHOT_NEW_SITES.blank;
+    return newSiteScene('blank', [
+      ['Name', name],
+      ['Language', locale],
+    ]);
+  },
+  async 'new-site-environment'() {
+    const { name, install } = SHOT_NEW_SITES.clone;
+    // Saved references: the form offers "Find on WP Engine…".
+    await api.wpengine.saveRefs(WPE_REFS);
+    return newSiteScene('environment', [
+      ['Name', name],
+      ['Install name', install],
+    ]);
+  },
+  async 'new-site-folder-exists'() {
+    // The demo pretends `sandbox` is already in the sites folder: blocker, and the suggested free name.
+    return (await newSiteScene('blank', [['Name', SHOT_NEW_SITES.folderTaken.name]], 'blocked')) && waitFor(() => !!document.querySelector('[data-new-site-folder-taken]'));
+  },
+  async 'new-site-progress'() {
+    // Created again in each theme pass (main's demo reset removes the site in between).
+    if (!(await scenes['new-site-environment']())) return false;
+    await wait(100);
+    // Jobs of earlier passes are still in the store: follow only the one this click starts.
+    const earlier = new Set(createJobs().map((j) => j.id));
+    if (!clickIn('[data-new-site-create]')) return false;
+    // The pull's file transfer, about a third done.
+    return waitFor(() => pullFraction(earlier) > 0.35, 25_000);
+  },
+  async 'new-site-success'() {
+    // Run alone (NAVETTE_SCREENSHOT_ONLY): create the site here.
+    if (!document.querySelector('[role="dialog"] [data-new-site-phase]') && !(await scenes['new-site-progress']())) return false;
+    return waitFor(() => !!document.querySelector('[data-new-site-phase="done"]'), 25_000);
+  },
+  async 'env-code-deploy'() {
+    reset();
+    // Staging without settings: the sheet offers the deploy the demo detects for it.
+    const site = await stageCodeDeploy({ production: true, staging: false });
+    const env = site?.environments.find((e) => e.name === 'staging');
+    if (!site || !env) return false;
+    await show(site);
+    await openFresh({ kind: 'env', siteId: site.id, envId: env.id });
+    if (!(await waitFor(() => !!document.querySelector('[role="dialog"] [data-code-deploy-candidate]')))) return false;
+    document.querySelector('[role="dialog"] [data-code-deploy-section]')?.scrollIntoView({ block: 'end' });
+    await wait(100);
+    return true;
+  },
+  async 'deploy-preview'() {
+    reset();
+    // Protected production: the preview asks for the typed confirmation, as a push does.
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    const env = site?.environments.find((e) => e.name === 'production');
+    if (!site || !env) return false;
+    await show(site);
+    await openFresh({ kind: 'deploy', siteId: site.id, envId: env.id });
+    return waitFor(() => !!document.querySelector('[data-deploy-phase="ready"]') && !!document.querySelector('[aria-label="Confirmation phrase"]'));
+  },
+  async 'deploy-running'() {
+    reset();
+    // Main sets NAVETTE_DEMO_DEPLOY=run-fails: captured while the deploy job runs (deploy-failed shows its end).
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    const env = site?.environments.find((e) => e.name === 'staging');
+    if (!site || !env) return false;
+    await show(site);
+    await openFresh({ kind: 'deploy', siteId: site.id, envId: env.id });
+    if (!(await waitFor(() => !!document.querySelector('[data-deploy-phase="ready"] [data-deploy-commit]')))) return false;
+    await wait(100);
+    if (!clickIn('[data-deploy-run]')) return false;
+    return waitFor(() => !!document.querySelector('[data-deploy-phase="running"] [data-actions-job="deploy"][data-actions-state="active"]'), 15_000);
+  },
+  async 'deploy-failed'() {
+    // The running scene's deploy fails in its GitHub Actions deploy job; the sheet stays open.
+    // Run alone (NAVETTE_SCREENSHOT_ONLY), start that deploy here.
+    if (!document.querySelector('[role="dialog"] [data-deploy-phase="running"]') && !(await scenes['deploy-running']())) return false;
+    return waitFor(() => !!document.querySelector('[data-deploy-phase="failed"][data-deploy-error="DEPLOY_RUN_FAILED"]'), 20_000);
+  },
+  async 'push-code-excluded'() {
+    reset();
+    // Staging deploys the theme with GitHub Actions: the push preview leaves it out and says so.
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    const env = site?.environments.find((e) => e.name === 'staging');
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'push', envId: env.id, autoPreview: true });
+    return waitFor(() => !!document.querySelector('[data-plan-ready] [data-code-deployed]'), 10_000);
+  },
+};
+
+/**
+ * Save (or clear) the code deploy settings of the theme site's environments, from the demo's detection,
+ * and resolve with the site once the renderer has them.
+ */
+async function stageCodeDeploy(want: Record<'production' | 'staging', boolean>): Promise<Site | undefined> {
+  const site = shotSite('theme');
+  if (!site) return undefined;
+  const detection = await api.deploy.detect(site.id);
+  const updates = site.environments.flatMap((env) => {
+    if (env.name !== 'production' && env.name !== 'staging') return [];
+    const codeDeploy = want[env.name] ? detection.candidates.find((c) => c.envId === env.id && c.codeDeploy)?.codeDeploy : undefined;
+    if (want[env.name] && !codeDeploy) return [];
+    return [{ id: env.id, patch: { codeDeploy } }];
+  });
+  if (updates.length !== 2) return undefined;
+  await api.sites.update(site.id, { updateEnvironments: updates });
+  await refreshSites();
+  const fresh = shotSite('theme');
+  const ok = fresh?.environments.every((e) => (e.name === 'production' || e.name === 'staging' ? !!e.codeDeploy === want[e.name] : true));
+  return ok ? fresh : undefined;
+}
+
+/** Type into a field of the open sheet (React reads the native value setter + input event). */
+function typeInto(label: string, value: string): boolean {
+  const input = document.querySelector<HTMLInputElement>(`[role="dialog"] input[aria-label="${label}"]`);
+  if (!input) return false;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+}
+
+/** New Site sheet on `mode`, fields typed, until its plan shows (`ready`, or `blocked` for a blocker scene). */
+async function newSiteScene(mode: 'blank' | 'environment', fields: Array<[string, string]>, expect: 'ready' | 'blocked' = 'ready'): Promise<boolean> {
+  reset();
+  // Behind the sheet: the showcase site, as when New Site… is chosen from the menu.
+  await show(shotSite('showcase'));
+  await openFresh({ kind: 'new-site', mode });
+  if (!(await waitFor(() => !!document.querySelector('[role="dialog"] input[aria-label="Name"]')))) return false;
+  // The runtime choices arrive first (PHP / database popups filled).
+  if (!(await waitFor(() => !!document.querySelector<HTMLSelectElement>('[role="dialog"] select[aria-label="PHP version"]')?.value))) return false;
+  for (const [label, value] of fields) if (!typeInto(label, value)) return false;
+  document.querySelector<HTMLElement>('[role="dialog"] input[aria-label="Name"]')?.blur();
+  return waitFor(() => document.querySelector('[data-new-site-plan]')?.getAttribute('data-new-site-plan') === expect);
+}
+
+const createJobs = () => Object.values(getState().jobs).filter((j) => j.kind === 'site.create');
+
+/** Fraction of the pull's file transfer in the site.create job started after `earlier` (byte progress events). */
+function pullFraction(earlier: Set<string>): number {
+  const job = createJobs().find((j) => !earlier.has(j.id));
+  const last = job ? getState().jobEvents[job.id]?.filter((e) => e.type === 'progress' && e.unit === 'bytes').at(-1) : undefined;
+  return last && last.type === 'progress' && last.total ? last.current / last.total : 0;
+}
+
+export function installScreenshotDriver(): void {
+  if (!getState().info?.screenshotMode) return;
+  document.documentElement.dataset.capture = '';
+  window.__navetteScreenshot = async (scene: string) => {
+    const run = (scenes as Partial<Record<string, () => Promise<boolean>>>)[scene];
+    if (!run) return false;
+    let ok = false;
+    try {
+      // Main may have reset the demo engines (new theme pass): start from fresh sites, setup states and statuses.
+      await refreshSites();
+      ok = await run();
+    } catch (err) {
+      console.error(`[screenshots] scene ${scene} failed`, err);
+    }
+    await frame();
+    await wait(120);
+    return ok;
+  };
+}

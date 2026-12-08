@@ -1,0 +1,356 @@
+import { Check, Loader2, X } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
+import { useEffect, useRef } from 'react';
+import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from 'react';
+
+export function cx(...parts: Array<string | false | null | undefined>): string {
+  return parts.filter(Boolean).join(' ');
+}
+
+// ---------------------------------------------------------------------------
+// Buttons
+// ---------------------------------------------------------------------------
+
+type Variant = 'default' | 'primary' | 'danger' | 'push' | 'ghost' | 'plain';
+type Size = 'sm' | 'md' | 'lg';
+
+const VARIANTS: Record<Variant, string> = {
+  default:
+    'bg-raised text-fg border border-card-border shadow-[0_0.5px_1px_rgb(0_0_0/0.12)] enabled:active:bg-fill-hover dark:bg-fill-hover dark:border-transparent dark:enabled:hover:bg-fill-strong',
+  primary: 'bg-accent text-white shadow-[0_0.5px_1px_rgb(0_0_0/0.2)] enabled:hover:brightness-110 enabled:active:brightness-95',
+  danger: 'bg-red-dot text-white shadow-[0_0.5px_1px_rgb(0_0_0/0.2)] enabled:hover:brightness-110 enabled:active:brightness-95',
+  push: 'bg-orange-dot text-white shadow-[0_0.5px_1px_rgb(0_0_0/0.2)] enabled:hover:brightness-110 enabled:active:brightness-95',
+  ghost: 'text-fg-2 enabled:hover:bg-fill enabled:hover:text-fg enabled:active:bg-fill-hover',
+  plain: 'text-accent enabled:hover:underline',
+};
+
+const SIZES: Record<Size, string> = {
+  sm: 'h-[22px] px-2 text-[12px] gap-1 rounded-[5px]',
+  md: 'h-[26px] px-2.5 text-[13px] gap-1.5 rounded-[6px]',
+  lg: 'h-[30px] px-3.5 text-[13px] gap-1.5 rounded-[7px]',
+};
+
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: Variant;
+  size?: Size;
+  icon?: LucideIcon;
+  loading?: boolean;
+}
+
+export function Button({ variant = 'default', size = 'md', icon: Icon, loading, className, children, disabled, ...rest }: ButtonProps) {
+  return (
+    <button
+      type="button"
+      disabled={disabled || loading}
+      className={cx(
+        'inline-flex shrink-0 items-center justify-center font-medium whitespace-nowrap transition-[background,filter,opacity] duration-100 select-none disabled:opacity-45',
+        VARIANTS[variant],
+        SIZES[size],
+        className,
+      )}
+      {...rest}
+    >
+      {loading ? <Loader2 className="size-3.5 animate-spin" /> : Icon ? <Icon className="size-3.5" strokeWidth={2} /> : null}
+      {children}
+    </button>
+  );
+}
+
+export function IconButton({
+  icon: Icon,
+  label,
+  className,
+  active,
+  ...rest
+}: Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'children'> & { icon: LucideIcon; label: string; active?: boolean }) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      className={cx(
+        'inline-flex size-7 items-center justify-center rounded-[6px] text-fg-2 transition-colors enabled:hover:bg-fill enabled:hover:text-fg enabled:active:bg-fill-hover disabled:opacity-40',
+        active && 'bg-fill text-fg',
+        className,
+      )}
+      {...rest}
+    >
+      <Icon className="size-[15px]" strokeWidth={1.9} />
+    </button>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+export type Tone = 'neutral' | 'green' | 'orange' | 'red' | 'accent' | 'purple' | 'teal' | 'yellow';
+
+const TONES: Record<Tone, string> = {
+  neutral: 'bg-fill text-fg-2',
+  green: 'bg-green-soft text-green',
+  orange: 'bg-orange-soft text-orange',
+  red: 'bg-red-soft text-red',
+  accent: 'bg-accent-soft text-accent',
+  purple: 'bg-purple-soft text-purple',
+  teal: 'bg-teal-soft text-teal',
+  yellow: 'bg-yellow-soft text-yellow',
+};
+
+export function Badge({ tone = 'neutral', icon: Icon, children, className }: { tone?: Tone; icon?: LucideIcon; children: ReactNode; className?: string }) {
+  return (
+    <span className={cx('inline-flex h-[18px] items-center gap-1 rounded-full px-1.5 text-[11px] font-semibold whitespace-nowrap', TONES[tone], className)}>
+      {Icon && <Icon className="size-3" strokeWidth={2.2} />}
+      {children}
+    </span>
+  );
+}
+
+export function StatusDot({ state, className }: { state: 'running' | 'stopped' | 'busy' | 'error'; className?: string }) {
+  return (
+    <span
+      className={cx(
+        'inline-block size-2 shrink-0 rounded-full',
+        state === 'running' && 'bg-green-dot shadow-[0_0_0_2px_var(--green-soft)]',
+        state === 'stopped' && 'border-[1.5px] border-fg-3',
+        state === 'busy' && 'dot-pulse bg-orange-dot',
+        state === 'error' && 'bg-red-dot',
+        className,
+      )}
+    />
+  );
+}
+
+export function Spinner({ className }: { className?: string }) {
+  return <Loader2 className={cx('size-3.5 animate-spin text-fg-2', className)} strokeWidth={2.2} />;
+}
+
+export function Kbd({ children }: { children: ReactNode }) {
+  return <kbd className="inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-[4px] bg-kbd px-1 font-sans text-[11px] font-medium text-fg-2">{children}</kbd>;
+}
+
+// ---------------------------------------------------------------------------
+// Form controls
+// ---------------------------------------------------------------------------
+
+export function TextField({ className, mono, ...rest }: InputHTMLAttributes<HTMLInputElement> & { mono?: boolean }) {
+  return (
+    <input
+      spellCheck={false}
+      autoCorrect="off"
+      autoCapitalize="off"
+      className={cx(
+        'h-[26px] w-full rounded-[6px] border border-input-border bg-input px-2 text-[13px] text-fg placeholder:text-fg-3 focus:border-accent focus:shadow-[0_0_0_3px_var(--accent-soft)]',
+        mono && 'font-mono text-[12px]',
+        className,
+      )}
+      {...rest}
+    />
+  );
+}
+
+export function Checkbox({
+  checked,
+  onChange,
+  disabled,
+  label,
+  description,
+  className,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+  label?: ReactNode;
+  description?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <label className={cx('flex items-start gap-2', disabled && 'opacity-45', className)}>
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className={cx(
+          'mt-[1px] inline-flex size-[15px] shrink-0 items-center justify-center rounded-[4px] border transition-colors',
+          checked ? 'border-accent bg-accent text-white' : 'border-input-border bg-input',
+        )}
+      >
+        {checked && <Check className="size-[11px]" strokeWidth={3.2} />}
+      </button>
+      {(label || description) && (
+        <span className="min-w-0">
+          {label && <span className="block text-[13px] leading-[17px]">{label}</span>}
+          {description && <span className="block text-[12px] text-fg-2">{description}</span>}
+        </span>
+      )}
+    </label>
+  );
+}
+
+export function Switch({ checked, onChange, disabled, tone = 'accent' }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; tone?: 'accent' | 'red' }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={cx(
+        'relative inline-flex h-[20px] w-[34px] shrink-0 rounded-full transition-colors disabled:opacity-45',
+        checked ? (tone === 'red' ? 'bg-red-dot' : 'bg-accent') : 'bg-fill-strong',
+      )}
+    >
+      <span
+        className={cx(
+          'absolute top-[2px] size-4 rounded-full bg-white shadow-[0_1px_2px_rgb(0_0_0/0.3)] transition-[left] duration-150',
+          checked ? 'left-[16px]' : 'left-[2px]',
+        )}
+      />
+    </button>
+  );
+}
+
+export function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+  size = 'md',
+  className,
+}: {
+  value: T;
+  options: Array<{ value: T; label: ReactNode; icon?: LucideIcon; disabled?: boolean }>;
+  onChange: (v: T) => void;
+  size?: 'md' | 'lg';
+  className?: string;
+}) {
+  return (
+    <div role="radiogroup" className={cx('inline-flex rounded-[7px] bg-fill p-[2px]', className)}>
+      {options.map((o) => {
+        const active = o.value === value;
+        const Icon = o.icon;
+        return (
+          <button
+            key={o.value}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            disabled={o.disabled}
+            onClick={() => onChange(o.value)}
+            className={cx(
+              'inline-flex flex-1 items-center justify-center gap-1.5 rounded-[5px] font-medium whitespace-nowrap transition-colors disabled:opacity-40',
+              size === 'lg' ? 'h-[26px] px-3.5 text-[13px]' : 'h-[22px] px-2.5 text-[12px]',
+              active ? 'bg-raised text-fg shadow-[0_0.5px_2px_rgb(0_0_0/0.18)] dark:bg-fill-strong' : 'text-fg-2 enabled:hover:text-fg',
+            )}
+          >
+            {Icon && <Icon className="size-3.5" strokeWidth={2} />}
+            {o.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+export function SectionTitle({ children, action }: { children: ReactNode; action?: ReactNode }) {
+  return (
+    <div className="mb-2 flex h-6 items-center justify-between px-0.5">
+      <h2 className="text-[13px] font-semibold text-fg">{children}</h2>
+      {action}
+    </div>
+  );
+}
+
+export function Group({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <div className={cx('overflow-hidden rounded-[10px] border border-card-border bg-card shadow-[var(--card-shadow)]', className)}>{children}</div>
+  );
+}
+
+export function Row({ label, children, className }: { label: ReactNode; children: ReactNode; className?: string }) {
+  return (
+    <div className={cx('flex min-h-[36px] items-center gap-4 border-b border-sep px-3.5 py-1.5 last:border-b-0', className)}>
+      <div className="w-[132px] shrink-0 text-fg-2">{label}</div>
+      <div className="min-w-0 flex-1">{children}</div>
+    </div>
+  );
+}
+
+export function EmptyState({ icon: Icon, title, children, actions }: { icon: LucideIcon; title: string; children?: ReactNode; actions?: ReactNode }) {
+  return (
+    <div className="flex h-full flex-col items-center justify-center px-10 text-center">
+      <div className="mb-4 flex size-14 items-center justify-center rounded-[16px] bg-fill">
+        <Icon className="size-7 text-fg-3" strokeWidth={1.6} />
+      </div>
+      <div className="text-[15px] font-semibold">{title}</div>
+      {children && <div className="mt-1 max-w-[360px] text-[13px] text-fg-2">{children}</div>}
+      {actions && <div className="mt-5 flex gap-2">{actions}</div>}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Sheet (modal attached to the top of the window, like a macOS sheet)
+// ---------------------------------------------------------------------------
+
+export function Sheet({
+  onClose,
+  children,
+  width = 680,
+  className,
+  label,
+}: {
+  onClose: () => void;
+  children: ReactNode;
+  width?: number;
+  className?: string;
+  label: string;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    // Focus the designated control, else the dialog itself (no stray focus ring on the first button).
+    const target = ref.current?.querySelector<HTMLElement>('[data-autofocus]') ?? ref.current;
+    target?.focus({ preventScroll: true });
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return (
+    <div className="anim-fade fixed inset-0 z-40 flex items-start justify-center bg-[var(--overlay)] pt-[46px]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div
+        ref={ref}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+        style={{ width }}
+        className={cx('anim-sheet flex max-h-[calc(100vh-70px)] flex-col overflow-hidden rounded-[12px] bg-bg shadow-[var(--sheet-shadow)] focus-visible:outline-none', className)}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}
+
+export function SheetFooter({ children, left }: { children: ReactNode; left?: ReactNode }) {
+  return (
+    <div className="flex shrink-0 items-center gap-2 border-t border-sep bg-group/60 px-5 py-3">
+      <div className="min-w-0 flex-1 text-[12px] text-fg-2">{left}</div>
+      {children}
+    </div>
+  );
+}
+
+export function CloseButton({ onClick }: { onClick: () => void }) {
+  return <IconButton icon={X} label="Close" onClick={onClick} />;
+}

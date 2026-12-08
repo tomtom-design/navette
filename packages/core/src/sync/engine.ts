@@ -1,0 +1,672 @@
+/*
+ * Sync engine: plan → (preview) → execute [preflight → backup → transfer → database → verify] → history.
+ *
+ * The engine talks to the local site ONLY through LocalTarget and to the remote only through Transport.
+ * A SyncSession keeps one transport (one ssh master = one authentication) for plan + execute.
+ */
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { NavetteError, serializeError } from '../errors.js';
+import type { Job, JobContext, JobManager } from '../jobs/index.js';
+import { parseDbSizeJson, PROBE_PHP, parseProbeOutput, stripTrailingSlash } from '../transports/ssh/ssh-transport.js';
+import { createTransport } from '../transports/index.js';
+import { sftpHomeHostBlocker } from '../transports/sftp/sftp-transport.js';
+import type { DbTableInfo, FileChange, FileChangeSet, FileTransferSpec, RemoteSiteInfo, Transport } from '../transports/types.js';
+import { environmentNeedsInstall, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
+import type { SyncRequest } from '../types/index.js';
+import { exec } from '../util/exec.js';
+import { newId } from '../util/ids.js';
+import { dumpTableNames, inspectDumpFile, sanitizeDumpFile } from '../util/sql-dump.js';
+import {
+  acquireSiteLock,
+  appendSyncHistory,
+  assertConfirmed,
+  backupBaseName,
+  backupsDir,
+  confirmationPhrase,
+  fileTimestamp,
+  requiresConfirmation,
+  siteJobKey,
+  siteLockFile,
+} from './history.js';
+import type { SiteLock } from './history.js';
+import { planCodeDeployFiles } from './code-deploy.js';
+import { buildFilterRules, normalizeSelectedPaths, readIgnoreFiles } from './ignore.js';
+import { buildSearchReplacePairs } from './search-replace.js';
+import { diffLocalTables, dropTablesSql, listLocalTables, tableList } from './tables.js';
+import { PLAN_MAX_ENTRIES, SYNC_PLAN_VERSION } from './types.js';
+import { createWpeBackupPoint, planWpeApi, purgeWpeCaches, wpeApiSteps } from './wpe.js';
+import type {
+  DbPlan,
+  FilePlan,
+  SyncBackup,
+  SyncDeps,
+  SyncEndpointInfo,
+  SyncHistoryEntry,
+  SyncPlan,
+  SyncResult,
+  VerifyCheck,
+} from './types.js';
+
+export interface ExecuteOptions {
+  /** Typed confirmation phrase (required for pushes to protected environments). */
+  confirmation?: string;
+  /**
+   * This site's lock, already held by the caller (createSite's clone runs its pull inside its own
+   * locked job): execute runs under it instead of acquiring it, and leaves releasing it to the caller.
+   * Must be the lock execute would take (same site, same data dir), else SYNC_BAD_REQUEST.
+   */
+  siteLock?: SiteLock;
+}
+
+export class SyncSession {
+  readonly deps: SyncDeps;
+  private transport: Transport | undefined;
+  private readonly ownsTransport: boolean;
+
+  constructor(deps: SyncDeps) {
+    this.deps = deps;
+    this.transport = deps.transport;
+    this.ownsTransport = deps.transport === undefined;
+  }
+
+  private now(): Date {
+    return this.deps.now?.() ?? new Date();
+  }
+
+  private getTransport(): Transport {
+    if (!this.transport) this.transport = createTransport(this.deps.env, this.deps.transportOptions);
+    return this.transport;
+  }
+
+  /** Close the transport if this session created it. */
+  async close(): Promise<void> {
+    if (this.ownsTransport && this.transport) await this.transport.close();
+  }
+
+  /** Tables (+ sizes) of the source database of a direction, for a table picker. */
+  async sourceTables(direction: 'pull' | 'push', ctx: JobContext): Promise<DbTableInfo[]> {
+    return direction === 'pull' ? this.getTransport().dbTables(ctx) : localTables(this.deps.local, ctx);
+  }
+
+  // -------------------------------------------------------------------------
+  // Plan
+  // -------------------------------------------------------------------------
+
+  async plan(requestInput: SyncRequest, ctx: JobContext): Promise<SyncPlan> {
+    const request = SyncRequestSchema.parse(requestInput);
+    const { site, env, local } = this.deps;
+    if (request.siteId !== site.id) throw new NavetteError('SYNC_BAD_REQUEST', `Request is for site ${request.siteId}, not ${site.id}`);
+    if (request.envId !== env.id) throw new NavetteError('SYNC_BAD_REQUEST', `Request is for environment ${request.envId}, not ${env.id}`);
+    if (environmentNeedsInstall(env)) {
+      throw new NavetteError('SYNC_NEEDS_INSTALL', `Environment "${env.name}" has no WP Engine install name yet: set it before syncing`);
+    }
+    const direction = request.direction;
+    const transport = this.getTransport();
+    const warnings: string[] = [];
+    const blockers: string[] = [];
+
+    const remoteInfo = await ctx.step(`Connect to ${env.name}`, () => transport.probe(ctx));
+    const localInfo = await ctx.step('Read local site', () => probeLocal(local, ctx));
+
+    // SFTP: the DB bridge must have reached the site of the environment's public URL.
+    const bridgeBlocker = env.host.type === 'sftp' ? sftpHomeHostBlocker(env.host, remoteInfo.home) : undefined;
+    if (bridgeBlocker) blockers.push(bridgeBlocker);
+
+    if (env.url && stripTrailingSlash(env.url) !== remoteInfo.home) {
+      warnings.push(`Configured URL ${env.url} differs from the remote home URL ${remoteInfo.home}; using ${remoteInfo.home}`);
+    }
+
+    let files: FilePlan | undefined;
+    if (request.files) {
+      const req = request.files;
+      files = await ctx.step('Compare files (dry run)', async () => {
+        const ignore = await readIgnoreFiles(local.docroot, direction);
+        const paths = normalizeSelectedPaths(req.paths);
+        // git-deployed envs: pushes exclude the repo's code paths, pulls warn (see sync/code-deploy.ts)
+        const code = await planCodeDeployFiles(env, local.docroot, direction, paths, { log: ctx, signal: ctx.signal });
+        if (code) warnings.push(...code.warnings);
+        const filters = buildFilterRules({ direction, ignoreFiles: ignore, paths, codePaths: code?.exclude ?? [] });
+        const spec: FileTransferSpec = { direction, localRoot: local.docroot, filters, delete: req.delete === true };
+        const set = await transport.planFiles(spec, ctx);
+        const filePlan = toFilePlan(set, { paths, delete: req.delete === true, filters, ignoreFiles: ignore.map((f) => f.name) });
+        if (code) filePlan.codeDeployed = code.codeDeployed;
+        return filePlan;
+      });
+      const dest = direction === 'pull' ? 'the local site' : env.name;
+      if (files.counts.delete > 0) warnings.push(`${files.counts.delete} file(s) will be DELETED on ${dest}`);
+    }
+
+    let db: DbPlan | undefined;
+    if (request.db) {
+      const reqDb = request.db;
+      db = await ctx.step('Inspect database', async () => {
+        const tables = direction === 'pull' ? await transport.dbTables(ctx) : await localTables(local, ctx);
+        const remote = endpointInfo(remoteInfo);
+        const from = direction === 'pull' ? remote : localInfo;
+        const to = direction === 'pull' ? localInfo : remote;
+        const pairs = buildSearchReplacePairs(
+          { home: from.url, siteUrl: from.siteUrl, absPath: from.absPath },
+          { home: to.url, siteUrl: to.siteUrl, absPath: to.absPath },
+        );
+        const dbPlan = toDbPlan(reqDb, tables, pairs, warnings);
+        if (direction === 'pull' && reqDb.mode === 'full') {
+          const diff = diffLocalTables(await listLocalTables(local, ctx), tables.map((t) => t.name), localInfo.tablePrefix);
+          dbPlan.dropLocalTables = diff.drop;
+          dbPlan.keptLocalTables = diff.keep;
+          if (diff.drop.length) {
+            warnings.push(`${diff.drop.length} local table(s) not on ${env.name} will be DROPPED (snapshot kept): ${tableList(diff.drop)}`);
+          }
+          if (diff.keep.length) {
+            warnings.push(`${diff.keep.length} local table(s) with another prefix are not on ${env.name} and are kept: ${tableList(diff.keep)}`);
+          }
+        }
+        return dbPlan;
+      });
+      if (remoteInfo.tablePrefix !== localInfo.tablePrefix) {
+        blockers.push(
+          `Table prefix mismatch: remote "${remoteInfo.tablePrefix}" vs local "${localInfo.tablePrefix}" (wp-config.php is never synced): align $table_prefix first`,
+        );
+      }
+      if (remoteInfo.multisite || localInfo.multisite) blockers.push('Multisite database sync is not supported yet');
+      if (direction === 'push' && isEnvironmentProtected(env)) {
+        warnings.push(`The ${env.name} database will be REPLACED (a backup is downloaded first)`);
+      }
+    }
+
+    const needsConfirm = requiresConfirmation(direction, env);
+    const plan: SyncPlan = {
+      version: SYNC_PLAN_VERSION,
+      id: newId('plan'),
+      createdAt: this.now().toISOString(),
+      request,
+      direction,
+      site: { id: site.id, slug: site.slug, name: site.name },
+      env: { id: env.id, name: env.name, hostType: env.host.type, protected: isEnvironmentProtected(env), label: transport.label },
+      local: { ...localInfo, docroot: local.docroot },
+      remote: { ...endpointInfo(remoteInfo), root: remoteInfo.root, ...(remoteInfo.wpVersion ? { wpVersion: remoteInfo.wpVersion } : {}) },
+      source: direction === 'pull' ? { side: 'remote', url: remoteInfo.home } : { side: 'local', url: localInfo.url },
+      destination: direction === 'pull' ? { side: 'local', url: localInfo.url } : { side: 'remote', url: remoteInfo.home },
+      transport: { kind: transport.kind, label: transport.label, ...(await rsyncInfo(transport)) },
+      warnings,
+      blockers,
+      requiresConfirmation: needsConfirm,
+    };
+    if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
+    const wpeApi = planWpeApi(direction, env, this.deps.wpeApi);
+    if (wpeApi) plan.wpeApi = wpeApi;
+    if (files) plan.files = files;
+    if (db) plan.db = db;
+    return plan;
+  }
+
+  // -------------------------------------------------------------------------
+  // Execute
+  // -------------------------------------------------------------------------
+
+  async execute(plan: SyncPlan, ctx: JobContext, opts: ExecuteOptions = {}): Promise<SyncResult> {
+    const { site, env, local, dataDir } = this.deps;
+    if (plan.version !== SYNC_PLAN_VERSION) throw new NavetteError('SYNC_PLAN_VERSION', `Unsupported plan version ${String(plan.version)}`);
+    if (plan.site.id !== site.id || plan.env.id !== env.id) throw new NavetteError('SYNC_BAD_REQUEST', 'Plan does not match this site/environment');
+    if (plan.request.dryRun) throw new NavetteError('SYNC_DRY_RUN', 'This plan is a dry run: nothing to execute');
+    if (plan.blockers.length > 0) throw new NavetteError('SYNC_BLOCKED', `Sync blocked: ${plan.blockers.join('; ')}`);
+    // Recompute protection from the live env too (never trust a plan to lower it).
+    const mustConfirm = plan.requiresConfirmation || requiresConfirmation(plan.direction, env);
+    assertConfirmed({ ...plan, requiresConfirmation: mustConfirm, confirmationPhrase: confirmationPhrase(site, env) }, opts.confirmation);
+    const wpe = wpeApiSteps(plan, env, this.deps.wpeApi);
+
+    const started = this.now();
+    const direction = plan.direction;
+    const transport = this.getTransport();
+    const backups: SyncBackup[] = [];
+    const warnings: string[] = [...plan.warnings];
+    const historyId = newId('sync');
+    const tmp = path.join(dataDir, 'tmp', historyId);
+    const backupDir = backupsDir(dataDir, site.slug);
+    let resultFiles: SyncResult['files'];
+    let resultDb: SyncResult['db'];
+    let verification: SyncResult['verification'] | undefined;
+    let failure: unknown;
+
+    const held = opts.siteLock;
+    if (held && (held.siteId !== site.id || held.file !== siteLockFile(dataDir, site.id))) {
+      throw new NavetteError('SYNC_BAD_REQUEST', `The lock passed to execute is not ${site.slug}'s lock in ${dataDir}`);
+    }
+    // A held lock stays the caller's to release.
+    const lock = held
+      ? { release: () => Promise.resolve() }
+      : await acquireSiteLock(dataDir, site.id, { op: 'sync', jobId: ctx.jobId, planId: plan.id, direction });
+    try {
+      await mkdir(tmp, { recursive: true, mode: 0o700 });
+
+      // 1. Preflight -------------------------------------------------------
+      const { remoteInfo, localInfo } = await ctx.step('Preflight', async () => {
+        await stat(local.docroot).catch(() => {
+          throw new NavetteError('SYNC_LOCAL_MISSING', `Local docroot ${local.docroot} does not exist`);
+        });
+        const remoteInfo = await transport.probe(ctx, { refresh: true });
+        const localInfo = await probeLocal(local, ctx);
+        if (remoteInfo.home !== plan.remote.url) {
+          throw new NavetteError('SYNC_PLAN_STALE', `Remote home URL changed since the plan (${plan.remote.url} → ${remoteInfo.home}): plan again`);
+        }
+        if (localInfo.url !== plan.local.url) {
+          throw new NavetteError('SYNC_PLAN_STALE', `Local home URL changed since the plan (${plan.local.url} → ${localInfo.url}): plan again`);
+        }
+        if (plan.db && remoteInfo.tablePrefix !== localInfo.tablePrefix) {
+          throw new NavetteError('SYNC_BLOCKED', 'Table prefix mismatch between local and remote');
+        }
+        ctx.info(`${direction === 'pull' ? 'Pulling' : 'Pushing'} ${describeScope(plan)} ${direction === 'pull' ? 'from' : 'to'} ${env.name} (${transport.label})`);
+        return { remoteInfo, localInfo };
+      });
+
+      // Fresh file list right before acting (the plan may be minutes old).
+      let fileSpec: FileTransferSpec | undefined;
+      let current: FileChangeSet | undefined;
+      if (plan.files) {
+        fileSpec = { direction, localRoot: local.docroot, filters: plan.files.filters, delete: plan.files.delete };
+        const spec = fileSpec;
+        current = await ctx.step('Refresh file list', () => transport.planFiles(spec, ctx));
+        if (current.counts.delete > plan.files.counts.delete) {
+          warnings.push(`More deletions than planned (${current.counts.delete} vs ${plan.files.counts.delete})`);
+        }
+      }
+
+      // 2. Backup destination ----------------------------------------------
+      await ctx.step('Back up destination', async () => {
+        const ts = this.now();
+        const touched = current ? current.changes.filter((c) => (c.action === 'update' || c.action === 'delete') && c.kind !== 'dir') : [];
+        if (direction === 'pull') {
+          if (plan.db) {
+            const name = `navette-${fileTimestamp(ts)}-pre-pull`;
+            const snap = await local.snapshot(name, ctx);
+            backups.push({ kind: 'local-db-snapshot', name: snap, description: 'Local database before the pull' });
+          }
+          if (touched.length > 0) {
+            const file = path.join(backupDir, `${backupBaseName(ts, env.name, 'pre-pull')}-files.tar.gz`);
+            await tarLocalFiles(local.docroot, touched, file, tmp, ctx);
+            backups.push({ kind: 'local-files', path: file, description: `${touched.length} local file(s) that the pull overwrites or deletes` });
+          }
+        } else {
+          if (plan.db) {
+            const file = path.join(backupDir, `${backupBaseName(ts, env.name, 'pre-push')}.sql.gz`);
+            await mkdir(backupDir, { recursive: true, mode: 0o700 });
+            await transport.dbExport(file, ctx);
+            const check = await inspectDumpFile(file);
+            if (!check.complete || !check.hasCreateTable) {
+              throw new NavetteError('SYNC_BACKUP_FAILED', `Remote database backup ${file} is incomplete: push aborted`);
+            }
+            backups.push({ kind: 'remote-db', path: file, description: `${env.name} database before the push` });
+          }
+          if (touched.length > 0) {
+            const dir = path.join(backupDir, `${backupBaseName(ts, env.name, 'pre-push')}-files`);
+            const res = await transport.downloadFiles(
+              touched.map((c) => c.path),
+              dir,
+              ctx,
+            );
+            warnings.push(...res.warnings);
+            backups.push({ kind: 'remote-files', path: dir, description: `${touched.length} remote file(s) that the push overwrites or deletes` });
+          }
+        }
+        if (backups.length === 0) ctx.info('Nothing on the destination is overwritten: no backup needed');
+        for (const b of backups) ctx.info(`Backup: ${b.path ?? b.name ?? ''} (${b.description})`);
+      });
+
+      // 2b. WP Engine backup point (API): after Navette's own backup; a failure aborts before anything is written.
+      if (wpe?.backupPoint) {
+        backups.push(await ctx.step('WP Engine backup point', () => createWpeBackupPoint(wpe, describeScope(plan), site, ctx)));
+      }
+
+      // 3. Files -----------------------------------------------------------
+      if (fileSpec && current) {
+        const spec = fileSpec;
+        const total = current.bytes;
+        const res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total }));
+        warnings.push(...res.warnings);
+        resultFiles = { counts: res.counts, bytes: res.bytes };
+      }
+
+      // 4. Database --------------------------------------------------------
+      if (plan.db) {
+        const dbPlan = plan.db;
+        const exportOpts = {
+          ...(dbPlan.exportTables ? { tables: dbPlan.exportTables } : {}),
+          ...(dbPlan.excludeTables ? { excludeTables: dbPlan.excludeTables } : {}),
+        };
+        let dropped: string[] = [];
+        await ctx.step('Database', async () => {
+          if (direction === 'pull') {
+            const dump = path.join(tmp, 'pull.sql.gz');
+            await transport.dbExport(dump, ctx, exportOpts);
+            const snapshot = backups.find((b) => b.kind === 'local-db-snapshot')?.name;
+            try {
+              ctx.info('Importing into the local database');
+              await local.dbImport(dump, ctx);
+              if (dbPlan.mode === 'full') dropped = await this.dropStaleLocalTables(dump, localInfo.tablePrefix, ctx, warnings);
+              ctx.info(`Search-replace (${dbPlan.searchReplace.length} pass(es))`);
+              await local.searchReplace(dbPlan.searchReplace, ctx);
+            } catch (err) {
+              if (snapshot) {
+                ctx.warn(`Database import failed: restoring local snapshot ${snapshot}`);
+                // Runs even after a cancel: a half-imported local DB must not be left behind.
+                await local.restoreSnapshot(snapshot, uncancellable(ctx)).catch((e: unknown) => {
+                  ctx.error(`Snapshot restore failed: ${e instanceof Error ? e.message : String(e)}`);
+                });
+              }
+              throw err;
+            }
+          } else {
+            const raw = path.join(tmp, 'push-raw.sql');
+            const upload = path.join(tmp, 'push.sql');
+            ctx.info(`Exporting the local database with ${dbPlan.searchReplace.length} search-replace pass(es) (scratch copy)`);
+            await local.exportWithReplacements(dbPlan.searchReplace, raw, ctx, exportOpts);
+            const { complete } = await sanitizeDumpFile(raw, upload, { outputGzip: false });
+            await rm(raw, { force: true });
+            if (!complete) throw new NavetteError('DB_EXPORT_INCOMPLETE', 'Local database export is incomplete: push aborted');
+            await transport.dbImport(upload, ctx);
+          }
+          const included = dbPlan.tables.filter((t) => t.included).length;
+          resultDb = { tables: included, searchReplacePairs: dbPlan.searchReplace.length, ...(dropped.length ? { droppedTables: dropped } : {}) };
+        });
+      }
+
+      if (direction === 'push') {
+        await ctx.step('Flush caches', async () => {
+          warnings.push(...(await transport.flushCaches(ctx)));
+        });
+      }
+      if (wpe?.purgeCache) {
+        await ctx.step('Purge WP Engine cache', async () => {
+          warnings.push(...(await purgeWpeCaches(wpe, ctx)));
+        });
+      }
+
+      // 5. Verify ----------------------------------------------------------
+      verification = await ctx.step('Verify', () => this.verify(plan, ctx, transport, remoteInfo, localInfo));
+      for (const c of verification.checks) {
+        if (c.ok) ctx.info(`ok: ${c.name}: ${c.detail}`);
+        else ctx.warn(`FAILED: ${c.name}: ${c.detail}`);
+      }
+      if (!verification.ok) warnings.push('Verification failed: check the site');
+    } catch (err) {
+      failure = err;
+      throw err;
+    } finally {
+      await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+      const ended = this.now();
+      const entry: SyncHistoryEntry = {
+        id: historyId,
+        planId: plan.id,
+        jobId: ctx.jobId,
+        siteId: site.id,
+        siteSlug: site.slug,
+        envId: env.id,
+        envName: env.name,
+        direction,
+        status: failure === undefined ? 'succeeded' : ctx.signal.aborted ? 'cancelled' : 'failed',
+        startedAt: started.toISOString(),
+        endedAt: ended.toISOString(),
+        durationMs: ended.getTime() - started.getTime(),
+        backups,
+        warnings,
+      };
+      if (plan.files) {
+        entry.files = { paths: plan.files.paths, delete: plan.files.delete };
+        if (resultFiles) {
+          entry.files.counts = resultFiles.counts;
+          entry.files.bytes = resultFiles.bytes;
+        }
+      }
+      if (plan.db) entry.db = { mode: plan.db.mode, tables: plan.db.tables.filter((t) => t.included).length };
+      if (failure !== undefined) {
+        const e = serializeError(failure);
+        entry.error = { message: e.message, ...(e.code ? { code: e.code } : {}) };
+      }
+      await appendSyncHistory(dataDir, entry).catch((e: unknown) => ctx.warn(`Could not write sync history: ${String(e)}`));
+      await lock.release();
+    }
+
+    const ended = this.now();
+    const result: SyncResult = {
+      planId: plan.id,
+      siteId: site.id,
+      envId: env.id,
+      direction,
+      startedAt: started.toISOString(),
+      endedAt: ended.toISOString(),
+      durationMs: ended.getTime() - started.getTime(),
+      backups,
+      verification: verification ?? { ok: true, checks: [] },
+      warnings,
+      historyId,
+    };
+    if (resultFiles) result.files = resultFiles;
+    if (resultDb) result.db = resultDb;
+    return result;
+  }
+
+  /**
+   * After a FULL pull import: drop local tables with the site prefix that the dump did not create, so the
+   * local DB matches the remote. Tables with another prefix are kept. Recomputed from the actual dump.
+   */
+  private async dropStaleLocalTables(dump: string, prefix: string, ctx: JobContext, warnings: string[]): Promise<string[]> {
+    const dumped = await dumpTableNames(dump);
+    if (!dumped.has(`${prefix}options`)) {
+      warnings.push(`The remote dump has no ${prefix}options table: stale local tables were NOT dropped`);
+      return [];
+    }
+    const diff = diffLocalTables(await listLocalTables(this.deps.local, ctx), dumped, prefix);
+    if (diff.keep.length) ctx.info(`Keeping local tables with another prefix: ${tableList(diff.keep)}`);
+    if (diff.drop.length === 0) return [];
+    ctx.info(`Dropping ${diff.drop.length} local table(s) that are not on the remote: ${tableList(diff.drop)}`);
+    await this.deps.local.wp(['db', 'query', dropTablesSql(diff.drop)], ctx);
+    return diff.drop;
+  }
+
+  private async verify(
+    plan: SyncPlan,
+    ctx: JobContext,
+    transport: Transport,
+    remoteBefore: RemoteSiteInfo,
+    localBefore: SyncEndpointInfo,
+  ): Promise<SyncResult['verification']> {
+    const checks: VerifyCheck[] = [];
+    if (plan.direction === 'pull') {
+      if (plan.db) {
+        const after = await probeLocal(this.deps.local, ctx);
+        checks.push(
+          { name: 'local siteurl', ok: after.siteUrl === localBefore.siteUrl, detail: `${after.siteUrl} (expected ${localBefore.siteUrl})` },
+          { name: 'local home', ok: after.url === localBefore.url, detail: `${after.url} (expected ${localBefore.url})` },
+        );
+      }
+      checks.push(await this.httpCheck(localBefore.url, 'local site responds', true));
+    } else {
+      if (plan.db) {
+        const after = await transport.probe(ctx, { refresh: true });
+        checks.push(
+          { name: 'remote home', ok: after.home === remoteBefore.home, detail: `${after.home} (expected ${remoteBefore.home})` },
+          { name: 'remote siteurl', ok: after.siteUrl === remoteBefore.siteUrl, detail: `${after.siteUrl} (expected ${remoteBefore.siteUrl})` },
+        );
+      }
+      checks.push(await this.httpCheck(remoteBefore.home, 'remote site responds', false));
+    }
+    return { ok: checks.every((c) => c.ok), checks };
+  }
+
+  private async httpCheck(url: string, name: string, local: boolean): Promise<VerifyCheck> {
+    try {
+      const status = await (this.deps.httpStatus ?? defaultHttpStatus)(url + '/');
+      return { name, ok: status >= 200 && status < 400, detail: `GET ${url}/ → HTTP ${status}` };
+    } catch (err) {
+      const msg = err instanceof Error ? (err.cause instanceof Error ? err.cause.message : err.message) : String(err);
+      // Local HTTPS uses mkcert certificates Node may not trust: not a sync failure.
+      if (local && /certificate|self[- ]signed|CERT/i.test(msg)) {
+        return { name, ok: true, detail: `GET ${url}/ skipped (TLS: ${msg})` };
+      }
+      return { name, ok: false, detail: `GET ${url}/ failed: ${msg}` };
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Function forms
+// ---------------------------------------------------------------------------
+
+/** Build a plan (no changes anywhere). Closes the transport unless `deps.transport` was given. */
+export async function planSync(request: SyncRequest, deps: SyncDeps, ctx: JobContext): Promise<SyncPlan> {
+  const session = new SyncSession(deps);
+  try {
+    return await session.plan(request, ctx);
+  } finally {
+    await session.close();
+  }
+}
+
+/** Execute a plan. Refuses protected pushes without the confirmation phrase. */
+export async function executeSync(plan: SyncPlan, ctx: JobContext, deps: SyncDeps & ExecuteOptions): Promise<SyncResult> {
+  const session = new SyncSession(deps);
+  try {
+    return await session.execute(plan, ctx, deps.confirmation !== undefined ? { confirmation: deps.confirmation } : {});
+  } finally {
+    await session.close();
+  }
+}
+
+/** Queue a plan's execution on a JobManager with the per-site exclusive key. */
+export function enqueueSync(jobs: JobManager, plan: SyncPlan, deps: SyncDeps & ExecuteOptions): Job<SyncResult> {
+  return jobs.enqueue('sync', (ctx) => executeSync(plan, ctx, deps), {
+    title: `${plan.direction === 'pull' ? 'Pull' : 'Push'} ${describeScope(plan)} ${plan.direction === 'pull' ? 'from' : 'to'} ${plan.env.name}`,
+    exclusiveKey: siteJobKey(plan.site.id),
+    meta: { siteId: plan.site.id, envId: plan.env.id, direction: plan.direction, planId: plan.id },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/** Same logging/steps, but a signal that never aborts: for rollbacks/cleanup after a cancel. */
+export function uncancellable(ctx: JobContext): JobContext {
+  return { ...ctx, signal: new AbortController().signal, throwIfCancelled: () => undefined };
+}
+
+export function describeScope(plan: Pick<SyncPlan, 'files' | 'db'>): string {
+  if (plan.files && plan.db) return 'files + database';
+  return plan.files ? 'files' : 'database';
+}
+
+function endpointInfo(r: RemoteSiteInfo): SyncEndpointInfo {
+  return { url: r.home, siteUrl: r.siteUrl, absPath: r.absPath, tablePrefix: r.tablePrefix, multisite: r.multisite };
+}
+
+async function probeLocal(local: SyncDeps['local'], ctx: JobContext): Promise<SyncEndpointInfo> {
+  let home: string;
+  let stdout: string;
+  try {
+    home = stripTrailingSlash((await local.homeUrl(ctx)).trim());
+    stdout = (await local.wp(['--skip-plugins', '--skip-themes', 'eval', PROBE_PHP], ctx)).stdout;
+  } catch (err) {
+    throw new NavetteError('SYNC_LOCAL_UNAVAILABLE', `Cannot reach the local site's WordPress (is it running?): ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`, {
+      cause: err,
+    });
+  }
+  const probe = parseProbeOutput(stdout);
+  if (!probe) throw new NavetteError('SYNC_LOCAL_UNAVAILABLE', 'Could not read the local WordPress settings');
+  return {
+    url: home,
+    siteUrl: stripTrailingSlash(probe.siteurl),
+    absPath: stripTrailingSlash(probe.abspath),
+    tablePrefix: probe.prefix,
+    multisite: probe.multisite,
+  };
+}
+
+async function localTables(local: SyncDeps['local'], ctx: JobContext): Promise<DbTableInfo[]> {
+  // --all-tables-with-prefix: what LocalTarget exports by default (plugin tables included).
+  const res = await local.wp(['db', 'size', '--tables', '--all-tables-with-prefix', '--size_format=b', '--format=json'], ctx);
+  return parseDbSizeJson(res.stdout);
+}
+
+async function rsyncInfo(t: Transport): Promise<{ rsync?: { path: string; flavor: string; version: string } }> {
+  const maybe = t as Transport & { rsync?: () => Promise<{ path: string; flavor: string; version: string }> };
+  if (typeof maybe.rsync !== 'function') return {};
+  try {
+    const r = await maybe.rsync();
+    return { rsync: { path: r.path, flavor: r.flavor, version: r.version } };
+  } catch {
+    return {};
+  }
+}
+
+const ACTION_ORDER: Record<FileChange['action'], number> = { delete: 0, update: 1, add: 2 };
+
+function toFilePlan(
+  set: FileChangeSet,
+  meta: Pick<FilePlan, 'paths' | 'delete' | 'filters' | 'ignoreFiles'>,
+): FilePlan {
+  const sorted = [...set.changes].sort((a, b) => ACTION_ORDER[a.action] - ACTION_ORDER[b.action]);
+  const bytesByAction = { add: 0, update: 0 };
+  for (const c of set.changes) if (c.action !== 'delete') bytesByAction[c.action] += c.bytes;
+  return {
+    ...meta,
+    counts: set.counts,
+    bytes: set.bytes,
+    bytesByAction,
+    entries: sorted.slice(0, PLAN_MAX_ENTRIES),
+    truncated: sorted.length > PLAN_MAX_ENTRIES,
+  };
+}
+
+export function toDbPlan(
+  req: NonNullable<SyncRequest['db']>,
+  tables: DbTableInfo[],
+  pairs: DbPlan['searchReplace'],
+  warnings: string[],
+): DbPlan {
+  const names = new Set(tables.map((t) => t.name));
+  let included: (name: string) => boolean = () => true;
+  const plan: DbPlan = { mode: req.mode, tables: [], totalBytes: 0, includedBytes: 0, searchReplace: pairs };
+  if (req.mode === 'tables') {
+    if (req.include?.length) {
+      const inc = new Set(req.include);
+      for (const t of req.include) if (!names.has(t)) warnings.push(`Table ${t} does not exist on the source`);
+      included = (n) => inc.has(n);
+      plan.exportTables = req.include.filter((t) => names.has(t));
+      if (plan.exportTables.length === 0) throw new NavetteError('SYNC_NO_TABLES', 'None of the requested tables exist on the source');
+    }
+    if (req.exclude?.length) {
+      const exc = new Set(req.exclude);
+      const prev = included;
+      included = (n) => prev(n) && !exc.has(n);
+      plan.excludeTables = req.exclude.filter((t) => names.has(t));
+    }
+  }
+  for (const t of tables) {
+    const inc = included(t.name);
+    plan.tables.push({ name: t.name, bytes: t.bytes, included: inc });
+    plan.totalBytes += t.bytes;
+    if (inc) plan.includedBytes += t.bytes;
+  }
+  return plan;
+}
+
+/** HTTP status of a URL without following redirects (3xx counts as reachable). */
+export async function defaultHttpStatus(url: string): Promise<number> {
+  const res = await fetch(url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+  await res.body?.cancel().catch(() => undefined);
+  return res.status;
+}
+
+/** tar.gz of local files (relative paths) that a pull will overwrite or delete. */
+async function tarLocalFiles(docroot: string, changes: FileChange[], dest: string, tmp: string, ctx: JobContext): Promise<void> {
+  await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+  const list = path.join(tmp, 'tar-list');
+  await writeFile(list, changes.map((c) => c.path).join('\0') + '\0', { mode: 0o600 });
+  await exec('tar', ['-czf', dest, '-C', docroot, '--null', '-T', list], {
+    log: ctx,
+    signal: ctx.signal,
+    killProcessGroup: true,
+    stderrLevel: 'warn',
+    timeoutMs: 3600_000,
+  });
+}

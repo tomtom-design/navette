@@ -1,0 +1,192 @@
+/*
+ * Serializable shapes exchanged with the desktop app / CLI: SyncPlan (preview), SyncResult, history.
+ */
+import { z } from 'zod';
+import type { LocalTarget } from '../runtime/types.js';
+import type { FileChange, FileChangeCounts, FilterRule, Transport } from '../transports/types.js';
+import type { TransportOptions } from '../transports/index.js';
+import type { Environment, Site, SyncDirection, SyncRequest } from '../types/index.js';
+import type { WpeApiClient } from '../wpengine/client.js';
+import type { SearchReplacePair } from './search-replace.js';
+
+export const SYNC_PLAN_VERSION = 1;
+/** Max file entries kept in a plan (deletes first, then updates, then adds); counts stay exact. */
+export const PLAN_MAX_ENTRIES = 2000;
+
+export interface SyncEndpointInfo {
+  /** `home` URL (no trailing slash). */
+  url: string;
+  siteUrl: string;
+  absPath: string;
+  tablePrefix: string;
+  multisite: boolean;
+}
+
+export interface FilePlan {
+  /** Selected paths relative to the docroot; [] = whole site. */
+  paths: string[];
+  delete: boolean;
+  /** Ordered rsync rules (defaults, ignore files, path selection). */
+  filters: FilterRule[];
+  /** Ignore files found in the local docroot and applied. */
+  ignoreFiles: string[];
+  counts: FileChangeCounts;
+  /** Bytes to transfer (sizes of added/updated files). */
+  bytes: number;
+  /** `bytes` split by action, exact even when `entries` is truncated (optional for hand-built plans). */
+  bytesByAction?: { add: number; update: number };
+  /** Capped at PLAN_MAX_ENTRIES: deletes first, then updates, then adds. */
+  entries: FileChange[];
+  truncated: boolean;
+  /**
+   * Environments with git deploy: code paths owned by the repo (docroot-relative). Pushes exclude them
+   * (see `filters`); pulls keep them (with a warning that the git-managed copies get overwritten).
+   */
+  codeDeployed?: { repo: string; branch: string; paths: string[] };
+}
+
+export interface DbTablePlan {
+  name: string;
+  bytes: number;
+  included: boolean;
+}
+
+export interface DbPlan {
+  mode: 'full' | 'tables';
+  /** Tables of the SOURCE database. */
+  tables: DbTablePlan[];
+  totalBytes: number;
+  includedBytes: number;
+  /** Applied in order on the destination copy (pull: live local DB; push: scratch copy before upload). */
+  searchReplace: SearchReplacePair[];
+  /** Export options derived from the request (`tables` mode). */
+  exportTables?: string[];
+  excludeTables?: string[];
+  /**
+   * Full pulls only: local tables with the site prefix that the remote does not have. They are dropped
+   * after the import so the local DB matches the remote (recomputed from the actual dump at execute time).
+   */
+  dropLocalTables?: string[];
+  /** Full pulls only: local tables with another prefix that the remote does not have: kept untouched. */
+  keptLocalTables?: string[];
+}
+
+export interface SyncPlan {
+  version: typeof SYNC_PLAN_VERSION;
+  id: string;
+  createdAt: string;
+  request: SyncRequest;
+  direction: SyncDirection;
+  site: { id: string; slug: string; name: string };
+  env: { id: string; name: string; hostType: 'wpengine' | 'ssh' | 'sftp'; protected: boolean; label: string };
+  /** Local site (DDEV) as resolved at plan time. */
+  local: SyncEndpointInfo & { docroot: string };
+  /** Remote environment as resolved at plan time. */
+  remote: SyncEndpointInfo & { root: string; wpVersion?: string };
+  /** Source / destination of this sync, for display. */
+  source: { side: 'local' | 'remote'; url: string };
+  destination: { side: 'local' | 'remote'; url: string };
+  transport: { kind: 'ssh' | 'sftp'; label: string; rsync?: { path: string; flavor: string; version: string } };
+  files?: FilePlan;
+  db?: DbPlan;
+  /**
+   * Human-readable notes. Destructive ones contain an uppercase DELETED, REPLACED or DROPPED: the desktop
+   * styles those as warnings (keep that wording when adding destructive warnings).
+   */
+  warnings: string[];
+  /** Problems that make execution impossible (prefix mismatch, multisite DB...). */
+  blockers: string[];
+  requiresConfirmation: boolean;
+  /** Exact text to type when `requiresConfirmation` (WP Engine install name, else the site slug). */
+  confirmationPhrase?: string;
+  /** WP Engine API steps of a push to a WP Engine environment (absent otherwise). */
+  wpeApi?: SyncWpeApiPlan;
+}
+
+export interface SyncWpeApiPlan {
+  /** A WP Engine backup point is created (and awaited) after Navette's own backup, before anything is written. */
+  backupPoint: boolean;
+  /** Object + page caches are purged after a successful push. */
+  purgeCache: boolean;
+  /** Why a step is skipped, e.g. 'no API credentials'. */
+  reason?: string;
+}
+
+export interface SyncBackup {
+  kind: 'local-db-snapshot' | 'local-files' | 'remote-db' | 'remote-files' | 'wpe-backup-point';
+  /** File or folder path (absent for local DB snapshots and WP Engine backup points, which have a `name`). */
+  path?: string;
+  name?: string;
+  description: string;
+}
+
+export interface VerifyCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface SyncResult {
+  planId: string;
+  siteId: string;
+  envId: string;
+  direction: SyncDirection;
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  files?: { counts: FileChangeCounts; bytes: number };
+  db?: { tables: number; searchReplacePairs: number; droppedTables?: string[] };
+  backups: SyncBackup[];
+  verification: { ok: boolean; checks: VerifyCheck[] };
+  warnings: string[];
+  historyId: string;
+}
+
+/** What executeSync / planSync need besides the request/plan. */
+export interface SyncDeps {
+  site: Site;
+  env: Environment;
+  local: LocalTarget;
+  /** Navette data dir (backups, history, locks, tmp). */
+  dataDir: string;
+  /** Inject a transport (tests, or a session sharing one ssh master between plan and execute). */
+  transport?: Transport;
+  transportOptions?: TransportOptions;
+  now?: () => Date;
+  /** HTTP status of a URL for the verify step (default: fetch, redirects not followed). */
+  httpStatus?: (url: string) => Promise<number>;
+  /** WP Engine API (backup point before / cache purge after a push to a WP Engine install). */
+  wpeApi?: WpeApiClient;
+}
+
+// ---------------------------------------------------------------------------
+// History (JSON lines)
+// ---------------------------------------------------------------------------
+
+export const SyncHistoryEntrySchema = z.object({
+  id: z.string(),
+  planId: z.string(),
+  jobId: z.string().optional(),
+  siteId: z.string(),
+  siteSlug: z.string(),
+  envId: z.string(),
+  envName: z.string(),
+  direction: z.enum(['pull', 'push']),
+  status: z.enum(['succeeded', 'failed', 'cancelled']),
+  startedAt: z.string(),
+  endedAt: z.string(),
+  durationMs: z.number(),
+  files: z
+    .object({
+      paths: z.array(z.string()),
+      delete: z.boolean(),
+      counts: z.object({ add: z.number(), update: z.number(), delete: z.number(), dirsAdded: z.number(), dirsDeleted: z.number() }).optional(),
+      bytes: z.number().optional(),
+    })
+    .optional(),
+  db: z.object({ mode: z.enum(['full', 'tables']), tables: z.number() }).optional(),
+  backups: z.array(z.object({ kind: z.string(), path: z.string().optional(), name: z.string().optional(), description: z.string() })),
+  warnings: z.array(z.string()),
+  error: z.object({ code: z.string().optional(), message: z.string() }).optional(),
+});
+export type SyncHistoryEntry = z.infer<typeof SyncHistoryEntrySchema>;

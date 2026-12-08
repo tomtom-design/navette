@@ -1,0 +1,46 @@
+# Second local stand-in (LocalTarget) for the SFTP e2e suite, so it never shares `local-wp` with the
+# SSH suites. Same image and layout as `local-wp` in docker-compose.yml; own project, DB volume,
+# bind-mounted docroot (.sftp-local-site) and port (8084). Brought up and torn down by
+# packages/core/test/e2e/sftp.e2e.test.ts. No `build:` on purpose: the shared image is built only by
+# ./up.sh in the main checkout (a worktree must never overwrite the tag with an older Dockerfile).
+name: navette-sftp-local
+
+services:
+  local-db:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: root
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: wordpress
+    volumes: [local-db:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+
+  local-wp:
+    image: navette-remotes-wp:latest
+    pull_policy: never
+    entrypoint: ["docker-entrypoint.sh"]
+    command: ["apache2-foreground"]
+    depends_on: { local-db: { condition: service_healthy } }
+    ports: ["127.0.0.1:8084:80"]
+    environment:
+      WORDPRESS_DB_HOST: local-db
+      WORDPRESS_DB_USER: wordpress
+      WORDPRESS_DB_PASSWORD: wordpress
+      WORDPRESS_DB_NAME: wordpress
+      WP_CLI_CACHE_DIR: /tmp/wpcli-cache
+    volumes:
+      - ./.sftp-local-site:/var/www/html
+    healthcheck:
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "http://127.0.0.1/"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+
+volumes:
+  local-db:
