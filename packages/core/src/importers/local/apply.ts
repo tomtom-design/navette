@@ -1,8 +1,11 @@
+import { z } from 'zod';
 import { NavetteError } from '../../errors.js';
 import type { SiteRegistry } from '../../registry/registry.js';
+import { SiteSchema } from '../../types/site.js';
 import type { Site } from '../../types/site.js';
 import { isPathInside } from '../../util/paths.js';
 import type { LocalImportPlan, LocalImportPlanItem } from './plan.js';
+import { environmentFromPlanned } from './planned-env.js';
 
 export interface ApplyLocalImportResult {
   created: Site[];
@@ -13,6 +16,8 @@ export interface ApplyLocalImportResult {
 /**
  * Write the plan's `create` items to the Navette registry (one atomic write, all or nothing).
  * Only the registry is written: Local's files and the site folders are never touched.
+ * Each site's environments are `item.environments` (so planned environments the caller appended, e.g.
+ * `plannedEnvironmentFromSuggestion`, are created too); an item that no longer validates is skipped.
  */
 export async function applyLocalImportPlan(
   plan: LocalImportPlan,
@@ -30,7 +35,7 @@ export async function applyLocalImportPlan(
 
   const current = await registry.listSites();
   const skipped: ApplyLocalImportResult['skipped'] = [];
-  const toCreate: LocalImportPlanItem[] = [];
+  const toCreate: Site[] = [];
   for (const item of plan.items) {
     if (item.action !== 'create') {
       skipped.push({ item, reason: item.reason ?? item.action });
@@ -43,8 +48,14 @@ export async function applyLocalImportPlan(
       skipped.push({ item, reason: `imported meanwhile as "${dup.slug}"` });
       continue;
     }
-    toCreate.push(item);
+    const site: Site = { ...item.site, environments: item.environments.map(environmentFromPlanned) };
+    const valid = SiteSchema.safeParse(site);
+    if (!valid.success) {
+      skipped.push({ item, reason: `invalid site: ${z.prettifyError(valid.error)}` });
+      continue;
+    }
+    toCreate.push(site);
   }
-  const created = await registry.addSites(toCreate.map((i) => i.site));
+  const created = await registry.addSites(toCreate);
   return { created, skipped };
 }

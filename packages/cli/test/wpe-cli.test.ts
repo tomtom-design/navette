@@ -2,13 +2,16 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SiteRegistry } from '@navette/core';
+import { SiteRegistry, WpeApiError } from '@navette/core';
+import type { WpeInstall } from '@navette/core';
 import { runCli } from '../src/program.js';
 import { syncCliDeps } from '../src/commands/sync.js';
 import { wpeCliDeps, wpeSettingsFromEnv } from '../src/commands/wpe.js';
 import type { CliIO } from '../src/io.js';
 import { FakeLocal, FakeTransport } from '../../core/test/helpers/fake-sync.js';
 import { FakeWpeApi } from '../../core/test/helpers/fake-wpe.js';
+import { createLocalFixture } from '../../core/test/fixtures/local-fixture.js';
+import type { LocalFixture } from '../../core/test/fixtures/local-fixture.js';
 
 const PASSWORD = 'pw-secret-123';
 const WPE_ENV = {
@@ -164,5 +167,169 @@ describe('navette push with WP Engine API credentials', () => {
     const io = memoryIO();
     expect(await runCli(['push', 'acme', 'staging', '--files', '--dry-run'], io)).toBe(0);
     expect(io.stdout()).toContain('WP Engine API: not used (no API credentials)');
+  });
+});
+
+function wpeInstall(name: string, environment: WpeInstall['environment'], siteId: string | null, extra: Partial<WpeInstall> = {}): WpeInstall {
+  return { id: `id-${name}`, name, environment, siteId, ...extra };
+}
+
+function fakeWpe(installs: WpeInstall[]): FakeWpeApi {
+  const fake = new FakeWpeApi();
+  fake.installs = installs;
+  wpeCliDeps.client = () => fake;
+  return fake;
+}
+
+describe('navette wpe suggest', () => {
+  beforeEach(async () => {
+    const root = path.join(dir, 'harbor-bakery');
+    await new SiteRegistry({ dataDir }).addSite({
+      slug: 'harbor-bakery',
+      name: 'Harbor Bakery',
+      root,
+      docroot: path.join(root, 'app', 'public'),
+      localUrl: 'https://harbor-bakery.ddev.site:8443',
+      runtime: { provider: 'ddev', php: '8.3', database: { type: 'mysql', version: '8.0' }, webserver: 'nginx-fpm' },
+      environments: [],
+      importedFrom: { tool: 'local', localSiteId: 'local-hb', localDomain: 'harbor-bakery.local' },
+    });
+  });
+
+  const installs = [
+    wpeInstall('harborbakery', 'production', 'site-hb', { siteName: 'Harbor Bakery', primaryDomain: 'harborbakery.example', cname: 'harborbakery.wpengine.com' }),
+    wpeInstall('harborbakestg', 'staging', 'site-hb', { siteName: 'Harbor Bakery' }),
+    wpeInstall('zetaprod', 'production', 'site-z'),
+  ];
+
+  it('--json: the ranked WpeSiteSuggestion[] (one API call, nothing written)', async () => {
+    const fake = fakeWpe(installs);
+    const io = memoryIO(WPE_ENV);
+    expect(await runCli(['wpe', 'suggest', 'harbor-bakery', '--json'], io)).toBe(0);
+    expect(JSON.parse(io.stdout())).toEqual([
+      {
+        wpeSiteId: 'site-hb',
+        siteName: 'Harbor Bakery',
+        confidence: 'high',
+        reason: 'Install name matches the site slug (install harborbakery)',
+        environments: [
+          {
+            install: 'harborbakery',
+            installId: 'id-harborbakery',
+            environment: 'production',
+            domain: 'harborbakery.example',
+            confidence: 'high',
+            match: 'name',
+            reason: 'Install name matches the site slug; primary domain harborbakery.example has the same name as the local domain harbor-bakery.local',
+          },
+          {
+            install: 'harborbakestg',
+            installId: 'id-harborbakestg',
+            environment: 'staging',
+            confidence: 'high',
+            match: 'sibling',
+            reason: 'Same WP Engine site as harborbakery; install name is the start of the site slug, as WP Engine cuts install names at 14 characters',
+          },
+        ],
+      },
+    ]);
+    expect(fake.calls).toEqual(['wpe:listInstalls:']);
+    expect((await new SiteRegistry({ dataDir }).requireSite('harbor-bakery')).environments).toEqual([]);
+  });
+
+  it('human output: one block per WP Engine site, marked read-only', async () => {
+    fakeWpe(installs);
+    const io = memoryIO(WPE_ENV);
+    expect(await runCli(['wpe', 'suggest', 'harbor-bakery'], io)).toBe(0);
+    const out = io.stdout();
+    expect(out).toContain('1. WP Engine "Harbor Bakery" (site-hb): high confidence. Install name matches the site slug (install harborbakery)');
+    expect(out).toMatch(/ENVIRONMENT\s+INSTALL\s+DOMAIN\s+CONFIDENCE\s+MATCH\s+WHY/);
+    expect(out).toMatch(/production\s+harborbakery\s+harborbakery\.example\s+high\s+name\s+Install name matches the site slug/);
+    expect(out).toMatch(/staging\s+harborbakestg\s+-\s+high\s+sibling\s+Same WP Engine site as harborbakery/);
+    expect(out).not.toContain('zetaprod');
+    expect(out).toContain('Read-only: nothing was added.');
+
+    fakeWpe([wpeInstall('zetaprod', 'production', 'site-z')]);
+    const none = memoryIO(WPE_ENV);
+    expect(await runCli(['wpe', 'suggest', 'harbor-bakery'], none)).toBe(0);
+    expect(none.stdout()).toBe('No WP Engine install matches "harbor-bakery".');
+  });
+
+  it('without credentials: the same error as wpe installs', async () => {
+    const fake = fakeWpe(installs);
+    const suggest = memoryIO();
+    expect(await runCli(['wpe', 'suggest', 'harbor-bakery'], suggest)).toBe(1);
+    const list = memoryIO();
+    expect(await runCli(['wpe', 'installs'], list)).toBe(1);
+    expect(suggest.stderr()).toMatch(/WP Engine API credentials are not configured/);
+    expect(suggest.stderr()).toBe(list.stderr());
+    expect(fake.calls).toEqual([]);
+  });
+});
+
+describe('navette import local with WP Engine API credentials', () => {
+  let fx: LocalFixture;
+  beforeEach(async () => {
+    fx = await createLocalFixture();
+  });
+  afterEach(async () => {
+    await rm(fx.base, { recursive: true, force: true });
+  });
+  const env = (creds: Record<string, string> = WPE_ENV) => ({ ...creds, NAVETTE_LOCAL_DIR: fx.localDir, NAVETTE_LOCAL_LOGS_DIR: fx.logsDir });
+
+  it('fetches the installs once and shows suggestions for sites without environments (not added)', async () => {
+    const fake = fakeWpe([
+      wpeInstall('betasite', 'production', 'site-beta', { siteName: 'Beta' }),
+      wpeInstall('betasitestg', 'staging', 'site-beta', { siteName: 'Beta' }),
+    ]);
+    const io = memoryIO(env());
+    expect(await runCli(['import', 'local', '--dry-run'], io)).toBe(0);
+    expect(fake.calls).toEqual(['wpe:listInstalls:']);
+    const out = io.stdout();
+    expect(out).toMatch(/beta-site \(.*\)\n(?: {4}.*\n)*? {4}Suggested environments, from WP Engine API \(not added\):/);
+    expect(out).toContain('      1. WP Engine "Beta" (site-beta): high confidence. Install name matches the site slug (install betasite)');
+    expect(out).toMatch(/production\s+betasite\s+-\s+high\s+name/);
+    expect(out).toMatch(/staging\s+betasitestg\s+-\s+high\s+name/);
+
+    const json = memoryIO(env());
+    expect(await runCli(['import', 'local', '--dry-run', '--json'], json)).toBe(0);
+    const plan = JSON.parse(json.stdout()) as { items: Array<{ site: { slug: string }; environments: unknown[]; wpeSuggestions?: Array<{ wpeSiteId: string }> }> };
+    const beta = plan.items.find((i) => i.site.slug === 'beta-site')!;
+    expect(beta.environments).toEqual([]);
+    expect(beta.wpeSuggestions?.map((s) => s.wpeSiteId)).toEqual(['site-beta']);
+    expect(plan.items.find((i) => i.site.slug === 'acme-corp')!.wpeSuggestions).toBeUndefined();
+
+    const imp = memoryIO(env());
+    expect(await runCli(['import', 'local'], imp)).toBe(0);
+    expect(imp.stdout()).toContain('Suggested environments, from WP Engine API (not added):');
+    expect((await new SiteRegistry({ dataDir }).requireSite('beta-site')).environments).toEqual([]);
+  });
+
+  it('an API error is a plan warning: the import still works', async () => {
+    const fake = fakeWpe([]);
+    fake.listInstalls = () => Promise.reject(new WpeApiError('WPE_API_AUTH', 'WP Engine API rejected the credentials (HTTP 401)', { status: 401 }));
+    const io = memoryIO(env());
+    expect(await runCli(['import', 'local', '--dry-run'], io)).toBe(0);
+    expect(io.stdout()).toContain('Global warnings:');
+    expect(io.stdout()).toContain(
+      '  - WP Engine API: could not list installs, no environment suggestions (WP Engine API rejected the credentials (HTTP 401))',
+    );
+    expect(io.stdout()).not.toContain('Suggested environments');
+
+    const imp = memoryIO(env());
+    expect(await runCli(['import', 'local'], imp)).toBe(0);
+    expect(imp.stdout()).toContain('Imported 4 site(s)');
+
+    const bad = memoryIO(env({ NAVETTE_WPE_API_USER: 'user-1' }));
+    expect(await runCli(['import', 'local', '--dry-run'], bad)).toBe(0);
+    expect(bad.stdout()).toMatch(/WP Engine API not used, no environment suggestions: incomplete WP Engine API settings/);
+  });
+
+  it('without credentials the API is not called', async () => {
+    const fake = fakeWpe([wpeInstall('betasite', 'production', 'site-beta')]);
+    const io = memoryIO(env({}));
+    expect(await runCli(['import', 'local', '--dry-run'], io)).toBe(0);
+    expect(fake.calls).toEqual([]);
+    expect(io.stdout()).not.toMatch(/WP Engine API(?::| not used)|Suggested environments/);
   });
 });

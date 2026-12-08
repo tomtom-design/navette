@@ -1,9 +1,10 @@
 import type { Command } from 'commander';
 import { applyLocalImportPlan, defaultLocalDataDir, defaultLocalLogsDir, planLocalImport, tildify } from '@navette/core';
-import type { LocalImportPlan, LocalImportPlanItem, PlannedEnvironment } from '@navette/core';
+import type { LocalImportPlan, LocalImportPlanItem, PlannedEnvironment, WpeInstall } from '@navette/core';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { registryFrom, verboseFrom } from '../context.js';
+import { formatWpeSuggestion, wpeClientFromEnv } from './wpe.js';
 
 interface ImportLocalOptions {
   dryRun?: boolean;
@@ -29,12 +30,15 @@ export function registerImportCommands(program: Command, io: CliIO): void {
     .action(async (opts: ImportLocalOptions, cmd: Command) => {
       const registry = registryFrom(cmd, io);
       const verbose = verboseFrom(cmd);
+      const wpe = await wpeInstallsFromEnv(io);
       const plan = await planLocalImport({
         localDir: opts.localDir ?? defaultLocalDataDir(io.env),
         logsDir: opts.logs ? (opts.logsDir ?? defaultLocalLogsDir(io.env)) : false,
         scanDumps: opts.scanDumps ?? false,
         existingSites: await registry.listSites(),
+        ...(wpe.installs ? { wpeInstalls: wpe.installs } : {}),
       });
+      if (wpe.warning) plan.warnings.push(wpe.warning);
 
       if (opts.dryRun) {
         if (opts.json) io.out(JSON.stringify(plan, null, 2));
@@ -61,6 +65,26 @@ export function registerImportCommands(program: Command, io: CliIO): void {
       printPlan(plan, io, { verbose, dryRun: false, registryPath: registry.filePath });
       io.out(`\nImported ${result.created.length} site(s) into ${registry.filePath}; skipped ${result.skipped.length}.`);
     });
+}
+
+/**
+ * The WP Engine API's installs when NAVETTE_WPE_API_* are set (one call), for environment suggestions.
+ * Any failure (settings or API) is a plan warning: the import itself never needs the API.
+ */
+async function wpeInstallsFromEnv(io: CliIO): Promise<{ installs?: WpeInstall[]; warning?: string }> {
+  const why = (err: unknown) => (err instanceof Error ? err.message : String(err));
+  let client;
+  try {
+    client = wpeClientFromEnv(io.env);
+  } catch (err) {
+    return { warning: `WP Engine API not used, no environment suggestions: ${why(err)}` };
+  }
+  if (!client) return {};
+  try {
+    return { installs: await client.listInstalls() };
+  } catch (err) {
+    return { warning: `WP Engine API: could not list installs, no environment suggestions (${why(err)})` };
+  }
 }
 
 function envLabel(e: PlannedEnvironment): string {
@@ -106,7 +130,11 @@ function printPlan(
     for (const w of plan.warnings) io.out(`  - ${w}`);
   }
   const withMessages = plan.items.filter(
-    (i) => i.warnings.length || i.reason || (opts.verbose && (i.notes.length || i.environments.length)),
+    (i) =>
+      i.warnings.length ||
+      i.reason ||
+      i.wpeSuggestions?.length ||
+      (opts.verbose && (i.notes.length || i.environments.length)),
   );
   if (withMessages.length) {
     io.out('\nPer-site details:');
@@ -131,6 +159,10 @@ function printItemDetails(i: LocalImportPlanItem, io: CliIO, verbose: boolean): 
       io.out(`    ${e.name}: ${bits.join('; ')}`);
       for (const c of e.candidates) io.out(`      candidate ${c.install} [${c.source}] ${c.detail}`);
     }
+  }
+  if (i.wpeSuggestions?.length) {
+    io.out('    Suggested environments, from WP Engine API (not added):');
+    i.wpeSuggestions.forEach((s, n) => io.out(formatWpeSuggestion(s, `${n + 1}. `, '      ')));
   }
 }
 

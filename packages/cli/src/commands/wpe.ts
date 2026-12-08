@@ -1,6 +1,6 @@
 import type { Command } from 'commander';
-import { createWpeApiClient, WpeApiSettingsSchema } from '@navette/core';
-import type { ResolveSecretOptions, WpeApiClient, WpeApiSettings, WpeInstall } from '@navette/core';
+import { createWpeApiClient, suggestWpeEnvironments, WpeApiSettingsSchema, wpeSuggestSiteFromSite } from '@navette/core';
+import type { ResolveSecretOptions, WpeApiClient, WpeApiSettings, WpeInstall, WpeSiteSuggestion } from '@navette/core';
 import { registryFrom } from '../context.js';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
@@ -113,4 +113,41 @@ export function registerWpeCommands(program: Command, io: CliIO): void {
       io.out(table(headers, rows));
       io.out(`\n${installs.length} install(s)`);
     });
+
+  wpe
+    .command('suggest <site>')
+    .description("Suggest WP Engine environments for a site from the API's install list (read-only: adds nothing)")
+    .option('--json', 'print JSON')
+    .action(async (slug: string, opts: { json?: boolean }, cmd: Command) => {
+      const client = requireClient(io);
+      const site = await registryFrom(cmd, io).requireSite(slug);
+      const suggestions = suggestWpeEnvironments(wpeSuggestSiteFromSite(site), await client.listInstalls());
+      if (opts.json) {
+        io.out(JSON.stringify(suggestions, null, 2));
+        return;
+      }
+      if (site.environments.length > 0) {
+        io.out(`Note: "${site.slug}" already has ${site.environments.length} environment(s): ${site.environments.map((e) => e.name).join(', ')}.\n`);
+      }
+      if (suggestions.length === 0) {
+        io.out(`No WP Engine install matches "${site.slug}".`);
+        return;
+      }
+      suggestions.forEach((s, i) => {
+        if (i > 0) io.out('');
+        io.out(formatWpeSuggestion(s, `${i + 1}. `));
+      });
+      io.out('\nRead-only: nothing was added. Add the environments you trust from the site page in the app.');
+    });
+}
+
+/** A WP Engine site suggestion as a heading line plus an indented table of its installs. */
+export function formatWpeSuggestion(s: WpeSiteSuggestion, prefix = '', indent = ''): string {
+  const site = s.siteName ? `"${s.siteName}"` : 'site';
+  const head = `${indent}${prefix}WP Engine ${site} (${s.wpeSiteId ?? 'no site id'}): ${s.confidence} confidence. ${s.reason}`;
+  const rows = s.environments.map((e) => [e.environment, e.install, e.domain ?? '-', e.confidence, e.match, e.reason]);
+  const body = table(['ENVIRONMENT', 'INSTALL', 'DOMAIN', 'CONFIDENCE', 'MATCH', 'WHY'], rows)
+    .split('\n')
+    .map((l) => `${indent}   ${l}`);
+  return [head, ...body].join('\n');
 }

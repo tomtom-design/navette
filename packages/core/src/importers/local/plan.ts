@@ -4,7 +4,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { WPE_INSTALL_RE } from '../../types/common.js';
 import { SiteSchema } from '../../types/site.js';
-import type { Environment, Site } from '../../types/site.js';
+import type { Site } from '../../types/site.js';
 import { newId } from '../../util/ids.js';
 import { expandHome } from '../../util/paths.js';
 import { scanWpeDump } from './dumps.js';
@@ -15,9 +15,14 @@ import { defaultLocalDataDir, defaultLocalLogsDir } from './paths.js';
 import type { LocalConnectEvent, LocalHostConnection, LocalSiteRecord } from './raw.js';
 import { readConnectEvents, readLocalSites } from './reader.js';
 import { mapLocalRuntime } from './runtime-map.js';
+import { environmentFromPlanned } from './planned-env.js';
 import { readRouterPorts } from '../../runtime/ddev/health.js';
+import type { WpeInstall } from '../../wpengine/client.js';
+import { suggestWpeEnvironments, wpeSuggestSiteFromSite } from '../../wpengine/suggest.js';
+import type { WpeEnvironmentSuggestion, WpeSiteSuggestion } from '../../wpengine/suggest.js';
 
-export type InstallSource = 'local-logs' | 'connect-events' | 'db-dump';
+/** `wpe-api`: an install the user chose from the WP Engine API's suggestions (`plannedEnvironmentFromSuggestion`). */
+export type InstallSource = 'local-logs' | 'connect-events' | 'db-dump' | 'wpe-api';
 
 export interface InstallCandidate {
   install: string;
@@ -28,9 +33,12 @@ export interface InstallCandidate {
 export interface PlannedEnvironment {
   envId: string;
   name: string;
-  /** Where the environment comes from in Local's data. */
-  origin: 'host-connection' | 'connect-events';
-  /** Resolved WP Engine install (only from Local's own ssh/rsync commands). */
+  /**
+   * Where the environment comes from: Local's data, or (`wpe-api`) a WP Engine API suggestion the user
+   * chose, appended by the caller with `plannedEnvironmentFromSuggestion` (never by the planner).
+   */
+  origin: 'host-connection' | 'connect-events' | 'wpe-api';
+  /** Resolved WP Engine install (from Local's own ssh/rsync commands, or a chosen WP Engine API suggestion). */
   install?: string;
   installSource?: InstallSource;
   /** True when no install could be determined: sync is blocked until the user/API fills it. */
@@ -54,6 +62,12 @@ export interface LocalImportPlanItem {
   /** The site that would be created (validated against SiteSchema when action is 'create'). */
   site: Site;
   environments: PlannedEnvironment[];
+  /**
+   * WP Engine sites whose installs probably belong to this site, ranked best first (see
+   * `suggestWpeEnvironments`). Only when `wpeInstalls` was given, the item is created and Local's data
+   * gave it no environment; `[]` when nothing matched. Never added to `environments` automatically.
+   */
+  wpeSuggestions?: WpeSiteSuggestion[];
   warnings: string[];
   notes: string[];
 }
@@ -93,6 +107,11 @@ export interface PlanLocalImportOptions {
   existingSites?: readonly Site[];
   /** DDEV router HTTPS port used in localUrl (8443 while Local holds 443). */
   routerHttpsPort?: number;
+  /**
+   * The WP Engine API's install list (`client.listInstalls()`, fetched once by the caller): sites with
+   * no environment in Local's data get `wpeSuggestions`. The planner never calls the API itself.
+   */
+  wpeInstalls?: readonly WpeInstall[];
   home?: string;
   now?: () => Date;
 }
@@ -168,6 +187,7 @@ export async function planLocalImport(opts: PlanLocalImportOptions = {}): Promis
         usedSlugs,
         httpsPort,
         importedAt,
+        wpeInstalls: opts.wpeInstalls,
       }),
     );
   }
@@ -210,10 +230,11 @@ interface PlanSiteInput {
   usedSlugs: Set<string>;
   httpsPort: number;
   importedAt: string;
+  wpeInstalls: readonly WpeInstall[] | undefined;
 }
 
 async function planSite(input: PlanSiteInput): Promise<LocalImportPlanItem> {
-  const { rec, root, events, observations, dump, existing, usedSlugs, httpsPort, importedAt } = input;
+  const { rec, root, events, observations, dump, existing, usedSlugs, httpsPort, importedAt, wpeInstalls } = input;
   const warnings: string[] = [];
   const notes: string[] = [];
   const localName = rec.name.trim() || path.basename(root);
@@ -264,7 +285,7 @@ async function planSite(input: PlanSiteInput): Promise<LocalImportPlanItem> {
     docroot,
     localUrl,
     runtime: rt.runtime,
-    environments: environments.map(toEnvironment),
+    environments: environments.map(environmentFromPlanned),
     importedFrom: {
       tool: 'local',
       localSiteId: rec.id,
@@ -283,20 +304,34 @@ async function planSite(input: PlanSiteInput): Promise<LocalImportPlanItem> {
 
   const item: LocalImportPlanItem = { localSiteId: rec.id, localName, action, site, environments, warnings, notes };
   if (reason) item.reason = reason;
+  if (wpeInstalls && action === 'create' && environments.length === 0) {
+    // Same input as wpeSuggestSiteFromSite, plus the remote domains Local's logs tied to this site
+    // (no environment to hang them on as urlHint).
+    const input = wpeSuggestSiteFromSite(site);
+    const logDomains = observations.flatMap((o) => (o.kind === 'remote-domain' ? [o.domain] : []));
+    const domains = [...new Set([...(input.domains ?? []), ...logDomains])];
+    item.wpeSuggestions = suggestWpeEnvironments({ ...input, ...(domains.length > 0 ? { domains } : {}) }, wpeInstalls);
+  }
   return item;
 }
 
-function toEnvironment(p: PlannedEnvironment): Environment {
+/**
+ * A planned environment for a WP Engine API suggestion the user chose (`origin`/`installSource`
+ * `wpe-api`, install known). Callers append it to `item.environments` before `applyLocalImportPlan`.
+ */
+export function plannedEnvironmentFromSuggestion(
+  s: WpeEnvironmentSuggestion,
+  wpeSiteId: string | null,
+): PlannedEnvironment {
   return {
-    id: p.envId,
-    name: p.name,
-    host: {
-      type: 'wpengine',
-      ...(p.install ? { install: p.install } : {}),
-      ...(p.wpeSiteId ? { wpeSiteId: p.wpeSiteId } : {}),
-      ...(p.wpeAccountId ? { wpeAccountId: p.wpeAccountId } : {}),
-    },
-    protected: p.name === 'production',
+    envId: newId('env'),
+    name: s.environment,
+    origin: 'wpe-api',
+    install: s.install,
+    installSource: 'wpe-api',
+    needsInstall: false,
+    candidates: [],
+    ...(wpeSiteId ? { wpeSiteId } : {}),
   };
 }
 
