@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-08
+
+### Changed
+
+- Accept the WP Engine backup point response without a status (T52)
+
 ## [0.1.2] - 2026-12-08
 
 ### Added
@@ -73,7 +79,8 @@ This is Navette's first public release. Safety comes first: every push and pull 
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
 
-[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.2...HEAD
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/tomtom-design/navette/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/tomtom-design/navette/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/tomtom-design/navette/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/tomtom-design/navette/releases/tag/v0.1.0
