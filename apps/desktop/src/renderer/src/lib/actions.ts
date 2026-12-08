@@ -6,7 +6,7 @@ import type { MenuCommand, ShellTarget, Site, SyncDirection, ThemeOpenTarget } f
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
 import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
 import { api, errorMessage, onEvent } from './api';
-import { aboutSheet, activeJobForSite, addJobEvents, getState, isBackgroundJob, isFavorite, isSetUp, jobSummary, setState, toast, upsertJob } from './store';
+import { aboutSheet, activeJobForSite, addJobEvents, getState, isBackgroundJob, isFavorite, isSetUp, jobSummary, setState, siteIconsOn, toast, upsertJob } from './store';
 import type { Sheet } from './store';
 
 let booted = false;
@@ -37,8 +37,21 @@ export async function bootstrap(): Promise<void> {
       case 'theme-changed':
         setState((s) => ({ themes: { ...s.themes, [e.info.siteId]: e.info } }));
         break;
+      case 'site-icon-changed':
+        void loadSiteIcon(e.siteId, { force: true }).then(() => {
+          if (!e.manual) return;
+          const name = getState().sites.find((x) => x.id === e.siteId)?.name ?? 'The site';
+          toast(
+            e.found
+              ? { kind: 'success', title: 'Site icon refreshed' }
+              : { kind: 'info', title: 'No site icon found', message: `${name} has no WordPress Site Icon, apple-touch-icon or favicon of at least 64 px. Its initials stay.` },
+            2600,
+          );
+        });
+        break;
       case 'settings-changed':
-        setState({ settings: e.settings });
+        // Site icons turned off: forget the loaded ones (turned on again, they are asked for afresh).
+        setState({ settings: e.settings, ...(e.settings.showSiteIcons ? {} : { siteIcons: {} }) });
         break;
       case 'update-status':
         setState({ update: e.status });
@@ -262,6 +275,38 @@ export async function restartRuntime(siteId: string): Promise<void> {
   } catch (err) {
     toast({ kind: 'error', title: 'Could not restart the site', message: errorMessage(err) });
   }
+}
+
+/** Icon requests in flight, per site (the header and Quick Open may ask at once), and the latest one's token. */
+const iconRequests = new Map<string, Promise<void>>();
+const latestIcon = new Map<string, object>();
+
+/**
+ * The site's own icon (T58), from main's cache: once per site unless `force` (main says it changed).
+ * Nothing is asked while Settings › Show site icons is off. Never throws (no icon: the initials stay).
+ */
+export function loadSiteIcon(siteId: string, opts: { force?: boolean } = {}): Promise<void> {
+  const s = getState();
+  if (!siteIconsOn(s) || (!opts.force && siteId in s.siteIcons)) return Promise.resolve();
+  const pending = iconRequests.get(siteId);
+  if (pending && !opts.force) return pending;
+  // Only the latest request per site lands (a forced reload wins over an older one still in flight).
+  const token = {};
+  const request = api.sites
+    .icon(siteId)
+    .catch(() => null)
+    .then((icon) => {
+      if (latestIcon.get(siteId) === token) setState((st) => ({ siteIcons: { ...st.siteIcons, [siteId]: icon } }));
+    })
+    .finally(() => {
+      if (latestIcon.get(siteId) === token) {
+        latestIcon.delete(siteId);
+        iconRequests.delete(siteId);
+      }
+    });
+  latestIcon.set(siteId, token);
+  iconRequests.set(siteId, request);
+  return request;
 }
 
 /** Active theme of a site and what its buttons launch (main asks WordPress when the site runs). */

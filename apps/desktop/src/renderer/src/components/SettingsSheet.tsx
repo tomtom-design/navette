@@ -92,6 +92,15 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
               />
             </Field>
             <Field
+              label="Site icons"
+              hint="The site header and Quick Open show each site’s own icon (WordPress Site Icon, apple-touch-icon or favicon), read from its files; its initials otherwise."
+            >
+              <label className="flex w-fit items-center gap-2.5 pt-0.5">
+                <Switch checked={settings.showSiteIcons} onChange={(showSiteIcons) => void update({ showSiteIcons })} />
+                <span className="text-[13px]">Show site icons</span>
+              </label>
+            </Field>
+            <Field
               label="Startup"
               hint={
                 info?.isDev

@@ -5,7 +5,8 @@ import { compareQuickOpenSites } from '../../../shared/favorites';
 import { openShell, openSync, selectSite, setFavorite, siteUrl, toggleRuntime } from '../lib/actions';
 import { hostOf } from '../lib/format';
 import { getState, setState, useStore } from '../lib/store';
-import { cx, Kbd, StatusDot } from './ui';
+import { QuickOpenSiteIcon } from './SiteIcon';
+import { cx, Kbd } from './ui';
 
 interface Item {
   id: string;
@@ -13,6 +14,8 @@ interface Item {
   title: string;
   subtitle?: string;
   dot?: 'running' | 'stopped';
+  /** Site rows: their site (its icon, T58). */
+  siteId?: string;
   /** A favorite site (small star after its name). */
   favorite?: boolean;
   hint?: string;
@@ -52,6 +55,7 @@ export function QuickOpen() {
         const running = statuses[site.id]?.state === 'running';
         return {
           id: `site:${site.id}`,
+          siteId: site.id,
           title: site.name,
           subtitle: hostOf(site.localUrl),
           dot: running ? ('running' as const) : ('stopped' as const),
@@ -130,10 +134,8 @@ export function QuickOpen() {
         onClick={() => choose(item)}
         className={cx('flex h-[38px] w-full items-center gap-3 rounded-[7px] px-3 text-left', i === active ? 'bg-selection text-white' : '')}
       >
-        {item.dot ? (
-          <span className="flex size-5 items-center justify-center">
-            <StatusDot state={item.dot} className={cx(i === active && item.dot === 'stopped' && 'border-white/70')} />
-          </span>
+        {item.dot && item.siteId ? (
+          <QuickOpenSiteIcon siteId={item.siteId} dot={item.dot} active={i === active} />
         ) : Icon ? (
           <Icon className={cx('size-[17px]', i === active ? 'text-white' : 'text-fg-2')} strokeWidth={1.8} />
         ) : null}

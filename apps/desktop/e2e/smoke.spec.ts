@@ -732,15 +732,15 @@ test('sidebar: Start/Stop on a row acts on that site and never selects it; keybo
     }, label);
   try {
     await row(SITE).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Stop', '—', 'Add to Favorites']);
+    await expect.poll(lastMenu).toEqual(['Stop', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
     expect(await clickLastMenu('Stop')).toBe(true);
     await expect(toggle('Start')).toBeEnabled({ timeout: 20_000 });
     await row(SITE).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Start', '—', 'Add to Favorites']);
+    await expect.poll(lastMenu).toEqual(['Start', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
     expect(await clickLastMenu('Start')).toBe(true);
     await expect(toggle('Stop')).toBeEnabled({ timeout: 20_000 });
     await row(OTHER).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Add to Favorites']);
+    await expect.poll(lastMenu).toEqual(['Add to Favorites', '—', 'Refresh Site Icon']);
   } finally {
     await navette.app.evaluate(({ Menu }) => {
       const g = globalThis as { __e2eBuild?: typeof Menu.buildFromTemplate };
@@ -748,6 +748,93 @@ test('sidebar: Start/Stop on a row acts on that site and never selects it; keybo
     });
   }
   await otherShown();
+});
+
+test('site icons: the header shows the site’s own icon, initials without one; Quick Open; Settings toggle; Refresh Site Icon (T58)', async ({ page, navette }) => {
+  test.setTimeout(60_000);
+  const OTHER = 'Studio Lumen';
+  const headerIcon = () => main(page).locator('[data-site-icon]');
+  const initials = () => main(page).locator('[data-site-initials]');
+  /** Decoded and drawn (not a broken image). */
+  const drawn = (img: Locator): Promise<boolean> =>
+    img.evaluate((el) => {
+      const image = el as unknown as { complete: boolean; naturalWidth: number };
+      return image.complete && image.naturalWidth > 0;
+    });
+
+  // Atelier Nord: the favicon.svg of its theme folder (the e2e seed's generated icon), as a data: URL in an <img>.
+  await expect(headerIcon()).toHaveAttribute('data-site-icon', 'favicon');
+  const img = headerIcon().locator('img');
+  await expect(img).toHaveAttribute('src', /^data:image\/svg\+xml;base64,/);
+  await expect.poll(() => drawn(img)).toBe(true);
+  await expect(initials()).toHaveCount(0);
+
+  // A site without any icon: its initials, as before.
+  const sites = await bridge<Array<{ name: string }>>(page, 'sites.list', []);
+  if (!sites.some((s) => s.name === OTHER)) await bridge(page, 'import.applyLocal', [['e2eHarbor01', 'e2eLumen02']]);
+  await sidebar(page).getByRole('button', { name: OTHER, exact: true }).click();
+  await expect(main(page).getByRole('heading', { level: 1, name: OTHER })).toBeVisible();
+  await expect(initials()).toHaveText('SL');
+  await expect(headerIcon()).toHaveCount(0);
+
+  // Quick Open: the icon on Atelier Nord's row, the status dot alone on the other's.
+  await navette.app.evaluate(({ Menu }) => {
+    Menu.getApplicationMenu()?.getMenuItemById('quick-open')?.click();
+  });
+  const quick = page.locator('[data-quick-open]');
+  await expect(quick).toBeVisible();
+  await expect(quick.getByRole('button', { name: new RegExp(`^${SITE}`) }).locator('[data-site-icon] img')).toHaveCount(1);
+  await expect(quick.getByRole('button', { name: new RegExp(`^${OTHER}`) }).locator('[data-site-icon]')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(quick).toBeHidden();
+
+  // Settings › General › Show site icons off: initials everywhere.
+  await openSite(page);
+  await sidebar(page).getByRole('button', { name: 'Settings (⌘,)' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Settings' });
+  const toggle = sheet.getByRole('switch', { name: 'Show site icons' });
+  await expect(toggle).toBeChecked();
+  try {
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+    await sheet.getByRole('button', { name: 'Done' }).click();
+    await expect(sheet).toBeHidden();
+    await expect(initials()).toHaveText('AN');
+    await expect(headerIcon()).toHaveCount(0);
+  } finally {
+    await bridge(page, 'settings.update', [{ showSiteIcons: true }]); // leave the shared app state as found
+  }
+  await expect(headerIcon().locator('img')).toHaveCount(1);
+
+  // Row context menu (main builds it from the site id): Refresh Site Icon looks again and says so.
+  await navette.app.evaluate(({ Menu }) => {
+    const g = globalThis as { __e2eMenus?: unknown[]; __e2eBuild?: typeof Menu.buildFromTemplate };
+    g.__e2eMenus = [];
+    g.__e2eBuild ??= Menu.buildFromTemplate.bind(Menu);
+    Menu.buildFromTemplate = (template) => {
+      g.__e2eMenus!.push(template);
+      return g.__e2eBuild!(template);
+    };
+  });
+  try {
+    await sidebar(page).getByRole('button', { name: SITE, exact: true }).click({ button: 'right' });
+    await expect
+      .poll(() => navette.app.evaluate(() => ((globalThis as { __e2eMenus?: Array<Array<{ label?: string }>> }).__e2eMenus ?? []).at(-1)?.map((i) => i.label).at(-1)))
+      .toBe('Refresh Site Icon');
+    const clicked = await navette.app.evaluate(() => {
+      const item = ((globalThis as { __e2eMenus?: Array<Array<{ label?: string; click?: () => void }>> }).__e2eMenus ?? []).at(-1)?.find((i) => i.label === 'Refresh Site Icon');
+      item?.click?.();
+      return !!item;
+    });
+    expect(clicked).toBe(true);
+    await expect(page.getByText('Site icon refreshed')).toBeVisible();
+    await expect(headerIcon()).toHaveAttribute('data-site-icon', 'favicon');
+  } finally {
+    await navette.app.evaluate(({ Menu }) => {
+      const g = globalThis as { __e2eBuild?: typeof Menu.buildFromTemplate };
+      if (g.__e2eBuild) Menu.buildFromTemplate = g.__e2eBuild;
+    });
+  }
 });
 
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {

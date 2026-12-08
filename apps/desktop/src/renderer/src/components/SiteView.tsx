@@ -29,6 +29,7 @@ import { hostOf, relativeTime, shortDate, tildify } from '../lib/format';
 import { activeJobForSite, isFavorite, setState, toast, useStore } from '../lib/store';
 import { EnvironmentCard } from './EnvironmentCard';
 import { RecentSyncs } from './RecentSyncs';
+import { SiteAvatar } from './SiteIcon';
 import { SiteWpeSuggestion } from './WpeSuggestions';
 import { Badge, Button, cx, Group, IconButton, Row, SectionTitle, Spinner, StatusDot } from './ui';
 
@@ -551,33 +552,4 @@ function QuickAction({
 export function siteSubtitle(site: Site): string {
   const hosts = site.environments.map((e) => (e.host.type === 'wpengine' ? 'WP Engine' : e.host.type.toUpperCase()));
   return [...new Set(hosts)].join(', ') || hostOf(site.localUrl);
-}
-
-/** Monogram tile with a stable per-site hue (designers recognise colours faster than names). */
-export function SiteAvatar({ site, size = 52 }: { site: Site; size?: number }) {
-  let h = 0;
-  for (const ch of site.slug) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  const hue = h % 360;
-  const words = site.name
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .split(/[^A-Za-z0-9]+/)
-    .filter(Boolean);
-  const initials = ((words[0]?.[0] ?? '') + (words[1]?.[0] ?? words[0]?.[1] ?? '')).toUpperCase();
-  return (
-    <div
-      aria-hidden
-      className="flex shrink-0 items-center justify-center font-semibold text-white shadow-[inset_0_0_0_0.5px_rgb(0_0_0/0.12),0_1px_2px_rgb(0_0_0/0.12)]"
-      style={{
-        width: size,
-        height: size,
-        borderRadius: size * 0.26,
-        fontSize: size * 0.36,
-        letterSpacing: '-0.02em',
-        background: `linear-gradient(145deg, hsl(${hue} 72% 60%), hsl(${(hue + 28) % 360} 68% 46%))`,
-      }}
-    >
-      {initials}
-    </div>
-  );
 }

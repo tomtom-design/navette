@@ -60,6 +60,7 @@ const METHOD_TABLE = {
   'sites.update': true,
   'sites.hints': true,
   'sites.theme': true,
+  'sites.icon': true,
   'sites.showMenu': true,
   'sites.newChoices': true,
   'sites.planNew': true,

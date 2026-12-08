@@ -26,6 +26,7 @@ import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from '.
 import type { FtpDraft, FtpPasswordInput, FtpPasswordSaved, FtpTestOptions, FtpTestView, FtpTrustResult, FtpTrustTarget } from './ftp.js';
 import type { SftpDraft, SftpPasswordInput, SftpPasswordSaved, SftpTestOptions, SftpTestView, SftpTrustResult, SftpTrustTarget } from './sftp.js';
 import type { SshIdentityView } from './ssh-identity.js';
+import type { SiteIconView } from './site-icon.js';
 import type { UpdateStatus } from './updates.js';
 import type { ImportWpeChoice, ImportWpeSuggestions, WpeSiteSuggestionsView, WpeSuggestionChoice } from './wpe-suggest.js';
 
@@ -116,6 +117,11 @@ export interface Settings {
    * settings.setWpeSuggestionsDismissed only (main checks the site exists); ids of removed sites are pruned.
    */
   dismissedWpeSuggestions: string[];
+  /**
+   * Show each site's own icon (WordPress Site Icon, apple-touch-icon, favicon) in the site header and
+   * Quick Open instead of its initials (T58). Absent from older files: on.
+   */
+  showSiteIcons: boolean;
 }
 
 /**
@@ -366,6 +372,11 @@ export type ServiceEvent =
   | { type: 'history-changed'; siteId: string }
   /** The active theme was detected again (e.g. after a pull replaced the local database). */
   | { type: 'theme-changed'; info: SiteThemeInfo }
+  /**
+   * A site's icon was looked up again (after a start, or "Refresh Site Icon": `manual`); the renderer
+   * asks `sites.icon` for it. `found`: the site has an icon now.
+   */
+  | { type: 'site-icon-changed'; siteId: string; found: boolean; manual: boolean }
   | { type: 'settings-changed'; settings: Settings }
   /** Auto-update state (checks, download progress, ready / restart allowed, errors). */
   | { type: 'update-status'; status: UpdateStatus };
@@ -462,8 +473,13 @@ export interface NavetteService {
     /** Active theme (asks WordPress when the site runs) and what its buttons launch. */
     theme(id: string): Promise<SiteThemeInfo>;
     /**
-     * Sidebar row context menu: main builds it from a fixed item list (Add to / Remove from Favorites)
-     * and shows it natively at the pointer; resolves once shown. A click acts in main.
+     * The site's own icon as a data: URL, from main's cache (resolved from the site's files the first
+     * time; read-only on the site). `null` when none was found or Settings › Show site icons is off.
+     */
+    icon(id: string): Promise<SiteIconView | null>;
+    /**
+     * Sidebar row context menu: main builds it from a fixed item list (Start / Stop, Add to / Remove from
+     * Favorites, Refresh Site Icon) and shows it natively at the pointer; resolves once shown. A click acts in main.
      */
     showMenu(id: string): Promise<void>;
     /** New site: PHP / web server / database choices of the installed DDEV, and the defaults. */

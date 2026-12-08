@@ -11,13 +11,14 @@
  * Refuses the user's real data dir: screenshot mode writes the registry and the WP Engine API
  * settings. Idempotent (existing sites are left as they are).
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { defaultDataDir, isPathInside, SiteRegistry } from '@navette/core';
 import type { EnvironmentInput, Runtime, SiteInput } from '@navette/core';
 import { SHOT_HOME_DIR, SHOT_NEW_SITES, SHOT_SITES } from '../shared/screenshots.js';
 import type { ShotSiteRole } from '../shared/screenshots.js';
 import type { DemoSetupPin } from './service/demo/setup.js';
+import { ATELIER_FAVICON_SVG, medalAppleTouchIcon, sunFaviconIco } from './fixture-icons.js';
 
 interface ShotSite {
   role: ShotSiteRole;
@@ -30,6 +31,11 @@ interface ShotSite {
   setup?: DemoSetupPin;
   /** The site's theme folder (named after the slug) holds agent teams. */
   teams?: boolean;
+  /**
+   * Its own icon (T58), generated: `apple-touch` (docroot apple-touch-icon.png), `ico` (docroot favicon.ico
+   * with an embedded PNG) or `svg` (favicon.svg in its theme folder). The other sites show their initials.
+   */
+  icon?: 'apple-touch' | 'ico' | 'svg';
 }
 
 const ddev = (php: string, db: Runtime['database'], webserver: Runtime['webserver'] = 'nginx-fpm'): Runtime => ({ provider: 'ddev', php, database: db, webserver });
@@ -53,6 +59,7 @@ const SITES: ShotSite[] = [
     ],
     running: true,
     teams: true,
+    icon: 'svg',
   },
   {
     role: 'stopped',
@@ -86,6 +93,7 @@ const SITES: ShotSite[] = [
     ],
     running: true,
     setup: { state: 'set-up' },
+    icon: 'apple-touch',
   },
   {
     role: 'wpeSuggest',
@@ -121,6 +129,7 @@ const SITES: ShotSite[] = [
     ],
     running: true,
     setup: { state: 'set-up' },
+    icon: 'ico',
   },
   {
     role: 'toSetUp',
@@ -223,6 +232,9 @@ export async function stageScreenshotFixture(opts: { dataDir: string; localDirSe
       site = await registry.addSite(input);
       fixture.added.push(slug);
     }
+    // Icons are generated files: written when missing, and only into the fixture's own folders (a site
+    // the e2e seed added brings its own icon).
+    if (shot.icon && isPathInside(site.root, shotHome)) await writeSiteIcon(site.root, slug, shot.icon);
     if (shot.running) fixture.demo.running.push(site.id);
     if (shot.setup) fixture.demo.setup[site.id] = shot.setup;
   }
@@ -251,6 +263,20 @@ async function writeSiteFolder(root: string, slug: string, shot: ShotSite): Prom
     await writeFile(path.join(twenty, 'style.css'), '/*\nTheme Name: Twenty Twenty-Five\n*/\n');
   }
   await writeFile(path.join(docroot, 'index.php'), '<?php\n// Synthetic screenshot site.\n');
+}
+
+/** The site's generated icon (T58), unless the file is already there. */
+async function writeSiteIcon(root: string, slug: string, icon: NonNullable<ShotSite['icon']>): Promise<void> {
+  const docroot = path.join(root, 'app', 'public');
+  const [file, content] =
+    icon === 'apple-touch'
+      ? [path.join(docroot, 'apple-touch-icon.png'), medalAppleTouchIcon()]
+      : icon === 'ico'
+        ? [path.join(docroot, 'favicon.ico'), sunFaviconIco()]
+        : [path.join(docroot, 'wp-content', 'themes', slug, 'favicon.svg'), ATELIER_FAVICON_SVG];
+  if (await access(file).then(() => true, () => false)) return;
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, content);
 }
 
 /** Local's sites.json (the imported synthetic sites plus two not imported yet) and an empty log. */

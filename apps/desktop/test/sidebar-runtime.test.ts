@@ -117,18 +117,18 @@ describe('sidebar Start/Stop: row context menu (main)', () => {
   it('a stopped site: Start, then the favorite item; Start runs the runtime job, after which the menu offers Stop', async () => {
     const t = await menuService();
     const items = await t.menu('site_acme');
-    expect(t.summary(items)).toEqual(['Start', '—', 'Add to Favorites']);
-    expect(items.map((i) => i.id)).toEqual(['runtime-start', 'separator', 'favorite-add']);
+    expect(t.summary(items)).toEqual(['Start', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
+    expect(items.map((i) => i.id)).toEqual(['runtime-start', 'separator', 'favorite-add', 'separator', 'site-icon-refresh']);
     t.item(items, 'runtime-start').click();
     await vi.waitFor(async () => expect(await t.status('site_acme')).toBe('running'));
     expect(t.service.hub.list().filter((j) => j.kind === 'runtime.start' && j.meta?.siteId === 'site_acme')).toHaveLength(1);
-    expect(t.summary(await t.menu('site_acme'))).toEqual(['Stop', '—', 'Add to Favorites']);
+    expect(t.summary(await t.menu('site_acme'))).toEqual(['Stop', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
   });
 
   it('a running site: Stop stops it (the same job as the header button)', async () => {
     const t = await menuService({ running: ['site_beta'] });
     const items = await t.menu('site_beta');
-    expect(t.summary(items)).toEqual(['Stop', '—', 'Add to Favorites']);
+    expect(t.summary(items)).toEqual(['Stop', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
     t.item(items, 'runtime-stop').click();
     await vi.waitFor(async () => expect(await t.status('site_beta')).toBe('stopped'));
     const stop = t.service.hub.list().find((j) => j.kind === 'runtime.stop');
@@ -137,32 +137,32 @@ describe('sidebar Start/Stop: row context menu (main)', () => {
 
   it('not set up: no Start/Stop, only the favorite item', async () => {
     const t = await menuService({ setup: { site_beta: 'not-set-up' } });
-    expect(t.summary(await t.menu('site_beta'))).toEqual(['Add to Favorites']);
+    expect(t.summary(await t.menu('site_beta'))).toEqual(['Add to Favorites', '—', 'Refresh Site Icon']);
   });
 
   it('while another job holds the site: greyed out, and a click (menu built before) starts nothing', async () => {
     const t = await menuService();
     const held = t.hold('site_acme', 'sync.push', 'Push files to production');
     const items = await t.menu('site_acme');
-    expect(t.summary(items)).toEqual(['Start (disabled)', '—', 'Add to Favorites']);
+    expect(t.summary(items)).toEqual(['Start (disabled)', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
     t.item(items, 'runtime-start').click();
     await new Promise((r) => setTimeout(r, 20));
     expect(t.service.hub.list().filter((j) => j.kind.startsWith('runtime.'))).toHaveLength(0);
     // Another site is not held; a background job (preview) holds nothing.
-    expect(t.summary(await t.menu('site_beta'))).toEqual(['Start', '—', 'Add to Favorites']);
+    expect(t.summary(await t.menu('site_beta'))).toEqual(['Start', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
     await held.release();
     const preview = t.hold('site_acme', 'sync.plan', 'Preview push to production');
-    expect(t.summary(await t.menu('site_acme'))).toEqual(['Start', '—', 'Add to Favorites']);
+    expect(t.summary(await t.menu('site_acme'))).toEqual(['Start', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
     await preview.release();
   });
 
   it('while the site starts or stops: the busy verb, greyed out', async () => {
     const t = await menuService();
     const starting = t.hold('site_acme', 'runtime.start', 'Start Acme');
-    expect(t.summary(await t.menu('site_acme'))).toEqual(['Starting… (disabled)', '—', 'Add to Favorites']);
+    expect(t.summary(await t.menu('site_acme'))).toEqual(['Starting… (disabled)', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
     await starting.release();
     const stopping = t.hold('site_acme', 'runtime.stop', 'Stop Acme');
-    expect(t.summary(await t.menu('site_acme'))).toEqual(['Stopping… (disabled)', '—', 'Add to Favorites']);
+    expect(t.summary(await t.menu('site_acme'))).toEqual(['Stopping… (disabled)', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
     await stopping.release();
   });
 

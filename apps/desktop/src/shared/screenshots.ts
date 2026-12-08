@@ -73,6 +73,10 @@ export const SCREENSHOT_SCENES = [
   'import-wpe-suggestions',
   'site-wpe-suggestion',
   'site-wpe-hint',
+  // Site icons (T58): a header showing the site's own icon (favicon.ico's embedded PNG), and Quick Open
+  // listing sites with their icons (generated fixtures) and without (status dot only).
+  'site-icon',
+  'quick-open-icons',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];
@@ -87,7 +91,11 @@ export const SHOT_SITES = {
    * code deploy settings themselves.
    */
   theme: 'atelier-nord',
-  /** Set up, running, MySQL: the demo's MySQL → MariaDB change fails after its snapshot (runtime scenes). */
+  /**
+   * Set up, running, MySQL: the demo's MySQL → MariaDB change fails after its snapshot (runtime scenes).
+   * Its docroot holds a generated favicon.ico with an embedded 128 px PNG (site-icon scene); the showcase
+   * has an apple-touch-icon.png and the theme site a favicon.svg in its theme; the others show initials.
+   */
   runtime: 'marche-lumiere',
   /** Local site not set up yet (setup callout and plan, disabled runtime edits). */
   notSetUp: 'cafe-du-port',

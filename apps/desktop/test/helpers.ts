@@ -17,6 +17,7 @@ import type { DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, WpeBackend
 import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
 import type { ShellAdapter } from '../src/main/service/shell.js';
+import type { IconFs, IconImageAdapter } from '../src/main/service/site-icon.js';
 
 export const T_LOCAL_PULL = Date.UTC(2026, 10, 20, 20, 37, 9);
 
@@ -155,6 +156,9 @@ export async function createTestService(
     ftpEnv?: NodeJS.ProcessEnv;
     /** Native context menu stand-in (sites.showMenu). */
     popupMenu?: (items: ContextMenuItem[]) => void;
+    /** Site icons (T58): image codec stand-in (main: nativeImage) and file access. */
+    siteIconImage?: IconImageAdapter;
+    siteIconFs?: IconFs;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -192,6 +196,8 @@ export async function createTestService(
     home: path.join(fx.base, 'home'),
     ...(opts.chooseFolder ? { chooseFolder: opts.chooseFolder } : {}),
     ...(opts.popupMenu ? { popupMenu: opts.popupMenu } : {}),
+    ...(opts.siteIconImage ? { siteIconImage: opts.siteIconImage } : {}),
+    ...(opts.siteIconFs ? { siteIconFs: opts.siteIconFs } : {}),
   });
   return { fx, service, registry, shell, clock, sftp, ftp };
 }

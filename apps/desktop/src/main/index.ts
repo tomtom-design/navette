@@ -26,6 +26,7 @@ import { backendFromEnv, createBackends } from './service/select.js';
 import { createNavetteService } from './service/service.js';
 import type { NavetteServiceHost } from './service/service.js';
 import { nodeExists } from './service/shell.js';
+import { nativeIconImage } from './site-icon-image.js';
 import { NavetteTray } from './tray.js';
 import { restoreWindowState, trackWindowState, WindowStateStore } from './window-state.js';
 import { createMainWindow, MIN_WINDOW_SIZE, resolveWindowPaths } from './window.js';
@@ -328,6 +329,8 @@ async function main(): Promise<void> {
       applyLoginItem(s);
     },
     updates: { ...(updateAdapter ? { adapter: updateAdapter } : {}), disabledReasons: updateReasons, log: updateLog },
+    // Site icons (T58): PNG / JPEG icons re-encoded as PNG of at most 256 px.
+    siteIconImage: nativeIconImage,
     // Settings > Sites folder: the picker runs here, so the renderer never sends a path.
     chooseFolder: async ({ title, defaultPath }) => {
       if (background) return noDialog(title);

@@ -15,6 +15,7 @@ import type {
 import type { SetupStateMap } from '../../../shared/adopt';
 import type { SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
+import type { SiteIconView } from '../../../shared/site-icon';
 import type { UpdateStatus } from '../../../shared/updates';
 import type { WpeSiteSuggestionsView } from '../../../shared/wpe-suggest';
 import { describeSyncResult, isSyncResult } from '../../../shared/sync-view';
@@ -82,6 +83,11 @@ export interface State {
   wpePrimaryDomains: Record<string, Record<string, string>>;
   /** Active theme per site (loaded with the site view). */
   themes: Record<string, SiteThemeInfo>;
+  /**
+   * The site's own icon (T58), loaded on demand by the header avatar and Quick Open: a data: URL from
+   * main's cache, `null` when the site has none. Missing while unknown.
+   */
+  siteIcons: Record<string, SiteIconView | null>;
   /** WP Engine environment suggestions of sites without environments (loaded with the site view). */
   wpeSuggestions: Record<string, WpeSiteSuggestionsView>;
   selectedSiteId?: string;
@@ -122,6 +128,7 @@ let state: State = {
   hints: {},
   wpePrimaryDomains: {},
   themes: {},
+  siteIcons: {},
   wpeSuggestions: {},
   search: '',
   sidebarHidden: false,
@@ -278,15 +285,20 @@ export function waitForJob(jobId: string, signal?: AbortSignal): Promise<JobSnap
   });
 }
 
-/** True once the site may run (a Local import must be copied first). Unknown counts as set up. */
 /** The site is a favorite (pinned at the top of the sidebar, first in Quick Open). */
 export function isFavorite(s: Pick<State, 'settings'>, siteId: string): boolean {
   return s.settings?.favoriteSites.includes(siteId) ?? false;
 }
 
+/** True once the site may run (a Local import must be copied first). Unknown counts as set up. */
 export function isSetUp(s: Pick<State, 'setup'>, siteId: string): boolean {
   const state = s.setup[siteId];
   return state === undefined || state === 'set-up';
+}
+
+/** Settings › Show site icons (on until the settings say otherwise). */
+export function siteIconsOn(s: Pick<State, 'settings'>): boolean {
+  return s.settings?.showSiteIcons ?? true;
 }
 
 /** The running/queued job touching a site, if any (runtime jobs first). */

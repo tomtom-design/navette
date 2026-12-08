@@ -281,14 +281,16 @@ describe('active theme service', () => {
     await t.service.hub.manager.get(start.id)!.done;
     const live = await t.service.sites.theme('site_acme');
     expect(live.theme).toMatchObject({ slug: 'child', path: child, source: 'wp-cli', parent: { slug: 'parent' }, launch: { kind: 'claude' } });
-    expect(calls.map((c) => c[2])).toEqual(['stylesheet', 'template']);
+    // The site icon lookup after the start (T58) asks for `site_icon` on its own.
+    const themeCalls = () => calls.filter((c) => c[2] !== 'site_icon');
+    expect(themeCalls().map((c) => c[2])).toEqual(['stylesheet', 'template']);
     expect((await t.registry.getSite('site_acme'))?.theme).toEqual({ stylesheet: 'child', template: 'parent', detectedAt: live.theme?.detectedAt });
 
     // Stopped again: the cached WordPress answer wins over the heuristic.
     const stop = await t.service.runtime.stop('site_acme');
     await t.service.hub.manager.get(stop.id)!.done;
     expect((await t.service.sites.theme('site_acme')).theme).toMatchObject({ slug: 'child', source: 'wp-cli' });
-    expect(calls).toHaveLength(2);
+    expect(themeCalls()).toHaveLength(2);
   });
 });
 

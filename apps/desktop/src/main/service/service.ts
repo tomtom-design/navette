@@ -79,6 +79,9 @@ import { DEFAULT_SETTINGS, SettingsStore } from './settings.js';
 import { ShellService } from './shell.js';
 import type { ShellAdapter } from './shell.js';
 import { themeLaunch } from './theme.js';
+import { normaliseIcon, resolveSiteIcon, SiteIconCache, wpSiteIconFile } from './site-icon.js';
+import type { IconFs, IconImageAdapter } from './site-icon.js';
+import type { SiteIconView } from '../../shared/site-icon.js';
 import { UpdateController } from './updater.js';
 import type { UpdaterAdapter } from './updater.js';
 import type { UpdateDisabledReason } from '../../shared/updates.js';
@@ -117,12 +120,19 @@ export interface CreateServiceOptions {
    * Absent: disabled as `unpackaged`. Main calls `updater.start()` once the window is up.
    */
   updates?: { adapter?: UpdaterAdapter; disabledReasons?: UpdateDisabledReason[]; log?: (line: string) => void };
+  /**
+   * Site icons (T58): main's image codec (Electron nativeImage) that re-encodes PNG / JPEG icons as PNG of
+   * at most 256 px. Absent (unit tests): PNGs are cached as found, JPEGs are skipped.
+   */
+  siteIconImage?: IconImageAdapter;
+  /** File access of the site icon lookup (tests). Default: node:fs. */
+  siteIconFs?: IconFs;
 }
 
 /** One item of a native context menu (sidebar rows): an action that runs in main, or a separator. */
 export type ContextMenuItem =
   | {
-      id: 'runtime-start' | 'runtime-stop' | 'runtime-busy' | 'favorite-add' | 'favorite-remove';
+      id: 'runtime-start' | 'runtime-stop' | 'runtime-busy' | 'favorite-add' | 'favorite-remove' | 'site-icon-refresh';
       label: string;
       /** False: shown greyed out (e.g. Start while another job holds the site). Default true. */
       enabled?: boolean;
@@ -214,6 +224,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   /** Last active-theme detection per site (the buttons reuse it for a while instead of asking WordPress again). */
   const themes = new Map<string, { theme: ActiveTheme | undefined; at: number }>();
   const THEME_REUSE_MS = 2 * 60_000;
+  /** Site icons (T58): normalised copies in `<dataDir>/site-icons`, keyed by site id. */
+  const icons = new SiteIconCache(opts.dataDir, { now, ...(opts.siteIconFs ? { fs: opts.siteIconFs } : {}) });
+  /** Sites looked up at least once since launch (finding nothing is not stored: the next launch looks again). */
+  const iconsLookedUp = new Set<string>();
+  /** One icon lookup per site at a time (a start and a menu refresh may overlap). */
+  const iconQueue = new Map<string, Promise<unknown>>();
 
   const requireSite = async (id: string): Promise<Site> => {
     const site = await registry.getSite(id);
@@ -348,6 +364,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     // A failed start leaves the runtime in an unknown state: refresh it.
     void job.done.then(async (snap) => {
       if (snap.status !== 'succeeded') setStatus(site.id, await runtime.status(site).catch(() => ({ state: 'unknown' as const })));
+      // Running again: WordPress can say which Site Icon it has (T58).
+      else if (action !== 'stop') await refreshSiteIcon(site.id, { live: true }).catch(() => undefined);
     });
     return job.snapshot();
   };
@@ -413,6 +431,79 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     const theme = await activeTheme(uncached);
     if (site.theme && theme?.source !== 'wp-cli') await registry.updateSite(site.id, { theme: undefined });
     events.emit({ type: 'theme-changed', info: await themeInfo((await registry.getSite(siteId)) ?? site, THEME_REUSE_MS) });
+  };
+
+  /** Run `task` after the site's previous icon lookup (if any) has ended. */
+  const queueIcon = <T>(siteId: string, task: () => Promise<T>): Promise<T> => {
+    const next = (iconQueue.get(siteId) ?? Promise.resolve()).catch(() => undefined).then(task);
+    iconQueue.set(siteId, next);
+    void next
+      .finally(() => {
+        if (iconQueue.get(siteId) === next) iconQueue.delete(siteId);
+      })
+      .catch(() => undefined);
+    return next;
+  };
+
+  /**
+   * Look the site's icon up again and update the cache (T58). `live` (after a start, Refresh Site Icon):
+   * the runtime status is asked for when unknown, so WordPress gives its Site Icon when the site runs.
+   * Otherwise (first display) only the runtime status main already knows. Read-only on the site; WP-CLI
+   * read-only commands only.
+   */
+  const refreshSiteIcon = (siteId: string, how: { live: boolean; manual?: boolean }): Promise<void> =>
+    queueIcon(siteId, async () => {
+      const site = await registry.getSite(siteId);
+      if (!site || !(await loadSettings()).showSiteIcons) return;
+      const status = how.live ? (statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined))) : statuses.get(site.id);
+      const target = status?.state === 'running' ? runtime.localTarget?.(site) : undefined;
+      // The active theme: asked again only for Refresh Site Icon; otherwise the last detection (the theme
+      // card's), else the cached WordPress answer or the folder guess (no WP-CLI call of its own).
+      const themeDirs = async (): Promise<string[]> => {
+        const theme = how.manual ? await activeTheme(site, THEME_REUSE_MS) : (themes.get(site.id)?.theme ?? (await detectActiveTheme(site)));
+        return theme ? [theme.path, ...(theme.parent ? [theme.parent.path] : [])] : [];
+      };
+      const result = await resolveSiteIcon({
+        site,
+        themeDirs,
+        ...(target ? { wpSiteIcon: () => wpSiteIconFile(target) } : {}),
+        jpeg: !!opts.siteIconImage,
+        ...(opts.siteIconFs ? { fs: opts.siteIconFs } : {}),
+      });
+      const previous = await icons.entry(site.id);
+      let changed = false;
+      if (result.wp !== 'found' && result.wp !== 'none' && previous?.source === 'wp-site-icon' && (await icons.isCurrent(previous))) {
+        // WordPress could not be asked (stopped, or WP-CLI failed): its last answer still stands.
+      } else if (result.icon && SiteIconCache.sameSource(previous, result.icon) && previous && (await icons.isCurrent(previous))) {
+        // The same file as last time, unchanged: no need to normalise it again.
+      } else {
+        const normalised = result.icon ? await normaliseIcon(result.icon, opts.siteIconImage) : undefined;
+        if (result.icon && normalised) {
+          await icons.put(site.id, result.icon, normalised);
+          changed = true;
+        } else {
+          changed = await icons.remove(site.id);
+        }
+      }
+      iconsLookedUp.add(site.id);
+      if (how.live && (changed || how.manual)) {
+        events.emit({ type: 'site-icon-changed', siteId: site.id, found: !!(await icons.entry(site.id)), manual: !!how.manual });
+      }
+    });
+
+  /** `sites.icon`: the cached copy while it is current; looked up again when stale or never looked up since launch. */
+  const siteIcon = async (siteId: string): Promise<SiteIconView | null> => {
+    const site = await requireSite(siteId);
+    if (!(await loadSettings()).showSiteIcons) return null;
+    let entry = await icons.entry(site.id);
+    if (!entry || !(await icons.isCurrent(entry))) {
+      if (entry || !iconsLookedUp.has(site.id)) await refreshSiteIcon(site.id, { live: false });
+      entry = await icons.entry(site.id);
+    }
+    const view = entry ? await icons.view(site.id, entry) : undefined;
+    // An unreadable copy (damaged by hand): dropped, so the next refresh or launch makes a new one.
+    if (entry && !view) await icons.remove(site.id);
+    return view ?? null;
   };
 
   /** Forget a preview (and let the engine close its SSH session). */
@@ -500,7 +591,13 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     return settings.get();
   };
   events.on((e) => {
-    if (e.type === 'sites-changed') void pruneFavorites().catch(() => undefined);
+    if (e.type !== 'sites-changed') return;
+    void pruneFavorites().catch(() => undefined);
+    // Icons of removed sites go too (T58).
+    void registry
+      .listSites()
+      .then((sites) => icons.prune(sites.map((s) => s.id)))
+      .catch(() => undefined);
   });
 
   const setWpeSuggestionsDismissed = async (siteId: string, dismissed: boolean): Promise<Settings> => {
@@ -678,10 +775,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       },
       hints: async (id) => local.hints(await requireSite(id)),
       theme: async (id) => themeInfo(await requireSite(id)),
+      icon: siteIcon,
       showMenu: async (id) => {
         const site = await requireSite(id);
         if (!opts.popupMenu) throw new NavetteError('MENU_UNAVAILABLE', 'No context menu here.');
-        const favorite = (await loadSettings()).favoriteSites.includes(site.id);
+        const { favoriteSites, showSiteIcons } = await loadSettings();
+        const favorite = favoriteSites.includes(site.id);
         // A fixed list: nothing from the renderer but the site id. Start or Stop from the site's state in main (T57).
         const toggle = await siteRuntimeToggle(site);
         const runtimeItems: ContextMenuItem[] =
@@ -698,6 +797,13 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
                     },
                 { id: 'separator', type: 'separator' },
               ];
+        // Refresh Site Icon (T58): looks the icon up again (asking WordPress when the site runs); hidden while site icons are off.
+        const iconItems: ContextMenuItem[] = showSiteIcons
+          ? [
+              { id: 'separator', type: 'separator' },
+              { id: 'site-icon-refresh', label: 'Refresh Site Icon', click: () => void refreshSiteIcon(site.id, { live: true, manual: true }).catch(() => undefined) },
+            ]
+          : [];
         opts.popupMenu([
           ...runtimeItems,
           {
@@ -705,6 +811,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
             label: favorite ? 'Remove from Favorites' : 'Add to Favorites',
             click: () => void setFavorite(site.id, !favorite).catch(() => undefined),
           },
+          ...iconItems,
         ]);
       },
 

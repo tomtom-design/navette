@@ -14,7 +14,7 @@ import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES, shotPathAliases } from '.
 import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import type { UpdateState, UpdateStatus } from '../../../shared/updates';
-import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
+import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadSiteIcon, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
 import { api } from './api';
 import { setPathAliases } from './format';
 import { getState, setState, waitForJob } from './store';
@@ -111,9 +111,16 @@ async function ensureStopped(site: Site): Promise<boolean> {
 async function show(site: Site | undefined): Promise<void> {
   if (!site) return;
   selectSite(site.id);
-  await Promise.all([loadHistory(site.id), loadHints(site.id), loadWpePrimaryDomains(site.id)]);
-  // The theme card loads on its own: wait until it has an answer.
+  await Promise.all([loadHistory(site.id), loadHints(site.id), loadWpePrimaryDomains(site.id), loadSiteIcon(site.id)]);
+  // The theme card loads on its own: wait until it has an answer. The header's site icon (T58), if any, is drawn.
   await waitFor(() => !!document.querySelector('[data-theme-card]:not([data-theme-card="loading"])'), 4000);
+  await waitFor(() => getState().siteIcons[site.id] === null || iconsDrawn('main [data-site-icon] img', 1), 2000);
+}
+
+/** At least `count` site icons drawn (decoded, not broken) under `selector`. */
+function iconsDrawn(selector: string, count: number): boolean {
+  const images = [...document.querySelectorAll<HTMLImageElement>(selector)];
+  return images.length >= count && images.every((img) => img.complete && img.naturalWidth > 0);
 }
 
 /** Demo WP Engine API references (the demo never runs `op`): a typo in the field name is its failure path. */
@@ -691,6 +698,27 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     if (!(await ensureRunning(showcase))) return false;
     const favorites = () => [...document.querySelectorAll('[data-sidebar-section="Favorites"] [data-site]')].map((el) => el.getAttribute('data-site'));
     return waitFor(() => favorites().length === 2 && favorites().includes(showcase.id) && !!document.querySelector('[data-favorite="on"]'));
+  },
+
+  async 'site-icon'() {
+    reset();
+    // Marché Lumière: its docroot's favicon.ico embeds a 16 px PNG (ignored) and a 128 px one (shown).
+    const site = shotSite('runtime');
+    if (!site) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    return waitFor(() => iconsDrawn('main [data-site-icon="favicon-ico"] img', 1));
+  },
+  async 'quick-open-icons'() {
+    reset();
+    // The three sites with an icon run (listed first, then the stopped ones with their status dot only).
+    const withIcons = (['theme', 'showcase', 'runtime'] as const).map(shotSite);
+    if (withIcons.some((s) => !s)) return false;
+    for (const site of withIcons) if (!(await ensureRunning(site!))) return false;
+    await Promise.all(withIcons.map((s) => loadSiteIcon(s!.id)));
+    await show(shotSite('runtime'));
+    setState({ quickOpen: true, quickQuery: '' });
+    return waitFor(() => iconsDrawn('[data-quick-open] [data-site-icon] img', 3));
   },
 
   async 'sidebar-row-hover'() {

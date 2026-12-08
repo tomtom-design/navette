@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Seeds "Atelier Nord", a synthetic demo site for the e2e suite and the agent driver: its active theme
 // holds agent teams (.teams/teams.json + a previous run), so the site view shows "Teams (resume) in
-// Warp". Screenshot mode adds the same site itself when missing (src/main/screenshot-fixture.ts).
+// Warp", and its theme folder holds a generated favicon.svg (T58: the site header shows it instead of the
+// initials). Screenshot mode adds the same site itself when missing (src/main/screenshot-fixture.ts).
 //
 //   NAVETTE_DATA_DIR=<scratch data dir> node scripts/seed-demo-site.js <scratch folder for site files>
 //
@@ -13,6 +14,17 @@ import path from 'node:path';
 import { isPathInside, SiteRegistry } from '@navette/core';
 
 const DEMO_SITE_SLUG = 'atelier-nord';
+
+/** Same file as ATELIER_FAVICON_SVG in src/main/fixture-icons.ts (drawn by hand: mountains and a sun). */
+const ATELIER_FAVICON_SVG = [
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">',
+  '<rect width="64" height="64" fill="#0f3d3e"/>',
+  '<circle cx="45" cy="19" r="6" fill="#f2b84b"/>',
+  '<path d="M6 50 L24 22 L33 36 L40 27 L58 50 Z" fill="#e8f1ee"/>',
+  '<path d="M24 22 L29.5 30.5 L26 29 L22 32 L19.5 29 Z" fill="#9cc9bf"/>',
+  '</svg>',
+  '',
+].join('\n');
 
 const dataDir = process.env.NAVETTE_DATA_DIR;
 const target = process.argv[2];
@@ -45,6 +57,7 @@ async function theme(slug, name, extra = {}) {
 
 await theme('twentytwentyfive', 'Twenty Twenty-Five');
 await theme('atelier-nord', 'Atelier Nord', { teams: true });
+await writeFile(path.join(themes, 'atelier-nord', 'favicon.svg'), ATELIER_FAVICON_SVG);
 await writeFile(path.join(docroot, 'index.php'), '<?php\n// Synthetic demo site.\n');
 
 const registry = new SiteRegistry({ dataDir });

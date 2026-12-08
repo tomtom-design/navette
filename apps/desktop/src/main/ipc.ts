@@ -224,6 +224,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sites.update': z.tuple([IdSchema, SiteUpdateSchema]),
   'sites.hints': id,
   'sites.theme': id,
+  // Site icon (T58): the site id only; main resolves, caches and answers with a data: URL (never a path).
+  'sites.icon': id,
   // Sidebar row context menu: the site id only (main builds the items and acts on the click).
   'sites.showMenu': id,
   // New site: a draft without password or path; then the plan id main keeps, plus the password (once).

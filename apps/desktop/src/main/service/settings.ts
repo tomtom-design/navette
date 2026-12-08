@@ -70,6 +70,7 @@ export const SettingsSchema = z.object({
   checkForUpdates: z.boolean(),
   favoriteSites: StoredFavoriteSitesSchema,
   dismissedWpeSuggestions: StoredDismissedSchema,
+  showSiteIcons: z.boolean(),
 });
 
 /**
@@ -96,6 +97,8 @@ export const DEFAULT_SETTINGS: Settings = {
   favoriteSites: [],
   // Absent from files written before T49: no dismissed "Found on WP Engine" card.
   dismissedWpeSuggestions: [],
+  // Absent from files written before T58: site icons shown.
+  showSiteIcons: true,
 };
 
 /** Desktop preferences, `<dataDir>/desktop-settings.json` (no secrets ever go here). */
