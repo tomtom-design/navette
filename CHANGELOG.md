@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-08
+
 Navette is a macOS app that runs local WordPress sites on DDEV and pushes and pulls them to WP Engine, SSH and SFTP hosts, replacing Local for that work. It is a desktop app; the same engine also drives a `navette` command-line tool, built from source.
 
 This is Navette's first public release. Safety comes first: every push and pull previews its plan before doing anything, backs up the destination before it's touched, and asks for a typed confirmation before a protected (production) environment is pushed to or deployed to.
@@ -48,3 +50,6 @@ This is Navette's first public release. Safety comes first: every push and pull 
 ### Known limitations
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
+
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/tomtom-design/navette/releases/tag/v0.1.0
