@@ -39,6 +39,11 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   // Demo deploys (service/demo/deploy.ts): the GitHub Actions run fails in its deploy job (read when the job starts).
   'deploy-running': { NAVETTE_DEMO_DEPLOY: 'run-fails' },
   'deploy-failed': { NAVETTE_DEMO_DEPLOY: 'run-fails' },
+  // Nothing new to push: the deploy sheet offers a redeploy, or says why it can't (no workflow_dispatch trigger).
+  'redeploy-offer': { NAVETTE_DEMO_DEPLOY: 'up-to-date' },
+  'redeploy-unavailable': { NAVETTE_DEMO_DEPLOY: 'up-to-date-no-dispatch' },
+  'redeploy-running': { NAVETTE_DEMO_DEPLOY: 'up-to-date' },
+  'recent-syncs-deploys': { NAVETTE_DEMO_DEPLOY: 'up-to-date' },
 };
 
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {

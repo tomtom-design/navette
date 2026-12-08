@@ -10,6 +10,7 @@ import type {
   DbTableInfo,
   DeployPlan,
   DeployResult,
+  DeployRunsResult,
   Environment,
   JobContext,
   LocalDbSource,
@@ -189,17 +190,31 @@ export interface NewSiteBackend {
 }
 
 /**
- * Git deploy of an environment's code (core: detectCodeDeploy, planDeploy, deploy). Real: local git,
- * `git push` (fast-forward only) and the GitHub CLI. Demo: simulated, never runs git or gh, nor touches
- * the network.
+ * Git deploy of an environment's code (core: detectCodeDeploy, planDeploy, deploy, listDeployRuns).
+ * Real: local git, `git push` (fast-forward only) and the GitHub CLI. Demo: simulated, never runs git
+ * or gh, nor touches the network.
  */
 export interface DeployBackend {
   /** Read-only scan of the site's git checkouts; scan-level problems go to `onWarning`. */
   detect(site: Site, opts: { onWarning: (warning: string) => void }): Promise<CodeDeployCandidate[]>;
-  /** Read-only plan (`git fetch origin <branch>` at most, `gh auth status`): nothing is pushed. */
+  /** Read-only plan (`git fetch origin <branch>` at most, `gh auth status`): nothing is pushed. Says whether a redeploy is possible. */
   plan(site: Site, env: Environment, ctx: JobContext): Promise<DeployPlan>;
-  /** The `site.deploy` job body. `site` / `env` are the live ones: protection and settings are re-checked. */
-  deploy(plan: DeployPlan, ctx: JobContext, opts: { confirmation?: string; site: Site; env: Environment }): Promise<DeployResult & { demo?: boolean }>;
+  /**
+   * The `site.deploy` job body. `site` / `env` are the live ones: protection and settings are re-checked.
+   * `redeploy`: start the workflow again on the commit already on GitHub (refused unless plan.redeploy.available).
+   * The engine appends the deploy's history entry.
+   */
+  deploy(
+    plan: DeployPlan,
+    ctx: JobContext,
+    opts: { confirmation?: string; redeploy?: true; site: Site; env: Environment },
+  ): Promise<DeployResult & { demo?: boolean }>;
+  /** Recent runs of the environment's deploy workflow (read-only; gh problems in `error`, never thrown). */
+  runs(site: Site, env: Environment, opts: { limit: number }): Promise<DeployRunsResult>;
+  /** Demo only: its deploys' history entries, newest first (the real engine writes them into the sync history). */
+  history?(site: Site, limit: number): Promise<SyncHistoryEntry[]>;
+  /** Demo only: forget the simulated deploys (screenshot passes). */
+  reset?(): void;
 }
 
 export interface Backends {

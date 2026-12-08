@@ -1,5 +1,5 @@
-import { deployNoun } from '../../../shared/deploy';
-import type { DeployResultView } from '../../../shared/deploy';
+import { deployModeOf, deployNoun } from '../../../shared/deploy';
+import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { isSyncResult } from '../../../shared/sync-view';
 import type { MenuCommand, ShellTarget, Site, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
@@ -88,6 +88,28 @@ export async function loadHistory(siteId: string): Promise<void> {
   }
 }
 
+/** Latest request per site: an older answer arriving late never replaces a newer one. */
+const runsRequests = new Map<string, number>();
+
+/**
+ * GitHub Actions runs of the site's git-deployed environments (Recent Syncs). On demand only: when the
+ * site is shown or its deploy settings change, and after a deploy job ends; never polled.
+ */
+export async function loadDeployRuns(siteId: string): Promise<void> {
+  const seq = (runsRequests.get(siteId) ?? 0) + 1;
+  runsRequests.set(siteId, seq);
+  setState((s) => ({ deployRuns: { ...s.deployRuns, [siteId]: { ...s.deployRuns[siteId], loading: true } } }));
+  const done = (patch: { value?: SiteDeployRuns; error?: string }) => {
+    if (runsRequests.get(siteId) !== seq) return;
+    setState((s) => ({ deployRuns: { ...s.deployRuns, [siteId]: { loading: false, ...patch } } }));
+  };
+  try {
+    done({ value: await api.deploy.runs(siteId) });
+  } catch (err) {
+    done({ error: errorMessage(err) });
+  }
+}
+
 export async function loadHints(siteId: string): Promise<void> {
   try {
     const hints = await api.sites.hints(siteId);
@@ -103,13 +125,16 @@ function onJobFinished(jobId: string): void {
   if (isBackgroundJob(job)) return;
   const s = getState();
   const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
+  // A deploy (or redeploy) started a GitHub Actions run: Recent Syncs lists it.
+  if (job.kind === 'site.deploy' && siteId) void loadDeployRuns(siteId);
   if (job.kind === 'site.adopt' && s.sheet?.kind === 'setup' && s.sheet.siteId === siteId) return; // the sheet shows the outcome
   if (job.kind === 'site.runtime' && s.sheet?.kind === 'runtime' && s.sheet.siteId === siteId) return;
   if (job.kind === 'site.create' && s.sheet?.kind === 'new-site') return; // the sheet shows the outcome
   if (job.kind === 'site.deploy' && s.sheet?.kind === 'deploy' && s.sheet.siteId === siteId) return; // the sheet shows the outcome
   if (job.kind === 'site.deploy' && job.status === 'succeeded') {
     const r = job.result as DeployResultView | undefined;
-    toast({ kind: 'success', title: job.title, message: `GitHub Actions deployed ${r?.pushedSha.slice(0, 7) ?? 'the commit'}${r?.demo ? ' · Demo backend: nothing was pushed' : ''}` });
+    const verb = deployModeOf(job) === 'redeploy' ? 'redeployed' : 'deployed';
+    toast({ kind: 'success', title: job.title, message: `GitHub Actions ${verb} ${r?.pushedSha.slice(0, 7) ?? 'the commit'}${r?.demo ? ' · Demo backend: nothing was pushed' : ''}` });
     return;
   }
   if (job.kind === 'site.create' && job.status === 'succeeded') {

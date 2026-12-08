@@ -3,9 +3,28 @@
  * pure display / validation helpers shared by main and the renderer (type-only core imports: the
  * renderer cannot load core, so the few rules it needs are mirrored here and tested against core).
  */
-import type { CodeDeploy, CodeDeployCandidate, DeployPlan, DeployResult, JobEvent, SerializedError } from '@navette/core';
+import type { CodeDeploy, CodeDeployCandidate, DeployMode, DeployPlan, DeployResult, DeployRun, JobEvent, SerializedError } from '@navette/core';
 
-export type { CodeDeploy, CodeDeployCandidate, DeployPlan, DeployResult, DeployRun } from '@navette/core';
+export type {
+  CodeDeploy,
+  CodeDeployCandidate,
+  DeployHistoryInfo,
+  DeployMode,
+  DeployPlan,
+  DeployRedeploy,
+  DeployResult,
+  DeployResultRun,
+  DeployRun,
+  DeployRunsResult,
+  RedeployUnavailableReason,
+} from '@navette/core';
+
+/** `deploy.runs`: core's listDeployRuns for each environment deployed with git (fetched on demand, never polled). */
+export interface SiteDeployRuns {
+  siteId: string;
+  envs: Array<{ envId: string; envName: string; runs: DeployRun[]; error?: { code: string; message: string } }>;
+  demo?: boolean;
+}
 
 /** Core's job kind of a deploy (DEPLOY_JOB_KIND). */
 export const DEPLOY_JOB_KIND = 'site.deploy';
@@ -31,6 +50,8 @@ export interface DeployPlanView extends DeployPlan {
 export interface DeployRunOptions {
   /** Typed confirmation phrase (protected environments). */
   confirmation?: string;
+  /** Start the deploy workflow again on the commit already on GitHub (main checks plan.redeploy.available; no sha or branch from here). */
+  redeploy?: true;
 }
 
 export type DeployResultView = DeployResult & { demo?: boolean };
@@ -39,13 +60,30 @@ export type DeployResultView = DeployResult & { demo?: boolean };
 // Job steps and live GitHub Actions status (from the job's events)
 // ---------------------------------------------------------------------------
 
-/** Core's deploy steps, in order (their `step-start` titles). */
-export function deploySteps(branch: string): Array<{ id: 'push' | 'wait' | 'follow'; title: string }> {
+export type DeployStepId = 'push' | 'start' | 'wait' | 'follow';
+
+/** Core's deploy steps, in order (their `step-start` titles). A redeploy starts the workflow instead of pushing. */
+export function deploySteps(branch: string, mode: DeployMode = 'push'): Array<{ id: DeployStepId; title: string }> {
   return [
-    { id: 'push', title: `Push ${branch} to GitHub` },
+    mode === 'redeploy' ? { id: 'start', title: 'Start the workflow' } : { id: 'push', title: `Push ${branch} to GitHub` },
     { id: 'wait', title: 'Wait for the GitHub Actions run' },
     { id: 'follow', title: 'Follow the deploy' },
   ];
+}
+
+/** The mode of a deploy job (main puts it in the job's meta; a result says it too). */
+export function deployModeOf(job: { meta?: Record<string, unknown>; result?: unknown } | undefined): DeployMode {
+  return job?.meta?.mode === 'redeploy' || (job?.result as DeployResult | undefined)?.mode === 'redeploy' ? 'redeploy' : 'push';
+}
+
+/** "Redeploy main (3f2a9c1)": the redeploy button of a plan with nothing new. */
+export function redeployLabel(r: { branch: string; sha: string }): string {
+  return `Redeploy ${r.branch} (${r.sha.slice(0, 7)})`;
+}
+
+/** Nothing to push: the local branch is exactly what GitHub has (a redeploy, if available, is the only action). */
+export function nothingNew(plan: Pick<DeployPlan, 'ahead' | 'behind' | 'localSha' | 'remoteSha'>): boolean {
+  return plan.ahead === 0 && plan.behind === 0 && plan.remoteSha === plan.localSha;
 }
 
 /**
@@ -148,9 +186,19 @@ export function pushSucceeded(error: SerializedError | undefined): boolean {
   return error?.code === 'DEPLOY_NO_RUN' || error?.code === 'DEPLOY_RUN_FAILED';
 }
 
-/** What to do about a deploy error, by code. */
-export function deployErrorHint(code: string | undefined): string | undefined {
+/** What to do about a deploy error, by code (a redeploy pushes nothing: its own wording). */
+export function deployErrorHint(code: string | undefined, mode: DeployMode = 'push'): string | undefined {
+  if (mode === 'redeploy') {
+    switch (code) {
+      case 'DEPLOY_NO_RUN':
+        return 'GitHub accepted the workflow start, but no run appeared in time. Check the workflow on GitHub.';
+      case 'DEPLOY_RUN_FAILED':
+        return 'The GitHub Actions run failed. Open the run on GitHub to see why.';
+    }
+  }
   switch (code) {
+    case 'DEPLOY_REDEPLOY_UNAVAILABLE':
+      return 'GitHub’s branch or the workflow changed since the check, so Navette can’t start it again. Check the deploy again.';
     case 'DEPLOY_NOT_FAST_FORWARD':
       return 'GitHub has commits this deploy doesn’t contain. Pull and merge them first: Navette never force-pushes.';
     case 'DEPLOY_NO_CHECKOUT':

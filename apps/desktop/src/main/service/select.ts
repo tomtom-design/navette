@@ -79,7 +79,7 @@ export function createBackends(
         // Settings > Connections: stats the .pub / agent socket, fingerprints a Navette-owned .pub.
         sshIdentity: new CoreSshIdentity(),
         // Git deploys: local git, `git push` (fast-forward only) and gh, only when the user deploys.
-        deploy: new CoreDeployBackend(),
+        deploy: new CoreDeployBackend({}, { dataDir: deps.dataDir }),
       },
     };
   }
@@ -91,6 +91,7 @@ export function createBackends(
   const sshIdentity = new DemoSshIdentity();
   // Simulated creation; the site it creates is added to the (demo data dir's) registry.
   const newSite = new DemoNewSite({ runtime, ...speed, sshPreflight: (env, settings) => sshIdentity.preflight(env, settings) });
+  const deploy = new DemoDeploy(speed);
   return {
     backends: {
       kind: 'demo',
@@ -105,12 +106,13 @@ export function createBackends(
       wpe: new DemoWpe({ listSites: deps.listSites, ...speed }),
       sshIdentity,
       newSite,
-      // Simulated detection, plans and GitHub Actions runs (NAVETTE_DEMO_DEPLOY picks a scenario); never runs git or gh.
-      deploy: new DemoDeploy(speed),
+      // Simulated detection, plans, redeploys and GitHub Actions runs (NAVETTE_DEMO_DEPLOY picks a scenario); never runs git or gh.
+      deploy,
     },
     resetDemo: () => {
       runtime.reset();
       setup.reset();
+      deploy.reset();
       return newSite.reset();
     },
   };

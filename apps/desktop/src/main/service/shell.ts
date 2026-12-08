@@ -52,7 +52,7 @@ export interface ShellContext {
   dataDir: string;
   /** `localOriginal`: the Local folder the site was copied from (from the site, computed in main). */
   localRoot?: string;
-  /** `deployRun`: the run URL read from the deploy job in main, and the job's repository. */
+  /** `deployRun` / `actionsRun`: the run URL read in main (deploy job, history entry or listed run), and its repository. */
   deployRun?: { url: string; repo: string };
 }
 
@@ -129,7 +129,8 @@ export class ShellService {
         this.adapter.revealInFinder(this.checkPath(ctx.localRoot, site, ctx.localRoot));
         return;
       }
-      case 'deployRun': {
+      case 'deployRun':
+      case 'actionsRun': {
         // Only https://github.com/<the deploy's repo>/actions/runs/<id>.
         const url = ctx.deployRun ? githubRunUrl(ctx.deployRun.url, ctx.deployRun.repo) : undefined;
         if (!url) throw new ShellError('SHELL_URL_DENIED', 'Not a GitHub Actions run of this deploy');

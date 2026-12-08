@@ -229,6 +229,50 @@ test('git deploy: the detected theme deploy is saved on staging, previewed and d
   await expect(main(page).getByRole('button', { name: 'Deploy Theme', exact: true })).toBeHidden();
 });
 
+test('git redeploy: nothing new on staging, the workflow starts again and Recent Syncs lists it (demo)', async ({ page, navette }) => {
+  // Demo scenario read on each call: staging is already at its commit on GitHub, deploy.yml can be started by hand.
+  const before = await navette.app.evaluate(() => {
+    const previous = process.env.NAVETTE_DEMO_DEPLOY;
+    process.env.NAVETTE_DEMO_DEPLOY = 'up-to-date';
+    return previous;
+  });
+  const editStaging = async () => {
+    await main(page).getByRole('button', { name: 'Edit environment' }).nth(1).click();
+    return page.getByRole('dialog', { name: 'Edit environment' });
+  };
+  try {
+    let sheet = await editStaging();
+    await sheet.getByRole('button', { name: 'Use It', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(sheet).toBeHidden();
+
+    await main(page).getByRole('button', { name: 'Deploy Theme', exact: true }).click();
+    const deploy = page.getByRole('dialog', { name: `Deploy Theme · ${SITE}` });
+    await expect(deploy.getByText('Nothing new to push')).toBeVisible();
+    await expect(deploy.getByRole('button', { name: /^Deploy to / })).toBeHidden();
+    await deploy.getByRole('button', { name: /^Redeploy staging \([0-9a-f]{7}\)$/ }).click();
+    await expect(deploy.getByText('Start the workflow', { exact: true })).toBeVisible();
+    await expect(deploy.getByText(/is redeployed to Staging/)).toBeVisible({ timeout: 30_000 });
+    await deploy.getByRole('button', { name: 'Done', exact: true }).click();
+    await expect(deploy).toBeHidden();
+
+    // Navette's redeploy (from the history) and the demo's runs started outside Navette, refreshed after the job.
+    await expect(main(page).getByText('Redeployed theme to Staging')).toBeVisible();
+    await expect(main(page).getByText(/^via GitHub Actions/).first()).toBeVisible();
+
+    // Leave the shared app state as found.
+    sheet = await editStaging();
+    await sheet.getByRole('button', { name: 'Remove', exact: true }).click();
+    await sheet.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(sheet).toBeHidden();
+  } finally {
+    await navette.app.evaluate((_electron, previous) => {
+      if (previous === undefined) delete process.env.NAVETTE_DEMO_DEPLOY;
+      else process.env.NAVETTE_DEMO_DEPLOY = previous;
+    }, before);
+  }
+});
+
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {
   // Sampled every 500 ms since launch (fixtures.ts), so across every test above when the file runs whole.
   await navette.visibility.tick();

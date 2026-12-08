@@ -6,17 +6,20 @@ import {
   DEFAULT_DB,
   DEFAULT_PHP,
   defaultLocalHostname,
+  DEPLOY_RUNS_DEFAULT_LIMIT,
   describeRuntimeChange,
   detectActiveTheme,
   environmentNeedsInstall,
   expandHome,
   GH_PROBLEM_PREFIX,
+  historyEntryKind,
   isPathInside,
   NavetteError,
   newId,
   requiresConfirmation,
   revertSteps,
   RUNTIME_JOB_KIND,
+  serializeError,
   sameThemeCache,
   SiteRegistry,
   siteJobKey,
@@ -41,8 +44,8 @@ import type {
   SyncRequest,
 } from '@navette/core';
 import { adoptedFrom } from '../../shared/adopt.js';
-import { DEPLOY_JOB_KIND, DEPLOY_PLAN_JOB_KIND, deployRunUrl } from '../../shared/deploy.js';
-import type { CodeDeployDetection, DeployPlanView } from '../../shared/deploy.js';
+import { DEPLOY_JOB_KIND, DEPLOY_PLAN_JOB_KIND, deployRunUrl, githubRunUrl, isGitHubRepo } from '../../shared/deploy.js';
+import type { CodeDeployDetection, DeployPlanView, SiteDeployRuns } from '../../shared/deploy.js';
 import type { SetupOptions, SetupStateMap, SiteSetupState } from '../../shared/adopt.js';
 import { hostnameOf, restorableSnapshot } from '../../shared/runtime-edit.js';
 import type { RuntimeChangePlanView } from '../../shared/runtime-edit.js';
@@ -106,8 +109,9 @@ const HISTORY_LIMIT = 50;
 /** Stands in for the admin password while planning (core requires one; a plan never contains it). */
 const PLAN_PASSWORD_PLACEHOLDER = 'navette-plan-placeholder';
 
-/** Core history entry → a row of the site's history. */
+/** Core history entry → a row of the site's history (a git deploy keeps what its row shows, not its URL). */
 function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
+  const d = historyEntryKind(h) === 'deploy' ? h.deploy : undefined;
   return {
     id: h.id,
     siteId: h.siteId,
@@ -117,9 +121,26 @@ function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
     at: h.endedAt,
     status: h.status,
     source: 'navette',
-    scope: { files: !!h.files, db: !!h.db },
+    ...(d
+      ? {
+          kind: 'deploy' as const,
+          deploy: {
+            mode: d.mode,
+            repo: d.repo,
+            branch: d.branch,
+            sha: d.sha,
+            ...(d.runId !== undefined ? { runId: d.runId } : {}),
+            ...(d.conclusion !== undefined ? { conclusion: d.conclusion } : {}),
+          },
+        }
+      : { scope: { files: !!h.files, db: !!h.db } }),
     ...(h.jobId ? { jobId: h.jobId } : {}),
   };
+}
+
+/** https://github.com/<repo>/actions/runs/<id>, when `repo` is owner/name. */
+function computedRunUrl(repo: string, runId: number): string | undefined {
+  return isGitHubRepo(repo) && Number.isSafeInteger(runId) && runId > 0 ? `https://github.com/${repo}/actions/runs/${runId}` : undefined;
 }
 
 export function createNavetteService(opts: CreateServiceOptions): NavetteServiceHost {
@@ -145,6 +166,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const newSitePlans = new Map<string, { plan: NewSitePlan; draft: NewSiteDraft; sitesRoot: string; expiresAt: number }>();
   /** Git deploy previews (single use, expire after planTtl). */
   const deployPlans = new Map<string, { plan: DeployPlan; expiresAt: number }>();
+  /** GitHub Actions runs main last listed per `<siteId>\0<envId>` (run id → checked URL and repo): `actionsRun` opens only these or history's. */
+  const listedRuns = new Map<string, Map<number, { url: string; repo: string }>>();
   /** WP Engine API credentials: references in `<dataDir>/wpengine-api.json`, values only ever in main. */
   const wpe = new WpeCredentials(new WpeSettingsStore(opts.dataDir), opts.backends.wpe);
   /** Last active-theme detection per site (the buttons reuse it for a while instead of asking WordPress again). */
@@ -199,6 +222,27 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const deployBackend = () => {
     if (!opts.backends.deploy) throw new NavetteError('DEPLOY_UNAVAILABLE', 'Git deploys are not available here.');
     return opts.backends.deploy;
+  };
+
+  /** Navette's own history of a site: syncs and git deploys (core writes both; the demo keeps its deploys apart). */
+  const navetteHistory = async (site: Site): Promise<SyncHistoryEntry[]> => {
+    const [syncs, deploys] = await Promise.all([
+      sync.history(site, HISTORY_LIMIT).catch(() => []),
+      opts.backends.deploy?.history?.(site, HISTORY_LIMIT).catch(() => []) ?? Promise.resolve([]),
+    ]);
+    const ids = new Set(syncs.map((h) => h.id));
+    return [...syncs, ...deploys.filter((h) => !ids.has(h.id))];
+  };
+
+  /** URL of a GitHub Actions run of an environment: from the site's deploy history, else from the runs main last listed. */
+  const actionsRunUrl = async (site: Site, envId: string, runId: number): Promise<{ url: string; repo: string } | undefined> => {
+    const entry = (await navetteHistory(site)).find((h) => historyEntryKind(h) === 'deploy' && h.envId === envId && h.deploy?.runId === runId);
+    if (entry?.deploy) {
+      const repo = entry.deploy.repo;
+      const url = githubRunUrl(entry.deploy.runUrl, repo) ?? computedRunUrl(repo, runId);
+      return url ? { url, repo } : undefined;
+    }
+    return listedRuns.get(`${site.id}\0${envId}`)?.get(runId);
   };
 
   const newSiteBackend = () => {
@@ -765,7 +809,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       history: async (siteId) => {
         const site = await requireSite(siteId);
         const fromLocal = await local.history(site).catch(() => []);
-        const fromNavette = (await sync.history(site, HISTORY_LIMIT).catch(() => [])).map(historyItem);
+        const fromNavette = (await navetteHistory(site)).map(historyItem);
         return [...fromNavette, ...fromLocal].sort((a, b) => b.at.localeCompare(a.at)).slice(0, HISTORY_LIMIT);
       },
 
@@ -825,6 +869,15 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           throw new NavetteError('PLAN_EXPIRED', 'This deploy check is out of date. Check the deploy again.');
         }
         const { plan } = entry;
+        // A redeploy only of what the plan offered (sha and branch from the plan, never from the renderer).
+        const redeploy = runOpts.redeploy === true ? plan.redeploy : undefined;
+        if (runOpts.redeploy === true && !redeploy?.available) {
+          throw new NavetteError(
+            'DEPLOY_REDEPLOY_UNAVAILABLE',
+            redeploy ? `Can’t redeploy: ${redeploy.message}` : 'This deploy check offers no redeploy. Check the deploy again.',
+            { details: { reason: redeploy?.reason ?? 'unsupported' } },
+          );
+        }
         if (plan.blockers.length) {
           const code = plan.behind > 0 ? 'DEPLOY_NOT_FAST_FORWARD' : plan.blockers.every((b) => b.startsWith(GH_PROBLEM_PREFIX)) ? 'DEPLOY_GH_UNAVAILABLE' : 'DEPLOY_BLOCKED';
           throw new NavetteError(code, `This deploy cannot run: ${plan.blockers.join('; ')}`);
@@ -844,17 +897,60 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           if (runOpts.confirmation?.trim() !== phrase) throw new NavetteError('CONFIRMATION_REQUIRED', `Type "${phrase}" to deploy to ${env.name}.`);
         }
         deployPlans.delete(planId); // single use
+        // 'redeploy': the workflow started again on the commit already on GitHub.
+        const mode = redeploy?.available ? 'redeploy' : 'push';
         const job = hub.run(
           {
             kind: DEPLOY_JOB_KIND,
-            title: `Deploy ${plan.branch} to ${env.name} · ${site.name}`,
-            meta: { siteId: site.id, envId: env.id, action: 'deploy', planId, repo: plan.repo, branch: plan.branch, sha: plan.localSha },
+            title: `${mode === 'redeploy' ? 'Redeploy' : 'Deploy'} ${plan.branch} to ${env.name} · ${site.name}`,
+            meta: {
+              siteId: site.id,
+              envId: env.id,
+              action: 'deploy',
+              mode,
+              planId,
+              repo: plan.repo,
+              branch: plan.branch,
+              sha: redeploy?.available ? redeploy.sha : plan.localSha,
+            },
             exclusiveKey: siteJobKey(site.id),
           },
-          // Core re-checks protection and the settings against this live site / environment.
-          (ctx) => backend.deploy(plan, ctx, { site, env, ...(runOpts.confirmation !== undefined ? { confirmation: runOpts.confirmation } : {}) }),
+          // Core re-checks protection, the settings (and for a redeploy, local == GitHub) against this live site / environment.
+          (ctx) =>
+            backend.deploy(plan, ctx, {
+              site,
+              env,
+              ...(runOpts.confirmation !== undefined ? { confirmation: runOpts.confirmation } : {}),
+              ...(mode === 'redeploy' ? { redeploy: true as const } : {}),
+            }),
         );
+        // The engine writes the deploy's history entry; the UI reloads it (and the runs list).
+        void job.done.then(() => events.emit({ type: 'history-changed', siteId: site.id }));
         return job.snapshot();
+      },
+
+      runs: async (siteId): Promise<SiteDeployRuns> => {
+        const backend = deployBackend();
+        const site = await shown(await requireSite(siteId));
+        const envs = await Promise.all(
+          site.environments
+            .filter((env) => env.codeDeploy)
+            .map(async (env) => {
+              const repo = env.codeDeploy!.repo;
+              const result = await backend.runs(site, env, { limit: DEPLOY_RUNS_DEFAULT_LIMIT }).catch((err: unknown) => {
+                const e = serializeError(err);
+                return { runs: [], error: { code: e.code ?? 'DEPLOY_RUNS_FAILED', message: e.message } };
+              });
+              // Only runs of the environment's repository, with a URL main checked (or computed).
+              const runs = result.runs.flatMap((run) => {
+                const url = githubRunUrl(run.url, repo) ?? computedRunUrl(repo, run.id);
+                return url ? [{ ...run, url }] : [];
+              });
+              listedRuns.set(`${site.id}\0${env.id}`, new Map(runs.map((r) => [r.id, { url: r.url, repo }])));
+              return { envId: env.id, envName: env.name, runs, ...(result.error ? { error: result.error } : {}) };
+            }),
+        );
+        return { siteId: site.id, envs, ...(opts.backends.kind === 'demo' ? { demo: true } : {}) };
       },
     },
 
@@ -878,6 +974,13 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           const from = adoptedFrom(await shown(site));
           if (!from) throw new NavetteError('SHELL_NO_ORIGINAL', `${site.name} was not copied from Local.`);
           await shell.open(target, { site, localRoot: from.localRoot, editorPreference: s.editor, dataDir: opts.dataDir });
+          return;
+        }
+        if (target.kind === 'actionsRun') {
+          // A run of the site's deploy history or of the runs main listed: the URL is computed here, never sent from the renderer.
+          const run = await actionsRunUrl(site, target.envId, target.runId);
+          if (!run) throw new NavetteError('SHELL_NO_RUN', 'Unknown GitHub Actions run.');
+          await shell.open(target, { site, deployRun: run, editorPreference: s.editor, dataDir: opts.dataDir });
           return;
         }
         if (target.kind === 'deployRun') {

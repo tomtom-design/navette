@@ -20,7 +20,7 @@ import type {
   SyncRequest,
 } from '@navette/core';
 import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
-import type { CodeDeployDetection, DeployPlanView, DeployRunOptions } from './deploy.js';
+import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
 import type { SshIdentityView } from './ssh-identity.js';
@@ -236,6 +236,18 @@ export interface SyncHistoryItem {
   source: 'navette' | 'local';
   scope?: { files: boolean; db: boolean };
   jobId?: string;
+  /** `deploy`: a Navette git deploy (its `direction` stays 'push'); absent: a pull or push. */
+  kind?: 'deploy';
+  deploy?: {
+    mode: DeployMode;
+    repo: string;
+    branch: string;
+    /** The deployed commit. */
+    sha: string;
+    /** Its GitHub Actions run (opens through the `actionsRun` shell target). */
+    runId?: number;
+    conclusion?: string | null;
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -292,6 +304,11 @@ export type ShellTarget =
   | { kind: 'localOriginal'; siteId: string }
   /** The GitHub Actions run of a deploy job (URL computed and checked in main from the job). */
   | { kind: 'deployRun'; siteId: string; jobId: string }
+  /**
+   * A GitHub Actions run of an environment's deploy workflow, by id: one of the site's deploy history
+   * entries or of the runs main last listed for it (URL computed and checked in main).
+   */
+  | { kind: 'actionsRun'; siteId: string; envId: string; runId: number }
   | { kind: 'dataDir' };
 
 // ---------------------------------------------------------------------------
@@ -429,8 +446,13 @@ export interface NavetteService {
     detect(siteId: string): Promise<CodeDeployDetection>;
     /** Read-only plan (local git, `git fetch`, gh status); kept in main under its `id`. */
     plan(siteId: string, envId: string): Promise<DeployPlanView>;
-    /** Queue a planned deploy (job kind `site.deploy`): push (fast-forward only), then follow the run. */
+    /**
+     * Queue a planned deploy (job kind `site.deploy`): push (fast-forward only), then follow the run.
+     * `redeploy`: start the workflow again on the commit already on GitHub (only when plan.redeploy.available).
+     */
     run(planId: string, opts?: DeployRunOptions): Promise<JobSnapshot>;
+    /** Recent GitHub Actions runs of each environment deployed with git (read-only; problems per environment, never thrown). */
+    runs(siteId: string): Promise<SiteDeployRuns>;
   };
   jobs: {
     list(): Promise<JobSnapshot[]>;

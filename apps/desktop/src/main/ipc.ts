@@ -51,6 +51,8 @@ export const ShellTargetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('localOriginal'), siteId: IdSchema }).strict(),
   // A deploy job's GitHub Actions run: main reads the URL from the job and checks it (no URL from here).
   z.object({ kind: z.literal('deployRun'), siteId: IdSchema, jobId: IdSchema }).strict(),
+  // A GitHub Actions run of an environment's deploy workflow, by id: main finds it (history or listed runs) and computes the URL.
+  z.object({ kind: z.literal('actionsRun'), siteId: IdSchema, envId: IdSchema, runId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict(),
   z.object({ kind: z.literal('dataDir') }).strict(),
 ]);
 
@@ -209,7 +211,9 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   // Git deploy: ids only (main keeps the plan; repo, checkout and commands never come from the renderer).
   'deploy.detect': id,
   'deploy.plan': z.tuple([IdSchema, IdSchema]),
-  'deploy.run': z.tuple([IdSchema, z.object({ confirmation: z.string().max(200).optional() }).strict().optional()]),
+  // Redeploy: a flag only (main checks plan.redeploy.available; sha and branch come from the plan it keeps).
+  'deploy.run': z.tuple([IdSchema, z.object({ confirmation: z.string().max(200).optional(), redeploy: z.literal(true).optional() }).strict().optional()]),
+  'deploy.runs': id,
   'jobs.list': none,
   'jobs.subscribe': none,
   'jobs.events': z.tuple([IdSchema, z.number().int().nonnegative().optional()]),

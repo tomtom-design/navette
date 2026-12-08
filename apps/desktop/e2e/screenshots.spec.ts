@@ -37,8 +37,9 @@ async function screenshotRun(name: string, s: Scratch, seeded: boolean, pids: Se
   child.stdout.on('data', (d: Buffer) => (output += d.toString()));
   child.stderr.on('data', (d: Buffer) => (output += d.toString()));
   const code = await new Promise<number | null>((resolve) => {
-    // About 72 s with the git deploy scenes (a demo deploy followed to its failed run takes ~7 s): 100 s leaves room on a busy machine.
-    const timer = setTimeout(() => child.kill('SIGKILL'), 100_000);
+    // About 72 s with the git deploy scenes (a demo deploy followed to its failed run takes ~7 s), ~88 s since the redeploy scenes
+    // (a redeploy followed to its end, then a push: ~14 s): 120 s leaves room on a busy machine.
+    const timer = setTimeout(() => child.kill('SIGKILL'), 120_000);
     child.on('exit', (c) => {
       clearTimeout(timer);
       resolve(c);
@@ -48,7 +49,7 @@ async function screenshotRun(name: string, s: Scratch, seeded: boolean, pids: Se
 }
 
 test('screenshot mode: every scene reports ready on empty and seeded scratch data', async () => {
-  test.setTimeout(120_000);
+  test.setTimeout(140_000);
   assertBuilt();
   const empty = scratchLayout(await createScratchRoot('navette-shots-empty-'));
   const seeded = scratchLayout(await createScratchRoot('navette-shots-seeded-'));

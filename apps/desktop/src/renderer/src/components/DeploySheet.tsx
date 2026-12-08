@@ -2,14 +2,29 @@
  * Deploy an environment's code (theme via the WP Engine GitHub Action): core's read-only plan first
  * (commits to deploy, ahead / behind, uncommitted changes, blockers), typed confirmation for protected
  * environments (same rule and field as a push), then the `site.deploy` job: push (fast-forward only,
- * never forced), wait for the GitHub Actions run, follow it job by job. The run opens on GitHub from
+ * never forced), wait for the GitHub Actions run, follow it job by job. With nothing new to push, the
+ * plan may offer a redeploy instead: the workflow started again on the commit already on GitHub (same
+ * confirmation, same job and run UI); when it can't, one line says why. The run opens on GitHub from
  * main (the URL is read from the job there, never sent from here).
  */
-import { AlertOctagon, ArrowRight, Check, CheckCircle2, Cloud, ExternalLink, GitBranch, GitCommitHorizontal, Laptop, Rocket, RotateCw, ShieldCheck, X } from 'lucide-react';
+import { AlertOctagon, ArrowRight, Check, CheckCircle2, Cloud, ExternalLink, GitBranch, GitCommitHorizontal, Info, Laptop, Rocket, RotateCw, ShieldCheck, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { codeLabel, deployErrorHint, deployNoun, deployRunUrl, deploySteps, deployStepStates, fixCommands, pushSucceeded, readActionsRun } from '../../../shared/deploy';
-import type { ActionsJob, DeployPlanView, DeployResultView } from '../../../shared/deploy';
+import {
+  codeLabel,
+  deployErrorHint,
+  deployModeOf,
+  deployNoun,
+  deployRunUrl,
+  deploySteps,
+  deployStepStates,
+  fixCommands,
+  nothingNew,
+  pushSucceeded,
+  readActionsRun,
+  redeployLabel,
+} from '../../../shared/deploy';
+import type { ActionsJob, DeployMode, DeployPlanView, DeployResultView } from '../../../shared/deploy';
 import type { Environment, JobSnapshot, Site } from '../../../shared/types';
 import { openActivity, openShell } from '../lib/actions';
 import { api, ApiError, errorMessage } from '../lib/api';
@@ -61,6 +76,8 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
   const [submitting, setSubmitting] = useState(false);
   const [runError, setRunError] = useState<ErrorInfo>();
   const [jobId, setJobId] = useState<string>();
+  /** Mode of the job started here (until the store has its snapshot). */
+  const [startedMode, setStartedMode] = useState<DeployMode>();
   const running = useStore((s) => activeDeploy(s, siteId, envId));
   // Reopened while a deploy of this environment runs: follow that job.
   const followed = jobId ?? running?.id;
@@ -110,18 +127,25 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
   const branch = plan?.branch ?? (typeof job?.meta?.branch === 'string' ? job.meta.branch : cd?.branch) ?? '';
   const repo = plan?.repo ?? (typeof job?.meta?.repo === 'string' ? job.meta.repo : cd?.repo) ?? '';
   const runUrl = followed ? deployRunUrl(job, events, repo) : undefined;
+  const runMode: DeployMode = job ? deployModeOf(job) : (startedMode ?? 'push');
+  // Nothing to push: a redeploy, when the plan offers one, is the only action. An engine without redeploy keeps the plain deploy.
+  const upToDate = !!plan?.redeploy && nothingNew(plan);
+  const redeploy = upToDate && plan?.redeploy?.available ? plan.redeploy : undefined;
+  const primary: DeployMode = redeploy ? 'redeploy' : 'push';
 
-  const deploy = async () => {
+  const deploy = async (mode: DeployMode) => {
     if (!plan || blocked || !confirmed) return;
     setSubmitting(true);
     setRunError(undefined);
     try {
-      const snap = await api.deploy.run(plan.id, plan.requiresConfirmation ? { confirmation } : undefined);
+      const opts = { ...(plan.requiresConfirmation ? { confirmation } : {}), ...(mode === 'redeploy' ? { redeploy: true as const } : {}) };
+      const snap = await api.deploy.run(plan.id, Object.keys(opts).length ? opts : undefined);
+      setStartedMode(mode);
       setJobId(snap.id);
     } catch (err) {
       setRunError(describeError(err));
-      // An expired or changed plan is rebuilt.
-      if (err instanceof ApiError && (err.code === 'PLAN_EXPIRED' || err.code === 'PLAN_NOT_FOUND')) setPlanKey((k) => k + 1);
+      // An expired or changed plan is rebuilt (so is one whose redeploy is no longer possible).
+      if (err instanceof ApiError && (err.code === 'PLAN_EXPIRED' || err.code === 'PLAN_NOT_FOUND' || err.code === 'DEPLOY_REDEPLOY_UNAVAILABLE')) setPlanKey((k) => k + 1);
     } finally {
       setSubmitting(false);
     }
@@ -129,6 +153,7 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
 
   const again = () => {
     setJobId(undefined);
+    setStartedMode(undefined);
     setRunError(undefined);
     setPlanKey((k) => k + 1);
   };
@@ -153,7 +178,7 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
           {plan?.demo && <Badge tone="orange">Demo</Badge>}
           <CloseButton onClick={close} />
         </div>
-        <Route env={env} branch={branch} repo={repo} plan={plan} paths={cd?.paths} />
+        <Route env={env} branch={branch} repo={repo} plan={plan} paths={cd?.paths} onGitHub={followed ? runMode === 'redeploy' : upToDate} />
       </div>
 
       {phase === 'planning' ? (
@@ -167,14 +192,15 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
           <ErrorBox error={planError!} />
         </div>
       ) : phase === 'ready' ? (
-        <PlanView plan={plan!} site={site} env={env} runError={runError} />
+        <PlanView plan={plan!} site={site} env={env} runError={runError} upToDate={upToDate} />
       ) : (
         <RunView
           phase={phase}
+          mode={runMode}
           job={job}
           branch={branch}
           envName={env.name}
-          progress={readProgress(events, deploySteps(branch))}
+          progress={readProgress(events, deploySteps(branch, runMode))}
           actions={readActionsRun(events)}
           runUrl={runUrl}
           onOpenRun={openRun}
@@ -183,8 +209,8 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
 
       <SheetFooter
         left={
-          phase === 'ready' && plan?.requiresConfirmation && !blocked ? (
-            <ConfirmPhrase phrase={plan.confirmationPhrase ?? ''} value={confirmation} onChange={setConfirmation} onSubmit={() => void deploy()} />
+          phase === 'ready' && plan?.requiresConfirmation && !blocked && (!upToDate || redeploy) ? (
+            <ConfirmPhrase phrase={plan.confirmationPhrase ?? ''} value={confirmation} onChange={setConfirmation} onSubmit={() => void deploy(primary)} />
           ) : phase === 'ready' || phase === 'planning' || phase === 'plan-error' ? (
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="size-3.5" strokeWidth={2} /> Fast-forward pushes only: Navette never force-pushes.
@@ -250,6 +276,16 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
               Check Again
             </Button>
           </>
+        ) : upToDate && !redeploy ? (
+          // Nothing new and no redeploy possible: the plan says why, nothing to run.
+          <>
+            <Button size="lg" icon={RotateCw} onClick={again}>
+              Check Again
+            </Button>
+            <Button size="lg" variant="primary" onClick={close} data-autofocus>
+              Close
+            </Button>
+          </>
         ) : (
           <>
             <Button size="lg" onClick={close}>
@@ -265,13 +301,13 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
               <Button
                 size="lg"
                 variant={prot ? 'danger' : 'primary'}
-                icon={Rocket}
+                icon={redeploy ? RotateCw : Rocket}
                 disabled={phase !== 'ready' || blocked || !confirmed}
                 loading={submitting}
-                onClick={() => void deploy()}
-                data-deploy-run
+                onClick={() => void deploy(primary)}
+                {...(redeploy ? { 'data-deploy-redeploy': true } : { 'data-deploy-run': true })}
               >
-                Deploy to {capitalize(env.name)}
+                {redeploy ? redeployLabel(redeploy) : `Deploy to ${capitalize(env.name)}`}
               </Button>
             </span>
           </>
@@ -296,7 +332,7 @@ function Arrow({ tone }: { tone: 'red' | 'accent' }) {
   );
 }
 
-function Route({ env, branch, repo, plan, paths }: { env: Environment; branch: string; repo: string; plan?: DeployPlanView; paths?: string[] }) {
+function Route({ env, branch, repo, plan, paths, onGitHub }: { env: Environment; branch: string; repo: string; plan?: DeployPlanView; paths?: string[]; onGitHub?: boolean }) {
   const prot = isProtected(env);
   const slash = repo.indexOf('/');
   return (
@@ -312,7 +348,7 @@ function Route({ env, branch, repo, plan, paths }: { env: Environment; branch: s
       <Arrow tone={prot ? 'red' : 'accent'} />
       <Endpoint
         icon={GitBranch}
-        caption="Push to GitHub"
+        caption={onGitHub ? 'Already on GitHub' : 'Push to GitHub'}
         title={slash > 0 ? repo.slice(slash + 1) : repo}
         subtitle={slash > 0 ? `${repo.slice(0, slash)} · ${branch}` : branch}
         emphasis={false}
@@ -336,12 +372,15 @@ function Route({ env, branch, repo, plan, paths }: { env: Environment; branch: s
 // Plan preview
 // ---------------------------------------------------------------------------
 
-function PlanView({ plan, site, env, runError }: { plan: DeployPlanView; site: Site; env: Environment; runError?: ErrorInfo }) {
+function PlanView({ plan, site, env, runError, upToDate }: { plan: DeployPlanView; site: Site; env: Environment; runError?: ErrorInfo; upToDate: boolean }) {
   const more = plan.ahead - plan.commits.length;
   const prot = isProtected(env);
+  const redeploy = upToDate && plan.redeploy?.available ? plan.redeploy : undefined;
+  // Nothing new and no redeploy: nothing will run, so no protection banner.
+  const warnProtected = prot && plan.blockers.length === 0 && (!upToDate || !!redeploy);
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-deploy-phase="ready" data-deploy-blocked={plan.blockers.length > 0 ? 'yes' : 'no'}>
-      {(plan.blockers.length > 0 || plan.warnings.length > 0 || prot) && (
+      {(plan.blockers.length > 0 || plan.warnings.length > 0 || warnProtected) && (
         <div className="mb-4 space-y-2">
           {plan.blockers.map((b) => (
             <div key={b} className="rounded-[8px] bg-red-soft px-3 py-2 text-[12.5px] leading-snug" data-deploy-blocker>
@@ -354,8 +393,15 @@ function PlanView({ plan, site, env, runError }: { plan: DeployPlanView; site: S
               </div>
             </div>
           ))}
-          {prot && plan.blockers.length === 0 && (
-            <Banner level="danger" message={`${capitalize(env.name)} is protected: the GitHub Action deploys these commits to it as soon as they are pushed.`} />
+          {warnProtected && (
+            <Banner
+              level="danger"
+              message={
+                redeploy
+                  ? `${capitalize(env.name)} is protected: the GitHub Action deploys ${short(redeploy.sha)} to it again as soon as the workflow starts.`
+                  : `${capitalize(env.name)} is protected: the GitHub Action deploys these commits to it as soon as they are pushed.`
+              }
+            />
           )}
           {plan.warnings.map((w) => (
             <Banner key={w} level={/uncommitted|diverged|Several/i.test(w) ? 'warn' : 'info'} message={w} />
@@ -364,40 +410,92 @@ function PlanView({ plan, site, env, runError }: { plan: DeployPlanView; site: S
       )}
 
       <div className="grid grid-cols-3 gap-2.5">
-        <Tile label="To deploy" value={plural(plan.ahead, 'commit')} sub={plan.remoteSha ? `on top of ${short(plan.remoteSha)}` : `${plan.branch} is new on GitHub`} tone={plan.ahead > 0 ? 'accent' : 'neutral'} />
+        <Tile
+          label="To deploy"
+          value={plural(plan.ahead, 'commit')}
+          sub={upToDate ? `${short(plan.localSha)} is already on GitHub` : plan.remoteSha ? `on top of ${short(plan.remoteSha)}` : `${plan.branch} is new on GitHub`}
+          tone={plan.ahead > 0 ? 'accent' : 'neutral'}
+        />
         <Tile label="Behind GitHub" value={plural(plan.behind, 'commit')} sub={plan.behind > 0 ? 'Pull first' : 'Up to date'} tone={plan.behind > 0 ? 'red' : 'green'} />
         <Tile label="Workflow" value={plan.workflow ?? 'Any'} sub={plan.dirty ? 'Uncommitted changes stay local' : 'Working tree clean'} tone={plan.dirty ? 'yellow' : 'neutral'} mono />
       </div>
 
-      <div className="mt-5">
-        <div className="mb-1.5 flex items-baseline justify-between px-0.5">
-          <span className="text-[13px] font-semibold">Commits to deploy</span>
-          <span className="text-[11.5px] text-fg-2">
-            {site.name} · {plan.branch}
+      {upToDate ? (
+        <UpToDate plan={plan} envName={env.name} />
+      ) : (
+        <div className="mt-5">
+          <div className="mb-1.5 flex items-baseline justify-between px-0.5">
+            <span className="text-[13px] font-semibold">Commits to deploy</span>
+            <span className="text-[11.5px] text-fg-2">
+              {site.name} · {plan.branch}
+            </span>
+          </div>
+          <Group>
+            {plan.commits.length === 0 ? (
+              <div className="px-3.5 py-3 text-[12px] text-fg-2" data-deploy-nothing-new>
+                Nothing new: origin/{plan.branch} is already at {short(plan.localSha)}. The deploy follows the GitHub Actions run of this commit.
+              </div>
+            ) : (
+              <ol className="py-1">
+                {plan.commits.map((c) => (
+                  <li key={c.sha} className="flex h-[26px] items-center gap-2.5 px-3.5" data-deploy-commit>
+                    <GitCommitHorizontal className="size-3.5 shrink-0 text-fg-3" strokeWidth={2} />
+                    <span className="selectable shrink-0 font-mono text-[11.5px] text-accent">{short(c.sha)}</span>
+                    <span className="selectable min-w-0 flex-1 truncate text-[12.5px]" title={c.subject}>
+                      {c.subject}
+                    </span>
+                  </li>
+                ))}
+                {more > 0 && <li className="px-3.5 pt-0.5 pb-1 pl-[38px] text-[12px] text-fg-2">and {plural(more, 'more commit')}</li>}
+              </ol>
+            )}
+          </Group>
+        </div>
+      )}
+      {runError && <ErrorBox error={runError} mode={redeploy ? 'redeploy' : 'push'} className="mt-4" />}
+    </div>
+  );
+}
+
+/**
+ * Nothing new to push: the commit GitHub already has, and either what a redeploy does (the workflow
+ * started again on it) or, in one plain line, why Navette can't start it.
+ */
+function UpToDate({ plan, envName }: { plan: DeployPlanView; envName: string }) {
+  const r = plan.redeploy!;
+  return (
+    <div className="mt-5" data-deploy-up-to-date={r.available ? 'redeploy' : r.reason}>
+      <div className="mb-1.5 flex items-baseline justify-between px-0.5">
+        <span className="text-[13px] font-semibold">Nothing new to push</span>
+        <span className="truncate pl-3 text-[11.5px] text-fg-2">
+          {plan.repo} · {plan.branch}
+        </span>
+      </div>
+      <Group>
+        <div className="flex h-[30px] items-center gap-2.5 px-3.5 pt-1">
+          <GitCommitHorizontal className="size-3.5 shrink-0 text-fg-3" strokeWidth={2} />
+          <span className="selectable shrink-0 font-mono text-[11.5px] text-accent">{short(r.available ? r.sha : plan.localSha)}</span>
+          <span className="selectable min-w-0 flex-1 truncate text-[12.5px]" title={r.available ? r.subject : undefined}>
+            {r.available ? r.subject : `origin/${plan.branch} is already at this commit`}
           </span>
         </div>
-        <Group>
-          {plan.commits.length === 0 ? (
-            <div className="px-3.5 py-3 text-[12px] text-fg-2" data-deploy-nothing-new>
-              Nothing new: origin/{plan.branch} is already at {short(plan.localSha)}. The deploy follows the GitHub Actions run of this commit.
-            </div>
+        <div className="px-3.5 pt-0.5 pb-2.5 pl-[38px] text-[12px] leading-snug text-fg-2">
+          {r.available ? (
+            <>
+              Redeploy starts <span className="font-mono text-[11.5px] text-fg">{r.workflow}</span> again on {r.branch}: GitHub Actions deploys this commit to {capitalize(envName)}{' '}
+              once more.
+            </>
           ) : (
-            <ol className="py-1">
-              {plan.commits.map((c) => (
-                <li key={c.sha} className="flex h-[26px] items-center gap-2.5 px-3.5" data-deploy-commit>
-                  <GitCommitHorizontal className="size-3.5 shrink-0 text-fg-3" strokeWidth={2} />
-                  <span className="selectable shrink-0 font-mono text-[11.5px] text-accent">{short(c.sha)}</span>
-                  <span className="selectable min-w-0 flex-1 truncate text-[12.5px]" title={c.subject}>
-                    {c.subject}
-                  </span>
-                </li>
-              ))}
-              {more > 0 && <li className="px-3.5 pt-0.5 pb-1 pl-[38px] text-[12px] text-fg-2">and {plural(more, 'more commit')}</li>}
-            </ol>
+            'GitHub already has this commit: commit a change to deploy it.'
           )}
-        </Group>
-      </div>
-      {runError && <ErrorBox error={runError} className="mt-4" />}
+        </div>
+      </Group>
+      {!r.available && (
+        <div className="mt-2.5 flex items-start gap-2 px-0.5 text-[12.5px] leading-snug text-fg-2" data-redeploy-unavailable={r.reason}>
+          <Info className="mt-px size-4 shrink-0 text-fg-3" strokeWidth={2} />
+          <span className="selectable min-w-0">{r.message}</span>
+        </div>
+      )}
     </div>
   );
 }
@@ -439,6 +537,7 @@ function Tile({ label, value, sub, tone, mono }: { label: string; value: string;
 
 function RunView({
   phase,
+  mode,
   job,
   branch,
   envName,
@@ -448,6 +547,7 @@ function RunView({
   onOpenRun,
 }: {
   phase: 'running' | 'done' | 'failed';
+  mode: DeployMode;
   job?: JobSnapshot;
   branch: string;
   envName: string;
@@ -456,33 +556,40 @@ function RunView({
   runUrl?: string;
   onOpenRun: () => void;
 }) {
-  const steps = deploySteps(branch);
+  const steps = deploySteps(branch, mode);
+  const re = mode === 'redeploy';
   const error = job?.error;
   // A failed GitHub Actions run fails "Follow the deploy" (core reports it after that step ended).
   const progress = { ...fromEvents, states: deployStepStates(fromEvents.states, error?.code) };
   const cancelled = job?.status === 'cancelled';
   const result = job?.result as DeployResultView | undefined;
   const sha = result?.pushedSha ?? (typeof job?.meta?.sha === 'string' ? job.meta.sha : undefined);
-  const pushed = pushSucceeded(error) || progress.states.push === 'done';
+  // On GitHub: pushed (deploy), or the workflow started on the commit it already had (redeploy).
+  const reached = pushSucceeded(error) || progress.states[re ? 'start' : 'push'] === 'done';
   const activeIndex = steps.findIndex((s) => progress.states[s.id] === 'active');
   const doneCount = steps.filter((s) => progress.states[s.id] === 'done').length;
   const failed = phase === 'failed';
   const failedJobs = Array.isArray(error?.details?.failedJobs) ? error.details.failedJobs.filter((j): j is string => typeof j === 'string') : [];
 
+  const noun = re ? 'redeploy' : 'deploy';
   const heading =
     phase === 'running'
-      ? `Deploying ${sha ? short(sha) : branch} to ${capitalize(envName)}…`
+      ? `${re ? 'Redeploying' : 'Deploying'} ${sha ? short(sha) : branch} to ${capitalize(envName)}…`
       : phase === 'done'
-        ? `${short(sha)} is deployed to ${capitalize(envName)}`
+        ? `${short(sha)} is ${re ? 'redeployed' : 'deployed'} to ${capitalize(envName)}`
         : cancelled
-          ? 'Stopped following the deploy'
+          ? `Stopped following the ${noun}`
           : error?.code === 'DEPLOY_RUN_FAILED'
-            ? 'The deploy failed on GitHub'
+            ? `The ${noun} failed on GitHub`
             : error?.code === 'DEPLOY_NO_RUN'
-              ? 'Pushed, but no GitHub Actions run started'
+              ? re
+                ? 'Workflow started, but no GitHub Actions run appeared'
+                : 'Pushed, but no GitHub Actions run started'
               : error?.code === 'DEPLOY_NOT_FAST_FORWARD'
                 ? 'GitHub refused the push'
-                : 'The deploy didn’t finish';
+                : error?.code === 'DEPLOY_REDEPLOY_UNAVAILABLE'
+                  ? 'GitHub changed since the check'
+                  : `The ${noun} didn’t finish`;
 
   const detail =
     phase === 'running'
@@ -490,10 +597,12 @@ function RunView({
         ? `Step ${activeIndex + 1} of ${steps.length} · ${steps[activeIndex]!.title}`
         : 'Starting…'
       : phase === 'done'
-        ? `GitHub Actions finished ${actions.workflow ? `“${actions.workflow}”` : 'the run'} successfully.${result?.demo ? ' Demo backend: nothing was pushed.' : ''}`
-        : pushed
-          ? `${short(sha)} is on ${branch} on GitHub${cancelled ? ': its GitHub Actions run continues there' : failedJobs.length ? `. Failed: ${failedJobs.join(', ')}` : ''}.`
-          : 'Nothing was pushed.';
+        ? `GitHub Actions finished ${actions.workflow ? `“${actions.workflow}”` : 'the run'} successfully.${result?.demo ? ` Demo backend: nothing was ${re ? 'started' : 'pushed'}.` : ''}`
+        : reached
+          ? `${short(sha)} ${re ? 'stays' : 'is'} on ${branch} on GitHub${cancelled ? ': its GitHub Actions run continues there' : failedJobs.length ? `. Failed: ${failedJobs.join(', ')}` : ''}.`
+          : re
+            ? 'Nothing was started on GitHub.'
+            : 'Nothing was pushed.';
 
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-deploy-phase={phase} data-deploy-error={error?.code ?? ''}>
@@ -521,7 +630,7 @@ function RunView({
           </span>
         )}
       </div>
-      {failed && error && !cancelled && <ErrorBox error={{ message: error.message, ...(error.code ? { code: error.code } : {}) }} className="mb-4" />}
+      {failed && error && !cancelled && <ErrorBox error={{ message: error.message, ...(error.code ? { code: error.code } : {}) }} mode={mode} className="mb-4" />}
       <StepList
         steps={steps}
         progress={progress}
@@ -563,8 +672,8 @@ function ActionsJobs({ jobs }: { jobs: ActionsJob[] }) {
 }
 
 /** Error message + code, with what to do about it and the commands it names. */
-function ErrorBox({ error, className }: { error: ErrorInfo; className?: string }) {
-  const hint = deployErrorHint(error.code);
+function ErrorBox({ error, mode, className }: { error: ErrorInfo; mode?: DeployMode; className?: string }) {
+  const hint = deployErrorHint(error.code, mode);
   return (
     <div className={cx('rounded-[8px] bg-red-soft px-3 py-2.5 text-[12.5px] leading-snug', className)} data-deploy-error-box={error.code ?? ''}>
       {hint && <div className="mb-1 font-medium">{hint}</div>}

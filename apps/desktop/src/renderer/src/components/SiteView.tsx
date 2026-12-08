@@ -24,9 +24,10 @@ import { RUNTIME_EDIT_TITLES, runtimeEditBlocker } from '../../../shared/runtime
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { JobSnapshot, RuntimeSiteStatus, Site } from '../../../shared/types';
 import { loadTheme, openRuntimeEdit, openSetup, openShell, openSync, openTheme, restartRuntime, siteUrl, toggleRuntime } from '../lib/actions';
-import { capitalize, hostOf, relativeTime, shortDate, tildify } from '../lib/format';
+import { hostOf, relativeTime, shortDate, tildify } from '../lib/format';
 import { activeJobForSite, setState, toast, useStore } from '../lib/store';
 import { EnvironmentCard } from './EnvironmentCard';
+import { RecentSyncs } from './RecentSyncs';
 import { Badge, Button, cx, Group, IconButton, Row, SectionTitle, Spinner, StatusDot } from './ui';
 
 export function SiteHeaderToolbar({ site }: { site: Site }) {
@@ -117,6 +118,8 @@ export function SiteView({ site }: { site: Site }) {
   const lastByEnv = useMemo(() => {
     const out: Record<string, NonNullable<typeof history>[number]> = {};
     for (const h of history ?? []) {
+      // The cards say when an environment was last pulled or pushed: a git deploy is neither.
+      if (h.kind === 'deploy') continue;
       const key = h.envId ?? h.envName;
       if (!out[key]) out[key] = h;
     }
@@ -312,45 +315,8 @@ export function SiteView({ site }: { site: Site }) {
           </Group>
         </div>
 
-        {/* History */}
-        <div>
-          <SectionTitle>Recent Syncs</SectionTitle>
-          <Group>
-            {history && history.length > 0 ? (
-              history.slice(0, 7).map((h) => (
-                <div key={h.id} className="flex h-[36px] items-center gap-2.5 border-b border-sep px-3 last:border-b-0">
-                  <span
-                    className={cx(
-                      'flex size-6 shrink-0 items-center justify-center rounded-[6px]',
-                      h.direction === 'pull' ? 'bg-accent-soft text-accent' : 'bg-orange-soft text-orange',
-                    )}
-                  >
-                    {h.direction === 'pull' ? (
-                      <ArrowDownToLine className="size-3.5" strokeWidth={2.2} />
-                    ) : (
-                      <ArrowUpFromLine className="size-3.5" strokeWidth={2.2} />
-                    )}
-                  </span>
-                  <span
-                    className="min-w-0 flex-1 truncate"
-                    title={h.scope ? [h.scope.files && 'Files', h.scope.db && 'Database'].filter(Boolean).join(' + ') : undefined}
-                  >
-                    {h.direction === 'pull' ? 'Pulled from' : 'Pushed to'} <span className="font-medium">{capitalize(h.envName)}</span>
-                    {h.source === 'local' && <span className="text-fg-3"> · via Local</span>}
-                  </span>
-                  {h.status !== 'succeeded' && <Badge tone={h.status === 'failed' ? 'red' : 'neutral'}>{capitalize(h.status)}</Badge>}
-                  <span className="shrink-0 text-right text-[12px] text-fg-2" title={new Date(h.at).toLocaleString()}>
-                    {relativeTime(h.at)}
-                  </span>
-                </div>
-              ))
-            ) : (
-              <div className="px-4 py-6 text-center text-[12.5px] text-fg-2">
-                {site.environments.length ? 'No pulls or pushes yet.' : 'Add an environment to pull or push this site.'}
-              </div>
-            )}
-          </Group>
-        </div>
+        {/* History: syncs, git deploys and GitHub Actions runs */}
+        <RecentSyncs site={site} />
       </div>
     </div>
   );

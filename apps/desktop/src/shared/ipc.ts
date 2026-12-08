@@ -75,6 +75,7 @@ const METHOD_TABLE = {
   'deploy.detect': true,
   'deploy.plan': true,
   'deploy.run': true,
+  'deploy.runs': true,
   'jobs.list': true,
   'jobs.subscribe': true,
   'jobs.events': true,

@@ -13,7 +13,7 @@ import type { AdoptPlan } from '../../../shared/adopt';
 import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES } from '../../../shared/screenshots';
 import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
-import { loadHints, loadHistory, refreshSites, selectSite } from './actions';
+import { loadDeployRuns, loadHints, loadHistory, refreshSites, selectSite } from './actions';
 import { api } from './api';
 import { getState, setState, waitForJob } from './store';
 
@@ -472,6 +472,69 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await openFresh({ kind: 'sync', siteId: site.id, direction: 'push', envId: env.id, autoPreview: true });
     return waitFor(() => !!document.querySelector('[data-plan-ready] [data-code-deployed]'), 10_000);
   },
+  async 'redeploy-offer'() {
+    reset();
+    // Main sets NAVETTE_DEMO_DEPLOY=up-to-date: nothing new on protected production, redeploy behind the typed confirmation.
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    const env = site?.environments.find((e) => e.name === 'production');
+    if (!site || !env) return false;
+    await show(site);
+    await openFresh({ kind: 'deploy', siteId: site.id, envId: env.id });
+    return waitFor(() => !!document.querySelector('[data-deploy-phase="ready"] [data-deploy-up-to-date="redeploy"]') && !!document.querySelector('[aria-label="Confirmation phrase"]'));
+  },
+  async 'redeploy-unavailable'() {
+    reset();
+    // NAVETTE_DEMO_DEPLOY=up-to-date-no-dispatch: the workflow only runs on push, so no redeploy (one line says why).
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    const env = site?.environments.find((e) => e.name === 'staging');
+    if (!site || !env) return false;
+    await show(site);
+    await openFresh({ kind: 'deploy', siteId: site.id, envId: env.id });
+    return waitFor(() => !!document.querySelector('[data-deploy-phase="ready"] [data-redeploy-unavailable="no-dispatch"]'));
+  },
+  async 'redeploy-running'() {
+    reset();
+    // NAVETTE_DEMO_DEPLOY=up-to-date: staging redeploys its commit, captured while the run is followed (recent-syncs-deploys lists it).
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    const env = site?.environments.find((e) => e.name === 'staging');
+    if (!site || !env) return false;
+    await show(site);
+    await openFresh({ kind: 'deploy', siteId: site.id, envId: env.id });
+    if (!(await waitFor(() => !!document.querySelector('[data-deploy-phase="ready"] [data-deploy-up-to-date="redeploy"]')))) return false;
+    await wait(100);
+    if (!clickIn('[data-deploy-redeploy]')) return false;
+    return waitFor(() => !!document.querySelector('[data-deploy-phase="running"] [data-actions-job="deploy"][data-actions-state="active"]'), 15_000);
+  },
+  async 'recent-syncs-deploys'() {
+    // Recent Syncs of the theme site: the redeploy above (Navette), the demo's runs started outside Navette, a push.
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    const env = site?.environments.find((e) => e.name === 'staging');
+    if (!site || !env) return false;
+    const deployJob = () => Object.values(getState().jobs).find((j) => j.kind === 'site.deploy' && j.meta?.siteId === site.id && j.meta.mode === 'redeploy');
+    if (!deployJob()) {
+      // Run alone (NAVETTE_SCREENSHOT_ONLY): redeploy staging here.
+      const plan = await api.deploy.plan(site.id, env.id);
+      await api.deploy.run(plan.id, { redeploy: true });
+      if (!(await waitFor(() => !!deployJob()))) return false;
+    }
+    if ((await waitForJob(deployJob()!.id)).status !== 'succeeded') return false;
+    reset();
+    await show(site);
+    // A files push to staging (the theme stays with GitHub Actions): an ordinary push row.
+    if (!(await ensureRunning(site))) return false;
+    const plan = await api.sync.plan({ siteId: site.id, envId: env.id, direction: 'push', files: { paths: ['wp-content/uploads'] } });
+    const push = await api.sync.execute(plan.id, plan.confirmationPhrase ? { confirmation: plan.confirmationPhrase } : undefined);
+    if ((await waitForJob(push.id)).status !== 'succeeded') return false;
+    setState({ toasts: [] });
+    const rows = (kind: string) => document.querySelectorAll(`[data-recent-syncs] [data-recent-row="${kind}"]`).length;
+    if (!(await waitFor(() => rows('deploy') > 0 && rows('run') > 0 && rows('sync') > 0 && !document.querySelector('[data-runs-loading]'), 10_000))) return false;
+    // The push's toast (it offers Deploy Theme Too) comes after its job ends: cleared once it is there.
+    await waitFor(() => getState().toasts.length > 0, 2000);
+    setState({ toasts: [] });
+    document.querySelector('[data-recent-syncs]')?.scrollIntoView({ block: 'end' });
+    await wait(150);
+    return true;
+  },
 };
 
 /**
@@ -490,7 +553,8 @@ async function stageCodeDeploy(want: Record<'production' | 'staging', boolean>):
   });
   if (updates.length !== 2) return undefined;
   await api.sites.update(site.id, { updateEnvironments: updates });
-  await refreshSites();
+  // Recent Syncs as main has them now (the demo reset before each theme pass drops the deploys of the previous one).
+  await Promise.all([refreshSites(), loadHistory(site.id), loadDeployRuns(site.id)]);
   const fresh = shotSite('theme');
   const ok = fresh?.environments.every((e) => (e.name === 'production' || e.name === 'staging' ? !!e.codeDeploy === want[e.name] : true));
   return ok ? fresh : undefined;

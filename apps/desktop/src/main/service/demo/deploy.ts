@@ -5,12 +5,40 @@
  *
  * Scenario (NAVETTE_DEMO_DEPLOY, read on each call; screenshot scenes set it): unset/`ok` a clean
  * plan that deploys; `dirty` uncommitted changes (warning); `behind` origin has commits the local
- * branch lacks (blocker); `gh-missing` / `gh-logged-out` (blocker); `run-fails` the GitHub Actions run
- * fails in its deploy job (DEPLOY_RUN_FAILED); `no-run` no run appears after the push (DEPLOY_NO_RUN).
+ * branch lacks (blocker); `gh-missing` / `gh-logged-out` (blocker, and GitHub's runs can't be listed);
+ * `run-fails` the GitHub Actions run fails in its deploy job (DEPLOY_RUN_FAILED); `no-run` no run
+ * appears after the push (DEPLOY_NO_RUN); `up-to-date` nothing new, the workflow can be started again
+ * (redeploy available); `up-to-date-no-dispatch` / `up-to-date-dirty` nothing new, no redeploy.
+ *
+ * Like core (T33), every deploy that started appends a history entry (kept in memory here), and the
+ * runs listed for an environment are its Navette deploys' runs plus two pushes made from a terminal.
  */
 import path from 'node:path';
-import { assertConfirmed, confirmationPhrase, DeployPlanSchema, GH_PROBLEM_PREFIX, NavetteError, normalizeGitHubRepo, requiresConfirmation } from '@navette/core';
-import type { CodeDeployCandidate, DeployPlan, DeployResult, Environment, JobContext, Site } from '@navette/core';
+import {
+  assertConfirmed,
+  CancelledError,
+  confirmationPhrase,
+  DeployPlanSchema,
+  GH_PROBLEM_PREFIX,
+  NavetteError,
+  newId,
+  normalizeGitHubRepo,
+  requiresConfirmation,
+  serializeError,
+} from '@navette/core';
+import type {
+  CodeDeployCandidate,
+  DeployMode,
+  DeployPlan,
+  DeployRedeploy,
+  DeployResult,
+  DeployRun,
+  DeployRunsResult,
+  Environment,
+  JobContext,
+  Site,
+  SyncHistoryEntry,
+} from '@navette/core';
 import type { DeployBackend } from '../backends.js';
 import { deploySteps } from '../../../shared/deploy.js';
 import { int, pick, rng } from './fixtures.js';
@@ -18,7 +46,18 @@ import { sleep } from './sleep.js';
 
 export const DEMO_DEPLOY_ENV = 'NAVETTE_DEMO_DEPLOY';
 
-export const DEMO_DEPLOY_SCENARIOS = ['ok', 'dirty', 'behind', 'gh-missing', 'gh-logged-out', 'run-fails', 'no-run'] as const;
+export const DEMO_DEPLOY_SCENARIOS = [
+  'ok',
+  'dirty',
+  'behind',
+  'gh-missing',
+  'gh-logged-out',
+  'run-fails',
+  'no-run',
+  'up-to-date',
+  'up-to-date-no-dispatch',
+  'up-to-date-dirty',
+] as const;
 export type DemoDeployScenario = (typeof DEMO_DEPLOY_SCENARIOS)[number];
 
 export function demoDeployScenario(env: NodeJS.ProcessEnv = process.env): DemoDeployScenario {
@@ -31,7 +70,11 @@ export interface DemoDeployOptions {
   speed?: number;
   /** Default: NAVETTE_DEMO_DEPLOY. */
   scenario?: () => DemoDeployScenario;
+  now?: () => number;
 }
+
+/** The demo deploy workflow's name, as GitHub reports it. */
+const WORKFLOW_NAME = 'Deploy to WP Engine';
 
 /** Owner of the demo repositories (fictional). */
 const DEMO_OWNER = 'example-studio';
@@ -67,10 +110,81 @@ function wpeEnvNamed(site: Site, name: string): (Environment & { host: { type: '
 export class DemoDeploy implements DeployBackend {
   private readonly speed: number;
   private readonly scenario: () => DemoDeployScenario;
+  private readonly now: () => number;
+  /** History entries of the demo's deploys, newest first (core appends them to the sync history file). */
+  private readonly historyBySite = new Map<string, SyncHistoryEntry[]>();
+  /** Redeploys started (each starts a new run of the same commit). */
+  private redeploys = 0;
 
   constructor(opts: DemoDeployOptions = {}) {
     this.speed = opts.speed ?? 1;
     this.scenario = opts.scenario ?? (() => demoDeployScenario());
+    this.now = opts.now ?? Date.now;
+  }
+
+  reset(): void {
+    this.historyBySite.clear();
+    this.redeploys = 0;
+  }
+
+  history(site: Site, limit: number): Promise<SyncHistoryEntry[]> {
+    return Promise.resolve((this.historyBySite.get(site.id) ?? []).slice(0, limit));
+  }
+
+  /**
+   * Runs of the environment's deploy workflow on its branch: those of Navette's deploys (GitHub lists
+   * them too) and two pushes made from a terminal. gh missing or logged out: an error, never thrown.
+   */
+  async runs(site: Site, env: Environment, opts: { limit: number }): Promise<DeployRunsResult> {
+    const scenario = this.scenario();
+    await sleep(100 * this.speed);
+    const cd = env.codeDeploy;
+    if (!cd) return { runs: [], error: { code: 'DEPLOY_NO_CODE_DEPLOY', message: `${env.name} is not deployed with git` } };
+    if (scenario === 'gh-missing') {
+      return { runs: [], error: { code: 'DEPLOY_GH_UNAVAILABLE', message: `${GH_PROBLEM_PREFIX} is not installed: install it (brew install gh), then run gh auth login` } };
+    }
+    if (scenario === 'gh-logged-out') {
+      return { runs: [], error: { code: 'DEPLOY_GH_UNAVAILABLE', message: `${GH_PROBLEM_PREFIX} is not logged in to github.com: run gh auth login` } };
+    }
+    const repo = normalizeGitHubRepo(cd.repo) ?? cd.repo;
+    const ours: DeployRun[] = (this.historyBySite.get(site.id) ?? []).flatMap((h) => {
+      const d = h.deploy;
+      if (h.envId !== env.id || !d?.runId) return [];
+      return [
+        {
+          id: d.runId,
+          workflow: WORKFLOW_NAME,
+          sha: d.sha,
+          title: d.mode === 'redeploy' ? WORKFLOW_NAME : SUBJECTS[0]!,
+          event: d.mode === 'redeploy' ? 'workflow_dispatch' : 'push',
+          status: 'completed',
+          conclusion: d.conclusion ?? (h.status === 'succeeded' ? 'success' : 'failure'),
+          startedAt: h.startedAt,
+          finishedAt: h.endedAt,
+          url: d.runUrl ?? `https://github.com/${repo}/actions/runs/${d.runId}`,
+        },
+      ];
+    });
+    const r = rng(`${site.id}:${env.id}:outside`);
+    const first = int(r, 3, 30);
+    const outside: DeployRun[] = [first, first + int(r, 20, 60)].map((hoursAgo, i) => {
+      const startedAt = this.now() - hoursAgo * 3_600_000;
+      const id = 11_000_000_000 + int(r, 0, 999_999_999);
+      return {
+        id,
+        workflow: WORKFLOW_NAME,
+        sha: sha(`${site.id}:${env.id}:outside:${i}`),
+        title: SUBJECTS[int(r, 0, SUBJECTS.length - 1)]!,
+        event: 'push',
+        status: 'completed',
+        // One failed run outside Navette, on the unprotected environment.
+        conclusion: i === 1 && !requiresConfirmation('push', env) ? 'failure' : 'success',
+        startedAt: new Date(startedAt).toISOString(),
+        finishedAt: new Date(startedAt + int(r, 70, 180) * 1000).toISOString(),
+        url: `https://github.com/${repo}/actions/runs/${id}`,
+      };
+    });
+    return { runs: [...ours, ...outside].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, opts.limit) };
   }
 
   /**
@@ -135,15 +249,28 @@ export class DemoDeploy implements DeployBackend {
     await d(350);
     ctx.log('info', `From github.com:${repo}`, { stream: 'stderr' });
 
+    const upToDate = scenario.startsWith('up-to-date');
     const behind = scenario === 'behind' ? 2 : 0;
-    const ahead = scenario === 'behind' ? 0 : scenario === 'dirty' ? 2 : 3;
+    const ahead = scenario === 'behind' || upToDate ? 0 : scenario === 'dirty' ? 2 : 3;
     const localSha = sha(`${seed}:local`);
-    const remoteSha = sha(`${seed}:remote`);
+    // Nothing new: GitHub's branch is the local head.
+    const remoteSha = upToDate ? localSha : sha(`${seed}:remote`);
     const first = int(r, 0, SUBJECTS.length - 1);
     const commits = Array.from({ length: ahead }, (_, i) => ({ sha: i === 0 ? localSha : sha(`${seed}:c${i}`), subject: SUBJECTS[(first + i) % SUBJECTS.length]! }));
     const warnings: string[] = [];
     const blockers: string[] = [];
-    const dirty = scenario === 'dirty';
+    const dirty = scenario === 'dirty' || scenario === 'up-to-date-dirty';
+    const workflow = cd.workflow ?? 'deploy.yml';
+    const redeploy: DeployRedeploy =
+      behind > 0
+        ? { available: false, reason: 'behind', message: `Redeploy needs local ${branch} to match GitHub: it is ${behind} commit(s) behind origin/${branch}.` }
+        : ahead > 0
+          ? { available: false, reason: 'ahead', message: `Redeploy is for a commit already on GitHub: ${branch} has ${ahead} new commit(s) to deploy.` }
+          : dirty
+            ? { available: false, reason: 'dirty', message: `Redeploy needs a clean checkout: ${codePath} has uncommitted changes.` }
+            : scenario === 'up-to-date-no-dispatch'
+              ? { available: false, reason: 'no-dispatch', message: `Redeploy needs a workflow_dispatch trigger: ${workflow} only runs when a commit is pushed.` }
+              : { available: true, branch, sha: localSha, subject: SUBJECTS[first]!, workflow };
     if (dirty) warnings.push(`${codePath} has uncommitted changes: they are NOT deployed (only commits are)`);
     if (behind > 0) blockers.push(`Local ${branch} is ${behind} commit(s) behind origin/${branch}: pull first (Navette never force-pushes)`);
 
@@ -165,18 +292,22 @@ export class DemoDeploy implements DeployBackend {
       behind,
       dirty,
       commits,
-      workflow: cd.workflow ?? 'deploy.yml',
+      workflow,
       warnings,
       blockers,
       requiresConfirmation: needsConfirm,
+      redeploy,
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
     return plan;
   }
 
-  async deploy(planInput: DeployPlan, ctx: JobContext, opts: { confirmation?: string; site: Site; env: Environment }): Promise<DeployResult & { demo: true }> {
+  async deploy(
+    planInput: DeployPlan,
+    ctx: JobContext,
+    opts: { confirmation?: string; redeploy?: true; site: Site; env: Environment },
+  ): Promise<DeployResult & { demo: true }> {
     const scenario = this.scenario();
-    const d = (ms: number) => sleep(ms * this.speed, ctx.signal);
     // Same checks as core's deploy, in the same order.
     const parsed = DeployPlanSchema.safeParse(planInput);
     if (!parsed.success) throw new NavetteError('SYNC_BAD_REQUEST', 'Invalid deploy plan');
@@ -186,6 +317,17 @@ export class DemoDeploy implements DeployBackend {
     const cd = env.codeDeploy;
     if (!cd || normalizeGitHubRepo(cd.repo)?.toLowerCase() !== plan.repo.toLowerCase() || cd.branch !== plan.branch) {
       throw new NavetteError('SYNC_BAD_REQUEST', `The git deploy settings of "${env.name}" changed since the plan: plan again`);
+    }
+    // Redeploy: only what the plan offered, while local == GitHub (core re-checks it with git). Same codes and order as core.
+    let redeploySha: string | undefined;
+    if (opts.redeploy) {
+      const offer = plan.redeploy;
+      if (!offer) throw new NavetteError('DEPLOY_REDEPLOY_UNAVAILABLE', 'This deploy plan does not say whether a redeploy is possible: plan again');
+      if (!offer.available) throw new NavetteError('DEPLOY_REDEPLOY_UNAVAILABLE', `Redeploy unavailable: ${offer.message}`, { details: { reason: offer.reason } });
+      if (offer.sha !== plan.localSha || offer.branch !== plan.branch || plan.remoteSha !== plan.localSha) {
+        throw new NavetteError('SYNC_BAD_REQUEST', 'Invalid deploy plan: the redeploy does not match the planned branch and commit');
+      }
+      redeploySha = offer.sha;
     }
     if (plan.behind > 0) {
       throw new NavetteError('DEPLOY_NOT_FAST_FORWARD', `Deploy blocked: ${plan.blockers.join('; ') || `local ${plan.branch} is behind origin/${plan.branch}`}`, {
@@ -201,13 +343,93 @@ export class DemoDeploy implements DeployBackend {
       opts.confirmation,
     );
 
-    const [push, wait, follow] = deploySteps(plan.branch);
-    const r = rng(`${plan.localSha}:run`);
+    const mode: DeployMode = redeploySha ? 'redeploy' : 'push';
+    const deployedSha = redeploySha ?? plan.localSha;
+    // A redeploy starts a new run of the same commit.
+    const r = rng(mode === 'redeploy' ? `${deployedSha}:redeploy:${++this.redeploys}` : `${plan.localSha}:run`);
     const runId = 12_000_000_000 + int(r, 0, 999_999_999);
     const url = `https://github.com/${plan.repo}/actions/runs/${runId}`;
-    const workflowName = 'Deploy to WP Engine';
+    const historyId = newId('deploy');
+    const started = this.now();
+    let runSeen = false;
+    /** Something reached GitHub: a commit it did not have was pushed, or the workflow was started. */
+    let reached = false;
+    // Like core: one history entry per deploy that reached GitHub (none for "nothing to deploy" or a refusal).
+    const record = (status: SyncHistoryEntry['status'], conclusion: string | null | undefined, err?: unknown) => {
+      if (!reached || (mode === 'push' && plan.ahead === 0)) return;
+      const ended = this.now();
+      const e = err === undefined ? undefined : serializeError(err);
+      const entry: SyncHistoryEntry = {
+        id: historyId,
+        planId: ctx.jobId,
+        jobId: ctx.jobId,
+        siteId: site.id,
+        siteSlug: site.slug,
+        envId: env.id,
+        envName: env.name,
+        direction: 'push',
+        status,
+        startedAt: new Date(started).toISOString(),
+        endedAt: new Date(ended).toISOString(),
+        durationMs: ended - started,
+        backups: [],
+        warnings: [],
+        ...(e ? { error: { ...(e.code ? { code: e.code } : {}), message: e.message } } : {}),
+        kind: 'deploy',
+        deploy: {
+          method: 'git',
+          mode,
+          repo: plan.repo,
+          branch: plan.branch,
+          fromSha: mode === 'redeploy' ? deployedSha : plan.remoteSha,
+          sha: deployedSha,
+          ...(runSeen ? { runId, runUrl: url } : {}),
+          ...(conclusion !== undefined ? { conclusion } : {}),
+        },
+      };
+      const list = this.historyBySite.get(site.id) ?? [];
+      list.unshift(entry);
+      this.historyBySite.set(site.id, list);
+    };
+    try {
+      const run = await this.simulate({ plan, ctx, env, scenario, mode, deployedSha, runId, url, onReached: () => (reached = true), onRun: () => (runSeen = true) });
+      record('succeeded', 'success');
+      return { ...run, mode, historyId, demo: true };
+    } catch (err) {
+      const conclusion = (err as { code?: unknown }).code === 'DEPLOY_RUN_FAILED' ? 'failure' : runSeen ? null : undefined;
+      record(err instanceof CancelledError || ctx.signal.aborted ? 'cancelled' : 'failed', conclusion, err);
+      throw err;
+    }
+  }
 
-    await ctx.step(push!.title, async () => {
+  /** The job's steps: push (or start the workflow again), wait for the GitHub Actions run, follow it. */
+  private async simulate(a: {
+    plan: DeployPlan;
+    ctx: JobContext;
+    env: Environment;
+    scenario: DemoDeployScenario;
+    mode: DeployMode;
+    deployedSha: string;
+    runId: number;
+    url: string;
+    onReached: () => void;
+    onRun: () => void;
+  }): Promise<Omit<DeployResult, 'mode' | 'historyId'>> {
+    const { plan, ctx, env, scenario, mode, deployedSha, runId, url } = a;
+    const d = (ms: number) => sleep(ms * this.speed, ctx.signal);
+    const [first, wait, follow] = deploySteps(plan.branch, mode);
+    const r = rng(`${runId}:jobs`);
+    const workflow = plan.workflow ?? 'deploy.yml';
+    const workflowName = WORKFLOW_NAME;
+
+    await ctx.step(first!.title, async () => {
+      if (mode === 'redeploy') {
+        ctx.log('info', `gh workflow run ${workflow} --ref ${plan.branch} -R ${plan.repo} (demo)`, { stream: 'system' });
+        ctx.info(`Starting ${workflow} on ${plan.branch} again (${short(deployedSha)} is already on GitHub)`);
+        await d(450);
+        ctx.log('info', `✓ Created workflow_dispatch event for ${workflow} at ${plan.branch}`, { stream: 'stdout' });
+        return;
+      }
       ctx.log('info', `git push origin ${plan.localSha}:refs/heads/${plan.branch} (demo)`, { stream: 'system' });
       ctx.info(`Pushing ${short(plan.localSha)} to ${plan.repo} ${plan.branch} (${plan.ahead} new commit(s))`);
       await d(500);
@@ -216,21 +438,27 @@ export class DemoDeploy implements DeployBackend {
       const from = plan.remoteSha ? short(plan.remoteSha) : '0000000';
       ctx.log('info', `   ${from}..${short(plan.localSha)}  ${short(plan.localSha)} -> ${plan.branch}`, { stream: 'stderr' });
     });
+    a.onReached();
 
     await ctx.step(wait!.title, async () => {
-      ctx.log('info', `gh run list --repo=${plan.repo} --branch=${plan.branch} --commit=${plan.localSha} --workflow=${plan.workflow ?? 'deploy.yml'} --limit=20 --json databaseId,status,conclusion,url,workflowName,headSha,createdAt`, {
+      // A redeploy's run: same workflow and branch, event workflow_dispatch, created after the start.
+      const filter = mode === 'redeploy' ? '--event=workflow_dispatch' : `--commit=${plan.localSha}`;
+      ctx.log('info', `gh run list --repo=${plan.repo} --branch=${plan.branch} ${filter} --workflow=${workflow} --limit=20 --json databaseId,status,conclusion,url,workflowName,headSha,createdAt`, {
         stream: 'system',
       });
       ctx.info('No run yet: waiting for GitHub Actions to start one');
-      await d(600);
+      await d(mode === 'redeploy' ? 450 : 600);
       if (scenario === 'no-run') {
         await d(600);
         throw new NavetteError(
           'DEPLOY_NO_RUN',
-          `${short(plan.localSha)} was pushed to ${plan.branch}, but no GitHub Actions run of ${plan.workflow ?? 'deploy.yml'} appeared within 120 s: check the workflow and its triggers on GitHub`,
-          { details: { pushedSha: plan.localSha, repo: plan.repo, branch: plan.branch } },
+          mode === 'redeploy'
+            ? `${workflow} was started on ${plan.branch}, but no GitHub Actions run appeared within 120 s: check the workflow on GitHub`
+            : `${short(plan.localSha)} was pushed to ${plan.branch}, but no GitHub Actions run of ${workflow} appeared within 120 s: check the workflow and its triggers on GitHub`,
+          { details: { pushedSha: deployedSha, repo: plan.repo, branch: plan.branch } },
         );
       }
+      a.onRun();
       ctx.info(`Run ${runId} (${workflowName}): queued ${url}`);
     });
 
@@ -280,10 +508,10 @@ export class DemoDeploy implements DeployBackend {
     if (final !== 'success') {
       ctx.error('Deploy to WP Engine: rsync exited with code 23 (some files could not be transferred) (demo)');
       throw new NavetteError('DEPLOY_RUN_FAILED', `The GitHub Actions run ended with "failure" (deploy): ${url}`, {
-        details: { url, runId, conclusion: 'failure', failedJobs: ['deploy'], pushedSha: plan.localSha },
+        details: { url, runId, conclusion: 'failure', failedJobs: ['deploy'], pushedSha: deployedSha },
       });
     }
-    ctx.info(`Deployed ${short(plan.localSha)} (${plan.branch}): ${url}`);
-    return { pushedSha: plan.localSha, run: { id: runId, url, status: 'completed', conclusion: 'success', workflow: workflowName }, demo: true };
+    ctx.info(`${mode === 'redeploy' ? 'Redeployed' : 'Deployed'} ${short(deployedSha)} (${plan.branch}): ${url}`);
+    return { pushedSha: deployedSha, run: { id: runId, url, status: 'completed', conclusion: 'success', workflow: workflowName } };
   }
 }

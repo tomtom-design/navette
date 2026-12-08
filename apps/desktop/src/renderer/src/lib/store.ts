@@ -13,6 +13,7 @@ import type {
   SyncHistoryItem,
 } from '../../../shared/types';
 import type { SetupStateMap } from '../../../shared/adopt';
+import type { SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { describeSyncResult, isSyncResult } from '../../../shared/sync-view';
 
@@ -54,6 +55,8 @@ export interface State {
   /** Events per job, ordered by seq. */
   jobEvents: Record<string, JobEvent[]>;
   history: Record<string, SyncHistoryItem[]>;
+  /** GitHub Actions runs of the site's git-deployed environments (Recent Syncs), loaded on demand. */
+  deployRuns: Record<string, DeployRunsState>;
   hints: Record<string, SiteHints>;
   /** Active theme per site (loaded with the site view). */
   themes: Record<string, SiteThemeInfo>;
@@ -68,6 +71,13 @@ export interface State {
   toasts: Toast[];
 }
 
+export interface DeployRunsState {
+  loading: boolean;
+  value?: SiteDeployRuns;
+  /** The whole request failed (each environment's own problem is in `value`). */
+  error?: string;
+}
+
 const MAX_EVENTS_PER_JOB = 20_000;
 
 let state: State = {
@@ -78,6 +88,7 @@ let state: State = {
   jobs: {},
   jobEvents: {},
   history: {},
+  deployRuns: {},
   hints: {},
   themes: {},
   search: '',
