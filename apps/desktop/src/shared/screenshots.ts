@@ -51,6 +51,10 @@ export const SCREENSHOT_SCENES = [
   'redeploy-running',
   'recent-syncs-deploys',
   'about',
+  // Auto-update (T38): a staged update status (screenshot mode never runs the real updater).
+  'update-available',
+  'update-ready',
+  'update-error',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

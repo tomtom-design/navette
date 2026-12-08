@@ -49,6 +49,7 @@ describe('sites and settings', () => {
       openAtLogin: false,
       sitesRoot: '~/LocalSites/_wordpress',
       sshIdentity: {},
+      checkForUpdates: true,
     });
     await t.service.settings.update({ theme: 'dark' });
     const file = JSON.parse(await readFile(path.join(t.fx.dataDir, 'desktop-settings.json'), 'utf8')) as { theme: string };

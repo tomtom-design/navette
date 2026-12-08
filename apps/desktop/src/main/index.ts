@@ -14,6 +14,11 @@ import { withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
 import { launchMode } from './launch-mode.js';
 import { buildAppMenu } from './menu.js';
+import { updateMenuKey } from './update-menu.js';
+import type { UpdateMenu } from './update-menu.js';
+import { createElectronUpdater, hasUpdateFeed } from './updater-electron.js';
+import { updateGate } from './service/updater.js';
+import type { UpdaterAdapter } from './service/updater.js';
 import { assertScreenshotDataDir, stageScreenshotFixture } from './screenshot-fixture.js';
 import { runScreenshots, screenshotSummary } from './screenshots.js';
 import { makeSenderCheck } from './security.js';
@@ -267,6 +272,26 @@ async function main(): Promise<void> {
   if (warning) console.warn(`[navette] ${warning}`);
   if (screenshotDir) resetDemo = created.resetDemo;
 
+  // Auto-update: only a release build a person launched (never unpackaged, demo, screenshot or
+  // background launches). A disabled launch never loads electron-updater, so it never reaches the network.
+  const updateLog = (line: string) => console.log(`[navette] ${line}`);
+  const updateReasons = updateGate({
+    isPackaged: app.isPackaged,
+    backend: backend.kind,
+    screenshot: !!screenshotDir,
+    background,
+    hasFeed: app.isPackaged && hasUpdateFeed(),
+  });
+  let updateAdapter: UpdaterAdapter | undefined;
+  if (updateReasons.length === 0) {
+    try {
+      updateAdapter = await createElectronUpdater(updateLog);
+    } catch (err) {
+      console.warn('[navette] updater unavailable', err);
+      updateReasons.push('no-feed');
+    }
+  }
+
   const svc: NavetteServiceHost = createNavetteService({
     dataDir,
     backends,
@@ -302,6 +327,7 @@ async function main(): Promise<void> {
       applyTheme(s);
       applyLoginItem(s);
     },
+    updates: { ...(updateAdapter ? { adapter: updateAdapter } : {}), disabledReasons: updateReasons, log: updateLog },
     // Settings > Sites folder: the picker runs here, so the renderer never sends a path.
     chooseFolder: async ({ title, defaultPath }) => {
       if (background) return noDialog(title);
@@ -341,7 +367,32 @@ async function main(): Promise<void> {
   svc.onEvent((e) => broadcaster?.send(e));
   registerIpc(ipcMain, svc, { isTrustedSender: (u) => isTrusted(u) });
 
-  Menu.setApplicationMenu(buildAppMenu(sendCommand, { isDev }));
+  // Navette › Check for Updates… shows Settings › General (its progress and result), then checks.
+  const updateMenu = (): UpdateMenu => ({
+    status: svc.updater.status(),
+    check: () => {
+      sendCommand('updates.show');
+      void svc.updater.check().catch((err: unknown) => console.warn('[navette] update check refused', err));
+    },
+    restart: () => {
+      try {
+        svc.updater.restart();
+      } catch (err) {
+        // A job started since the menu was built: the item is disabled again with its reason.
+        console.warn(`[navette] restart to update refused: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+  });
+  const setAppMenu = () => Menu.setApplicationMenu(buildAppMenu(sendCommand, { isDev, updates: updateMenu() }));
+  setAppMenu();
+  let updateKey = updateMenuKey(svc.updater.status());
+  svc.onEvent((e) => {
+    if (e.type !== 'update-status') return;
+    const key = updateMenuKey(e.status);
+    if (key === updateKey) return;
+    updateKey = key;
+    setAppMenu();
+  });
   // The packaged app gets its Dock icon from icon.icns; the dev Electron binary would show Electron's.
   if (isDev && !background) app.dock?.setIcon(resource('icon.png'));
   if (!background) {
@@ -350,6 +401,8 @@ async function main(): Promise<void> {
   // Opened at login: stay in the menu bar until the user asks for the window.
   const openedAtLogin = app.isPackaged && process.platform === 'darwin' && app.getLoginItemSettings().wasOpenedAtLogin;
   if (background || !openedAtLogin) mainWindow = openWindow();
+  // First automatic check ~30 s from now, then every 6 h (when the setting is on).
+  svc.updater.start((await svc.settings.get()).checkForUpdates);
 
   app.on('activate', () => {
     showWindow();

@@ -146,7 +146,7 @@ pnpm --filter desktop exec playwright test -c e2e/playwright.config.ts --project
 - On failure, `window.png` and `error-context.md` (which holds an aria snapshot) are written to `<os tmp>/navette-e2e-results/`.
 - Write tests against roles and accessible names. Each test sets up the state it needs, so `-g` works.
 - Shared helpers (`e2e/lib/*.ts`) also run under plain `node` (type stripping). Use erasable TypeScript only (no parameter properties, enums or namespaces), and keep the `.ts` extension in relative imports.
-- Launch only through `launchApp()` / `appEnv()` / `electronBinary()`: they add `NAVETTE_BACKGROUND=1` and use the LSUIElement copy. The last smoke test fails if the app ever showed a window, a Dock icon or became frontmost.
+- Launch only through `launchApp()` / `appEnv()` / `electronBinary()`: they add `NAVETTE_BACKGROUND=1` and use the LSUIElement copy. A packaged build only through `packagedLaunch()` (`e2e/lib/packaged-app.ts`): it also adds `--use-mock-keychain`, so the cookie-encryption fuse never reads or creates "Navette Safe Storage" in the login Keychain (`test/agent-launch.test.ts` enforces it). The last smoke test fails if the app ever showed a window, a Dock icon or became frontmost.
 
 ## Screenshot mode (dev only)
 
@@ -156,7 +156,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 86 PNGs = 43 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 92 PNGs = 46 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 

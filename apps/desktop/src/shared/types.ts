@@ -24,6 +24,7 @@ import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions,
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
 import type { SshIdentityView } from './ssh-identity.js';
+import type { UpdateStatus } from './updates.js';
 
 export type {
   DbTableInfo,
@@ -100,6 +101,8 @@ export interface Settings {
    * default. Set in main only (file picker / resets): never part of a renderer patch.
    */
   sshIdentity: SshIdentitySettings;
+  /** Check for updates ~30 s after launch and every 6 h (release builds only; manual checks work either way). */
+  checkForUpdates: boolean;
 }
 
 /** What the renderer may change directly (sitesRoot goes through settings.chooseSitesRoot / resetSitesRoot). */
@@ -332,7 +335,9 @@ export type MenuCommand =
   | 'import.local'
   | 'settings.open'
   | 'about.open'
-  | 'sidebar.toggle';
+  | 'sidebar.toggle'
+  /** Navette › Check for Updates… (main runs the check): Settings › General shows its progress. */
+  | 'updates.show';
 
 export type ServiceEvent =
   | { type: 'job-added'; job: JobSnapshot }
@@ -343,7 +348,9 @@ export type ServiceEvent =
   | { type: 'history-changed'; siteId: string }
   /** The active theme was detected again (e.g. after a pull replaced the local database). */
   | { type: 'theme-changed'; info: SiteThemeInfo }
-  | { type: 'settings-changed'; settings: Settings };
+  | { type: 'settings-changed'; settings: Settings }
+  /** Auto-update state (checks, download progress, ready / restart allowed, errors). */
+  | { type: 'update-status'; status: UpdateStatus };
 
 export type RendererEvent = ServiceEvent | { type: 'menu'; command: MenuCommand; siteId?: string };
 
@@ -462,6 +469,14 @@ export interface NavetteService {
     subscribe(): Promise<JobsReplay>;
     events(jobId: string, sinceSeq?: number): Promise<JobEvent[]>;
     cancel(jobId: string): Promise<boolean>;
+  };
+  /** Auto-update (release builds only; see UpdateStatus.disabled otherwise). No arguments from the renderer. */
+  update: {
+    status(): Promise<UpdateStatus>;
+    /** Ask GitHub Releases now; resolves once the check has an answer (a found update keeps downloading). */
+    check(): Promise<UpdateStatus>;
+    /** Quit, install the downloaded update and relaunch; refused (UPDATE_RESTART_BLOCKED) while a sync, deploy, setup or runtime job runs. */
+    restart(): Promise<UpdateStatus>;
   };
   shell: {
     open(target: ShellTarget): Promise<void>;

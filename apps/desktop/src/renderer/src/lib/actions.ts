@@ -38,21 +38,26 @@ export async function bootstrap(): Promise<void> {
       case 'settings-changed':
         setState({ settings: e.settings });
         break;
+      case 'update-status':
+        setState({ update: e.status });
+        break;
       case 'menu':
         runCommand(e.command);
         break;
     }
   });
 
-  const [info, settings, sites, replay, setup] = await Promise.all([
+  const [info, settings, sites, replay, setup, update] = await Promise.all([
     api.app.info(),
     api.settings.get(),
     api.sites.list(),
     api.jobs.subscribe(),
     api.setup.states().catch(() => ({})),
+    api.update.status().catch(() => undefined),
   ]);
   const jobs = Object.fromEntries(replay.jobs.map((j) => [j.id, j]));
-  setState({ info, settings, sites, setup, sitesLoaded: true, jobs });
+  // A status pushed while this loaded is newer than the one fetched.
+  setState({ info, settings, sites, setup, sitesLoaded: true, jobs, ...(update && !getState().update ? { update } : {}) });
   addJobEvents(replay.events);
   if (sites[0] && !getState().selectedSiteId) selectSite(firstSite(sites).id);
   const [statuses, health] = await Promise.all([api.runtime.statusAll(), api.runtime.health()]);
@@ -180,6 +185,24 @@ export function openNewSite(mode?: 'blank' | 'environment'): void {
   setState({ sheet: { kind: 'new-site', ...(mode ? { mode } : {}) }, quickOpen: false });
 }
 
+/** Settings › Check Now. A failed check is not an error here: it shows as the quiet status line (pushed by main). */
+export async function checkForUpdates(): Promise<void> {
+  try {
+    await api.update.check();
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not check for updates', message: errorMessage(err) });
+  }
+}
+
+/** "Restart to Update": main refuses while a sync, deploy, setup or runtime job runs (the button says why). */
+export async function restartToUpdate(): Promise<void> {
+  try {
+    await api.update.restart();
+  } catch (err) {
+    toast({ kind: 'info', title: 'Restart later', message: errorMessage(err) });
+  }
+}
+
 /** Open About Navette over the window or over Settings (see aboutSheet); any other sheet stays. */
 export function openAbout(settingsTab?: Extract<Sheet, { kind: 'settings' }>['tab']): void {
   const sheet = aboutSheet(getState().sheet, settingsTab);
@@ -279,7 +302,7 @@ export function openActivity(jobId?: string): void {
 export function runCommand(command: MenuCommand): void {
   const s = getState();
   const siteId = s.selectedSiteId;
-  if (s.sheet && command !== 'settings.open' && command !== 'import.local' && command !== 'about.open') return;
+  if (s.sheet && command !== 'settings.open' && command !== 'import.local' && command !== 'about.open' && command !== 'updates.show') return;
   switch (command) {
     case 'quick-open':
       setState({ quickOpen: !s.quickOpen });
@@ -301,6 +324,10 @@ export function runCommand(command: MenuCommand): void {
       return;
     case 'about.open':
       openAbout();
+      return;
+    case 'updates.show':
+      // Check for Updates… (main runs the check): its progress and result show in Settings › General.
+      setState({ sheet: { kind: 'settings', tab: 'general' }, quickOpen: false });
       return;
   }
   if (!siteId) return;

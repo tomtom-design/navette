@@ -1,12 +1,14 @@
 import { app, Menu } from 'electron';
 import type { MenuItemConstructorOptions } from 'electron';
 import type { MenuCommand } from '../shared/types.js';
+import { updateMenuItems } from './update-menu.js';
+import type { UpdateMenu } from './update-menu.js';
 
 /**
  * Application menu. Site commands are forwarded to the renderer, which knows the selected site;
  * accelerators live here so they work wherever focus is.
  */
-export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev: boolean }): Menu {
+export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev: boolean; updates?: UpdateMenu }): Menu {
   const cmd = (label: string, command: MenuCommand, accelerator?: string): MenuItemConstructorOptions => ({
     label,
     ...(accelerator ? { accelerator } : {}),
@@ -19,6 +21,7 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
       submenu: [
         // Navette's own About sheet (version, license, tom & tom link) instead of the default panel.
         { id: 'about', ...cmd('About Navette', 'about.open') },
+        ...(opts.updates ? updateMenuItems(opts.updates) : []),
         { type: 'separator' },
         cmd('Settings…', 'settings.open', 'CmdOrCtrl+,'),
         { type: 'separator' },

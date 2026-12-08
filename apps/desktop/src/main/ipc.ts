@@ -220,6 +220,10 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'jobs.subscribe': none,
   'jobs.events': z.tuple([IdSchema, z.number().int().nonnegative().optional()]),
   'jobs.cancel': id,
+  // Auto-update: no arguments (the "Check for updates automatically" toggle is a settings.update boolean).
+  'update.status': none,
+  'update.check': none,
+  'update.restart': none,
   'shell.open': z.tuple([ShellTargetSchema]),
   'shell.openTheme': z.tuple([IdSchema, z.object({ target: z.enum(['finder', 'terminal']) }).strict()]),
 };

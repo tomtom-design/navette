@@ -15,6 +15,7 @@ import type {
 import type { SetupStateMap } from '../../../shared/adopt';
 import type { SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
+import type { UpdateStatus } from '../../../shared/updates';
 import { describeSyncResult, isSyncResult } from '../../../shared/sync-view';
 
 export type Sheet =
@@ -82,6 +83,10 @@ export interface State {
   quickQuery?: string;
   activity: { open: boolean; jobId?: string };
   toasts: Toast[];
+  /** Auto-update status pushed by main. */
+  update?: UpdateStatus;
+  /** Screenshot mode only: a staged update status shown instead of `update` (lib/screenshot.ts). */
+  updateOverride?: UpdateStatus;
 }
 
 export interface DeployRunsState {
@@ -206,6 +211,11 @@ export function dismissToast(id: number): void {
 // ---------------------------------------------------------------------------
 // Derived helpers
 // ---------------------------------------------------------------------------
+
+/** The update status to show (a screenshot scene's staged one wins). */
+export function updateStatus(s: Pick<State, 'update' | 'updateOverride'>): UpdateStatus | undefined {
+  return s.updateOverride ?? s.update;
+}
 
 /** One-line outcome of a finished sync job ("Pulled 12 files, 20 tables from staging"). */
 export function jobSummary(s: Pick<State, 'sites'>, job: JobSnapshot): string | undefined {

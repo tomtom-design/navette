@@ -10,6 +10,7 @@ import type { Sheet as SheetState } from '../lib/store';
 import { Badge, Button, CloseButton, cx, Group, Row, Segmented, Sheet, SheetFooter, StatusDot, Switch, TextField } from './ui';
 import { WpeApiSection } from './WpeApiSettings';
 import { ConnectionsTab } from './ConnectionsTab';
+import { UpdatesPanel } from './Updates';
 
 type Tab = 'general' | 'runtime' | 'hosting' | 'connections';
 
@@ -21,6 +22,11 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
   const health = useStore((s) => s.health);
   const [editors, setEditors] = useState<EditorInfo[]>([]);
   const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
+
+  // Opened again on a given tab while open (Navette › Check for Updates… → General).
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
 
   useEffect(() => {
     api.settings.editors().then(setEditors, () => undefined);
@@ -97,6 +103,18 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
                 <Switch checked={settings.openAtLogin} onChange={(openAtLogin) => void update({ openAtLogin })} />
                 <span className="text-[13px]">Open Navette at login</span>
               </label>
+            </Field>
+            <Field
+              label="Updates"
+              hint="Release builds check GitHub Releases shortly after launch and every 6 hours, download in the background and install when you quit."
+            >
+              <label className="flex w-fit items-center gap-2.5 pt-0.5">
+                <Switch checked={settings.checkForUpdates} onChange={(checkForUpdates) => void update({ checkForUpdates })} />
+                <span className="text-[13px]">Check for updates automatically</span>
+              </label>
+              <div className="mt-2.5">
+                <UpdatesPanel />
+              </div>
             </Field>
             <Field label="Code editor" hint="Used by “Open in Editor” (⇧⌘E).">
               <Segmented<Settings['editor']>

@@ -6,6 +6,7 @@ import { openNewSite, selectSite } from '../lib/actions';
 import { activeJobForSite, isActive, isBackgroundJob, setState, useStore } from '../lib/store';
 import type { State } from '../lib/store';
 import { cx, IconButton, Kbd, StatusDot } from './ui';
+import { UpdatePill } from './Updates';
 
 function matches(site: Site, q: string): boolean {
   if (!q) return true;
@@ -102,6 +103,7 @@ export function Sidebar() {
         {sites.length === 0 && <div className="px-2.5 py-2 text-[12px] text-fg-3">No sites yet.</div>}
       </div>
 
+      <UpdatePill />
       <div className="flex shrink-0 items-center gap-1 border-t border-sep px-2.5 py-2">
         <button
           onClick={() => setState({ sheet: { kind: 'import' } })}

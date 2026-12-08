@@ -55,6 +55,7 @@ export const SettingsSchema = z.object({
   openAtLogin: z.boolean(),
   sitesRoot: SitesRootSchema,
   sshIdentity: StoredSshIdentitySchema,
+  checkForUpdates: z.boolean(),
 });
 
 /** What the renderer may patch: everything but sitesRoot and sshIdentity (paths never come from the renderer). */
@@ -69,6 +70,8 @@ export const DEFAULT_SETTINGS: Settings = {
   openAtLogin: false,
   sitesRoot: DEFAULT_SITES_ROOT,
   sshIdentity: {},
+  // Absent from files written before T38: read field by field, so they get this default.
+  checkForUpdates: true,
 };
 
 /** Desktop preferences, `<dataDir>/desktop-settings.json` (no secrets ever go here). */

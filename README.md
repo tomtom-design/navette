@@ -12,7 +12,9 @@ It comes as an Electron desktop app and a `navette` command line tool over the s
 </picture>
 
 **Status: early (0.1.0), macOS only.** Navette is in active development and used day to day by its author on
-Apple silicon. There are no signed releases: you build it from source. Expect rough edges and changes without
+Apple silicon. Signed and notarized builds are published on
+[GitHub Releases](https://github.com/tomtom-design/navette/releases), and the app keeps itself up to date (see
+[Packaged app](#packaged-app)); you can also build it from source. Expect rough edges and changes without
 notice. The screenshots in this README come from the app's demo backend and synthetic sites (the orange
 "Demo: nothing is real" badge).
 
@@ -197,14 +199,26 @@ The demo backend still reads Local's data (read-only) when you import from Local
 
 ### Packaged app
 
+Download `Navette-<version>-arm64.dmg` from the latest
+[GitHub Release](https://github.com/tomtom-design/navette/releases), open it and drag Navette to Applications.
+Release builds are signed with a Developer ID and notarized by Apple, so they open without a Gatekeeper warning.
+
+Navette then updates itself from the same releases: it checks shortly after launch and every 6 hours, downloads a
+new version in the background and installs it when you quit, or right away with **Restart to Update** (in the
+sidebar and the app menu; it waits while a sync, deploy, setup or runtime job is running). Turn off **Check for
+updates automatically** in Settings › General, check by hand with **Navette › Check for Updates…**, and see the
+current version and the last check there too. Development builds, demo mode and background launches never check.
+
+To build the app yourself instead:
+
 ```bash
 pnpm --filter desktop package
 open apps/desktop/release/mac-arm64/Navette.app
 ```
 
-The app is not signed with a Developer ID and not notarized; it is only ad-hoc signed, which keeps the bundle
-consistent for macOS. A copy you build on your own Mac opens normally. A copy downloaded from elsewhere is
-blocked by Gatekeeper until you allow it in System Settings > Privacy & Security.
+A build of your own is only ad-hoc signed (no Developer ID, not notarized) and does not update itself. It opens
+normally on the Mac that built it; a copy moved to another Mac is blocked by Gatekeeper until you allow it in
+System Settings > Privacy & Security.
 
 ## Command line
 

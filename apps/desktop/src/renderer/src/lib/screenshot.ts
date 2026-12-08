@@ -13,6 +13,7 @@ import type { AdoptPlan } from '../../../shared/adopt';
 import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES, shotPathAliases } from '../../../shared/screenshots';
 import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
+import type { UpdateState, UpdateStatus } from '../../../shared/updates';
 import { loadDeployRuns, loadHints, loadHistory, refreshSites, selectSite } from './actions';
 import { api } from './api';
 import { setPathAliases } from './format';
@@ -141,7 +142,7 @@ async function openFresh(sheet: NonNullable<ReturnType<typeof getState>['sheet']
 }
 
 function reset(): void {
-  setState({ sheet: undefined, quickOpen: false, quickQuery: undefined, activity: { open: false }, toasts: [] });
+  setState({ sheet: undefined, quickOpen: false, quickQuery: undefined, activity: { open: false }, toasts: [], updateOverride: undefined });
   document.querySelector('main > div.overflow-y-auto')?.scrollTo({ top: 0 });
 }
 
@@ -153,6 +154,23 @@ async function setupSheet(site: Site): Promise<boolean> {
 }
 
 const notSetUp = (site: Site | undefined): site is Site => !!site && getState().setup[site.id] === 'not-set-up';
+
+/** The next minor release after this build's version (the staged update scenes). */
+function nextVersion(current: string): string {
+  const [major = 0, minor = 0] = current.split(/[.-]/).map((n) => Number.parseInt(n, 10) || 0);
+  return `${major}.${minor + 1}.0`;
+}
+
+/**
+ * Stage an update status (store override, cleared by reset()): screenshot mode's updater is disabled
+ * and never pushes one, so the staged status stays until the next scene.
+ */
+function stageUpdate(state: (next: string) => UpdateState, extra: Partial<UpdateStatus> = {}): void {
+  const current = getState().info?.version ?? '0.1.0';
+  setState({
+    updateOverride: { currentVersion: current, enabled: true, autoCheck: true, state: state(nextVersion(current)), ...extra },
+  });
+}
 
 const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
   async site() {
@@ -542,6 +560,33 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await show(shotSite('showcase'));
     await openFresh({ kind: 'about' });
     return waitFor(() => !!document.querySelector('[data-about-version]')?.textContent?.startsWith('Version') && !!document.querySelector<HTMLImageElement>('[data-about] img')?.complete);
+  },
+  async 'update-available'() {
+    reset();
+    // Found by the automatic check, downloading in the background: the sidebar shows its progress.
+    await show(shotSite('showcase'));
+    stageUpdate((version) => ({ kind: 'downloading', version, percent: 42 }), {
+      lastCheck: { at: new Date(Date.now() - 60_000).toISOString(), result: 'available', version: nextVersion(getState().info?.version ?? '0.1.0') },
+    });
+    return waitFor(() => !!document.querySelector('[data-update-pill="downloading"]'));
+  },
+  async 'update-ready'() {
+    reset();
+    // Downloaded: installs on quit, or now from the sidebar (no sync or deploy running).
+    await show(shotSite('showcase'));
+    stageUpdate((version) => ({ kind: 'ready', version }), { restart: { allowed: true } });
+    return waitFor(() => !!document.querySelector('[data-update-pill="ready"]'));
+  },
+  async 'update-error'() {
+    reset();
+    // The last check failed (offline): one quiet line in Settings › General, nothing anywhere else.
+    const message = 'Couldn’t reach GitHub. Navette tries again later.';
+    stageUpdate(() => ({ kind: 'error', code: 'offline', message }), {
+      lastCheck: { at: new Date(Date.now() - 2 * 60_000).toISOString(), result: 'error', message },
+    });
+    await show(shotSite('showcase'));
+    await openFresh({ kind: 'settings', tab: 'general' });
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-update-state="error"]'));
   },
 };
 

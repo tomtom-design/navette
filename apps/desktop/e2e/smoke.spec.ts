@@ -319,6 +319,53 @@ test('about: the app menu and Settings open About Navette; its link sends the fi
   }
 });
 
+test('updates: Check for Updates… and the Settings controls exist; demo launches never check', async ({ page, navette }) => {
+  // Navette › Check for Updates…, right after About Navette, disabled with its reason (never clicked).
+  const menu = await navette.app.evaluate(({ Menu }) => {
+    const items = Menu.getApplicationMenu()?.items[0]?.submenu?.items ?? [];
+    const at = items.findIndex((i) => i.id === 'check-for-updates');
+    const item = items[at];
+    return item && { label: item.label, enabled: item.enabled, toolTip: item.toolTip, afterAbout: items[at - 1]?.id === 'about' };
+  });
+  expect(menu).toEqual({ label: 'Check for Updates…', enabled: false, toolTip: 'Updates are off in demo mode.', afterAbout: true });
+
+  // Main's updater: off for this launch (demo, background, unpackaged), so electron-updater is never
+  // loaded and nothing is asked of GitHub.
+  type Bridge = { navette: { update: { status(): Promise<unknown>; check(): Promise<unknown> } } };
+  const status = await page.evaluate(() => (globalThis as unknown as Bridge).navette.update.status());
+  expect(status).toEqual({
+    ok: true,
+    value: {
+      currentVersion: expect.stringMatching(/^\d+\.\d+\.\d+/) as unknown,
+      enabled: false,
+      disabled: { reasons: ['demo', 'background', 'unpackaged'], message: 'Updates are off in demo mode.' },
+      autoCheck: true,
+      state: { kind: 'idle' },
+    },
+  });
+  const check = await page.evaluate(() => (globalThis as unknown as Bridge).navette.update.check());
+  expect(check).toMatchObject({ ok: false, error: { code: 'UPDATES_DISABLED' } });
+
+  // Settings › General: the toggle (saved even here), the version, the reason, Check Now disabled.
+  await sidebar(page).getByRole('button', { name: 'Settings (⌘,)' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Settings' });
+  const toggle = sheet.getByRole('switch', { name: 'Check for updates automatically' });
+  await expect(toggle).toBeChecked();
+  const panel = sheet.locator('[data-update-state="disabled"]');
+  await expect(panel.getByText(/^Navette \d+\.\d+\.\d+/)).toBeVisible();
+  await expect(panel.getByText('Updates are off in demo mode.')).toBeVisible();
+  await expect(panel.getByRole('button', { name: 'Check Now' })).toBeDisabled();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await expect.poll(() => page.evaluate(() => (globalThis as unknown as Bridge).navette.update.status())).toMatchObject({ value: { autoCheck: false } });
+  await toggle.click(); // leave the shared app state as found
+  await expect(toggle).toBeChecked();
+  await sheet.getByRole('button', { name: 'Done' }).click();
+  await expect(sheet).toBeHidden();
+  // No update affordance in the window.
+  await expect(page.locator('[data-update-pill]')).toHaveCount(0);
+});
+
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {
   // Sampled every 500 ms since launch (fixtures.ts), so across every test above when the file runs whole.
   await navette.visibility.tick();

@@ -74,6 +74,9 @@ import { DEFAULT_SETTINGS, SettingsStore } from './settings.js';
 import { ShellService } from './shell.js';
 import type { ShellAdapter } from './shell.js';
 import { themeLaunch } from './theme.js';
+import { UpdateController } from './updater.js';
+import type { UpdaterAdapter } from './updater.js';
+import type { UpdateDisabledReason } from '../../shared/updates.js';
 import { WpeCredentials, WpeSettingsStore } from './wpe.js';
 
 export interface CreateServiceOptions {
@@ -93,6 +96,11 @@ export interface CreateServiceOptions {
   chooseFolder?: (opts: { title: string; defaultPath?: string }) => Promise<string | undefined>;
   /** Native file picker (Settings > Connections: Navette's SSH public key). Undefined when cancelled. */
   chooseFile?: ChooseFile;
+  /**
+   * Auto-update: the updater (release builds launched by a person) or why this launch has none.
+   * Absent: disabled as `unpackaged`. Main calls `updater.start()` once the window is up.
+   */
+  updates?: { adapter?: UpdaterAdapter; disabledReasons?: UpdateDisabledReason[]; log?: (line: string) => void };
 }
 
 /** The service plus main-process-only hooks (events, teardown). */
@@ -102,6 +110,8 @@ export interface NavetteServiceHost extends NavetteService {
   dispose(): Promise<void>;
   readonly registry: SiteRegistry;
   readonly hub: JobHub;
+  /** Auto-update state machine (main starts it and drives the app menu from its status events). */
+  readonly updater: UpdateController;
 }
 
 const HISTORY_LIMIT = 50;
@@ -383,7 +393,21 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     return job.result;
   };
 
+  const updater = new UpdateController({
+    currentVersion: opts.app.version,
+    ...(opts.updates?.adapter ? { adapter: opts.updates.adapter } : {}),
+    ...(opts.updates?.disabledReasons ? { disabledReasons: opts.updates.disabledReasons } : {}),
+    ...(opts.updates?.log ? { log: opts.updates.log } : {}),
+    runningJobs: () => hub.list(),
+    onStatus: (status) => events.emit({ type: 'update-status', status }),
+  });
+  // "Restart to Update" is refused while a sync, deploy, setup or runtime job runs.
+  events.on((e) => {
+    if (e.type === 'job-added' || e.type === 'job-updated') updater.jobsChanged();
+  });
+
   const applySettings = (next: Settings): Settings => {
+    updater.setAutoCheck(next.checkForUpdates);
     opts.onSettings?.(next);
     events.emit({ type: 'settings-changed', settings: next });
     return next;
@@ -401,8 +425,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const service: NavetteServiceHost = {
     registry,
     hub,
+    updater,
     onEvent: (listener) => events.on(listener),
-    dispose: () => sync.dispose?.() ?? Promise.resolve(),
+    dispose: () => {
+      updater.dispose();
+      return sync.dispose?.() ?? Promise.resolve();
+    },
 
     app: {
       info: () =>
@@ -959,6 +987,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       subscribe: () => Promise.resolve(hub.replay()),
       events: (jobId, sinceSeq) => Promise.resolve(hub.events(jobId, sinceSeq)),
       cancel: (jobId) => Promise.resolve(hub.cancel(jobId)),
+    },
+
+    update: {
+      status: () => Promise.resolve(updater.status()),
+      check: () => updater.check(),
+      restart: () => Promise.resolve().then(() => updater.restart()),
     },
 
     shell: {

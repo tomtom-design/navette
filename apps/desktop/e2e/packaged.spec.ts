@@ -10,26 +10,26 @@
  *   readiness line ("background launch ready", src/main/index.ts), nothing listens, the pipe stays
  *   silent, it never shows a window, a Dock icon or focus, and it quits cleanly on SIGTERM;
  * - control: the unpackaged build does open the same endpoints, so the probes would notice.
+ * - the updater stays off in a background launch: its log line names the reason, electron-updater is
+ *   never loaded, nothing asks GitHub (the bundle does carry the release feed, app-update.yml).
  * Every launch runs in the background (NAVETTE_BACKGROUND=1, from an LSUIElement copy of the bundle:
- * lib/background-app.ts). Packaged launches also pass --use-mock-keychain: with the cookie encryption
- * fuse, Chromium would otherwise read or create a "Navette Safe Storage" item in the login Keychain.
+ * lib/background-app.ts). Packaged launches go through lib/packaged-app.ts, which also passes
+ * --use-mock-keychain: with the cookie encryption fuse, Chromium would otherwise read or create a
+ * "Navette Safe Storage" item in the login Keychain (and macOS could prompt for it).
  */
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { connect, createServer } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { expect, test } from '@playwright/test';
-import { backgroundExecutable } from './lib/background-app.ts';
+import { PACKAGED_APP, packagedAppBuilt, packagedLaunch } from './lib/packaged-app.ts';
 import { APP_DIR, appEnv, assertBuilt, createScratchRoot, electronBinary, scratchLayout, seedScratch } from './lib/scratch.ts';
 import type { Scratch } from './lib/scratch.ts';
 import { formatReport, VisibilityWatch } from './lib/visibility.ts';
 
-const PACKAGED_APP = path.join(APP_DIR, 'release', 'mac-arm64', 'Navette.app');
-const PACKAGED_BINARY = path.join(PACKAGED_APP, 'Contents', 'MacOS', 'Navette');
 const FUSES_CHECK = path.join(APP_DIR, 'scripts', 'fuses-check.js');
 const READY_RE = /\[navette\] background launch ready: window loaded \(packaged\)/;
 
@@ -166,7 +166,7 @@ test('control: the unpackaged build honours --remote-debugging-pipe and --inspec
 
 test.describe('packaged release app', () => {
   test.beforeEach(() => {
-    test.skip(!existsSync(PACKAGED_BINARY), `no packaged app at ${PACKAGED_BINARY}: pnpm --filter desktop release:build:unsigned`);
+    test.skip(!packagedAppBuilt(), `no packaged app at ${PACKAGED_APP}: pnpm --filter desktop release:build:unsigned`);
   });
 
   test('fuses:check passes on it (and fails on the unfused dev Electron); sealed ad hoc', () => {
@@ -191,12 +191,8 @@ test.describe('packaged release app', () => {
     const [envPort, cliPort, inspectPort] = [await freePort(), await freePort(), await freePort()];
     const pids = new Set<number>();
     const visibility = new VisibilityWatch(() => [...pids], 300).start();
-    const l = launch(
-      backgroundExecutable(PACKAGED_BINARY),
-      ['--use-mock-keychain', `--remote-debugging-port=${cliPort}`, `--inspect=127.0.0.1:${inspectPort}`],
-      appEnv(scratch, { NAVETTE_DEBUG_PORT: String(envPort) }),
-      pids,
-    );
+    const packaged = packagedLaunch([`--remote-debugging-port=${cliPort}`, `--inspect=127.0.0.1:${inspectPort}`]);
+    const l = launch(packaged.executable, packaged.args, appEnv(scratch, { NAVETTE_DEBUG_PORT: String(envPort) }), pids);
     try {
       await waitForReady(l);
       expect(l.output()).toMatch(/debugging refused, ignoring --remote-debugging-port, --inspect/);
@@ -215,12 +211,32 @@ test.describe('packaged release app', () => {
 
   test('refuses --remote-debugging-pipe', async () => {
     const pids = new Set<number>();
-    const l = launch(backgroundExecutable(PACKAGED_BINARY), ['--use-mock-keychain', '--remote-debugging-pipe'], appEnv(scratch), pids);
+    const packaged = packagedLaunch(['--remote-debugging-pipe']);
+    const l = launch(packaged.executable, packaged.args, appEnv(scratch), pids);
     try {
       await waitForReady(l);
       expect(l.output()).toMatch(/debugging refused, ignoring --remote-debugging-pipe/);
       expect(await l.pipeAnswer(3000)).toBe('');
       expect(exited(l.child)).toBe(false);
+    } finally {
+      await quit(l.child);
+    }
+  });
+
+  test('the updater stays off in a background launch: no electron-updater, no GitHub request', async () => {
+    // The release build carries electron-builder's feed (GitHub Releases), so only the launch mode keeps it off.
+    const feed = await readFile(path.join(PACKAGED_APP, 'Contents', 'Resources', 'app-update.yml'), 'utf8');
+    expect(feed).toMatch(/^provider: github$/m);
+    const packaged = packagedLaunch();
+    const l = launch(packaged.executable, packaged.args, appEnv(scratch), new Set());
+    try {
+      await waitForReady(l);
+      // Packaged with a feed (no `unpackaged`, no `no-feed`): off because of NAVETTE_BACKGROUND=1 (and the
+      // demo engines every test launch uses; background alone is enough: test/updater.test.ts).
+      expect(l.output()).toMatch(/^\[navette\] updater disabled: demo, background$/m);
+      // electron-updater logs every step it takes ("Checking for update", feed URLs): it never ran.
+      expect(l.output()).not.toMatch(/electron-updater|updater enabled|Checking for update/);
+      expect(await quit(l.child)).toEqual({ code: 0, signal: null });
     } finally {
       await quit(l.child);
     }

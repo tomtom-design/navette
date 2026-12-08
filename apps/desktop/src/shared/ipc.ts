@@ -80,6 +80,9 @@ const METHOD_TABLE = {
   'jobs.subscribe': true,
   'jobs.events': true,
   'jobs.cancel': true,
+  'update.status': true,
+  'update.check': true,
+  'update.restart': true,
   'shell.open': true,
   'shell.openTheme': true,
 } as const satisfies Record<ServiceMethod, true>;
