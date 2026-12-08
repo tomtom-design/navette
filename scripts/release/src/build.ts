@@ -11,10 +11,16 @@ import { displayCommand } from './exec.ts';
 export const RELEASE_DIR = 'apps/desktop/release';
 export const APP_REL = 'mac-arm64/Navette.app';
 
+/** Base name (no extension) shared by the dmg/zip artifacts for a given version. */
+export function artifactBase(v: string): string {
+  return `Navette-${v}-mac-apple-silicon`;
+}
+
 /** The 5 files uploaded to the GitHub Release, under these exact names. */
 export function uploadNames(v: string): string[] {
-  const dmg = `Navette-${v}-arm64.dmg`;
-  const zip = `Navette-${v}-arm64.zip`;
+  const base = artifactBase(v);
+  const dmg = `${base}.dmg`;
+  const zip = `${base}.zip`;
   return [dmg, `${dmg}.blockmap`, zip, `${zip}.blockmap`, 'latest-mac.yml'];
 }
 
@@ -55,7 +61,8 @@ export function checkLatestYml(text: string, v: string): string[] {
   const refs = lines.map((l) => value(l.replace(/^-\s+/, ''), 'url') ?? value(l, 'path')).filter((x): x is string => x !== null);
   const problems: string[] = [];
   if (!lines.some((l) => value(l, 'version') === v)) problems.push(`latest-mac.yml: no "version: ${v}" line`);
-  for (const name of [`Navette-${v}-arm64.zip`, `Navette-${v}-arm64.dmg`]) {
+  const base = artifactBase(v);
+  for (const name of [`${base}.zip`, `${base}.dmg`]) {
     if (!refs.includes(name)) problems.push(`latest-mac.yml: does not reference ${name}`);
   }
   return problems;

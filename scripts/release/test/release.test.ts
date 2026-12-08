@@ -8,10 +8,10 @@ import type { Fixture } from './helpers.ts';
 
 const SECRETS = [FAKE_KEY_ID, FAKE_ISSUER, ...FAKE_KEY.split('\n'), IDENTITY, 'ABCDE12345', ...Object.values(REFS)];
 const UPLOADS = [
-  'apps/desktop/release/Navette-0.2.0-arm64.dmg',
-  'apps/desktop/release/Navette-0.2.0-arm64.dmg.blockmap',
-  'apps/desktop/release/Navette-0.2.0-arm64.zip',
-  'apps/desktop/release/Navette-0.2.0-arm64.zip.blockmap',
+  'apps/desktop/release/Navette-0.2.0-mac-apple-silicon.dmg',
+  'apps/desktop/release/Navette-0.2.0-mac-apple-silicon.dmg.blockmap',
+  'apps/desktop/release/Navette-0.2.0-mac-apple-silicon.zip',
+  'apps/desktop/release/Navette-0.2.0-mac-apple-silicon.zip.blockmap',
   'apps/desktop/release/latest-mac.yml',
 ];
 const PKG_FILES = ['package.json', 'packages/cli/package.json', 'packages/core/package.json', 'apps/desktop/package.json', 'tools/release/package.json'];
@@ -44,7 +44,7 @@ describe('pnpm release (integration, all fakes)', { timeout: 60_000 }, () => {
     expect(out).toContain('✓ on branch main');
     expect(out).toContain('✓ fake gate');
     expect(out).toContain('not checked (dry run)');
-    expect(out).toMatch(/[0-9a-f]{64} {2}Navette-0\.2\.0-arm64\.dmg\n/);
+    expect(out).toMatch(/[0-9a-f]{64} {2}Navette-0\.2\.0-mac-apple-silicon\.dmg\n/);
     expect(out).toMatch(/[0-9a-f]{64} {2}latest-mac\.yml\n/);
     expect(out).toContain('### Fixed\n\n- Fix bar (T2)');
     expect(out).toContain('- Add baz (T3)\n- Tweak docs wording');
@@ -222,7 +222,7 @@ describe('pnpm release (integration, all fakes)', { timeout: 60_000 }, () => {
     expect(fx.calls('newfs_hfs')).toEqual([['-v', 'NavetteKey', '/dev/disk99']]);
     expect(fx.calls('diskutil')[0]!.slice(0, 4)).toEqual(['mount', '-mountOptions', 'nobrowse', '-mountPoint']);
     const appPath = path.join(fx.repo, 'apps/desktop/release/mac-arm64/Navette.app');
-    const zipPath = path.join(fx.repo, 'apps/desktop/release/Navette-0.2.0-arm64.zip');
+    const zipPath = path.join(fx.repo, 'apps/desktop/release/Navette-0.2.0-mac-apple-silicon.zip');
 
     // codesign/spctl/stapler on the built app; never codesign on the dmg.
     const codesignCalls = fx.calls('codesign');
@@ -280,7 +280,7 @@ describe('pnpm release (integration, all fakes)', { timeout: 60_000 }, () => {
     expect(await main(['0.2.0-rc.1', '--yes'], h.deps), h.output()).toBe(0);
     const gh = ghWrites(fx)[0]!;
     expect(gh).toContain('--prerelease');
-    expect(gh).toContain('apps/desktop/release/Navette-0.2.0-rc.1-arm64.dmg');
+    expect(gh).toContain('apps/desktop/release/Navette-0.2.0-rc.1-mac-apple-silicon.dmg');
   });
 
   type Setup = (f: Fixture) => void;

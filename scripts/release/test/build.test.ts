@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildEnv, checkLatestYml, uploadNames } from '../src/build.ts';
+import { artifactBase, buildEnv, checkLatestYml, uploadNames } from '../src/build.ts';
 import { Redactor, displayCommand } from '../src/exec.ts';
 import { parseArgs } from '../src/main.ts';
 import { parseIdentities } from '../src/preflight.ts';
@@ -7,32 +7,40 @@ import { parseIdentities } from '../src/preflight.ts';
 describe('uploadNames', () => {
   it('lists the 5 contract files', () => {
     expect(uploadNames('1.2.3-rc.1')).toEqual([
-      'Navette-1.2.3-rc.1-arm64.dmg',
-      'Navette-1.2.3-rc.1-arm64.dmg.blockmap',
-      'Navette-1.2.3-rc.1-arm64.zip',
-      'Navette-1.2.3-rc.1-arm64.zip.blockmap',
+      'Navette-1.2.3-rc.1-mac-apple-silicon.dmg',
+      'Navette-1.2.3-rc.1-mac-apple-silicon.dmg.blockmap',
+      'Navette-1.2.3-rc.1-mac-apple-silicon.zip',
+      'Navette-1.2.3-rc.1-mac-apple-silicon.zip.blockmap',
       'latest-mac.yml',
     ]);
   });
 });
 
 describe('checkLatestYml', () => {
-  const yml = (v: string, zip = `Navette-${v}-arm64.zip`) =>
-    `version: ${v}\nfiles:\n  - url: ${zip}\n    sha512: x\n  - url: Navette-${v}-arm64.dmg\n    sha512: y\npath: ${zip}\nsha512: x\nreleaseDate: '2026-12-08T00:00:00.000Z'\n`;
+  const yml = (v: string, zip = `${artifactBase(v)}.zip`) =>
+    `version: ${v}\nfiles:\n  - url: ${zip}\n    sha512: x\n  - url: ${artifactBase(v)}.dmg\n    sha512: y\npath: ${zip}\nsha512: x\nreleaseDate: '2026-12-08T00:00:00.000Z'\n`;
 
   it('accepts a consistent file', () => {
     expect(checkLatestYml(yml('0.2.0'), '0.2.0')).toEqual([]);
-    expect(checkLatestYml("version: '0.2.0'\npath: \"Navette-0.2.0-arm64.zip\"\nfiles:\n  - url: Navette-0.2.0-arm64.dmg\n", '0.2.0')).toEqual([]);
+    expect(
+      checkLatestYml(`version: '0.2.0'\npath: "${artifactBase('0.2.0')}.zip"\nfiles:\n  - url: ${artifactBase('0.2.0')}.dmg\n`, '0.2.0'),
+    ).toEqual([]);
   });
 
   it('reports a wrong version and missing references', () => {
     expect(checkLatestYml(yml('0.1.0'), '0.2.0')).toEqual([
       'latest-mac.yml: no "version: 0.2.0" line',
-      'latest-mac.yml: does not reference Navette-0.2.0-arm64.zip',
-      'latest-mac.yml: does not reference Navette-0.2.0-arm64.dmg',
+      `latest-mac.yml: does not reference ${artifactBase('0.2.0')}.zip`,
+      `latest-mac.yml: does not reference ${artifactBase('0.2.0')}.dmg`,
     ]);
     expect(checkLatestYml('version: 0.2.0\n', '0.2.0')).toHaveLength(2);
-    expect(checkLatestYml('version: 0.2.0-beta\npath: Navette-0.2.0-arm64.zip.blockmap\n', '0.2.0')).toHaveLength(3);
+    expect(checkLatestYml(`version: 0.2.0-beta\npath: ${artifactBase('0.2.0')}.zip.blockmap\n`, '0.2.0')).toHaveLength(3);
+  });
+
+  it('rejects a latest-mac.yml still naming the old -arm64 artifacts', () => {
+    expect(
+      checkLatestYml("version: '0.2.0'\npath: \"Navette-0.2.0-arm64.zip\"\nfiles:\n  - url: Navette-0.2.0-arm64.dmg\n", '0.2.0'),
+    ).toEqual([`latest-mac.yml: does not reference ${artifactBase('0.2.0')}.zip`, `latest-mac.yml: does not reference ${artifactBase('0.2.0')}.dmg`]);
   });
 });
 

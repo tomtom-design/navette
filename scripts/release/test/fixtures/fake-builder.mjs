@@ -43,8 +43,9 @@ if (cfg.buildFail) {
 
 const v = JSON.parse(readFileSync('apps/desktop/package.json', 'utf8')).version;
 const dir = path.join('apps', 'desktop', 'release');
+const base = `Navette-${v}-mac-apple-silicon`;
 mkdirSync(path.join(dir, 'mac-arm64', 'Navette.app', 'Contents'), { recursive: true });
-for (const name of [`Navette-${v}-arm64.dmg`, `Navette-${v}-arm64.zip`]) {
+for (const name of [`${base}.dmg`, `${base}.zip`]) {
   writeFileSync(path.join(dir, name), `fake ${name}\n`);
   writeFileSync(path.join(dir, `${name}.blockmap`), `fake blockmap ${name}\n`);
 }
@@ -52,13 +53,13 @@ writeFileSync(
   path.join(dir, 'latest-mac.yml'),
   `version: ${cfg.ymlVersion ?? v}
 files:
-  - url: Navette-${v}-arm64.zip
+  - url: ${base}.zip
     sha512: ZmFrZQ==
     size: 10
-  - url: Navette-${v}-arm64.dmg
+  - url: ${base}.dmg
     sha512: ZmFrZQ==
     size: 10
-path: Navette-${v}-arm64.zip
+path: ${base}.zip
 sha512: ZmFrZQ==
 releaseDate: '2026-12-08T12:00:00.000Z'
 `,

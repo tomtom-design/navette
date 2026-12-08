@@ -181,8 +181,8 @@ describe('extractSection / releaseNotes', () => {
   });
 
   it('appends the checksums as a fenced block', () => {
-    const notes = releaseNotes('### Fixed\n\n- Fix bar (T2)', ['abc  Navette-1.0.0-arm64.dmg', 'def  latest-mac.yml']);
-    expect(notes).toBe('### Fixed\n\n- Fix bar (T2)\n\n### SHA-256\n\n```\nabc  Navette-1.0.0-arm64.dmg\ndef  latest-mac.yml\n```\n');
+    const notes = releaseNotes('### Fixed\n\n- Fix bar (T2)', ['abc  Navette-1.0.0-mac-apple-silicon.dmg', 'def  latest-mac.yml']);
+    expect(notes).toBe('### Fixed\n\n- Fix bar (T2)\n\n### SHA-256\n\n```\nabc  Navette-1.0.0-mac-apple-silicon.dmg\ndef  latest-mac.yml\n```\n');
   });
 });
 
