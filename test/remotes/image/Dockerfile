@@ -1,8 +1,9 @@
 FROM wordpress:php8.3-apache
 RUN apt-get update \
  && apt-get install -y --no-install-recommends openssh-server rsync mariadb-client less curl ca-certificates \
+      proftpd-basic proftpd-mod-crypto \
  && rm -rf /var/lib/apt/lists/* \
- && mkdir -p /run/sshd \
+ && mkdir -p /run/sshd /var/log/proftpd \
  && curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar \
  && chmod +x /usr/local/bin/wp \
  && a2enmod rewrite

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Roles (env ROLE): ssh = key-only shell host (WP Engine-like); sftp = chrooted SFTP-only host.
+# Roles (env ROLE): ssh = key-only shell host (WP Engine-like); sftp = chrooted SFTP-only host;
+# ftp = chrooted FTP/FTPS-only host (explicit AUTH TLS + plain on one port, implicit TLS on another).
 set -euo pipefail
 : "${ROLE:?}" "${RUN_USER:?}" "${DOCROOT:?}"
 
@@ -24,6 +25,69 @@ CONF
   if [ "${SSH_GATEWAY:-}" = wpe ]; then
     echo "ForceCommand /usr/local/bin/navette-wpe-gateway" >> /etc/ssh/sshd_navette.conf
   fi
+elif [ "$ROLE" = ftp ]; then
+  # Cheap shared host, FTP/FTPS-only: no shell, chroot at /home/<user> (root-owned, same layout
+  # as the sftp role below), docroot inside it. proftpd (not sshd) serves this role: explicit
+  # AUTH TLS (and plain FTP) on $FTP_PORT, implicit TLS on $FTP_IMPLICIT_PORT, both sharing the
+  # same passive port range and the self-signed cert bind-mounted at /keys.
+  CHROOT="/home/$RUN_USER"
+  id "$RUN_USER" >/dev/null 2>&1 || useradd -d "$CHROOT" -M -s /usr/sbin/nologin -U "$RUN_USER"
+  echo "$RUN_USER:${FTP_PASSWORD:?}" | chpasswd
+  install -d -m 755 -o root -g root "$CHROOT"
+  install -d -o "$RUN_USER" -g "$RUN_USER" "$DOCROOT"
+  mkdir -p /var/log/proftpd
+  : "${FTP_PORT:?}" "${FTP_IMPLICIT_PORT:?}" "${FTP_PASV_PORTS:?}"
+  cat > /etc/proftpd/navette.conf <<CONF
+ServerName "navette-ftp"
+ServerType standalone
+DefaultServer on
+SystemLog /var/log/proftpd/navette.log
+<IfModule mod_dso.c>
+  LoadModule mod_ls.c
+  LoadModule mod_xfer.c
+  LoadModule mod_tls.c
+</IfModule>
+
+Port $FTP_PORT
+PassivePorts $FTP_PASV_PORTS
+MasqueradeAddress 127.0.0.1
+RequireValidShell off
+UseReverseDNS off
+DefaultRoot ~
+<Limit LOGIN>
+  AllowUser $RUN_USER
+  DenyAll
+</Limit>
+<IfModule mod_tls.c>
+  TLSEngine on
+  TLSRequired off
+  TLSOptions NoSessionReuseRequired
+  TLSRSACertificateFile /keys/ftp-wp.crt
+  TLSRSACertificateKeyFile /keys/ftp-wp.key
+  TLSVerifyClient off
+</IfModule>
+
+<VirtualHost 0.0.0.0>
+  ServerName "navette-ftp-implicit"
+  Port $FTP_IMPLICIT_PORT
+  PassivePorts $FTP_PASV_PORTS
+  MasqueradeAddress 127.0.0.1
+  RequireValidShell off
+  DefaultRoot ~
+  <Limit LOGIN>
+    AllowUser $RUN_USER
+    DenyAll
+  </Limit>
+  <IfModule mod_tls.c>
+    TLSEngine on
+    TLSRequired on
+    TLSOptions UseImplicitSSL NoSessionReuseRequired
+    TLSRSACertificateFile /keys/ftp-wp.crt
+    TLSRSACertificateKeyFile /keys/ftp-wp.key
+    TLSVerifyClient off
+  </IfModule>
+</VirtualHost>
+CONF
 else
   # Shared-host style: no shell, chroot at /home/<user> (root-owned), docroot inside it.
   CHROOT="/home/$RUN_USER"
@@ -64,7 +128,11 @@ ServerName localhost
 </VirtualHost>
 CONF
 
-ssh-keygen -A >/dev/null
-/usr/sbin/sshd -f /etc/ssh/sshd_navette.conf
+if [ "$ROLE" = ftp ]; then
+  /usr/sbin/proftpd -c /etc/proftpd/navette.conf
+else
+  ssh-keygen -A >/dev/null
+  /usr/sbin/sshd -f /etc/ssh/sshd_navette.conf
+fi
 export APACHE_RUN_USER="$RUN_USER" APACHE_RUN_GROUP="$RUN_USER"
 exec "$@"

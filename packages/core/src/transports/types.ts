@@ -1,7 +1,7 @@
 /*
  * Transport contract: how the sync engine talks to a remote environment.
- * SshTransport (rsync + remote WP-CLI) and SftpTransport (SFTP manifest diff with the same rsync filter
- * semantics + temporary PHP DB bridge) implement the same plan/execute shape.
+ * SshTransport (rsync + remote WP-CLI), SftpTransport and FtpTransport (manifest diff with the same rsync
+ * filter semantics + temporary PHP DB bridge) implement the same plan/execute shape.
  *
  * All paths in FileChange / FileTransferSpec are relative to the WordPress root on both sides
  * (local docroot <-> remote root), with `/` separators and no leading slash.
@@ -86,7 +86,7 @@ export interface RemoteDbExportOptions {
 }
 
 export interface Transport {
-  readonly kind: 'ssh' | 'sftp';
+  readonly kind: 'ssh' | 'sftp' | 'ftp';
   /** Human-readable endpoint, e.g. `acmeprod@acmeprod.ssh.wpengine.net:/sites/acmeprod`. */
   readonly label: string;
   /** Open the connection (one authentication for the whole session). Idempotent. */

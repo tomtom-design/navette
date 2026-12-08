@@ -10,6 +10,7 @@ import { NavetteError, serializeError } from '../errors.js';
 import type { Job, JobContext, JobManager } from '../jobs/index.js';
 import { parseDbSizeJson, PROBE_PHP, parseProbeOutput, stripTrailingSlash } from '../transports/ssh/ssh-transport.js';
 import { createTransport } from '../transports/index.js';
+import { ftpHomeHostBlocker } from '../transports/ftp/ftp-transport.js';
 import { sftpHomeHostBlocker } from '../transports/sftp/sftp-transport.js';
 import type { DbTableInfo, FileChange, FileChangeSet, FileTransferSpec, RemoteSiteInfo, Transport } from '../transports/types.js';
 import { environmentNeedsInstall, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
@@ -109,8 +110,13 @@ export class SyncSession {
     const remoteInfo = await ctx.step(`Connect to ${env.name}`, () => transport.probe(ctx));
     const localInfo = await ctx.step('Read local site', () => probeLocal(local, ctx));
 
-    // SFTP: the DB bridge must have reached the site of the environment's public URL.
-    const bridgeBlocker = env.host.type === 'sftp' ? sftpHomeHostBlocker(env.host, remoteInfo.home) : undefined;
+    // SFTP / FTP: the DB bridge must have reached the site of the environment's public URL.
+    const bridgeBlocker =
+      env.host.type === 'sftp'
+        ? sftpHomeHostBlocker(env.host, remoteInfo.home)
+        : env.host.type === 'ftp'
+          ? ftpHomeHostBlocker(env.host, remoteInfo.home)
+          : undefined;
     if (bridgeBlocker) blockers.push(bridgeBlocker);
 
     if (env.url && stripTrailingSlash(env.url) !== remoteInfo.home) {

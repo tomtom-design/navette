@@ -78,7 +78,7 @@ export interface SyncPlan {
   request: SyncRequest;
   direction: SyncDirection;
   site: { id: string; slug: string; name: string };
-  env: { id: string; name: string; hostType: 'wpengine' | 'ssh' | 'sftp'; protected: boolean; label: string };
+  env: { id: string; name: string; hostType: 'wpengine' | 'ssh' | 'sftp' | 'ftp'; protected: boolean; label: string };
   /** Local site (DDEV) as resolved at plan time. */
   local: SyncEndpointInfo & { docroot: string };
   /** Remote environment as resolved at plan time. */
@@ -86,7 +86,7 @@ export interface SyncPlan {
   /** Source / destination of this sync, for display. */
   source: { side: 'local' | 'remote'; url: string };
   destination: { side: 'local' | 'remote'; url: string };
-  transport: { kind: 'ssh' | 'sftp'; label: string; rsync?: { path: string; flavor: string; version: string } };
+  transport: { kind: 'ssh' | 'sftp' | 'ftp'; label: string; rsync?: { path: string; flavor: string; version: string } };
   files?: FilePlan;
   db?: DbPlan;
   /**

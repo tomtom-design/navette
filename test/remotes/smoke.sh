@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
+# NAVETTE_REMOTES_DIR: act on another checkout's remotes (a git worktree drives the main checkout's;
+# it has no .env/.keys/connection.json of its own, same as reset-ssh.sh/reset-sftp.sh/reset-ftp.sh).
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "${NAVETTE_REMOTES_DIR:-$(dirname "$0")}"
 K="$PWD/.keys/id_ed25519"
-PW="$(grep '^SFTP_PASSWORD=' .env | cut -d= -f2)"
+# Tolerate a missing .env/line (e.g. ftp-only checks from a worktree that never ran ./up.sh for
+# ssh/sftp): the relevant checks below then just fail on bad credentials instead of aborting here.
+PW="$(grep '^SFTP_PASSWORD=' .env 2>/dev/null | cut -d= -f2 || true)"
 OPTS=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o IdentityAgent=none -o IdentitiesOnly=yes)
 PASS=0; FAIL=0
 ok()  { echo "PASS  $1"; PASS=$((PASS+1)); }
@@ -57,6 +61,28 @@ if SSH_ASKPASS="$TMP/askpass.sh" SSH_ASKPASS_REQUIRE=force DISPLAY=none ssh "${O
 if SSH_ASKPASS="$TMP/askpass.sh" SSH_ASKPASS_REQUIRE=force DISPLAY=none ssh -tt "${OPTS[@]}" -o PubkeyAuthentication=no -p 2223 sftpuser@127.0.0.1 </dev/null 2>&1 | grep -q 'uid=\|\$ '; then bad "interactive shell"; else ok "sftp user interactive shell refused"; fi
 # DB not reachable from host
 check "sftp-db not published" bash -c "! (echo > /dev/tcp/127.0.0.1/3306) 2>/dev/null"
+
+# FTP / FTPS (ftp-wp): curl's protocol list must include ftp and ftps (checked instead of assumed).
+FTP_PW="$(grep '^FTP_PASSWORD=' .env 2>/dev/null | cut -d= -f2 || true)"
+if curl -V 2>/dev/null | grep -qi ' ftp ' && curl -V 2>/dev/null | grep -qi ' ftps '; then
+  check "ftp-wp HTTP 200 + WP content" bash -c "curl -fsS http://localhost:8085/ | grep -q 'FTP Remote Delta Post'"
+  check "ftp plain login + MLSD shows wp-config.php" bash -c "curl -fsS --user ftpuser:$FTP_PW -X MLSD ftp://127.0.0.1:2121/public_html/ | grep -q wp-config.php"
+  check "ftp explicit FTPS (AUTH TLS) login + MLSD" bash -c "curl -fsS --ssl-reqd -k --user ftpuser:$FTP_PW -X MLSD ftp://127.0.0.1:2121/public_html/ | grep -q wp-config.php"
+  check "ftp implicit FTPS login + MLSD" bash -c "curl -fsS -k --user ftpuser:$FTP_PW -X MLSD ftps://127.0.0.1:2990/public_html/ | grep -q wp-config.php"
+  check "ftp explicit FTPS cert is untrusted (no -k fails)" bash -c "! curl -fsS --ssl-reqd --user ftpuser:$FTP_PW ftp://127.0.0.1:2121/public_html/ >/dev/null 2>&1"
+
+  echo '<?php echo "navette-ftp-bridge-ok-" . (6*7);' > "$TMP/ftp-smoke-test.php"
+  # PROT P (data channel protection) is on by default under --ssl-reqd; a plain-data fallback would
+  # make this upload fail against a server that enforces it, so a successful put proves PROT P works.
+  check "ftp explicit FTPS (PROT P) upload" curl -fsS --ssl-reqd -k --user "ftpuser:$FTP_PW" -T "$TMP/ftp-smoke-test.php" "ftp://127.0.0.1:2121/public_html/ftp-smoke-test.php"
+  r="$(curl -fsS http://localhost:8085/ftp-smoke-test.php || true)"
+  [ "$r" = "navette-ftp-bridge-ok-42" ] && ok "uploaded php executes via HTTP (ftp) ($r)" || bad "php exec via ftp (got: $r)"
+  check "ftp explicit FTPS (PROT P) delete" curl -fsS --ssl-reqd -k --user "ftpuser:$FTP_PW" -Q "DELE /public_html/ftp-smoke-test.php" "ftp://127.0.0.1:2121/"
+  code="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8085/ftp-smoke-test.php)"
+  [ "$code" = 404 ] && ok "ftp file gone (404)" || bad "ftp file gone (http $code)"
+else
+  echo "SKIP  curl lacks ftp/ftps support, skipping ftp-wp checks"
+fi
 
 echo "---- $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -34,7 +34,7 @@ export function bridgeStateFileName(secret: string): string {
 const PHP_TEMPLATE = String.raw`<?php
 /*
  * Navette temporary database bridge (generated %%GENERATED%%, expires %%EXPIRES_ISO%%).
- * Uploaded over SFTP for a single database operation and deleted right after. Safe to delete at any time:
+ * Uploaded over SFTP or FTP for a single database operation and deleted right after. Safe to delete at any time:
  * it refuses unsigned, expired and replayed requests and deletes itself once expired.
  */
 error_reporting(0);
@@ -557,7 +557,7 @@ function navette_bridge_authenticate() {
   if (abs(time() - (int) $ts) > NAVETTE_BRIDGE_WINDOW) { navette_bridge_fail(403, 'STALE', 'Request timestamp outside the allowed window'); }
   $used = navette_bridge_use_nonce($nonce);
   if ($used === 'replay') { navette_bridge_fail(403, 'REPLAY', 'Request already used'); }
-  if ($used === 'closed') { navette_bridge_fail(410, 'CLOSED', 'This bridge was closed but could not delete itself; delete it over SFTP'); }
+  if ($used === 'closed') { navette_bridge_fail(410, 'CLOSED', 'This bridge was closed but could not delete itself; delete it over SFTP or FTP'); }
   if ($used !== 'ok') { navette_bridge_fail(500, 'NO_STATE', 'Cannot record request nonces (neither the docroot nor a temp directory is writable)'); }
   if ($final === '1') { register_shutdown_function('navette_bridge_self_delete'); }
   if ($enc === 'gzip' && $body !== '') {

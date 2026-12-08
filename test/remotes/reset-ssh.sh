@@ -7,6 +7,7 @@ cd "${NAVETTE_REMOTES_DIR:-$(dirname "$0")}"
 [ -f .env ] && [ -f .keys/id_ed25519 ] && [ -f connection.json ] || { echo "run ./up.sh first" >&2; exit 1; }
 SFTP_PASSWORD="$(grep '^SFTP_PASSWORD=' .env | cut -d= -f2)"
 export SFTP_PASSWORD
+export FTP_PASSWORD="${FTP_PASSWORD:-unused}"   # not touched by this script; the compose file requires it
 
 docker compose rm --stop --force ssh-wp ssh-db local-wp local-db
 docker volume rm -f navette-remotes_ssh-db navette-remotes_ssh-sites navette-remotes_local-db >/dev/null

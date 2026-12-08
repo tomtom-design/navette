@@ -1,5 +1,5 @@
 /*
- * rsync include/exclude semantics in TypeScript, so the SFTP manifest walk selects exactly the files
+ * rsync include/exclude semantics in TypeScript, so the SFTP and FTP manifest walks select exactly the files
  * an rsync run with the same `--include=` / `--exclude=` list would (sync/ignore.ts builds the list).
  *
  * Port of rsync 3.x exclude.c `rule_matches()` + lib/wildmatch.c:

@@ -1,5 +1,6 @@
 /*
- * Local record of the DB bridges currently on SFTP hosts (`~/.navette/sftp_bridges.json` by default).
+ * Local record of the DB bridges currently on SFTP and FTP hosts (`~/.navette/sftp_bridges.json` and
+ * `~/.navette/ftp_bridges.json` by default).
  *
  * A bridge is recorded before it is uploaded and forgotten once its deletion is verified, so a bridge
  * left behind by a crash, a lost connection or a killed process is deleted on the next connection to
@@ -25,7 +26,7 @@ export type BridgeJournalEntry = z.infer<typeof EntrySchema>;
 
 const JournalSchema = z.object({
   version: z.literal(1),
-  /** Keyed by endpoint label (`sftp://user@host[:port]/root`). */
+  /** Keyed by endpoint label (`sftp://user@host[:port]/root`, `ftpes://user@host[:port]/root`...). */
   endpoints: z.record(z.string(), z.array(EntrySchema)),
 });
 type Journal = z.infer<typeof JournalSchema>;

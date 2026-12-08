@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildFilterRules, compileFilters, selectPaths, wildmatch } from '../src/index.js';
 import type { FilterRule } from '../src/index.js';
-import { LocalTreeFs, walkTree } from '../src/transports/sftp/tree.js';
+import { LocalTreeFs, walkTree } from '../src/transports/shared/tree.js';
 
 const run = promisify(execFile);
 

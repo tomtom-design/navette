@@ -334,6 +334,9 @@ function environmentProblems(env: ParsedInput['source']): Problem[] {
   if (e.host.type === 'sftp') {
     return [{ code: 'SITE_CREATE_BAD_INPUT', message: `environment "${e.name}" is an SFTP host: cloning from SFTP is not supported yet` }];
   }
+  if (e.host.type === 'ftp') {
+    return [{ code: 'SITE_CREATE_BAD_INPUT', message: `environment "${e.name}" is an FTP host: cloning from FTP is not supported yet` }];
+  }
   if (environmentNeedsInstall(e)) {
     return [{ code: 'SITE_CREATE_BAD_INPUT', message: `environment "${e.name}" has no WP Engine install name yet: set it before cloning` }];
   }

@@ -75,7 +75,7 @@ export function resolveSshEndpoint(env: Environment): SshEndpoint {
   }
   throw new NavetteError(
     'TRANSPORT_UNSUPPORTED',
-    `Environment "${env.name}" uses host type "${h.type}", which is not an ssh host (SFTP hosts use SftpTransport)`,
+    `Environment "${env.name}" uses host type "${h.type}", which is not an ssh host (SFTP and FTP hosts use their own transports)`,
   );
 }
 

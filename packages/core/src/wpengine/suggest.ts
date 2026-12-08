@@ -169,7 +169,7 @@ export function wpeSuggestSiteFromSite(site: Site): WpeSuggestSite {
   const domains = new Set<string>();
   for (const env of site.environments) {
     if (env.url) domains.add(env.url);
-    if (env.host.type === 'sftp') {
+    if (env.host.type === 'sftp' || env.host.type === 'ftp') {
       domains.add(env.host.publicUrl);
       domains.add(env.host.host);
     } else if (env.host.type === 'ssh') {

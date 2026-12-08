@@ -11,14 +11,14 @@
  * the connection. Passwords are only held in memory for the connection (keyboard-interactive too).
  */
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { Client } from 'ssh2';
 import type { SFTPWrapper, SftpError } from 'ssh2';
 import { z } from 'zod';
 import { NavetteError } from '../../errors.js';
-import { atomicWriteFile, isNotFound } from '../../util/fs.js';
-import type { EntryKind, ListedEntry, TreeFs, WriteAttrs } from './tree.js';
-import { errMessage, isMissingError, kindFromMode, tempNameFor } from './tree.js';
+import { pinId, readPinFile, writePinFile } from '../shared/pins.js';
+import { remoteAbs } from '../shared/remote-checks.js';
+import type { EntryKind, ListedEntry, TreeFs, WriteAttrs } from '../shared/tree.js';
+import { errMessage, isMissingError, kindFromMode, tempNameFor } from '../shared/tree.js';
 
 export type HostKeyPolicy = 'tofu' | 'strict';
 
@@ -65,7 +65,7 @@ export function hostKeyFingerprint(key: Buffer): string {
 }
 
 function hostKeyId(host: string, port: number): string {
-  return `[${host}]:${port}`;
+  return pinId(host, port);
 }
 
 /** Details of SFTP_HOSTKEY_MISMATCH / SFTP_HOSTKEY_UNKNOWN errors (fingerprints as `SHA256:<base64>`). */
@@ -94,17 +94,17 @@ export async function forgetSftpHostKey(knownHostsFile: string, host: string, po
   const id = hostKeyId(host, port);
   if (!Object.hasOwn(known.hosts, id)) return false;
   const hosts = Object.fromEntries(Object.entries(known.hosts).filter(([k]) => k !== id));
-  await atomicWriteFile(knownHostsFile, JSON.stringify({ ...known, hosts }, null, 2) + '\n', { mode: 0o600 });
+  await writePinFile(knownHostsFile, { ...known, hosts });
   return true;
 }
 
-async function loadKnownHosts(file: string): Promise<KnownHosts> {
-  try {
-    return KnownHostsSchema.parse(JSON.parse(await readFile(file, 'utf8')));
-  } catch (err) {
-    if (isNotFound(err)) return { version: 1, hosts: {} };
-    throw new NavetteError('SFTP_KNOWN_HOSTS_INVALID', `Cannot read pinned host keys from ${file}: ${errMessage(err)}`, { cause: err });
-  }
+function loadKnownHosts(file: string): Promise<KnownHosts> {
+  return readPinFile(
+    file,
+    KnownHostsSchema,
+    () => ({ version: 1, hosts: {} }),
+    (err) => new NavetteError('SFTP_KNOWN_HOSTS_INVALID', `Cannot read pinned host keys from ${file}: ${errMessage(err)}`, { cause: err }),
+  );
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -246,7 +246,7 @@ export class SftpSession {
     if (!pinned && seen) {
       known.hosts[hostId] = { fingerprint: seen, addedAt: new Date().toISOString() };
       try {
-        await atomicWriteFile(opts.knownHostsFile, JSON.stringify(known, null, 2) + '\n', { mode: 0o600 });
+        await writePinFile(opts.knownHostsFile, known);
       } catch (err) {
         conn.end(); // no session object to close yet: never leave the connection open
         throw err;
@@ -423,12 +423,6 @@ export class SftpSession {
   }
 }
 
-/** `root` + relative path (`''` = root). */
-export function remoteJoin(root: string, rel: string): string {
-  if (rel === '') return root;
-  return root === '/' ? `/${rel}` : `${root}/${rel}`;
-}
-
 const READ_DEPTH = 16;
 const WRITE_DEPTH = 16;
 
@@ -445,10 +439,7 @@ export class RemoteTreeFs implements TreeFs {
   }
 
   abs(rel: string): string {
-    if (rel !== '' && (rel.startsWith('/') || rel.split('/').some((s) => s === '..' || s === '.' || s === ''))) {
-      throw new NavetteError('SYNC_BAD_PATH', `Unsafe relative path ${JSON.stringify(rel)}`);
-    }
-    return remoteJoin(this.root, rel);
+    return remoteAbs(this.root, rel);
   }
 
   async list(rel: string): Promise<ListedEntry[]> {

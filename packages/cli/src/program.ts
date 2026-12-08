@@ -14,7 +14,7 @@ export const VERSION = '0.1.0';
 
 export function buildProgram(io: CliIO = processIO): Command {
   const program = new Command('navette')
-    .description('Navette: local WordPress sites + push/pull (WP Engine, SSH, SFTP)')
+    .description('Navette: local WordPress sites + push/pull (WP Engine, SSH, SFTP, FTP)')
     .version(VERSION)
     .option('--data-dir <dir>', 'Navette data dir (default: $NAVETTE_DATA_DIR or ~/Library/Application Support/Navette)')
     .option('--verbose', 'show raw job output too: command echoes, full child stdout/stderr, debug-level log lines')

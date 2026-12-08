@@ -98,6 +98,15 @@ export function sftpKeychainRef(user: string, host: string, port = 22): SecretRe
   return keychainRef(SFTP_KEYCHAIN_SERVICE, `${user}@${host}:${port}`);
 }
 
+/** Keychain service of FTP passwords (account = `<user>@<host>:<port>`). */
+export const FTP_KEYCHAIN_SERVICE = 'navette.ftp';
+
+/** `keychain:navette.ftp/<user>@<host>:<port>` (port 21 by default: pass 990 for implicit FTPS; throws SECRET_REF_INVALID on unsafe names). */
+export function ftpKeychainRef(user: string, host: string, port = 21): SecretRef {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new SecretError('SECRET_REF_INVALID', 'FTP port must be 1-65535');
+  return keychainRef(FTP_KEYCHAIN_SERVICE, `${user}@${host}:${port}`);
+}
+
 export function assertKeychainNames(service: string, account: string): void {
   if (!KEYCHAIN_NAME_RE.test(service) || !KEYCHAIN_NAME_RE.test(account)) {
     throw new SecretError('SECRET_REF_INVALID', 'Keychain service and account must be 1-255 characters among A-Z a-z 0-9 . _ @ + : -');

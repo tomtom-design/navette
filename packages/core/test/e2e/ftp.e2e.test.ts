@@ -1,0 +1,339 @@
+/*
+ * FTP transport e2e: ftp-wp (FTP/FTPS-only host, proftpd, chrooted, DB reached through the temporary
+ * PHP bridge) <-> the SFTP suite's local stand-in (test/remotes/docker-compose.sftp-local.yml, port
+ * 8084; e2e files run one at a time, and each suite resets it). Gated by NAVETTE_E2E=1 and skipped when
+ * connection.json has no `ftpWp` entry. Recreates only ftp-wp + ftp-db first (reset-ftp.sh, from this
+ * checkout or NAVETTE_REMOTES_DIR) unless NAVETTE_E2E_NO_RESET=1; tears the stand-in down afterwards
+ * unless NAVETTE_E2E_KEEP=1. From a git worktree set NAVETTE_REMOTES_DIR=<main checkout>/test/remotes.
+ */
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  executeSync,
+  FtpTransport,
+  inspectDumpFile,
+  pinFtpTlsCertificate,
+  PLAIN_FTP_WARNING,
+  planSync,
+  readSyncHistory,
+  serializeError,
+  SiteSchema,
+  testFtpConnection,
+} from '../../src/index.js';
+import type { Environment, FtpHost, FtpTestHost, FtpTransportOptions, Site, SyncDeps, SyncRequest } from '../../src/index.js';
+import { createTestContext } from '../helpers/fake-context.js';
+import { composeFile, localSiteFixture, resetLocalSite } from '../helpers/docker-local-target.js';
+import type { DockerLocalTarget, LocalStandIn } from '../helpers/docker-local-target.js';
+
+const run = promisify(execFile);
+const E2E = process.env.NAVETTE_E2E === '1';
+/** The running remotes (connection.json, shared compose file): NAVETTE_REMOTES_DIR or this checkout's test/remotes. */
+const REMOTES = path.dirname(composeFile);
+/** This checkout's test/remotes: the stand-in compose file. */
+const OWN_REMOTES = path.resolve(import.meta.dirname, '../../../../test/remotes');
+const RESET_SCRIPT = [path.join(OWN_REMOTES, 'reset-ftp.sh'), path.join(REMOTES, 'reset-ftp.sh')].find((p) => existsSync(p));
+const SERVICE = 'ftp-wp';
+const RUN_USER = 'ftpuser';
+const REMOTE_DOCROOT = '/home/ftpuser/public_html'; // inside the container; FTP sees it as /public_html
+const STAND_IN: LocalStandIn = {
+  composeFile: path.join(OWN_REMOTES, 'docker-compose.sftp-local.yml'),
+  docroot: path.join(OWN_REMOTES, '.sftp-local-site'),
+  url: 'http://localhost:8084',
+};
+const LOCAL_URL = STAND_IN.url;
+const docroot = STAND_IN.docroot;
+/** Bridge files and their request-state files (`.nvb-<hex>` in the docroot, `nvb-<hex>` in temp dirs). */
+const BRIDGE_RE = /^[a-z2-7]{32}\.php$|^\.?nvb-[a-f0-9]{32}$/;
+
+interface FtpConn {
+  kind: 'ftp';
+  host: string;
+  port: number;
+  implicitPort: number;
+  user: string;
+  password: string;
+  root: string;
+  url: string;
+  tlsFingerprint256: string;
+  tlsSubjectCN: string;
+}
+
+function readConn(): FtpConn | undefined {
+  try {
+    return (JSON.parse(readFileSync(path.join(REMOTES, 'connection.json'), 'utf8')) as { ftpWp?: FtpConn }).ftpWp;
+  } catch {
+    return undefined;
+  }
+}
+const HAS_FTP = readConn() !== undefined;
+
+/** Run a command in ftp-wp as the site user (independent of the code under test). */
+async function remote(cmd: string): Promise<string> {
+  const { stdout } = await run('docker', ['compose', '-f', composeFile, 'exec', '-T', '-u', RUN_USER, SERVICE, 'bash', '-c', cmd], {
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return stdout;
+}
+const remoteWp = (args: string): Promise<string> => remote(`cd ${REMOTE_DOCROOT} && wp ${args}`);
+
+async function remoteLeftovers(): Promise<string[]> {
+  const out = await remote(`ls -A ${REMOTE_DOCROOT}; ls -A /tmp 2>/dev/null | grep '^nvb-' || true`);
+  return out
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => BRIDGE_RE.test(l));
+}
+const remoteTempFiles = async (): Promise<string> => (await remote(`find ${REMOTE_DOCROOT} -name '.*.navette-*.tmp' | wc -l`)).trim();
+/** Every entry of the FTP chroot (path, type, size, mtime, ctime, mode): any write on the remote changes it. */
+const remoteSnapshot = (): Promise<string> => remote(`find /home/${RUN_USER} -printf '%p %y %s %T@ %C@ %m\\n' | sort`);
+
+describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)', () => {
+  let conn: FtpConn;
+  let site: Site;
+  let env: Environment;
+  let envProd: Environment;
+  let local: DockerLocalTarget;
+  let dataDir: string;
+  let pinsFile: string;
+  const timings: Record<string, number> = {};
+
+  const ftpOpts = (extra: Partial<FtpTransportOptions> = {}): FtpTransportOptions => ({
+    tlsPinsFile: pinsFile,
+    bridgeJournalFile: path.join(dataDir, 'ftp_bridges.json'),
+    mtimeRecordFile: path.join(dataDir, 'ftp_mtimes.json'),
+    secretResolver: { resolve: () => Promise.resolve(conn.password) },
+    ...extra,
+  });
+  const deps = (e: Environment, extra: Partial<FtpTransportOptions> = {}): SyncDeps => ({ site, env: e, local, dataDir, transportOptions: { ftp: ftpOpts(extra) } });
+  const request = (e: Environment, direction: 'pull' | 'push', r: Partial<SyncRequest>): SyncRequest => ({ siteId: site.id, envId: e.id, direction, ...r });
+  const timed = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const t0 = Date.now();
+    try {
+      return await fn();
+    } finally {
+      timings[name] = Date.now() - t0;
+    }
+  };
+  const hostOf = (over: Partial<FtpHost> = {}): FtpHost => ({
+    type: 'ftp',
+    host: conn.host,
+    port: conn.port,
+    user: conn.user,
+    root: conn.root,
+    secretRef: 'keychain:navette-e2e/ftpuser',
+    publicUrl: conn.url,
+    ...over,
+  });
+  const testHost = (over: Partial<FtpTestHost> = {}): FtpTestHost => {
+    const { secretRef: _ignored, ...h } = hostOf();
+    return { ...h, ...over };
+  };
+
+  beforeAll(async () => {
+    if (process.env.NAVETTE_E2E_NO_RESET !== '1' && RESET_SCRIPT) {
+      await timed('reset ftp remote', () => run(RESET_SCRIPT, { maxBuffer: 64 * 1024 * 1024, env: { ...process.env, NAVETTE_REMOTES_DIR: REMOTES } }));
+    }
+    conn = readConn()!;
+    dataDir = await mkdtemp(path.join(tmpdir(), 'navette-ftp-e2e-'));
+    pinsFile = path.join(dataDir, 'ftp_tls_pins.json');
+    env = { id: 'env-ftp', name: 'staging', host: hostOf() };
+    envProd = { ...env, id: 'env-ftp-prod', name: 'production' };
+    site = SiteSchema.parse({ ...localSiteFixture(STAND_IN), environments: [env, envProd] });
+    local = await timed('reset local stand-in', () => resetLocalSite(STAND_IN));
+  });
+
+  afterAll(async () => {
+    console.log('ftp e2e timings (ms):', JSON.stringify(timings, null, 1));
+    if (dataDir) await rm(dataDir, { recursive: true, force: true });
+    if (process.env.NAVETTE_E2E_KEEP !== '1') {
+      await run('docker', ['compose', '-f', STAND_IN.composeFile, 'down', '-v', '--remove-orphans'], { maxBuffer: 16 * 1024 * 1024 }).catch(() => undefined);
+      await rm(docroot, { recursive: true, force: true });
+    }
+  });
+
+  it('explicit FTPS: an unpinned certificate is untrusted (fingerprint as in connection.json); pinned, the read-only test passes', async () => {
+    const before = await remoteSnapshot();
+    expect(before.split('\n').length).toBeGreaterThan(100);
+    const err = await testFtpConnection(testHost(), { tlsPinsFile: pinsFile, protected: false, password: conn.password }).catch((e: unknown) => e);
+    expect(err).toMatchObject({
+      code: 'FTP_TLS_UNTRUSTED',
+      details: { host: conn.host, port: conn.port, fingerprint256: conn.tlsFingerprint256, subject: `CN=${conn.tlsSubjectCN}` },
+    });
+    expect(['self-signed', 'hostname-mismatch']).toContain((err as { details: { reason: string } }).details.reason);
+    expect(existsSync(pinsFile)).toBe(false); // nothing pinned implicitly
+
+    await pinFtpTlsCertificate(pinsFile, conn.host, conn.port, (err as { details: { fingerprint256: string } }).details.fingerprint256);
+    const res = await timed('connection test (explicit)', () => testFtpConnection(testHost(), { tlsPinsFile: pinsFile, protected: true, password: conn.password }));
+    expect(res.tls).toMatchObject({ security: 'ftps-explicit', trust: 'pinned', fingerprint256: conn.tlsFingerprint256, subject: `CN=${conn.tlsSubjectCN}` });
+    expect(res.tls.protocol).toMatch(/^TLSv1\.[23]$/);
+    expect(res.root).toEqual({ path: conn.root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] });
+    const missing = await testFtpConnection(testHost({ root: `${conn.root}/navette-missing-dir` }), { tlsPinsFile: pinsFile, protected: false, password: conn.password });
+    expect(missing.root).toEqual({ path: `${conn.root}/navette-missing-dir`, exists: false, looksLikeWordPress: false, found: [] });
+    expect(JSON.stringify([res, missing])).not.toContain(conn.password);
+    expect(await remoteSnapshot()).toBe(before);
+  });
+
+  it('a wrong pin gives FTP_TLS_PIN_MISMATCH; a wrong password FTP_AUTH_FAILED (never echoed)', async () => {
+    const wrongPins = path.join(dataDir, 'wrong-pins.json');
+    const forged = Array.from({ length: 32 }, () => 'AB').join(':');
+    await pinFtpTlsCertificate(wrongPins, conn.host, conn.port, forged);
+    await expect(testFtpConnection(testHost(), { tlsPinsFile: wrongPins, protected: false, password: conn.password })).rejects.toMatchObject({
+      code: 'FTP_TLS_PIN_MISMATCH',
+      details: { host: conn.host, port: conn.port, expectedFingerprint256: forged, fingerprint256: conn.tlsFingerprint256 },
+    });
+    const wrong = 'wrong-ftp-password-e2e';
+    const err = await testFtpConnection(testHost(), { tlsPinsFile: pinsFile, protected: false, password: wrong }).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: 'FTP_AUTH_FAILED' });
+    expect(JSON.stringify(serializeError(err, { includeStack: true }))).not.toContain(wrong);
+  });
+
+  it('implicit FTPS on the implicit port', async () => {
+    await expect(testFtpConnection(testHost({ security: 'ftps-implicit', port: conn.implicitPort }), { tlsPinsFile: pinsFile, protected: false, password: conn.password })).rejects.toMatchObject({
+      code: 'FTP_TLS_UNTRUSTED',
+      details: { port: conn.implicitPort, fingerprint256: conn.tlsFingerprint256 },
+    });
+    await pinFtpTlsCertificate(pinsFile, conn.host, conn.implicitPort, conn.tlsFingerprint256);
+    const res = await testFtpConnection(testHost({ security: 'ftps-implicit', port: conn.implicitPort }), { tlsPinsFile: pinsFile, protected: false, password: conn.password });
+    expect(res.tls).toMatchObject({ security: 'ftps-implicit', trust: 'pinned' });
+    expect(res.root.looksLikeWordPress).toBe(true);
+    // A transfer over implicit FTPS (data connections included).
+    const t = new FtpTransport({ ...env, host: hostOf({ security: 'ftps-implicit', port: conn.implicitPort }) }, ftpOpts());
+    try {
+      const plan = await t.planFiles({ direction: 'pull', localRoot: docroot, filters: [{ type: 'include', pattern: '/wp-content/' }, { type: 'include', pattern: '/wp-content/themes/***' }, { type: 'exclude', pattern: '*' }], delete: false }, createTestContext());
+      expect(plan.changes.some((c) => c.path.startsWith('wp-content/themes/navette-test/'))).toBe(true);
+    } finally {
+      await t.close();
+    }
+  });
+
+  it('plain FTP: refused for production (plan blocked), allowed with the opt-in elsewhere with one warning per job', async () => {
+    const plain = hostOf({ security: 'plain', allowInsecureFtp: true });
+    const plainEnv: Environment = { ...env, id: 'env-ftp-plain', name: 'plain-staging', host: plain };
+    const plainProd: Environment = { ...env, id: 'env-ftp-plain-prod', name: 'plain-live', protected: true, host: plain };
+    const plainSite = SiteSchema.parse({ ...site, environments: [...site.environments, plainEnv, plainProd] });
+    const plainDeps = (e: Environment): SyncDeps => ({ ...deps(e), site: plainSite });
+    const req = (e: Environment): SyncRequest => ({ siteId: plainSite.id, envId: e.id, direction: 'pull', files: { paths: ['wp-content/themes'] } });
+
+    await expect(planSync(req(plainProd), plainDeps(plainProd), createTestContext())).rejects.toMatchObject({ code: 'FTP_INSECURE' });
+    const ctx = createTestContext();
+    const plan = await planSync(req(plainEnv), plainDeps(plainEnv), ctx);
+    expect(plan.blockers).toEqual([]);
+    expect(plan.transport.kind).toBe('ftp');
+    expect(ctx.lines.filter((l) => l === `[warn] ${PLAIN_FTP_WARNING}`)).toHaveLength(1);
+    expect(ctx.lines.join('\n')).not.toContain(conn.password);
+  });
+
+  it('pulls files + DB over FTPS and the PHP bridge', async () => {
+    const ctx = createTestContext();
+    const plan = await timed('plan pull', () => planSync(request(env, 'pull', { files: { paths: [] }, db: { mode: 'full' } }), deps(env), ctx));
+    expect(plan.blockers).toEqual([]);
+    expect(plan.env.hostType).toBe('ftp');
+    expect(plan.remote.url).toBe(conn.url);
+    expect(plan.remote.absPath).toBe(REMOTE_DOCROOT);
+    expect(plan.files!.counts.add).toBeGreaterThanOrEqual(4);
+    expect(plan.files!.entries.some((e) => e.path === 'wp-content/themes/navette-test/style.css')).toBe(true);
+    expect(plan.files!.entries.some((e) => e.path === 'wp-config.php')).toBe(false);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//localhost:8085', to: '//localhost:8084', boundary: 'host' });
+    expect(plan.db!.searchReplace).toContainEqual({ from: REMOTE_DOCROOT, to: '/var/www/html' });
+    expect(await remoteLeftovers()).toEqual([]);
+
+    const result = await timed('execute pull (files+db)', () => executeSync(plan, ctx, deps(env)));
+    expect(result.verification.ok).toBe(true);
+    expect(result.files!.counts.add).toBe(plan.files!.counts.add);
+    expect(await (await fetch(`${LOCAL_URL}/`)).text()).toContain('FTP Remote Delta Post');
+    const ser = JSON.parse((await local.wp(['option', 'get', 'navette_serialized', '--format=json'])).stdout) as unknown;
+    expect(ser).toEqual({ url: LOCAL_URL, nested: { a: LOCAL_URL, b: [1, 2, LOCAL_URL] } });
+    expect((await local.wp(['option', 'get', 'home'])).stdout.trim()).toBe(LOCAL_URL);
+    expect((await local.wp(['option', 'get', 'navette_flavor'])).stdout.trim()).toBe('ftp');
+    expect(existsSync(path.join(docroot, 'wp-content/themes/navette-test/index.php'))).toBe(true);
+    expect(await remoteLeftovers()).toEqual([]);
+    expect(ctx.lines.join('\n')).not.toContain(conn.password);
+    expect((await readSyncHistory(dataDir, site.id))[0]).toMatchObject({ status: 'succeeded', direction: 'pull', envName: 'staging' });
+
+    // exact mtimes: nothing left to pull
+    const again = await planSync(request(env, 'pull', { files: { paths: [] } }), deps(env), createTestContext());
+    expect(again.files!.counts).toMatchObject({ add: 0, update: 0, delete: 0 });
+  });
+
+  it('pushes local changes (files + DB) with search-replace and a pre-push backup; nothing left to push after', async () => {
+    const ctx = createTestContext();
+    await local.wp(['post', 'create', '--post_status=publish', '--post_title=Pushed Over FTP Post', `--post_content=See ${LOCAL_URL}/about/`]);
+    const theme = path.join(docroot, 'wp-content/themes/navette-test');
+    await writeFile(path.join(theme, 'pushed.txt'), 'pushed from local\n');
+    await writeFile(path.join(theme, 'style.css'), '/*\nTheme Name: Navette Test\nVersion: 2.0\n*/\n');
+
+    const plan = await planSync(request(env, 'push', { files: { paths: ['wp-content/themes'] }, db: { mode: 'full' } }), deps(env), ctx);
+    expect(plan.requiresConfirmation).toBe(false);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//localhost:8084', to: '//localhost:8085', boundary: 'host' });
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: 'wp-content/themes/navette-test/pushed.txt', action: 'add' }));
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: 'wp-content/themes/navette-test/style.css', action: 'update' }));
+
+    const result = await timed('execute push (themes+db)', () => executeSync(plan, ctx, deps(env, { importChunkBytes: 16 * 1024 })));
+    expect(result.verification.ok).toBe(true);
+    expect(await (await fetch(`${conn.url}/`)).text()).toContain('Pushed Over FTP Post');
+    expect((await remoteWp('option get home')).trim()).toBe(conn.url);
+    expect((await remoteWp('option get siteurl')).trim()).toBe(conn.url);
+    expect(JSON.parse(await remoteWp('option get navette_serialized --format=json')) as unknown).toEqual({ url: conn.url, nested: { a: conn.url, b: [1, 2, conn.url] } });
+    expect(await remoteWp('post list --title="Pushed Over FTP Post" --field=post_content')).toContain(`${conn.url}/about/`);
+    expect(await remote(`cat ${REMOTE_DOCROOT}/wp-content/themes/navette-test/pushed.txt`)).toBe('pushed from local\n');
+
+    const dbBackup = result.backups.find((b) => b.kind === 'remote-db')!;
+    expect(await inspectDumpFile(dbBackup.path!)).toMatchObject({ complete: true, hasCreateTable: true });
+    const filesBackup = result.backups.find((b) => b.kind === 'remote-files')!;
+    expect(await readFile(path.join(filesBackup.path!, 'wp-content/themes/navette-test/style.css'), 'utf8')).toContain('Version: 1.0');
+
+    expect(await remoteLeftovers()).toEqual([]);
+    expect(await remoteTempFiles()).toBe('0');
+    const again = await planSync(request(env, 'push', { files: { paths: ['wp-content/themes'] } }), deps(env), createTestContext());
+    expect(again.files!.counts).toMatchObject({ add: 0, update: 0, delete: 0 });
+  });
+
+  it('honours delete in both directions; wp-config.php is never touched', async () => {
+    const ctx = createTestContext();
+    const themeRel = 'wp-content/themes/navette-test';
+    await writeFile(path.join(docroot, themeRel, 'local-only.txt'), 'x');
+    await remote(`echo remote > ${REMOTE_DOCROOT}/${themeRel}/remote-extra.txt`);
+    let plan = await planSync(request(env, 'push', { files: { paths: [themeRel], delete: true } }), deps(env), ctx);
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: `${themeRel}/remote-extra.txt`, action: 'delete' }));
+    await executeSync(plan, ctx, deps(env));
+    expect((await remote(`test -e ${REMOTE_DOCROOT}/${themeRel}/remote-extra.txt && echo yes || echo no`)).trim()).toBe('no');
+    expect(await remote(`cat ${REMOTE_DOCROOT}/${themeRel}/local-only.txt`)).toBe('x');
+
+    await remote(`rm ${REMOTE_DOCROOT}/${themeRel}/local-only.txt`);
+    plan = await planSync(request(env, 'pull', { files: { paths: [themeRel], delete: true } }), deps(env), ctx);
+    expect(plan.files!.entries).toContainEqual(expect.objectContaining({ path: `${themeRel}/local-only.txt`, action: 'delete' }));
+    await executeSync(plan, ctx, deps(env));
+    expect(existsSync(path.join(docroot, themeRel, 'local-only.txt'))).toBe(false);
+    expect((await remote(`test -e ${REMOTE_DOCROOT}/wp-config.php && echo yes`)).trim()).toBe('yes');
+  });
+
+  it('cancelling while the DB bridge is deployed removes the bridge', async () => {
+    for (const direction of ['pull', 'push'] as const) {
+      const ctx = createTestContext();
+      const plan = await planSync(request(env, direction, { db: { mode: 'full' } }), deps(env), ctx);
+      let deployed = '';
+      await expect(
+        executeSync(
+          plan,
+          ctx,
+          deps(env, {
+            onBridgeDeployed: (p) => {
+              deployed = p;
+              ctx.abort();
+            },
+          }),
+        ),
+      ).rejects.toThrow();
+      expect(deployed).toMatch(/^\/public_html\/[a-z2-7]{32}\.php$/);
+      expect(await remoteLeftovers()).toEqual([]);
+    }
+    expect((await remoteWp('option get home')).trim()).toBe(conn.url);
+    // every bridge of the suite was verified deleted, so none is left in the local record
+    expect((JSON.parse(await readFile(path.join(dataDir, 'ftp_bridges.json'), 'utf8')) as { endpoints: object }).endpoints).toEqual({});
+  });
+});

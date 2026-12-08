@@ -4,8 +4,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildFilterRules } from '../src/index.js';
 import type { FilterRule } from '../src/index.js';
-import { applyDiff, countChanges, diffTrees, LocalTreeFs, tempNameFor, walkTree } from '../src/transports/sftp/tree.js';
-import type { Manifest, TreeEntry, TreeFs } from '../src/transports/sftp/tree.js';
+import { applyDiff, countChanges, diffTrees, LocalTreeFs, tempNameFor, walkTree } from '../src/transports/shared/tree.js';
+import type { Manifest, TreeEntry, TreeFs } from '../src/transports/shared/tree.js';
 
 const f = (size: number, mtime: number, mode = 0o644): TreeEntry => ({ kind: 'file', size, mtime, mode });
 const d = (): TreeEntry => ({ kind: 'dir', size: 0, mtime: 1, mode: 0o755 });

@@ -69,6 +69,43 @@ services:
     volumes:
       - sftp-home:/home/sftpuser
 
+  ftp-db:
+    image: mariadb:11
+    environment: *dbenv
+    volumes: [ftp-db:/var/lib/mysql]
+    healthcheck: *dbhc
+    # intentionally no published ports
+
+  ftp-wp:
+    <<: *wp
+    depends_on: { ftp-db: { condition: service_healthy } }
+    ports:
+      - "127.0.0.1:2121:2121"
+      - "127.0.0.1:2990:2990"
+      - "127.0.0.1:2130-2139:2130-2139"
+      - "127.0.0.1:8085:80"
+    environment:
+      ROLE: ftp
+      RUN_USER: ftpuser
+      DOCROOT: /home/ftpuser/public_html
+      DB_HOST: ftp-db
+      SITE_URL: http://localhost:8085
+      SITE_TITLE: Navette FTP Remote
+      FLAVOR: ftp
+      FTP_PASSWORD: ${FTP_PASSWORD:?run ./up.sh first}
+      FTP_PORT: 2121
+      FTP_IMPLICIT_PORT: 2990
+      FTP_PASV_PORTS: "2130 2139"
+    volumes:
+      - ./.keys:/keys:ro
+      - ftp-home:/home/ftpuser
+    healthcheck:
+      test: ["CMD", "bash", "-c", "curl -s -o /dev/null http://127.0.0.1/ && exec 3<>/dev/tcp/127.0.0.1/2121"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+
   local-db:
     image: mariadb:11
     environment: *dbenv
@@ -104,5 +141,7 @@ volumes:
   local-db:
   ssh-db:
   sftp-db:
+  ftp-db:
   ssh-sites:
   sftp-home:
+  ftp-home:

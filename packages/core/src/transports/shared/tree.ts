@@ -1,8 +1,8 @@
 /*
- * File trees for the SFTP transport: manifest walk (rsync filter rules applied while walking), diff
+ * File trees for the SFTP and FTP transports: manifest walk (rsync filter rules applied while walking), diff
  * (rsync quick check: size + mtime in whole seconds) and apply (temp file + rename, deletes last).
  *
- * Both sides implement TreeFs, so the same code pushes (local → SFTP), pulls (SFTP → local) and is
+ * Both sides implement TreeFs, so the same code pushes (local → SFTP/FTP), pulls (SFTP/FTP → local) and is
  * unit-tested local → local. Paths are relative to the tree root, `/`-separated, no leading `/`.
  */
 import { randomBytes } from 'node:crypto';
@@ -59,7 +59,7 @@ export interface TreeFs {
   remove(rel: string, kind: EntryKind): Promise<void>;
 }
 
-/** Errors meaning "the path does not exist" for both node fs and SFTP (status 2). */
+/** Errors meaning "the path does not exist" for node fs, SFTP (status 2) and FTP (FtpSession marks them ENOENT). */
 export function isMissingError(err: unknown): boolean {
   if (typeof err !== 'object' || err === null) return false;
   const code = (err as { code?: unknown }).code;

@@ -1,0 +1,261 @@
+/*
+ * testFtpConnection: pre-connect rules (nothing resolved, nothing opened), password sources, the TLS
+ * answers (untrusted with details, pinned, nothing ever pinned), the root inspection, and that only read
+ * commands reach the server (in-process FTP server, test/helpers/mini-ftp-server.ts).
+ */
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { defaultSecretResolver, FtpSession, pinFtpTlsCertificate, SecretError, serializeError, testFtpConnection } from '../src/index.js';
+import type { FtpConnectionTestOptions, FtpTestHost } from '../src/index.js';
+import { makeSelfSignedCert, startMiniFtpServer } from './helpers/mini-ftp-server.js';
+import type { MiniFtpServer, TestCert } from './helpers/mini-ftp-server.js';
+
+const PASSWORD = 'Corr3ct-Ftp-Battery-Staple';
+const WRITE_COMMANDS = /^(STOR|APPE|STOU|DELE|RMD|XRMD|MKD|XMKD|RNFR|RNTO|SITE|MFMT|MFF|ALLO)\b|^MDTM \d{14} /i;
+
+let dir: string;
+let cert: TestCert | undefined;
+let explicit: MiniFtpServer;
+let listOnly: MiniFtpServer;
+let silent: NetServer;
+let silentPort: number;
+const silentSockets = new Set<Socket>();
+let n = 0;
+
+beforeAll(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'navette-ftp-conntest-'));
+  const root = path.join(dir, 'remote');
+  await mkdir(path.join(root, 'wp/wp-includes'), { recursive: true });
+  await mkdir(path.join(root, 'wp/wp-content'), { recursive: true });
+  await writeFile(path.join(root, 'wp/wp-config.php'), '<?php\n');
+  await mkdir(path.join(root, 'nested/site/wp-includes'), { recursive: true });
+  await mkdir(path.join(root, 'nested/site/wp-content'), { recursive: true });
+  await writeFile(path.join(root, 'nested/wp-config.php'), '<?php\n');
+  await mkdir(path.join(root, 'empty'), { recursive: true });
+  await writeFile(path.join(root, 'file.txt'), 'x');
+  cert = await makeSelfSignedCert('ftp-wp.test');
+  const common = { root, user: 'u', password: PASSWORD, cert, chmod: true, mfmt: true, mdtm: true, mdtmSet: true };
+  explicit = await startMiniFtpServer({ ...common, security: 'explicit', mlsd: true });
+  listOnly = await startMiniFtpServer({ ...common, security: 'plain', mlsd: false });
+  silent = createServer((s) => {
+    silentSockets.add(s);
+    s.on('error', () => undefined);
+  });
+  await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+  silentPort = (silent.address() as AddressInfo).port;
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+afterAll(async () => {
+  for (const srv of [explicit, listOnly]) {
+    expect(srv.commands.filter((c) => WRITE_COMMANDS.test(c))).toEqual([]);
+    await srv.close();
+  }
+  for (const s of silentSockets) s.destroy();
+  await new Promise<void>((resolve) => silent.close(() => resolve()));
+  await rm(dir, { recursive: true, force: true });
+});
+
+const pinsFile = (): string => path.join(dir, `pins-${++n}.json`);
+const pinned = async (): Promise<string> => {
+  const f = pinsFile();
+  await pinFtpTlsCertificate(f, '127.0.0.1', explicit.port, cert!.fingerprint256);
+  return f;
+};
+const ftpHost = (over: Partial<FtpTestHost> = {}): FtpTestHost => ({
+  type: 'ftp',
+  host: '127.0.0.1',
+  port: explicit.port,
+  user: 'u',
+  root: '/wp',
+  publicUrl: 'https://staging.example.test',
+  ...over,
+});
+const plainHost = (over: Partial<FtpTestHost> = {}): FtpTestHost => ftpHost({ port: listOnly.port, security: 'plain', allowInsecureFtp: true, ...over });
+const options = (over: Partial<FtpConnectionTestOptions> = {}): FtpConnectionTestOptions => ({
+  tlsPinsFile: path.join(dir, 'none.json'),
+  protected: false,
+  password: PASSWORD,
+  timeoutMs: 10_000,
+  ...over,
+});
+const failure = (p: Promise<unknown>): Promise<Error & { code?: string; details?: Record<string, unknown> }> =>
+  p.then(
+    () => {
+      throw new Error('expected a rejection');
+    },
+    (err: unknown) => err as Error & { code?: string },
+  );
+const expectNoSecret = (err: unknown, ...secrets: string[]): void => {
+  const texts = [JSON.stringify(serializeError(err, { includeStack: true }))];
+  for (let e: unknown = err; e instanceof Error; e = e.cause) texts.push(e.message, String(e));
+  for (const s of secrets) for (const t of texts) expect(t).not.toContain(s);
+};
+
+describe('testFtpConnection: before connecting', () => {
+  const spies = () => ({ open: vi.spyOn(FtpSession, 'open'), resolve: vi.spyOn(defaultSecretResolver, 'resolve') });
+
+  it('refuses an unsafe root without connecting or resolving the password', async () => {
+    const s = spies();
+    for (const root of ['/var/www/../etc', '/..', 'public_html']) {
+      const err = await failure(testFtpConnection(ftpHost({ root, secretRef: 'keychain:navette.ftp/u@127.0.0.1:21' }), options({ password: undefined })));
+      expect(err).toMatchObject({ code: 'FTP_UNSAFE_ROOT' });
+    }
+    expect(s.open).not.toHaveBeenCalled();
+    expect(s.resolve).not.toHaveBeenCalled();
+  });
+
+  it('refuses plain FTP on a protected environment (even with allowInsecureFtp), and without the opt-in', async () => {
+    const s = spies();
+    const err = await failure(testFtpConnection(plainHost(), options({ protected: true })));
+    expect(err).toMatchObject({ code: 'FTP_INSECURE' });
+    expect(err.message).toMatch(/protected environment/);
+    const err2 = await failure(testFtpConnection(plainHost({ allowInsecureFtp: false }), options()));
+    expect(err2).toMatchObject({ code: 'FTP_INSECURE' });
+    expect(s.open).not.toHaveBeenCalled();
+    expectNoSecret(err, PASSWORD);
+  });
+
+  it('refuses plain HTTP like SFTP does (FTP_INSECURE_HTTP), loopback allowed', async () => {
+    const s = spies();
+    for (const [over, prot] of [
+      [{ publicUrl: 'http://prod.example.test', allowInsecureHttp: true }, true],
+      [{ publicUrl: 'http://staging.example.test' }, false],
+    ] as const) {
+      const err = await failure(testFtpConnection(ftpHost(over), options({ protected: prot })));
+      expect(err).toMatchObject({ code: 'FTP_INSECURE_HTTP' });
+    }
+    expect(s.open).not.toHaveBeenCalled();
+    s.open.mockRestore();
+    const ok = await testFtpConnection(plainHost({ publicUrl: 'http://localhost:8085' }), options());
+    expect(ok.root.looksLikeWordPress).toBe(true);
+  });
+
+  it('needs a password or a secret reference (SECRET_REF_INVALID)', async () => {
+    const s = spies();
+    for (const password of [undefined, '']) {
+      const err = await failure(testFtpConnection(ftpHost(), options({ password })));
+      expect(err).toMatchObject({ code: 'SECRET_REF_INVALID' });
+      expect(err).toBeInstanceOf(SecretError);
+      expect(err.message).toContain(`u@127.0.0.1:${explicit.port}`);
+    }
+    expect(s.open).not.toHaveBeenCalled();
+  });
+
+  it('does not connect when the signal is already aborted', async () => {
+    const s = spies();
+    const err = await failure(testFtpConnection(ftpHost(), options({ signal: AbortSignal.abort() })));
+    expect(err).toMatchObject({ code: 'FTP_CONNECT_FAILED' });
+    expect(s.open).not.toHaveBeenCalled();
+  });
+});
+
+describe('testFtpConnection: password sources', () => {
+  it('uses the typed password before the secret reference', async () => {
+    const resolve = vi.spyOn(defaultSecretResolver, 'resolve');
+    const res = await testFtpConnection(plainHost({ secretRef: 'keychain:navette.ftp/u@127.0.0.1:21' }), options());
+    expect(res.root.exists).toBe(true);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('resolves host.secretRef when no password is given', async () => {
+    const resolve = vi.spyOn(defaultSecretResolver, 'resolve').mockResolvedValue(PASSWORD);
+    const ref = 'keychain:navette.ftp/u@127.0.0.1:21';
+    const res = await testFtpConnection(plainHost({ secretRef: ref }), options({ password: undefined }));
+    expect(resolve).toHaveBeenCalledWith(ref, {});
+    expect(JSON.stringify(res)).not.toContain(PASSWORD);
+  });
+
+  it('lets SECRET_* errors through unchanged', async () => {
+    const notFound = new SecretError('SECRET_NOT_FOUND', 'No Keychain item');
+    vi.spyOn(defaultSecretResolver, 'resolve').mockRejectedValueOnce(notFound);
+    await expect(testFtpConnection(plainHost({ secretRef: 'keychain:navette.ftp/missing' }), options({ password: undefined }))).rejects.toBe(notFound);
+  });
+
+  it('a wrong password gives FTP_AUTH_FAILED and never appears in the error', async () => {
+    const wrong = 'Wr0ng-Ftp-Password-Never-Printed';
+    const err = await failure(testFtpConnection(plainHost(), options({ password: wrong })));
+    expect(err).toMatchObject({ code: 'FTP_AUTH_FAILED' });
+    expectNoSecret(err, wrong, PASSWORD);
+  });
+});
+
+describe('testFtpConnection: TLS', () => {
+  it('an unpinned self-signed certificate: FTP_TLS_UNTRUSTED with details, nothing pinned, no login', async () => {
+    const f = pinsFile();
+    const before = explicit.commands.length;
+    const err = await failure(testFtpConnection(ftpHost(), options({ tlsPinsFile: f })));
+    expect(err).toMatchObject({
+      code: 'FTP_TLS_UNTRUSTED',
+      details: { host: '127.0.0.1', port: explicit.port, fingerprint256: cert!.fingerprint256, subject: 'CN=ftp-wp.test', reason: 'self-signed' },
+    });
+    await expect(stat(f)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(explicit.commands.slice(before).some((c) => /^(USER|PASS)\b/.test(c))).toBe(false);
+    expectNoSecret(err, PASSWORD);
+  });
+
+  it('pinned: the tls block of the result, and the root inspection', async () => {
+    const res = await testFtpConnection(ftpHost(), options({ tlsPinsFile: await pinned(), protected: true }));
+    expect(res.tls).toMatchObject({ security: 'ftps-explicit', trust: 'pinned', fingerprint256: cert!.fingerprint256, subject: 'CN=ftp-wp.test' });
+    expect(res.tls.protocol).toMatch(/^TLSv1\.[23]$/);
+    expect(new Date(res.tls.validTo!).getTime()).toBeGreaterThan(Date.now());
+    expect(res.root).toEqual({ path: '/wp', exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] });
+  });
+
+  it('plain: trust none', async () => {
+    const res = await testFtpConnection(plainHost(), options());
+    expect(res.tls).toEqual({ security: 'plain', trust: 'none' });
+  });
+});
+
+describe('testFtpConnection: root inspection (MLST and LIST servers)', () => {
+  const both = async (root: string): Promise<unknown[]> => [
+    (await testFtpConnection(ftpHost({ root }), options({ tlsPinsFile: await pinned() }))).root,
+    (await testFtpConnection(plainHost({ root }), options())).root,
+  ];
+
+  it('normalizes the root; wp-config.php one level up counts', async () => {
+    for (const r of await both('/wp/')) expect(r).toEqual({ path: '/wp', exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] });
+    for (const r of await both('/nested/site')) expect(r).toEqual({ path: '/nested/site', exists: true, looksLikeWordPress: true, found: ['../wp-config.php', 'wp-includes', 'wp-content'] });
+  });
+
+  it('a missing root is a result; a file or an empty directory is not WordPress', async () => {
+    for (const r of await both('/missing')) expect(r).toEqual({ path: '/missing', exists: false, looksLikeWordPress: false, found: [] });
+    for (const r of await both('/file.txt')) expect(r).toEqual({ path: '/file.txt', exists: true, looksLikeWordPress: false, found: [] });
+    for (const r of await both('/empty')) expect(r).toEqual({ path: '/empty', exists: true, looksLikeWordPress: false, found: [] });
+  });
+});
+
+describe('testFtpConnection: timeouts and cancel', () => {
+  it('a server that never answers gives FTP_CONNECT_FAILED after timeoutMs', async () => {
+    const t0 = Date.now();
+    const err = await failure(testFtpConnection(plainHost({ port: silentPort }), options({ timeoutMs: 300 })));
+    expect(err).toMatchObject({ code: 'FTP_CONNECT_FAILED' });
+    expect(err.message).toMatch(/no answer within 0\.3 s/);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expectNoSecret(err, PASSWORD);
+  });
+
+  it('aborting while connecting gives FTP_CONNECT_FAILED (cancelled)', async () => {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 100);
+    const err = await failure(testFtpConnection(plainHost({ port: silentPort }), options({ signal: ac.signal })));
+    expect(err).toMatchObject({ code: 'FTP_CONNECT_FAILED' });
+    expect(err.message).toMatch(/cancelled/);
+  });
+
+  it('a refused connection gives FTP_CONNECT_FAILED', async () => {
+    const closed = createServer();
+    await new Promise<void>((resolve) => closed.listen(0, '127.0.0.1', resolve));
+    const freePort = (closed.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => closed.close(() => resolve()));
+    await expect(testFtpConnection(plainHost({ port: freePort }), options())).rejects.toMatchObject({ code: 'FTP_CONNECT_FAILED' });
+  });
+});

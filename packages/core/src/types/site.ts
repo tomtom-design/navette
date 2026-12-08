@@ -101,7 +101,34 @@ export const SftpHostSchema = z.object({
   allowInsecureHttp: z.boolean().optional(),
 });
 
-export const HostSchema = z.discriminatedUnion('type', [WpEngineHostSchema, SshHostSchema, SftpHostSchema]);
+/** FTP security: explicit FTPS (AUTH TLS, default), implicit FTPS (TLS from the first byte), or plain FTP (opt-in). */
+export const FtpSecuritySchema = z.enum(['ftps-explicit', 'ftps-implicit', 'plain']);
+
+export const FtpHostSchema = z
+  .object({
+    type: z.literal('ftp'),
+    host: z.string().min(1),
+    /** Default 21, or 990 for `ftps-implicit`. */
+    port: z.number().int().min(1).max(65535).optional(),
+    user: z.string().min(1),
+    root: AbsolutePathSchema,
+    /** Keychain / 1Password reference for the password (never the password itself). */
+    secretRef: z.string().min(1),
+    /** Public URL of the docroot, needed to reach the temporary PHP DB bridge. */
+    publicUrl: HttpUrlSchema,
+    /** Default `ftps-explicit`. Passive mode only; FTPS protects the data connections too (PROT P). */
+    security: FtpSecuritySchema.optional(),
+    /** Required for `security: 'plain'` (password and files unencrypted). Never honoured for a protected environment. */
+    allowInsecureFtp: z.boolean().optional(),
+    /** As for SFTP: allow a plain `http:` publicUrl on a non-loopback host (never for a protected environment). */
+    allowInsecureHttp: z.boolean().optional(),
+  })
+  .refine((h) => h.security !== 'plain' || h.allowInsecureFtp === true, {
+    message: "security 'plain' requires allowInsecureFtp: true",
+    path: ['allowInsecureFtp'],
+  });
+
+export const HostSchema = z.discriminatedUnion('type', [WpEngineHostSchema, SshHostSchema, SftpHostSchema, FtpHostSchema]);
 
 // ---------------------------------------------------------------------------
 // Environment
@@ -262,6 +289,7 @@ export type WpEngineGateway = z.infer<typeof WpEngineGatewaySchema>;
 export type WpEngineHost = z.infer<typeof WpEngineHostSchema>;
 export type SshHost = z.infer<typeof SshHostSchema>;
 export type SftpHost = z.infer<typeof SftpHostSchema>;
+export type FtpHost = z.infer<typeof FtpHostSchema>;
 export type Host = z.infer<typeof HostSchema>;
 export type CodeDeploy = z.infer<typeof CodeDeploySchema>;
 export type Environment = z.infer<typeof EnvironmentSchema>;

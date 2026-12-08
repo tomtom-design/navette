@@ -49,6 +49,10 @@ if [ "$FLAVOR" = ssh ]; then
   wp post create --post_status=publish --post_title="SSH Remote Beta Post" --post_content="Second SSH-only post." >/dev/null
   wp post create --post_type=page --post_status=publish --post_title="About SSH Remote" --post_name=about --post_content="About page of the SSH fake host." >/dev/null
   COLOR='60,120,220'
+elif [ "$FLAVOR" = ftp ]; then
+  wp post create --post_status=publish --post_title="FTP Remote Delta Post" --post_content="Only on the FTP remote." >/dev/null
+  wp post create --post_type=page --post_status=publish --post_title="About FTP Remote" --post_name=about --post_content="About page of the FTP fake host." >/dev/null
+  COLOR='60,200,120'
 else
   wp post create --post_status=publish --post_title="SFTP Remote Gamma Post" --post_content="Only on the SFTP remote." >/dev/null
   wp post create --post_type=page --post_status=publish --post_title="About SFTP Remote" --post_name=about --post_content="About page of the SFTP fake host." >/dev/null
