@@ -1,6 +1,7 @@
 import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, GitBranch, Lock, MoreHorizontal, Rocket, Server } from 'lucide-react';
 import { useState } from 'react';
 import { deployNoun } from '../../../shared/deploy';
+import { isInferredSiteUrl, siteUrlOf, siteUrlSourceNote } from '../../../shared/site-url';
 import type { Environment, EnvironmentHints, Site, SyncHistoryItem } from '../../../shared/types';
 import { openDeploy, openShell, openSync } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
@@ -53,14 +54,6 @@ export function isProtected(env: Environment): boolean {
   return env.protected ?? env.name === 'production';
 }
 
-export function displayUrl(env: Environment, hints?: EnvironmentHints): { url: string; inferred: boolean } | undefined {
-  if (env.url) return { url: env.url, inferred: false };
-  if (hints?.urlHint) return { url: hints.urlHint, inferred: true };
-  if (env.host.type === 'wpengine' && env.host.install) return { url: `https://${env.host.install}.wpenginepowered.com`, inferred: true };
-  if (env.host.type === 'sftp') return { url: env.host.publicUrl, inferred: false };
-  return undefined;
-}
-
 export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: Environment; last?: SyncHistoryItem; hints?: EnvironmentHints }) {
   const needsInstall = env.host.type === 'wpengine' && !env.host.install;
   const syncJob = useStore((s) => activeJobForSite(s, site.id, 'sync.'));
@@ -70,7 +63,10 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
   const cd = env.codeDeploy;
   const prot = isProtected(env);
   const tone = envTone(env.name);
-  const url = displayUrl(env, hints);
+  const wpePrimaryDomains = useStore((s) => s.wpePrimaryDomains[site.id]);
+  const wpePrimaryDomain = env.host.type === 'wpengine' && env.host.install ? wpePrimaryDomains?.[env.host.install] : undefined;
+  const url = siteUrlOf(env, { hints, wpePrimaryDomain });
+  const urlInferred = isInferredSiteUrl(url.source);
   const detail = hostDetail(env);
 
   return (
@@ -107,11 +103,11 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
             </>
           )}
         </div>
-        {url && !needsInstall && (
+        {url.url && !needsInstall && (
           <button
             onClick={() => void openShell({ kind: 'url', siteId: site.id, url: url.url })}
-            className="mt-1 flex max-w-full items-center gap-1 text-[13px] text-accent hover:underline"
-            title={url.inferred ? 'Inferred URL (set it in the environment settings)' : url.url}
+            className={cx('mt-1 flex max-w-full items-center gap-1 text-[13px] hover:underline', urlInferred ? 'text-fg-2' : 'text-accent')}
+            title={urlInferred ? `${siteUrlSourceNote(url.source)} (set it in the environment settings)` : url.url}
           >
             <span className="truncate">{hostOf(url.url)}</span>
             <ExternalLink className="size-3 shrink-0 opacity-70" strokeWidth={2} />

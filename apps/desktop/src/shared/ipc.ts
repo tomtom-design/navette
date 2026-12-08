@@ -44,6 +44,7 @@ const METHOD_TABLE = {
   'wpengine.installs': true,
   'wpengine.listInstalls': true,
   'wpengine.suggest': true,
+  'wpengine.primaryDomains': true,
   'connections.sshIdentity': true,
   'connections.chooseSshPublicKey': true,
   'connections.resetSshPublicKey': true,

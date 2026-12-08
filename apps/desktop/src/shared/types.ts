@@ -416,6 +416,12 @@ export interface NavetteService {
      * API: `status` says so.
      */
     suggest(siteId: string): Promise<WpeSiteSuggestionsView>;
+    /**
+     * Install → primary domain, for this site's own WP Engine environments that already have an install
+     * name (T55's Site URL inference). Reuses the suggestions' installs cache: never a fresh API call per
+     * render. `{}` when the API isn't configured, the lookup failed, or the site has no WP Engine installs.
+     */
+    primaryDomains(siteId: string): Promise<Record<string, string>>;
   };
   /** Settings > Connections: Navette's SSH identity. Paths are picked or reset in main only. */
   connections: {

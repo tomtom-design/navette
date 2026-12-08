@@ -201,6 +201,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'wpengine.listInstalls': none,
   // Suggestions are computed in main from the site and the API's install list: the site id only.
   'wpengine.suggest': id,
+  // T55: install → primary domain of this site's own WP Engine environments. The site id only.
+  'wpengine.primaryDomains': id,
   // Settings > Connections: no argument ever carries a path (the picker runs in main).
   'connections.sshIdentity': none,
   'connections.chooseSshPublicKey': none,

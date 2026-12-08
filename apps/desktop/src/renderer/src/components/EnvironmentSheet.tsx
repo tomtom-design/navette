@@ -4,6 +4,7 @@ import { candidatesFor, codeDeployOf, codeDeployProblem, codeLabel, draftOf, sam
 import type { CodeDeployCandidate, CodeDeployDetection, CodeDeployDraft } from '../../../shared/deploy';
 import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
 import type { SftpDraft, SftpSecretMode } from '../../../shared/sftp';
+import { siteUrlPrefill } from '../../../shared/site-url';
 import { sshIdentityOf, withSshIdentity } from '../../../shared/ssh-identity';
 import type { EnvSshIdentity, SshIdentityMode } from '../../../shared/ssh-identity';
 import type { EnvironmentInput, Host } from '../../../shared/types';
@@ -32,7 +33,16 @@ function isUrl(v: string): boolean {
 export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: string }) {
   const site = useStore((s) => s.sites.find((x) => x.id === siteId));
   const existing = site?.environments.find((e) => e.id === envId);
+  const hints = useStore((s) => s.hints[siteId]);
+  const wpePrimaryDomains = useStore((s) => s.wpePrimaryDomains[siteId]);
   const close = () => setState({ sheet: undefined });
+
+  /** The Site URL field's initial value and note: `env.url`, or the same URL the card shows while it's empty. */
+  const prefill = useMemo(() => {
+    if (!existing) return { url: '', note: undefined };
+    const wpePrimaryDomain = existing.host.type === 'wpengine' && existing.host.install ? wpePrimaryDomains?.[existing.host.install] : undefined;
+    return siteUrlPrefill(existing, { hints: hints?.[existing.id], wpePrimaryDomain });
+  }, [existing, hints, wpePrimaryDomains]);
 
   const taken = useMemo(() => new Set(site?.environments.filter((e) => e.id !== envId).map((e) => e.name)), [site, envId]);
   const firstFree = NAMES.find((n) => !taken.has(n)) ?? 'custom';
@@ -57,7 +67,10 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
   const [testOutcome, setTestOutcome] = useState<SftpTestOutcome>({ kind: 'idle' });
   /** `ssh.identity` as set on the environment (undefined: the host type's default). */
   const [identity, setIdentity] = useState<SshIdentityMode | undefined>(h && h.type !== 'sftp' ? h.ssh?.identity : undefined);
-  const [url, setUrl] = useState(existing?.url ?? '');
+  const [url, setUrl] = useState(prefill.url);
+  /** The source note (below the field) disappears the moment the user edits it. */
+  const [urlTouched, setUrlTouched] = useState(false);
+  const urlSourceNote = urlTouched ? undefined : prefill.note;
   const name = nameChoice === 'custom' ? customName.trim().toLowerCase() : nameChoice;
   const [prot, setProt] = useState<boolean>(existing?.protected ?? name === 'production');
   const portNum = port ? Number(port) : undefined;
@@ -406,7 +419,16 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
           </FormRow>
         )}
         <FormRow label="Site URL" hint="Used for search-replace. Leave empty to read it from the remote at the first sync.">
-          <TextField mono value={url} onChange={(e) => setUrl(e.target.value.trim())} placeholder="https://www.example.com" />
+          <TextField
+            mono
+            value={url}
+            onChange={(e) => {
+              setUrl(e.target.value.trim());
+              setUrlTouched(true);
+            }}
+            placeholder="https://www.example.com"
+          />
+          {urlSourceNote && <div className="mt-1 text-[11.5px] text-fg-3">{urlSourceNote}</div>}
         </FormRow>
         <FormRow label="Protection">
           <div className="flex items-center gap-2.5">

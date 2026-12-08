@@ -73,6 +73,12 @@ export interface State {
   /** GitHub Actions runs of the site's git-deployed environments (Recent Syncs), loaded on demand. */
   deployRuns: Record<string, DeployRunsState>;
   hints: Record<string, SiteHints>;
+  /**
+   * WP Engine install → primary domain, for a site's own WP Engine environments only (loaded with the
+   * site view, best effort: absent when the API isn't configured or the lookup failed). Feeds
+   * `siteUrlOf`'s `wpe-primary-domain` source; never fetched per render.
+   */
+  wpePrimaryDomains: Record<string, Record<string, string>>;
   /** Active theme per site (loaded with the site view). */
   themes: Record<string, SiteThemeInfo>;
   /** WP Engine environment suggestions of sites without environments (loaded with the site view). */
@@ -111,6 +117,7 @@ let state: State = {
   history: {},
   deployRuns: {},
   hints: {},
+  wpePrimaryDomains: {},
   themes: {},
   wpeSuggestions: {},
   search: '',

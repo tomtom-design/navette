@@ -156,6 +156,16 @@ function hostOf(url: string | undefined): string | undefined {
   }
 }
 
+/**
+ * Vanity primary domains for a couple of installs whose WP Engine primary domain isn't the guessed
+ * `<install>.wpenginepowered.com` (T55 showcase: Café du Port's staging environment has no `url`, so
+ * with the demo WP Engine API connected its card and sheet read "Primary domain from the WP Engine
+ * API" instead of guessing).
+ */
+const VANITY_PRIMARY_DOMAINS: Record<string, string> = {
+  cafeduportstg: 'staging.cafeduport.com',
+};
+
 /** Three installs (production, staging, development) per WP Engine site id found in the registry. */
 export function demoInstalls(sites: Site[]): WpeInstall[] {
   const out = new Map<string, WpeInstall>();
@@ -178,7 +188,7 @@ export function demoInstalls(sites: Site[]): WpeInstall[] {
           environment,
           siteId,
           siteName: site.name,
-          primaryDomain: custom ?? `${name}.wpenginepowered.com`,
+          primaryDomain: custom ?? VANITY_PRIMARY_DOMAINS[name] ?? `${name}.wpenginepowered.com`,
           cname: `${name}.wpengine.com`,
           phpVersion: '8.2',
           status: 'active',

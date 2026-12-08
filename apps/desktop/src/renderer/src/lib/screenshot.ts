@@ -14,7 +14,7 @@ import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES, shotPathAliases } from '.
 import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import type { UpdateState, UpdateStatus } from '../../../shared/updates';
-import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, refreshSites, selectSite } from './actions';
+import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
 import { api } from './api';
 import { setPathAliases } from './format';
 import { getState, setState, waitForJob } from './store';
@@ -111,7 +111,7 @@ async function ensureStopped(site: Site): Promise<boolean> {
 async function show(site: Site | undefined): Promise<void> {
   if (!site) return;
   selectSite(site.id);
-  await Promise.all([loadHistory(site.id), loadHints(site.id)]);
+  await Promise.all([loadHistory(site.id), loadHints(site.id), loadWpePrimaryDomains(site.id)]);
   // The theme card loads on its own: wait until it has an answer.
   await waitFor(() => !!document.querySelector('[data-theme-card]:not([data-theme-card="loading"])'), 4000);
 }

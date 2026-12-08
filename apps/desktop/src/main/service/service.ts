@@ -591,6 +591,22 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           return { siteId: site.id, status: suggestStatus(err), suggestions: [] };
         }
       },
+      primaryDomains: async (siteId) => {
+        const site = await requireSite(siteId);
+        const ownInstalls = new Set(site.environments.flatMap((e) => (e.host.type === 'wpengine' && e.host.install ? [e.host.install] : [])));
+        if (ownInstalls.size === 0) return {}; // no WP Engine install on this site: no API call
+        try {
+          const found = await suggestInstalls();
+          const out: Record<string, string> = {};
+          for (const i of found) {
+            const domain = ownInstalls.has(i.name) ? i.primaryDomain ?? i.cname : undefined;
+            if (domain) out[i.name] = domain;
+          }
+          return out;
+        } catch {
+          return {}; // not configured, or the API failed: skip this source silently
+        }
+      },
     },
 
     connections,

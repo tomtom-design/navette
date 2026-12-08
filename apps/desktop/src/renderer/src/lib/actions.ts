@@ -85,6 +85,7 @@ export function selectSite(id: string): void {
   setState({ selectedSiteId: id });
   void loadHistory(id);
   void loadHints(id);
+  void loadWpePrimaryDomains(id);
 }
 
 export async function loadHistory(siteId: string): Promise<void> {
@@ -124,6 +125,20 @@ export async function loadHints(siteId: string): Promise<void> {
     setState((s) => ({ hints: { ...s.hints, [siteId]: hints } }));
   } catch {
     // hints are best effort
+  }
+}
+
+/**
+ * Install → primary domain of this site's own WP Engine environments (T55's Site URL inference). Main
+ * reuses its installs cache, so this is cheap to call again when a site is shown; never throws (`{}`
+ * when the API isn't configured or the lookup failed).
+ */
+export async function loadWpePrimaryDomains(siteId: string): Promise<void> {
+  try {
+    const domains = await api.wpengine.primaryDomains(siteId);
+    setState((s) => ({ wpePrimaryDomains: { ...s.wpePrimaryDomains, [siteId]: domains } }));
+  } catch {
+    // best effort: the card/sheet fall back to the next source
   }
 }
 

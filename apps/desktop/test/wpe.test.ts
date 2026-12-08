@@ -319,6 +319,32 @@ describe('install resolution (needsInstall environments)', () => {
   });
 });
 
+describe('wpengine.primaryDomains (T55: install → primary domain for Site URL inference)', () => {
+  it('maps only this site’s own installs, falling back to cname, and never calls the API without one', async () => {
+    const t = await realSetup();
+    // No WP Engine API configured yet, but also nothing to look up for a fresh SSH-only site: no call either way.
+    await t.registry.addSites([siteInput(t.fx, 'ssh-only', [{ id: 'e1', name: 'production', host: { type: 'ssh', host: 'h.example', user: 'u', root: '/var/www' } }])]);
+    const before = t.calls.length;
+    expect(await t.service.wpengine.primaryDomains('site_ssh-only')).toEqual({});
+    expect(t.calls.length).toBe(before);
+    // site_acme has an install (env_prod → acme): not configured yet, so the lookup fails silently.
+    expect(await t.service.wpengine.primaryDomains('site_acme')).toEqual({});
+
+    await t.service.wpengine.saveRefs(REFS);
+    // Link env_stg to acmestg (cname only, no primary_domain) so both fallback paths are covered.
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { host: { type: 'wpengine', wpeSiteId: 'wpe-site-1', install: 'acmestg' } } }] });
+    // otherprod belongs to a different WP Engine site and must never show up here.
+    expect(await t.service.wpengine.primaryDomains('site_acme')).toEqual({ acme: 'acme.example', acmestg: 'acmestg.wpengine.com' });
+  });
+
+  it('skips the source silently when the API call fails', async () => {
+    const t = await realSetup();
+    await t.service.wpengine.saveRefs(REFS);
+    t.mode.current = 401;
+    expect(await t.service.wpengine.primaryDomains('site_acme')).toEqual({});
+  });
+});
+
 describe('no secret crosses IPC', () => {
   it('serializes every WP Engine response, error, job event and settings file without the password', async () => {
     const t = await realSetup();
@@ -395,6 +421,17 @@ describe('demo backend (fake accounts and installs, nothing real)', () => {
       ['harborbakerstg', 'staging', 'harborbakerstg.wpenginepowered.com'],
       ['harborbakerdev', 'development', 'harborbakerdev.wpenginepowered.com'],
     ]);
+  });
+
+  it('gives a vanity primary domain to a named install (T55 demo showcase: no env.url, so the WP Engine API becomes the source)', () => {
+    const site = {
+      ...siteInput({ sitesDir: '/x' } as never, 'cafe-du-port', [withSiteId(wpeEnv('e1', 'production', 'cafeduport'), 's1'), withSiteId(wpeEnv('e2', 'staging', 'cafeduportstg'), 's1')]),
+      slug: 'cafe-du-port',
+    };
+    const installs = demoInstalls([site as never]);
+    expect(installs.find((i) => i.name === 'cafeduportstg')?.primaryDomain).toBe('staging.cafeduport.com');
+    // Other installs still fall back to the usual guess.
+    expect(installs.find((i) => i.name === 'cafeduport')?.primaryDomain).toBe('cafeduport.wpenginepowered.com');
   });
 
   it('plans and runs the WP Engine backup point and cache purge of a push', async () => {

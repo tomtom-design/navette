@@ -49,10 +49,11 @@ import type { StartThenPlanState } from '../lib/start-then-plan';
 import { activeJobForSite, getState, setState, useStore, waitForJob } from '../lib/store';
 import type { State } from '../lib/store';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
+import { siteUrlOf } from '../../../shared/site-url';
 import { sshIdentityProblem } from '../../../shared/ssh-identity';
 import { ConfirmPhrase, phraseConfirmed } from './Confirmation';
 import { SshIdentityErrorBanner } from './ConnectionsTab';
-import { displayUrl, envDotClass, hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
+import { envDotClass, hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
 import { HostKeyChanged, ProblemBox } from './SftpParts';
 import { Button, Checkbox, CloseButton, cx, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch } from './ui';
 
@@ -112,6 +113,7 @@ export function SyncSheet({
 }) {
   const site = useStore((s) => s.sites.find((x) => x.id === siteId));
   const hints = useStore((s) => s.hints[siteId]);
+  const wpePrimaryDomains = useStore((s) => s.wpePrimaryDomains[siteId]);
   const runtimeState = useStore((s) => s.statuses[siteId]?.state);
   const setupState = useStore((s) => s.setup[siteId]);
   const startJob = useStore((s) => activeStartJob(s, siteId));
@@ -292,7 +294,14 @@ export function SyncSheet({
           env={env}
           direction={direction}
           dangerous={dangerous}
-          urlHint={env ? displayUrl(env, hints?.[env.id])?.url : undefined}
+          urlHint={
+            env
+              ? siteUrlOf(env, {
+                  hints: hints?.[env.id],
+                  wpePrimaryDomain: env.host.type === 'wpengine' && env.host.install ? wpePrimaryDomains?.[env.host.install] : undefined,
+                }).url || undefined
+              : undefined
+          }
           localState={starting ? 'starting' : cannotStart ? 'not-set-up' : needsStart ? (runtimeState === 'paused' ? 'paused' : 'stopped') : undefined}
         />
       </div>
