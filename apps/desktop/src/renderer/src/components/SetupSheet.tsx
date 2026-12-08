@@ -18,6 +18,7 @@ import type { AdoptPlan, LocalDbSource, SetupOptions } from '../../../shared/ado
 import type { JobEvent, JobSnapshot, Site } from '../../../shared/types';
 import { openActivity, openShell } from '../lib/actions';
 import { api, ApiError, errorMessage } from '../lib/api';
+import { PLAN_DEBOUNCE_MS, usePlanner } from '../lib/debounced-plan';
 import { bytes, capitalize, count, hostOf, shortDate, tildify } from '../lib/format';
 import { activeJobForSite, setState, useStore } from '../lib/store';
 import { Banner, Endpoint } from './SyncSheet';
@@ -87,36 +88,32 @@ export function SetupSheet({ siteId, reimport: reimportProp }: { siteId: string;
   const nameProblem = reimport ? undefined : folderNameProblem(folderName);
   const alreadySetUp = (plan?.setup ?? setupState) === 'set-up';
 
-  // Dry run on open and after every change (the folder name is debounced while typing).
-  const seq = useRef(0);
+  // Dry run on open and after every change, once typing pauses (the folder name); only the latest
+  // request's answer counts. While it runs the plan on screen is stale (Set Up Site waits), but the
+  // form stays as it is: the folder name keeps focus and caret.
+  const planner = usePlanner<{ siteId: string; opts: SetupOptions }, AdoptPlan>({
+    run: (r) => api.setup.plan(r.siteId, r.opts),
+    onResult: (p) => {
+      setPlan(p);
+      setPlanError(undefined);
+      setPlanning(false);
+    },
+    onError: (err) => {
+      setPlanError(describeError(err));
+      setPlanning(false);
+    },
+  });
   const firstPlan = useRef(true);
   useEffect(() => {
     if (nameProblem) {
+      planner.cancel();
       setPlanning(false);
       return;
     }
-    const mine = ++seq.current;
     setPlanning(true);
-    const opts: SetupOptions = { dbSource, ...(reimport ? {} : { folderName }) };
-    const delay = firstPlan.current ? 0 : 320;
+    planner.request({ siteId, opts: { dbSource, ...(reimport ? {} : { folderName }) } }, firstPlan.current ? 0 : PLAN_DEBOUNCE_MS);
     firstPlan.current = false;
-    const t = setTimeout(() => {
-      api.setup.plan(siteId, opts).then(
-        (p) => {
-          if (mine !== seq.current) return;
-          setPlan(p);
-          setPlanError(undefined);
-          setPlanning(false);
-        },
-        (err: unknown) => {
-          if (mine !== seq.current) return;
-          setPlanError(describeError(err));
-          setPlanning(false);
-        },
-      );
-    }, delay);
-    return () => clearTimeout(t);
-  }, [siteId, folderName, dbSource, reimport, nameProblem, planKey]);
+  }, [planner, siteId, folderName, dbSource, reimport, nameProblem, planKey]);
 
   const run = async () => {
     setSubmitting(true);
@@ -145,7 +142,7 @@ export function SetupSheet({ siteId, reimport: reimportProp }: { siteId: string;
   const blockers = plan?.blockers ?? [];
   // "<destination> already exists" is shown under the folder name field instead.
   const shownBlockers = blockers.filter((b) => !(plan?.copy?.destinationExists && b.startsWith(plan.copy.destination)));
-  const canRun = !!plan && !planning && !nameProblem && blockers.length === 0 && (!alreadySetUp || reimport) && !submitting;
+  const canRun = !!plan && !planning && !planError && !nameProblem && blockers.length === 0 && (!alreadySetUp || reimport) && !submitting;
   const showAlreadySetUp = phase === 'configure' && alreadySetUp && !reimport;
   const title = reimport ? 'Re-import Database from Local' : 'Set Up in Navette';
 
@@ -181,23 +178,32 @@ export function SetupSheet({ siteId, reimport: reimportProp }: { siteId: string;
         <AlreadySetUp site={site} onReimport={() => setReimport(true)} />
       ) : phase === 'configure' ? (
         <div className="scroll-thin min-h-0 flex-1 space-y-5 overflow-y-auto px-5 py-4" data-setup-plan={plan ? 'ready' : 'loading'}>
-          {planError ? (
-            <ErrorBox message={planError.message} code={planError.code} />
-          ) : !plan ? (
-            <div className="flex min-h-[260px] items-center justify-center gap-2 text-[12.5px] text-fg-2">
-              <Spinner /> Measuring the site…
-            </div>
+          {!plan ? (
+            planError ? (
+              <ErrorBox message={planError.message} code={planError.code} />
+            ) : (
+              <div className="flex min-h-[260px] items-center justify-center gap-2 text-[12.5px] text-fg-2">
+                <Spinner /> Measuring the site…
+              </div>
+            )
           ) : (
             <>
-              {(shownBlockers.length > 0 || plan.warnings.length > 0 || runError) && (
+              {/* A failed re-plan shows above the form, never instead of it (the folder name keeps its focus). */}
+              {(planError || shownBlockers.length > 0 || plan.warnings.length > 0 || runError) && (
                 <div className="space-y-2">
                   {runError && <ErrorBox message={runError.message} code={runError.code} />}
-                  {shownBlockers.map((b, i) => (
-                    <Banner key={`b${i}`} level="danger" message={capitalize(b)} />
-                  ))}
-                  {plan.warnings.map((w, i) => (
-                    <Banner key={`w${i}`} level={reimport ? 'danger' : 'warn'} message={capitalize(w)} />
-                  ))}
+                  {planError ? (
+                    <ErrorBox message={planError.message} code={planError.code} />
+                  ) : (
+                    <>
+                      {shownBlockers.map((b, i) => (
+                        <Banner key={`b${i}`} level="danger" message={capitalize(b)} />
+                      ))}
+                      {plan.warnings.map((w, i) => (
+                        <Banner key={`w${i}`} level={reimport ? 'danger' : 'warn'} message={capitalize(w)} />
+                      ))}
+                    </>
+                  )}
                 </div>
               )}
               {!reimport && plan.copy && (

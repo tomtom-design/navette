@@ -27,6 +27,7 @@ import type { SshIdentityMode } from '../../../shared/ssh-identity';
 import type { EnvironmentInput, Host, JobEvent, JobSnapshot, WpeInstallChoice } from '../../../shared/types';
 import { isEmail } from '../../../shared/wpe';
 import { api, ApiError, errorMessage } from '../lib/api';
+import { PLAN_DEBOUNCE_MS, usePlanner } from '../lib/debounced-plan';
 import { openActivity, openShell, refreshSites, selectSite } from '../lib/actions';
 import { bytes, capitalize, count, hostOf, tildify } from '../lib/format';
 import { isActive, setState, useStore } from '../lib/store';
@@ -45,7 +46,7 @@ interface Failure {
 }
 
 const ENV_NAMES: readonly EnvName[] = ['production', 'staging', 'development'];
-/** Stable: the Sheet refocuses its autofocus target whenever onClose changes. */
+/** Closes the sheet. */
 const closeSheet = () => setState({ sheet: undefined });
 const describe = (err: unknown): Failure => ({ message: errorMessage(err), ...(err instanceof ApiError && err.code ? { code: err.code } : {}) });
 
@@ -154,45 +155,41 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
   }, [formProblem, php, database, name, slug, folderName, webserver, mode, locale, adminUser, adminEmail, environment]);
   const draftKey = draft ? JSON.stringify(draft) : '';
 
-  // Plan on open (once the runtime choices are in) and again after every change, debounced while typing.
-  const seq = useRef(0);
+  // Plan on open (once the runtime choices are in) and again after every change, once typing pauses;
+  // only the latest request's answer counts. The form stays as it is meanwhile (fields keep focus).
+  const planner = usePlanner<NewSiteDraft, NewSitePlanView>({
+    run: (d) => api.sites.planNew(d),
+    onResult: (p) => {
+      setPlan(p);
+      setPlanError(undefined);
+      setPlanning(false);
+    },
+    onError: (err) => {
+      setPlanError(describe(err));
+      setPlanning(false);
+    },
+  });
   const firstPlan = useRef(true);
   useEffect(() => {
     if (!draft || jobId) {
-      seq.current++;
+      planner.cancel();
       setPlanning(false);
       return;
     }
-    const mine = ++seq.current;
     setPlanning(true);
-    const delay = firstPlan.current ? 0 : 320;
+    planner.request(draft, firstPlan.current ? 0 : PLAN_DEBOUNCE_MS);
     firstPlan.current = false;
-    const t = setTimeout(() => {
-      api.sites.planNew(draft).then(
-        (p) => {
-          if (mine !== seq.current) return;
-          setPlan(p);
-          setPlanError(undefined);
-          setPlanning(false);
-        },
-        (err: unknown) => {
-          if (mine !== seq.current) return;
-          setPlanError(describe(err));
-          setPlanning(false);
-        },
-      );
-    }, delay);
-    return () => clearTimeout(t);
     // draftKey stands for the draft (a new object on every render of the same values).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey, planKey, jobId]);
+  }, [planner, draftKey, planKey, jobId]);
 
   const current = plan && draft && !planning ? plan : undefined;
   const blockers = current?.blockers ?? [];
   const folderTaken = current?.suggestedFolderName ? blockers.find((b) => b.startsWith(current.root)) : undefined;
   const slugTaken = blockers.find((b) => b.includes(`slug "${slug}"`) || b.includes(`project named "${slug}"`));
   const shownBlockers = blockers.filter((b) => b !== folderTaken && b !== slugTaken);
-  const canCreate = !!current && blockers.length === 0 && !pwProblem && !submitting;
+  // After a failed re-plan the plan on screen is an older one: never create from it.
+  const canCreate = !!current && !planError && blockers.length === 0 && !pwProblem && !submitting;
 
   const create = async (planId: string) => {
     setSubmitting(true);

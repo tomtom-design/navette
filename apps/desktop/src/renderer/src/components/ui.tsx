@@ -312,19 +312,35 @@ export function Sheet({
   label: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  // Callers may pass a new onClose on every render: nothing below depends on its identity.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
-    // Focus the designated control, else the dialog itself (no stray focus ring on the first button).
-    const target = ref.current?.querySelector<HTMLElement>('[data-autofocus]') ?? ref.current;
-    target?.focus({ preventScroll: true });
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, []);
+  // Focus the designated control (enabled), else the dialog itself (no stray focus ring on the first
+  // button): when the sheet opens, then only while no control in it has the focus (its control was
+  // removed or disabled by a phase change). A field being typed in keeps focus and caret through
+  // every re-render (T46: the folder name lost them on each keystroke and plan).
+  const opened = useRef(false);
+  useEffect(() => {
+    const root = ref.current;
+    if (!root) return;
+    const active = document.activeElement;
+    if (opened.current && active && active !== document.body && active !== root) return;
+    opened.current = true;
+    const target = root.querySelector<HTMLElement>('[data-autofocus]:not(:disabled)') ?? root;
+    if (target !== active) target.focus({ preventScroll: true });
+  });
   return (
     <div className="anim-fade fixed inset-0 z-40 flex items-start justify-center bg-[var(--overlay)] pt-[46px]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div

@@ -2,8 +2,9 @@
  * Smoke suite over the built app (demo engines, scratch data). Targets roles and accessible names
  * only; each test sets up the state it needs, so tests can run alone (`-g`).
  */
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { expect, resetUi, test } from './fixtures.ts';
+import type { Navette } from './fixtures.ts';
 import { debugState } from './lib/app.ts';
 import { formatReport } from './lib/visibility.ts';
 
@@ -26,6 +27,114 @@ async function ensureRuntime(page: Page, want: 'running' | 'stopped'): Promise<v
   await expect(toolbar(page, 'Start').or(toolbar(page, 'Stop'))).toBeVisible();
   if (await toolbar(page, from).isVisible()) await toolbar(page, from).click();
   await expect(toolbar(page, to)).toBeVisible({ timeout: 20_000 });
+}
+
+/** A call through the preload bridge (window.navette), unwrapped. */
+async function bridge<T>(page: Page, method: string, args: unknown[]): Promise<T> {
+  const res = await page.evaluate(
+    async ([m, a]) => {
+      const [ns, name] = m.split('.') as [string, string];
+      const b = (globalThis as unknown as { navette: Record<string, Record<string, (...x: unknown[]) => Promise<unknown>>> }).navette;
+      return (await b[ns]![name]!(...a)) as { ok: boolean; value?: unknown; error?: { message: string } };
+    },
+    [method, args] as [string, unknown[]],
+  );
+  if (!res.ok) throw new Error(`${method}: ${res.error?.message}`);
+  return res.value as T;
+}
+
+/** A plan as the scripted handler rewrites it: Set Up's (copy.destination) or New Site's (root). */
+type PlanTemplate = Record<string, unknown> & { root?: string; copy?: Record<string, unknown> & { destination: string } };
+type PlanChannel = 'navette:setup.plan' | 'navette:sites.planNew';
+
+/**
+ * Plan requests answered in main (webContents.ipc wins over ipcMain), after `latencyMs`: each
+ * request's folder name is recorded; a name ending in -taken gets the "folder exists" blocker,
+ * -boom an error, any other the template plan moved to that folder.
+ */
+async function scriptPlans(navette: Navette, channel: PlanChannel, template: PlanTemplate, latencyMs: number): Promise<void> {
+  await navette.app.evaluate(
+    ({ BrowserWindow }, s) => {
+      const calls: string[] = [];
+      (globalThis as { __e2ePlanCalls?: string[] }).__e2ePlanCalls = calls;
+      BrowserWindow.getAllWindows()[0]!.webContents.ipc.handle(s.channel, async (_event, ...args: unknown[]) => {
+        const setup = s.channel === 'navette:setup.plan';
+        const folder = String((args[setup ? 1 : 0] as { folderName?: string } | undefined)?.folderName);
+        calls.push(folder);
+        await new Promise((r) => setTimeout(r, s.latencyMs));
+        if (folder.endsWith('-boom')) return { ok: false, error: { name: 'NavetteError', code: 'E2E_PLAN_FAILED', message: `cannot plan ${folder} (e2e)` } };
+        const t = s.template;
+        const at = setup ? t.copy!.destination : t.root!;
+        const dest = `${at.slice(0, at.lastIndexOf('/'))}/${folder}`;
+        const taken = folder.endsWith('-taken');
+        const blockers = taken ? [`${dest} already exists: use another folder name, e.g. ${folder}-2`] : [];
+        const suggested = taken ? { suggestedFolderName: `${folder}-2` } : {};
+        const value = setup
+          ? { ...t, approot: dest, blockers, copy: { ...t.copy, destination: dest, destinationExists: taken, ...suggested } }
+          : { ...t, root: dest, blockers, ...suggested };
+        return { ok: true, value };
+      });
+    },
+    { channel, template, latencyMs },
+  );
+}
+
+async function unscriptPlans(navette: Navette, channel: PlanChannel): Promise<void> {
+  await navette.app.evaluate(({ BrowserWindow }, ch) => BrowserWindow.getAllWindows()[0]?.webContents.ipc.removeHandler(ch), channel);
+}
+
+/** Folder names of the plan requests answered by scriptPlans, oldest first (`clear` empties the list). */
+async function planCalls(navette: Navette, clear = false): Promise<string[]> {
+  return navette.app.evaluate((_electron, empty) => {
+    const calls = (globalThis as { __e2ePlanCalls?: string[] }).__e2ePlanCalls ?? [];
+    return empty ? calls.splice(0) : [...calls];
+  }, clear);
+}
+
+/** The parts of an <input> the checks read (e2e/ has no DOM lib). */
+interface InputLike {
+  dataset: Record<string, string | undefined>;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+}
+
+/** The same input element (marked before typing), enabled, focused, holding `value`, caret at its end. */
+async function expectFieldKept(field: Locator, value: string): Promise<void> {
+  await expect(field).toBeFocused();
+  await expect(field).toBeEditable();
+  await expect(field).toHaveValue(value);
+  const state = await field.evaluate((el) => {
+    const input = el as unknown as InputLike;
+    return [input.dataset.e2eNode, input.selectionStart, input.selectionEnd];
+  });
+  expect(state).toEqual(['kept', value.length, value.length]);
+}
+
+/**
+ * T46: types `text` at the end of the folder name, quickly (25 ms a key). Focus and caret stay in
+ * the same field while the check is pending and after its answer (`answered` shows); exactly one
+ * plan request goes out, with the whole name, once typing pauses.
+ */
+async function typeFolderName(page: Page, navette: Navette, sheet: Locator, text: string, answered?: Locator): Promise<void> {
+  const field = sheet.getByRole('textbox', { name: 'Folder name' });
+  const value = (await field.inputValue()) + text;
+  await field.evaluate((el) => {
+    (el as unknown as InputLike).dataset.e2eNode = 'kept'; // a re-mounted input would come back without it
+  });
+  await field.focus();
+  await field.press('End');
+  await planCalls(navette, true);
+  await page.keyboard.type(text, { delay: 25 });
+  const checking = sheet.getByText('Checking…').first();
+  await expect(checking).toBeVisible(); // pending: shown next to the field, which stays as it is
+  await expectFieldKept(field, value);
+  await expect.poll(() => planCalls(navette)).toEqual([value]);
+  await expect(checking).toBeHidden();
+  if (answered) await expect(answered).toBeVisible();
+  await expectFieldKept(field, value);
+  await page.waitForTimeout(600); // longer than the debounce: nothing else goes out
+  expect(await planCalls(navette)).toEqual([value]);
+  await expectFieldKept(field, value);
 }
 
 test.beforeEach(async ({ page }) => {
@@ -253,6 +362,53 @@ test('new site: a blank WordPress is planned, created (demo) and shown in Navett
   await sheet.getByRole('button', { name: 'Show in Navette' }).click();
   await expect(sheet).toBeHidden();
   await expect(main(page).getByRole('heading', { level: 1, name: 'Maple Street Florist' })).toBeVisible();
+});
+
+test('set up: the folder name keeps focus while it is checked, once typing pauses, also on a blocker or an error (T46)', async ({ page, navette }) => {
+  const harborId = async () => (await debugState<{ sites: Array<{ id: string; slug: string }> }>(page))?.sites.find((s) => s.slug === 'harbor-bakery')?.id;
+  if (!(await harborId())) await bridge(page, 'import.applyLocal', [['e2eHarbor01']]);
+  await expect.poll(harborId).toBeTruthy();
+  const template = await bridge<PlanTemplate>(page, 'setup.plan', [await harborId(), {}]);
+  await scriptPlans(navette, 'navette:setup.plan', template, 300);
+  try {
+    await sidebar(page).getByRole('button', { name: /^Harbor Bakery/ }).click();
+    await main(page).getByRole('button', { name: 'Set Up in Navette…' }).first().click();
+    const sheet = page.getByRole('dialog', { name: 'Set Up in Navette · Harbor Bakery' });
+    const setUp = sheet.getByRole('button', { name: 'Set Up Site' });
+    await expect(sheet.getByRole('textbox', { name: 'Folder name' })).toHaveValue('harbor-bakery');
+    await expect(setUp).toBeEnabled();
+
+    await typeFolderName(page, navette, sheet, '-shop');
+    await expect(setUp).toBeEnabled();
+    await typeFolderName(page, navette, sheet, '-taken', sheet.getByText('This folder already exists. Navette never overwrites it.'));
+    await expect(setUp).toBeDisabled();
+    await typeFolderName(page, navette, sheet, '-boom', sheet.getByText('cannot plan harbor-bakery-shop-taken-boom (e2e)'));
+    await expect(setUp).toBeDisabled();
+  } finally {
+    await unscriptPlans(navette, 'navette:setup.plan');
+  }
+});
+
+test('new site: the folder name keeps focus while it is checked, once typing pauses, also on a blocker or an error (T46)', async ({ page, navette }) => {
+  const template = await bridge<PlanTemplate>(page, 'sites.planNew', [{ name: 'Focus Check', source: { kind: 'blank', admin: { user: 'admin', email: 'you@example.com' } } }]);
+  await scriptPlans(navette, 'navette:sites.planNew', template, 300);
+  try {
+    await sidebar(page).getByRole('button', { name: 'New Site… (⌘N)' }).click();
+    const sheet = page.getByRole('dialog', { name: 'New Site' });
+    const create = sheet.getByRole('button', { name: 'Create Site' });
+    await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Focus Check');
+    await expect(sheet.getByRole('textbox', { name: 'Folder name' })).toHaveValue('focus-check');
+    await expect(create).toBeEnabled();
+
+    await typeFolderName(page, navette, sheet, '-shop');
+    await expect(create).toBeEnabled();
+    await typeFolderName(page, navette, sheet, '-taken', sheet.getByText('This folder already exists.'));
+    await expect(create).toBeDisabled();
+    await typeFolderName(page, navette, sheet, '-boom', sheet.getByText('cannot plan focus-check-shop-taken-boom (e2e)'));
+    await expect(create).toBeDisabled();
+  } finally {
+    await unscriptPlans(navette, 'navette:sites.planNew');
+  }
 });
 
 test('git deploy: the detected theme deploy is saved on staging, previewed and deployed (demo)', async ({ page }) => {

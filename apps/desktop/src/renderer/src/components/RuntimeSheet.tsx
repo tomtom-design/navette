@@ -27,6 +27,7 @@ import type {
 import type { JobSnapshot, Site } from '../../../shared/types';
 import { openActivity, openShell } from '../lib/actions';
 import { api, ApiError, errorMessage } from '../lib/api';
+import { PLAN_DEBOUNCE_MS, usePlanner } from '../lib/debounced-plan';
 import { capitalize, plural } from '../lib/format';
 import { setState, useStore } from '../lib/store';
 import { Field, readProgress, Section, StepList } from './SetupSheet';
@@ -118,41 +119,40 @@ export function RuntimeSheet({ siteId, mode: initialMode }: { siteId: string; mo
           : 'failed'
       : 'configure';
 
-  // Read-only plan after every change (debounced: typing a hostname, clicking through versions).
-  const seq = useRef(0);
+  // Read-only plan after every change, once typing pauses (a hostname, clicking through versions);
+  // only the latest request's answer counts.
+  const planner = usePlanner<{ siteId: string; change: RuntimeChange }, RuntimeChangePlanView>({
+    run: (r) => api.runtime.planChange(r.siteId, r.change),
+    onResult: (p) => {
+      setPlan(p);
+      setPlanError(undefined);
+      setPlanning(false);
+    },
+    onError: (err) => {
+      setPlan(undefined);
+      setPlanError(describeError(err));
+      setPlanning(false);
+    },
+  });
   const firstPlan = useRef(true);
   useEffect(() => {
-    if (phase !== 'configure') return;
-    const mine = ++seq.current;
+    if (phase !== 'configure') {
+      planner.cancel();
+      return;
+    }
     if (hostProblem || noop) {
+      planner.cancel();
       setPlan(undefined);
       setPlanError(undefined);
       setPlanning(false);
       return;
     }
     setPlanning(true);
-    const delay = firstPlan.current ? 0 : 300;
+    planner.request({ siteId, change: JSON.parse(changeKey) as RuntimeChange }, firstPlan.current ? 0 : PLAN_DEBOUNCE_MS);
     firstPlan.current = false;
-    const t = setTimeout(() => {
-      api.runtime.planChange(siteId, JSON.parse(changeKey) as RuntimeChange).then(
-        (p) => {
-          if (mine !== seq.current) return;
-          setPlan(p);
-          setPlanError(undefined);
-          setPlanning(false);
-        },
-        (err: unknown) => {
-          if (mine !== seq.current) return;
-          setPlan(undefined);
-          setPlanError(describeError(err));
-          setPlanning(false);
-        },
-      );
-    }, delay);
-    return () => clearTimeout(t);
     // `phase` only gates: going back to configure bumps planKey.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [siteId, changeKey, hostProblem, noop, planKey]);
+  }, [planner, siteId, changeKey, hostProblem, noop, planKey]);
 
   const start = async (p: RuntimeChangePlanView) => {
     const snap = await api.runtime.applyChange(siteId, p.id);
