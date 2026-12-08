@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { CHANGELOG_SKELETON } from '../src/changelog.ts';
 import { main } from '../src/main.ts';
 import { FAKE_ISSUER, FAKE_KEY, FAKE_KEY_ID, IDENTITY, REFS, createFixture, harness } from './helpers.ts';
 import type { Fixture } from './helpers.ts';
@@ -71,6 +72,43 @@ describe('pnpm release (integration, all fakes)', { timeout: 60_000 }, () => {
     expect(fx.calls('fuses')).toEqual([[path.join(fx.repo, 'apps/desktop/release/mac-arm64/Navette.app')]]);
     const build = JSON.parse(fx.readLog('builder.log'));
     expect(build).toMatchObject({ mode: 'unsigned', CSC_IDENTITY_AUTO_DISCOVERY: 'false', CSC_NAME: null, APPLE_API_KEY: null });
+  });
+
+  it('dry-run: hand-written Unreleased notes are used verbatim, not merged with the generated commit list', async () => {
+    fx = createFixture();
+    const notes = [
+      'Highlights for this release.',
+      '',
+      'See the docs for migration notes.',
+      '',
+      '### Added',
+      '',
+      '- New diff-only sync mode',
+    ].join('\n');
+    writeFileSync(path.join(fx.repo, 'CHANGELOG.md'), `${CHANGELOG_SKELETON}\n${notes}\n`);
+    fx.git(['add', '--', 'CHANGELOG.md']);
+    fx.git(['commit', '-q', '-m', 'Document the next release']);
+    fx.git(['push', '-q', 'origin', 'main']);
+    const before = fx.snapshot();
+    const headBefore = head(fx);
+    const h = harness(fx);
+
+    const code = await main(['0.2.0', '--dry-run'], h.deps);
+    const out = h.stdout.text();
+
+    expect(code, h.output()).toBe(0);
+    expect(out).toContain('hand-written Unreleased notes used as-is for 0.2.0');
+    expect(out).toContain('Release notes');
+    expect(out).toContain('Highlights for this release.\n\nSee the docs for migration notes.');
+    expect(out).toContain('- New diff-only sync mode');
+    expect(out).not.toContain('(T2)');
+    expect(out).not.toContain('(T3)');
+    expect(out).not.toContain('Tweak docs wording');
+
+    // Nothing changed, nothing written anywhere.
+    expect(fx.snapshot()).toEqual(before);
+    expect(fx.git(['status', '--porcelain'])).toBe('');
+    expect(head(fx)).toBe(headBefore);
   });
 
   it('first release (no tag): version >= apps/desktop version, changelog from all history, releases/tag link', async () => {

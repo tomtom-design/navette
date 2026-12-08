@@ -1,6 +1,7 @@
 /**
  * CHANGELOG.md in Keep a Changelog 1.1.0 form: entries from commit subjects, the release section
- * inserted under `## [Unreleased]`, compare links at the bottom, section extraction for notes.
+ * inserted under `## [Unreleased]` (hand-written notes used verbatim, or generated from commits
+ * when Unreleased is empty), compare links at the bottom, section extraction for notes.
  */
 
 export const REPO_URL = 'https://github.com/tomtom-design/navette';
@@ -66,33 +67,6 @@ function splitLinkDefs(lines: string[]): { body: string[]; defs: string[] } {
   return { body: lines.slice(0, i), defs: lines.slice(i).filter((l) => LINK_DEF_RE.test(l)) };
 }
 
-function parseGroups(lines: string[]): Group[] {
-  const groups: Group[] = [{ name: null, items: [] }];
-  let current = groups[0]!;
-  let item: string[] | null = null;
-  for (const line of lines) {
-    const h = /^###\s+(.+?)\s*$/.exec(line);
-    if (h) {
-      const name = h[1]!;
-      current = groups.find((g) => g.name === name) ?? { name, items: [] };
-      if (!groups.includes(current)) groups.push(current);
-      item = null;
-      continue;
-    }
-    if (line.trim() === '') {
-      item = null;
-      continue;
-    }
-    if (/^[-*+]\s/.test(line) || item === null) {
-      item = [line];
-      current.items.push(item);
-    } else {
-      item.push(line);
-    }
-  }
-  return groups;
-}
-
 function renderGroups(groups: Group[]): string[] {
   const named = groups.filter((g) => g.name !== null && g.items.length > 0);
   named.sort((a, b) => {
@@ -117,8 +91,27 @@ export interface InsertOptions {
 }
 
 /**
- * Insert `## [<v>] - <date>` right below `## [Unreleased]`: existing Unreleased items move into it
- * (generated entries de-duplicated by `(T<n>)`), Unreleased is left empty, links are updated.
+ * True when the `## [Unreleased]` section — up to the next `## ` heading, or up to the trailing
+ * link-reference block when there is no next heading — has at least one non-blank line.
+ */
+export function hasUnreleasedNotes(changelog: string | null): boolean {
+  if (changelog === null) return false;
+  const { body } = splitLinkDefs(changelog.replace(/\r\n/g, '\n').split('\n'));
+  const u = body.findIndex((l) => headingRe('Unreleased').test(l));
+  if (u < 0) return false;
+  let next = body.findIndex((l, i) => i > u && /^##\s/.test(l));
+  if (next < 0) next = body.length;
+  return body.slice(u + 1, next).some((l) => l.trim() !== '');
+}
+
+/**
+ * Insert `## [<v>] - <date>` right below `## [Unreleased]`.
+ *
+ * When Unreleased has hand-written notes, they move into the new section byte-for-byte (only the
+ * leading and trailing blank lines are trimmed; `opts.entries` is ignored). When Unreleased is
+ * empty, the new section is generated from `opts.entries` instead, grouped under `### Changed` /
+ * `### Fixed`. Either way, Unreleased is left empty and the compare links at the bottom are
+ * updated.
  */
 export function insertRelease(changelog: string | null, opts: InsertOptions): string {
   const text = changelog === null || changelog.trim() === '' ? CHANGELOG_SKELETON : changelog;
@@ -139,21 +132,30 @@ export function insertRelease(changelog: string | null, opts: InsertOptions): st
   let next = body.findIndex((l, i) => i > u && /^##\s/.test(l));
   if (next < 0) next = body.length;
 
-  const groups = parseGroups(body.slice(u + 1, next));
-  const existing = groups.flatMap((g) => g.items.map((it) => it.join('\n')));
-  const tickets = new Set(existing.flatMap((t) => [...t.matchAll(/\((T\d+)\)/g)].map((m) => m[1]!)));
-  for (const e of opts.entries) {
-    if (e.ticket !== undefined && tickets.has(e.ticket)) continue;
-    if (existing.some((t) => t.split('\n')[0]!.trim() === e.bullet)) continue;
-    let g = groups.find((x) => x.name === e.kind);
-    if (!g) {
-      g = { name: e.kind, items: [] };
-      groups.push(g);
+  const unreleasedLines = body.slice(u + 1, next);
+  let sectionBody: string[];
+  if (unreleasedLines.some((l) => l.trim() !== '')) {
+    // Hand-written notes: move them in byte-for-byte, trimming only the outer blank lines.
+    let start = 0;
+    let end = unreleasedLines.length;
+    while (start < end && unreleasedLines[start]!.trim() === '') start++;
+    while (end > start && unreleasedLines[end - 1]!.trim() === '') end--;
+    sectionBody = [...unreleasedLines.slice(start, end), '']; // blank line before the next section
+  } else {
+    // Nothing hand-written: generate the section from the commit entries.
+    const groups: Group[] = [];
+    for (const e of opts.entries) {
+      let g = groups.find((x) => x.name === e.kind);
+      if (!g) {
+        g = { name: e.kind, items: [] };
+        groups.push(g);
+      }
+      g.items.push([e.bullet]);
     }
-    g.items.push([e.bullet]);
+    sectionBody = renderGroups(groups);
   }
 
-  const section = [`## [${opts.version}] - ${opts.date}`, '', ...renderGroups(groups)];
+  const section = [`## [${opts.version}] - ${opts.date}`, '', ...sectionBody];
   const head = body.slice(0, u);
   const rest = body.slice(next);
   const lines = [...head, body[u]!, '', ...section, ...rest];

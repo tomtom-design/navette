@@ -7,6 +7,7 @@ import {
   REPO_URL,
   entriesFromSubjects,
   extractSection,
+  hasUnreleasedNotes,
   insertRelease,
   isoDate,
   releaseNotes,
@@ -80,39 +81,62 @@ describe('insertRelease', () => {
     expect(extractSection(out, '0.1.0')).toBe('### Changed\n\n- Add foo (T1)');
   });
 
-  it('moves Unreleased items into the release, de-duplicated by (T<n>), and leaves Unreleased empty', () => {
-    const before = `${CHANGELOG_SKELETON}
-### Added
+  it('moves hand-written Unreleased notes into the release verbatim, ignoring opts.entries, and leaves Unreleased empty', () => {
+    const notes = [
+      'This release focuses on faster sync.',
+      '',
+      'It also fixes two long-standing bugs with retries.',
+      '',
+      '### Added',
+      '',
+      '#### Faster sync',
+      '',
+      '- Diff-only uploads for large sites',
+      '- Resume support',
+      '  for interrupted transfers',
+      '',
+      '#### Safer retries',
+      '',
+      '- Exponential backoff on 5xx responses',
+      '',
+      '### Requirements',
+      '',
+      '- Node 24 or later',
+      '',
+      '### Known limitations',
+      '',
+      '- SFTP-only hosts cannot use delta sync yet',
+    ].join('\n');
+    const before = `${CHANGELOG_SKELETON}\n${notes}\n`;
 
-- New sites list, written by hand (T3)
-- A hand-written note
-  that spans two lines
+    const out = insertRelease(before, { version: '0.2.0', date: '2026-12-08', previous: '0.1.0', entries });
 
-### Fixed
+    expect(out).toContain('## [Unreleased]\n\n## [0.2.0] - 2026-12-08\n');
+    expect(extractSection(out, '0.2.0')).toBe(notes);
+    expect(out).not.toContain('- Add baz (T3)');
+    expect(out).not.toContain('- Fix bar (T2)');
+    expect(out).not.toContain('- Tweak docs wording');
+    expect(out.endsWith(
+      `[unreleased]: ${REPO_URL}/compare/v0.2.0...HEAD\n[0.2.0]: ${REPO_URL}/compare/v0.1.0...v0.2.0\n`,
+    )).toBe(true);
+  });
 
-- Fix bar for real (T2)
-`;
+  it('keeps a blank line between hand-written notes and the previous release section', () => {
+    const first = insertRelease(null, { version: '0.1.0', date: '2026-12-01', previous: null, entries: entriesFromSubjects(['T1: Add foo']) });
+    const withNotes = first.replace('## [Unreleased]\n', '## [Unreleased]\n\n### Added\n\n- Hand-written note\n');
+    const out = insertRelease(withNotes, { version: '0.2.0', date: '2026-12-08', previous: '0.1.0', entries });
+    expect(out).toContain('- Hand-written note\n\n## [0.1.0] - 2026-12-01\n');
+    expect(out).not.toContain('\n\n\n');
+    expect(extractSection(out, '0.2.0')).toBe('### Added\n\n- Hand-written note');
+  });
+
+  it('generates the section from opts.entries when Unreleased is empty', () => {
+    const before = `${CHANGELOG_SKELETON}\n`;
     const out = insertRelease(before, { version: '0.2.0', date: '2026-12-08', previous: '0.1.0', entries });
     expect(out).toContain('## [Unreleased]\n\n## [0.2.0] - 2026-12-08\n');
     expect(extractSection(out, '0.2.0')).toBe(
-      [
-        '### Added',
-        '',
-        '- New sites list, written by hand (T3)',
-        '- A hand-written note',
-        '  that spans two lines',
-        '',
-        '### Changed',
-        '',
-        '- Tweak docs wording',
-        '',
-        '### Fixed',
-        '',
-        '- Fix bar for real (T2)',
-      ].join('\n'),
+      ['### Changed', '', '- Add baz (T3)', '- Tweak docs wording', '', '### Fixed', '', '- Fix bar (T2)'].join('\n'),
     );
-    expect(out).not.toContain('- Add baz (T3)');
-    expect(out).not.toContain('- Fix bar (T2)');
   });
 
   it('adds an Unreleased heading when the file has none', () => {
@@ -123,6 +147,28 @@ describe('insertRelease', () => {
   it('refuses a version that already has a section', () => {
     const once = insertRelease(null, { version: '0.1.0', date: '2026-12-08', previous: null, entries });
     expect(() => insertRelease(once, { version: '0.1.0', date: '2026-12-09', previous: null, entries })).toThrow(/already has a section/);
+  });
+});
+
+describe('hasUnreleasedNotes', () => {
+  it('is false for a null changelog, an empty Unreleased, and a file with no Unreleased heading', () => {
+    expect(hasUnreleasedNotes(null)).toBe(false);
+    expect(hasUnreleasedNotes(CHANGELOG_SKELETON)).toBe(false);
+    expect(hasUnreleasedNotes('# Changelog\n\n## [1.0.0] - 2026-12-08\n\n- Fix bar\n')).toBe(false);
+  });
+
+  it('is false when only link reference definitions follow the heading', () => {
+    expect(hasUnreleasedNotes(`${CHANGELOG_SKELETON}\n[unreleased]: ${REPO_URL}/compare/v0.1.0...HEAD\n`)).toBe(false);
+  });
+
+  it('is true when Unreleased has a bullet or a hand-written paragraph', () => {
+    expect(hasUnreleasedNotes(`${CHANGELOG_SKELETON}\n- Hand-written note\n`)).toBe(true);
+    expect(hasUnreleasedNotes(`${CHANGELOG_SKELETON}\nA hand-written paragraph.\n`)).toBe(true);
+  });
+
+  it('only looks at the Unreleased section, not later release sections', () => {
+    const text = `${CHANGELOG_SKELETON}\n## [0.1.0] - 2026-12-01\n\n- Fix bar\n`;
+    expect(hasUnreleasedNotes(text)).toBe(false);
   });
 });
 

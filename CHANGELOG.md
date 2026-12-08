@@ -6,3 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+Navette is a macOS app that runs local WordPress sites on DDEV and pushes and pulls them to WP Engine, SSH and SFTP hosts, replacing Local for that work. It is a desktop app; the same engine also drives a `navette` command-line tool, built from source.
+
+This is Navette's first public release. Safety comes first: every push and pull previews its plan before doing anything, backs up the destination before it's touched, and asks for a typed confirmation before a protected (production) environment is pushed to or deployed to.
+
+### Added
+
+#### Local sites on DDEV
+- Import sites from Local and set them up in Navette: Local's site list and database are only ever read, each site is copied into an APFS clone (when possible) and run in DDEV, and Local's own folder is left untouched as a backup.
+- New Site: create a blank WordPress site, or a local copy of an existing WP Engine or SSH environment.
+- Change a site's PHP version and web server, its database server and version, or its local URL — a snapshot is taken first, and Restore Previous Setup can put the site back if the change fails.
+
+#### Push and pull
+- Environments on WP Engine, generic SSH hosts with WP-CLI, or SFTP-only hosts, where the database travels through a temporary PHP bridge that Navette uploads and always removes afterward.
+- Every sync previews its plan first; the destination's database and files are backed up before a push; pushing or deploying to a protected environment needs the install name or site slug typed in to confirm.
+- URLs are rewritten with search-replace on a copy of the database, never the source — safe for PHP's serialized data, and matching whole host names only, so `acme.com` won't also catch `acme.community`.
+- With the WP Engine API set up: a WP Engine backup point before each push, and a cache purge after.
+- Sensible defaults keep files that should never sync out of every push and pull: `wp-config.php`, caches, and WP Engine's own platform files (its forced mu-plugins, SSH Gateway folder, and the rest).
+
+#### Theme deploys with GitHub Actions
+- Detects an existing WP Engine GitHub Actions deploy and lets you push a branch to it (fast-forward only), then follows the run.
+- Redeploy re-runs the deploy workflow when the latest commit is already on GitHub.
+- Recent Syncs lists pulls, pushes and deploys together, including Actions runs started by someone else, each linking to its run.
+
+#### Hosts and secrets
+- An optional WP Engine API connection, to find install names, create backup points and purge caches.
+- Secrets are kept as 1Password references or macOS Keychain items, never written into Navette's own files.
+- Navette connects to WP Engine with its own SSH key, kept in 1Password and offered through 1Password's SSH agent; Navette only ever reads the public key, never a private one.
+
+#### App
+- An About window with the app's version and its MIT license.
+- The `navette` command-line tool, for scripting the same imports, pulls, pushes and deploys as the app (built from a source checkout; it is not part of the app download).
+
+### Requirements
+- macOS 12 or later, on Apple silicon.
+- Docker Desktop, running.
+- DDEV 1.25 or later.
+
+### Known limitations
+- Apple silicon (arm64) builds only; no Intel Mac build.
+- SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.

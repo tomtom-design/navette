@@ -40,7 +40,7 @@ If you add one anyway (`pnpm release -- 0.2.0`), pnpm forwards it as is and the 
    - Entries come from `git log --no-merges --format=%s <last tag>..HEAD` (all history before the first tag), oldest first.
    - `T<n>: <title>` becomes `- <title> (T<n>)`; other subjects are kept as they are; `Release v…` commits are skipped.
    - A title starting with Fix/Fixes/Fixed goes under `### Fixed`, everything else under `### Changed`.
-   - The new `## [X.Y.Z] - YYYY-MM-DD` section goes right below `## [Unreleased]`. Bullets already under Unreleased move into it (de-duplicated by `(T<n>)`), so Unreleased ends up empty.
+   - The new `## [X.Y.Z] - YYYY-MM-DD` section goes right below `## [Unreleased]`. Hand-written Unreleased notes are used as-is (verbatim, byte-for-byte) and the commit list is not added; the commit list above is generated only when Unreleased is empty. Either way Unreleased ends up empty.
    - The compare links at the bottom are updated.
 4. **Pause.** On a terminal, without `--yes`, it shows a short summary of the changes and waits for Enter, so you can edit `CHANGELOG.md`. Ctrl-C aborts and restores the files. The release notes are taken from the file as it is after the pause.
 5. **Notary key** (real mode only). It reads the key, key id and issuer with `op read`. The values stay in memory and go only into the signed build's environment, never into argv. The `.p8` is written to a RAM disk, never to the system disk.

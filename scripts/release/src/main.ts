@@ -9,7 +9,7 @@ import { createInterface } from 'node:readline';
 import type { Readable } from 'node:stream';
 import { RELEASE_DIR, buildEnv, runDesktopBuild, uploadNames, verifyArtifacts } from './build.ts';
 import type { BuildOutput } from './build.ts';
-import { entriesFromSubjects, extractSection, insertRelease, isoDate, releaseNotes } from './changelog.ts';
+import { entriesFromSubjects, extractSection, hasUnreleasedNotes, insertRelease, isoDate, releaseNotes } from './changelog.ts';
 import { AbortedError, Ctx } from './context.ts';
 import type { Args, Deps, SignalName } from './context.ts';
 import { displayCommand, runSync } from './exec.ts';
@@ -169,14 +169,19 @@ async function release(ctx: Ctx): Promise<number> {
   const entries = entriesFromSubjects(log.stdout.split('\n'));
   const current = ctx.journal.read(CHANGELOG)?.toString('utf8') ?? null;
   const date = isoDate(deps.now());
+  const usedNotes = hasUnreleasedNotes(current);
   ctx.journal.write(
     CHANGELOG,
     insertRelease(current, { version: v, date, previous: pre.last ? formatSemver(pre.last.version) : null, entries }),
     { ours: true },
   );
   summary.push(`${CHANGELOG}: ${current === null ? 'created, ' : ''}## [${v}] - ${date} (${entries.length} commit(s) since ${pre.last?.tag ?? 'the start'})`);
-  ctx.ok(`${CHANGELOG}: section ${v} - ${date}`);
-  if (entries.length === 0) ctx.out(`  ! no commits since ${pre.last?.tag ?? 'the start'}`);
+  if (usedNotes) {
+    ctx.ok(`${CHANGELOG}: hand-written Unreleased notes used as-is for ${v} (${entries.length} commit(s) since ${pre.last?.tag ?? 'the start'} not listed)`);
+  } else {
+    ctx.ok(`${CHANGELOG}: section ${v} - ${date}`);
+    if (entries.length === 0) ctx.out(`  ! no commits since ${pre.last?.tag ?? 'the start'}`);
+  }
 
   // Pause to edit the changelog.
   if (deps.stdinIsTTY && !args.yes) {
