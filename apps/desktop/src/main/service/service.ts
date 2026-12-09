@@ -100,6 +100,7 @@ import type { WpeSuggestStatus } from '../../shared/wpe-suggest.js';
 import { assertNoEnvironments, selectedImportItems, suggestedEnvironments } from './wpe-suggest.js';
 import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
 import { assertFtpEnvironment, FtpEnvironments, navetteFtpAccounts } from './ftp.js';
+import { jobLogsService, JobLogStore } from './job-logs.js';
 
 export interface CreateServiceOptions {
   dataDir: string;
@@ -142,6 +143,13 @@ export interface CreateServiceOptions {
   browsers?: BrowserCatalog;
   /** Monotonic milliseconds of the runtime states' shared answer and refresh throttle (T68; tests). Default: performance.now. */
   runtimeClock?: () => number;
+  /**
+   * Saved job logs (T70): `<dataDir>/logs/jobs` unless `dir`; `log` gets a failed write or prune (default console.warn);
+   * `false`: none saved (unit tests that do not look at them). Copy goes through `clipboard` (main: Electron's, recorded
+   * instead in a background launch); absent, Copy fails.
+   */
+  jobLogs?: false | { dir?: string; log?: (line: string) => void };
+  clipboard?: { writeText(text: string): void | Promise<void> };
 }
 
 /** What made main ask for runtime states and health again (T68): throttled to every 30 s. */
@@ -234,6 +242,19 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const events = new Emitter<ServiceEvent>();
   const registry = new SiteRegistry({ dataDir: opts.dataDir });
   const hub = new JobHub(events);
+  /** Saved job logs (T70): every finished sync, deploy, setup, new-site and runtime job, from its redacted events. */
+  const jobLogOpts = opts.jobLogs === false ? undefined : opts.jobLogs;
+  const jobLogs = new JobLogStore({
+    dir: jobLogOpts?.dir ?? path.join(opts.dataDir, 'logs', 'jobs'),
+    job: (id) => hub.manager.get(id),
+    site: (id) => registry.getSite(id),
+    ...(jobLogOpts?.log ? { log: jobLogOpts.log } : {}),
+    onSaved: (log) => events.emit({ type: 'job-log-saved', log }),
+  });
+  if (opts.jobLogs !== false) {
+    hub.manager.subscribe((e) => jobLogs.onEvent(e));
+    void jobLogs.prune();
+  }
   const settings = new SettingsStore(opts.dataDir);
   const shell = new ShellService(opts.shell, ...(opts.home ? [opts.home] : []));
   const browsers = opts.browsers ?? new BrowserCatalog({ detect: () => Promise.resolve([]) });
@@ -845,7 +866,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     dispose: () => {
       unsubscribeStatus?.();
       updater.dispose();
-      return sync.dispose?.() ?? Promise.resolve();
+      return Promise.all([jobLogs.flush(), sync.dispose?.()]).then(() => undefined);
     },
 
     app: {
@@ -1061,7 +1082,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           {
             kind: 'site.create',
             title: plan.source.kind === 'environment' ? `Create ${plan.name} from ${plan.source.envName}` : `Create ${plan.name}`,
-            meta: { siteId: plan.siteId, action: 'create', source: plan.source.kind, planId },
+            // siteName / siteSlug: the saved log names the site even when a failed creation removed it (T70).
+            meta: { siteId: plan.siteId, action: 'create', source: plan.source.kind, planId, siteName: plan.name, siteSlug: plan.slug },
             exclusiveKey: siteJobKey(plan.siteId),
             // Registered before the job starts: masked in every log line, step and error.
             ...(password ? { secrets: [password] } : {}),
@@ -1521,6 +1543,15 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       events: (jobId, sinceSeq) => Promise.resolve(hub.events(jobId, sinceSeq)),
       cancel: (jobId) => Promise.resolve(hub.cancel(jobId)),
     },
+
+    logs: jobLogsService({
+      store: jobLogs,
+      revealInFinder: (file) => opts.shell.revealInFinder(file),
+      writeClipboard: (text) => {
+        if (!opts.clipboard) throw new NavetteError('CLIPBOARD_UNAVAILABLE', 'The clipboard is not available.');
+        return opts.clipboard.writeText(text);
+      },
+    }),
 
     update: {
       status: () => Promise.resolve(updater.status()),

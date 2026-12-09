@@ -1,11 +1,13 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { ArrowDown, Ban, Check, CircleDashed, Copy, Inbox, Loader2, MinusCircle, X, XCircle } from 'lucide-react';
+import { ArrowDown, Ban, Check, CircleDashed, Copy, FileText, Inbox, Loader2, MinusCircle, X, XCircle } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { certificateDetailsOf } from '../../../shared/ftp';
+import type { JobLogHeader } from '../../../shared/job-logs';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { runtimeProblem } from '../../../shared/runtime-problem';
 import { syncProblem } from '../../../shared/sync-view';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
+import { openJobLog } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { bytes, clockTime, duration, relativeTime } from '../lib/format';
 import { addJobEvents, isActive, isBackgroundJob, jobSummary, setState, toast, useStore } from '../lib/store';
@@ -14,9 +16,13 @@ import { HostKeyChanged, ProblemBox } from './SftpParts';
 import { Button, cx, IconButton, Segmented } from './ui';
 
 type LogEvent = Extract<JobEvent, { type: 'log' }>;
+/** A line of the log view: a live job's event, or a line of a saved log (T70). */
+type ViewLine = Pick<LogEvent, 'level' | 'message'> & { ts?: number; stream?: LogEvent['stream'] };
 type StepView = { id: string; title: string; status: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'skipped'; parent?: string };
 
 const EMPTY: JobEvent[] = [];
+/** Saved logs of jobs main no longer keeps (an earlier launch) listed under "Earlier" (T70). */
+const EARLIER_MAX = 100;
 
 export function ActivityDrawer() {
   const jobsMap = useStore((s) => s.jobs);
@@ -29,7 +35,20 @@ export function ActivityDrawer() {
     return list.sort((a, b) => Number(isActive(b)) - Number(isActive(a)) || b.createdAt - a.createdAt);
   }, [jobsMap]);
   const visible = filter === 'active' ? jobs.filter(isActive) : jobs;
-  const selected = (selectedId ? jobsMap[selectedId] : undefined) ?? visible[0];
+  // T70: finished jobs of an earlier launch (or evicted since), from their saved logs.
+  const savedLogs = useStore((s) => s.jobLogs);
+  const earlier = useMemo(
+    () =>
+      filter === 'active'
+        ? []
+        : Object.values(savedLogs)
+            .filter((h) => !jobsMap[h.jobId])
+            .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))
+            .slice(0, EARLIER_MAX),
+    [savedLogs, jobsMap, filter],
+  );
+  const selectedEarlier = selectedId && !jobsMap[selectedId] ? earlier.find((h) => h.jobId === selectedId) : undefined;
+  const selected = selectedEarlier ? undefined : ((selectedId ? jobsMap[selectedId] : undefined) ?? visible[0]);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -66,17 +85,31 @@ export function ActivityDrawer() {
       </div>
       <div className="flex min-h-0 flex-1">
         <div className="scroll-thin w-[288px] shrink-0 overflow-y-auto border-r border-sep bg-group/50 p-1.5">
-          {visible.length === 0 ? (
+          {visible.length === 0 && earlier.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-[12px] text-fg-3">
               <Inbox className="size-6" strokeWidth={1.5} />
               {filter === 'active' ? 'Nothing running' : 'No activity yet'}
             </div>
           ) : (
-            visible.map((job) => <JobRow key={job.id} job={job} selected={job.id === selected?.id} />)
+            <>
+              {visible.map((job) => (
+                <JobRow key={job.id} job={job} selected={job.id === selected?.id} />
+              ))}
+              {earlier.length > 0 && (
+                <div role="group" aria-label="Earlier" data-activity-earlier>
+                  <div className="px-2.5 pt-2.5 pb-1 text-[11px] font-semibold text-fg-3">Earlier</div>
+                  {earlier.map((log) => (
+                    <EarlierRow key={log.jobId} log={log} selected={log.jobId === selectedEarlier?.jobId} />
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
         <div className="flex min-w-0 flex-1 flex-col">
-          {selected ? (
+          {selectedEarlier ? (
+            <SavedJobDetail key={selectedEarlier.jobId} log={selectedEarlier} />
+          ) : selected ? (
             <JobDetail key={selected.id} job={selected} />
           ) : (
             <div className="flex flex-1 items-center justify-center text-[12px] text-fg-3">Start a site or run a sync to see its log here.</div>
@@ -87,7 +120,7 @@ export function ActivityDrawer() {
   );
 }
 
-function JobIcon({ job, className }: { job: JobSnapshot; className?: string }) {
+function JobIcon({ job, className }: { job: Pick<JobSnapshot, 'status'>; className?: string }) {
   const c = cx('size-4 shrink-0', className);
   switch (job.status) {
     case 'queued':
@@ -145,6 +178,69 @@ function JobRow({ job, selected }: { job: JobSnapshot; selected: boolean }) {
   );
 }
 
+/** A finished job of an earlier launch, from its saved log's header (T70). */
+function EarlierRow({ log, selected }: { log: JobLogHeader; selected: boolean }) {
+  return (
+    <button
+      onClick={() => setState((s) => ({ activity: { ...s.activity, jobId: log.jobId } }))}
+      className={cx('flex w-full items-start gap-2.5 rounded-[7px] px-2.5 py-2 text-left', selected ? 'bg-selection text-white' : 'hover:bg-fill')}
+    >
+      <JobIcon job={log} className={cx('mt-px', selected && log.status !== 'succeeded' && 'text-white')} />
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[12.5px] font-medium">{log.title}</div>
+        <div className={cx('mt-0.5 flex items-center gap-1.5 text-[11px]', selected ? 'text-white/75' : 'text-fg-2')}>
+          <span className="truncate">
+            {log.site && !log.title.includes(log.site) ? `${log.site} · ` : ''}
+            {log.endedAt ? relativeTime(log.endedAt) : ''}
+          </span>
+          {log.durationMs !== undefined && <span className="tabular">· {duration(log.durationMs)}</span>}
+        </div>
+      </div>
+    </button>
+  );
+}
+
+/** An earlier launch's job: its saved header and log (main reads it by job id; T70). */
+function SavedJobDetail({ log }: { log: JobLogHeader }) {
+  const [lines, setLines] = useState<ViewLine[] | null>();
+  useEffect(() => {
+    let live = true;
+    api.logs
+      .read(log.jobId)
+      .then((v) => live && setLines(v ? v.lines.map((l) => ({ ...(l.ts !== undefined ? { ts: l.ts } : {}), level: l.level, message: l.text })) : null))
+      .catch(() => live && setLines(null));
+    return () => {
+      live = false;
+    };
+  }, [log.jobId]);
+  return (
+    <>
+      <div className="flex shrink-0 items-center gap-2.5 px-4 pt-2.5 pb-2">
+        <JobIcon job={log} />
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[13px] font-semibold">{log.title}</div>
+          <div className="truncate text-[11.5px] text-fg-2">
+            {statusText(log)}
+            {log.durationMs !== undefined ? ` · ${duration(log.durationMs)}` : ''}
+            {log.endedAt ? ` · ${relativeTime(log.endedAt)}` : ''}
+            {log.error ? ` · ${log.error.message}` : ''}
+          </div>
+        </div>
+        <Button size="sm" icon={FileText} onClick={() => openJobLog(log.jobId)} disabled={lines === null}>
+          Show Log
+        </Button>
+      </div>
+      {lines === null ? (
+        <div className="mx-3 mb-3 flex min-h-0 flex-1 items-center justify-center rounded-[8px] border border-card-border bg-log text-[12px] text-fg-3">
+          This log is no longer available.
+        </div>
+      ) : (
+        <LogView lines={lines ?? []} live={false} />
+      )}
+    </>
+  );
+}
+
 function deriveSteps(events: JobEvent[]): StepView[] {
   const steps = new Map<string, StepView>();
   for (const e of events) {
@@ -195,6 +291,8 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   const pct = job.progress?.total ? Math.min(100, (job.progress.current / job.progress.total) * 100) : undefined;
   const elapsed = job.startedAt ? (job.endedAt ?? now) - job.startedAt : 0;
   const summary = useStore((s) => jobSummary(s, job));
+  /** Main saved this finished job's log (T70): the viewer can search and copy all of it. */
+  const savedLog = useStore((s) => !!s.jobLogs[job.id]);
   // A sync that failed over SFTP or FTP, or any job that met Docker down (T79): the fix in plain words; a
   // changed host key can be trusted from here, a certificate is shown (it is trusted from Test Connection,
   // where main holds what it saw).
@@ -218,6 +316,11 @@ function JobDetail({ job }: { job: JobSnapshot }) {
             {job.error ? ` · ${job.error.message}` : ''}
           </div>
         </div>
+        {savedLog && (
+          <Button size="sm" icon={FileText} onClick={() => openJobLog(job.id)}>
+            Show Log
+          </Button>
+        )}
         <Button size="sm" icon={Copy} onClick={copy} disabled={lines.length === 0}>
           Copy Log
         </Button>
@@ -279,7 +382,7 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   );
 }
 
-function statusText(job: JobSnapshot): string {
+function statusText(job: Pick<JobSnapshot, 'status'>): string {
   switch (job.status) {
     case 'queued':
       return 'Waiting for another operation on this site';
@@ -301,7 +404,7 @@ const LEVEL_CLASS: Record<LogEvent['level'], string> = {
   error: 'text-red',
 };
 
-function LogView({ lines, live }: { lines: LogEvent[]; live: boolean }) {
+function LogView({ lines, live }: { lines: ViewLine[]; live: boolean }) {
   const parentRef = useRef<HTMLDivElement>(null);
   const [stick, setStick] = useState(true);
   const virtualizer = useVirtualizer({
@@ -333,7 +436,7 @@ function LogView({ lines, live }: { lines: LogEvent[]; live: boolean }) {
               const l = lines[v.index]!;
               return (
                 <div key={v.key} className="absolute inset-x-0 flex gap-3 px-3 whitespace-pre" style={{ transform: `translateY(${v.start}px)`, height: 19 }}>
-                  <span className="shrink-0 text-fg-3 tabular">{clockTime(l.ts)}</span>
+                  <span className="shrink-0 text-fg-3 tabular">{l.ts !== undefined ? clockTime(l.ts) : ''}</span>
                   <span
                     className={cx(
                       'min-w-0 overflow-hidden text-ellipsis',

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { atomicWriteFile, defaultDataDir, defaultLocalDataDir, defaultLocalLogsDir, exec } from '@navette/core';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell } from 'electron';
 import type { MessageBoxOptions, NativeImage, OpenDialogOptions } from 'electron';
 import { EVENT_CHANNEL } from '../shared/ipc.js';
 import type { MenuCommand, RendererEvent, Settings } from '../shared/types.js';
@@ -31,6 +31,7 @@ import type { NavetteServiceHost } from './service/service.js';
 import { nodeExists } from './service/shell.js';
 import { BrowserCatalog, detectBrowsers, fixtureBrowserCatalog, nodeBrowserProbe } from './service/browsers.js';
 import { RECORDED_OPENS_GLOBAL, urlOpeners } from './url-opener.js';
+import { desktopEffects, RECORDED_EFFECTS_GLOBAL } from './desktop-effects.js';
 import { nativeIconImage } from './site-icon-image.js';
 import { NavetteTray } from './tray.js';
 import { restoreWindowState, trackWindowState, WindowStateStore } from './window-state.js';
@@ -387,6 +388,13 @@ async function main(): Promise<void> {
     log: (line) => console.warn(`[navette] ${line}`),
   });
   if (background) (globalThis as Record<string, unknown>)[RECORDED_OPENS_GLOBAL] = opens.recorded;
+  // Finder reveals and clipboard writes (T70): recorded (globalThis.__navetteEffects), never done, by a background launch.
+  const effects = desktopEffects({
+    background,
+    real: { revealInFinder: (p) => shell.showItemInFolder(p), writeClipboard: (text) => clipboard.writeText(text) },
+    log: (line) => console.warn(`[navette] ${line}`),
+  });
+  if (background) (globalThis as Record<string, unknown>)[RECORDED_EFFECTS_GLOBAL] = effects.recorded;
 
   const svc: NavetteServiceHost = createNavetteService({
     dataDir,
@@ -407,7 +415,7 @@ async function main(): Promise<void> {
         const err = await shell.openPath(dir);
         if (err) throw new Error(err);
       },
-      revealInFinder: (p) => shell.showItemInFolder(p),
+      revealInFinder: effects.revealInFinder,
       openWithApp: async (appPath, target) => {
         await execFileAsync('/usr/bin/open', ['-a', appPath, target]);
       },
@@ -419,6 +427,8 @@ async function main(): Promise<void> {
       openUri: opens.openUri,
     },
     browsers: browserCatalog(),
+    // Saved job logs' Copy (T70): main writes the log (or the selection the renderer sent).
+    clipboard: { writeText: effects.writeClipboard },
     onSettings: (s) => {
       applyTheme(s);
       applyLoginItem(s);

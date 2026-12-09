@@ -80,6 +80,10 @@ export async function bootstrap(): Promise<void> {
       case 'update-status':
         setState({ update: e.status });
         break;
+      case 'job-log-saved':
+        // A finished job's log was saved (T70): its Show Log buttons appear.
+        setState((s) => ({ jobLogs: { ...s.jobLogs, [e.log.jobId]: e.log } }));
+        break;
       case 'browser-fallback':
         // Settings › Open sites in names a browser that is not installed (any more): one quiet line.
         toast({ kind: 'info', title: `${e.browser} isn’t installed`, message: 'Opened in the default browser instead.' }, 3600);
@@ -102,6 +106,7 @@ export async function bootstrap(): Promise<void> {
   // A status pushed while this loaded is newer than the one fetched.
   setState({ info, settings, sites, setup, sitesLoaded: true, jobs, ...(update && !getState().update ? { update } : {}) });
   addJobEvents(replay.events);
+  void loadJobLogs();
   if (sites[0] && !getState().selectedSiteId) selectSite(firstSite(sites).id);
   // Shared with the menu-bar item's request in main; kept fresh afterwards by runtime-statuses / runtime-health events.
   const [statuses, health] = await Promise.all([api.runtime.statusAll(), api.runtime.health()]);
@@ -129,6 +134,21 @@ export function selectSite(id: string): void {
   void loadHistory(id);
   void loadHints(id);
   void loadWpePrimaryDomains(id);
+}
+
+/** Saved job logs (T70: Show Log, the Activity drawer's earlier jobs); best effort. Logs saved meanwhile (events) win. */
+export async function loadJobLogs(): Promise<void> {
+  try {
+    const list = await api.logs.list();
+    setState((s) => ({ jobLogs: { ...Object.fromEntries(list.map((h) => [h.jobId, h])), ...s.jobLogs } }));
+  } catch {
+    // Show Log simply does not appear
+  }
+}
+
+/** The saved log of a job, in the log viewer sheet (Recent Syncs, the Activity drawer). */
+export function openJobLog(jobId: string): void {
+  setState({ sheet: { kind: 'job-log', jobId }, quickOpen: false });
 }
 
 export async function loadHistory(siteId: string): Promise<void> {

@@ -5,6 +5,7 @@ import { ActivityDrawer } from './components/ActivityDrawer';
 import { DeploySheet } from './components/DeploySheet';
 import { EnvironmentSheet } from './components/EnvironmentSheet';
 import { ImportSheet } from './components/ImportSheet';
+import { LogViewerSheet } from './components/LogViewerSheet';
 import { NewSiteSheet } from './components/NewSiteSheet';
 import { QuickOpen } from './components/QuickOpen';
 import { RuntimeSheet } from './components/RuntimeSheet';
@@ -122,6 +123,7 @@ export function App() {
       {sheet?.kind === 'runtime' && <RuntimeSheet key={sheet.siteId} siteId={sheet.siteId} mode={sheet.mode} />}
       {sheet?.kind === 'new-site' && <NewSiteSheet mode={sheet.mode} />}
       {sheet?.kind === 'deploy' && <DeploySheet key={`${sheet.siteId}:${sheet.envId}`} siteId={sheet.siteId} envId={sheet.envId} />}
+      {sheet?.kind === 'job-log' && <LogViewerSheet key={sheet.jobId} jobId={sheet.jobId} />}
       {quickOpen && !sheet && <QuickOpen />}
       <Toasts />
     </div>

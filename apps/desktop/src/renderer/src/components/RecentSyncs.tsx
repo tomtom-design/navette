@@ -3,15 +3,16 @@
  * and the deploy workflow's GitHub Actions runs made outside Navette (deploy.runs, fetched when the
  * site is shown and after a deploy, never polled), merged newest first without duplicates
  * (src/shared/recent-syncs.ts). GitHub being unreachable costs one discreet line, never the rows.
- * Runs open on GitHub from main (`actionsRun` shell target: ids only from here).
+ * Runs open on GitHub from main (`actionsRun` shell target: ids only from here). A Navette pull, push or deploy
+ * whose log main saved has Show Log (T70: the log viewer, by job id).
  */
-import { ArrowDownToLine, ArrowUpFromLine, Rocket, Workflow } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpFromLine, FileText, Rocket, Workflow } from 'lucide-react';
 import { useEffect } from 'react';
 import { deployNoun } from '../../../shared/deploy';
 import { deployOutcome, recentSyncs, runOutcome } from '../../../shared/recent-syncs';
 import type { RecentSyncRow } from '../../../shared/recent-syncs';
 import type { Site } from '../../../shared/types';
-import { loadDeployRuns, openShell } from '../lib/actions';
+import { loadDeployRuns, openJobLog, openShell } from '../lib/actions';
 import { capitalize, relativeTime } from '../lib/format';
 import { useStore } from '../lib/store';
 import { Badge, cx, Group, SectionTitle, Spinner } from './ui';
@@ -77,6 +78,7 @@ function RecentRow({ row, siteId, noun }: { row: RecentSyncRow; siteId: string; 
           {h.source === 'local' && <span className="text-fg-3"> · via Local</span>}
         </span>
         {h.status !== 'succeeded' && <Badge tone={h.status === 'failed' ? 'red' : 'neutral'}>{capitalize(h.status)}</Badge>}
+        <ShowLog jobId={h.jobId} />
         <When at={h.at} />
       </div>
     );
@@ -113,6 +115,7 @@ function RecentRow({ row, siteId, noun }: { row: RecentSyncRow; siteId: string; 
           {isRun && row.run.title ? ` ${row.run.title}` : !isRun ? ` on ${row.item.deploy.branch}` : ''}
         </div>
       </div>
+      {!isRun && <ShowLog jobId={row.item.jobId} />}
       <div className="flex shrink-0 flex-col items-end">
         <When at={row.at} />
         {runId !== undefined && envId && (
@@ -127,6 +130,24 @@ function RecentRow({ row, siteId, noun }: { row: RecentSyncRow; siteId: string; 
         )}
       </div>
     </div>
+  );
+}
+
+/** Opens the job's saved log (T70); nothing when main saved none (Local's rows, older syncs, rotated logs). */
+function ShowLog({ jobId }: { jobId: string | undefined }) {
+  const saved = useStore((s) => (jobId ? !!s.jobLogs[jobId] : false));
+  if (!jobId || !saved) return null;
+  return (
+    <button
+      type="button"
+      className="inline-flex size-6 shrink-0 items-center justify-center rounded-[5px] text-fg-3 hover:bg-fill hover:text-fg"
+      onClick={() => openJobLog(jobId)}
+      aria-label="Show Log"
+      title="Show Log"
+      data-show-log={jobId}
+    >
+      <FileText className="size-3.5" strokeWidth={2} />
+    </button>
   );
 }
 

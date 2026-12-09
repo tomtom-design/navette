@@ -190,6 +190,13 @@ export async function createTestService(
     siteIconFs?: IconFs;
     /** Monotonic clock of the runtime states' shared answer and refresh throttle (T68). Default: performance.now. */
     runtimeClock?: () => number;
+    /** Saved job logs' Copy (T70): main's clipboard stand-in. */
+    clipboard?: { writeText(text: string): void };
+    /**
+     * Saved job logs (T70): `{}` saves them in `<dataDir>/logs/jobs` (or `dir`). Default: none saved, so tests that remove
+     * their fixture right after a job never race a log being written into it.
+     */
+    jobLogs?: { dir?: string; log?: (line: string) => void };
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -231,6 +238,8 @@ export async function createTestService(
     ...(opts.siteIconFs ? { siteIconFs: opts.siteIconFs } : {}),
     ...(opts.browsers ? { browsers: opts.browsers } : {}),
     ...(opts.runtimeClock ? { runtimeClock: opts.runtimeClock } : {}),
+    ...(opts.clipboard ? { clipboard: opts.clipboard } : {}),
+    jobLogs: opts.jobLogs ?? false,
   });
   return { fx, service, registry, shell, clock, sftp, ftp, runtime };
 }

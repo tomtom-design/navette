@@ -1,0 +1,69 @@
+/*
+ * Saved job logs (T70): main writes every finished sync, deploy, setup, new-site and runtime job to
+ * `<dataDir>/logs/jobs/*.log` from its already-redacted events (src/main/service/job-logs.ts). The
+ * renderer names a log by its job id only: it never gets nor sends a path.
+ */
+
+/** Job kinds whose finished runs are saved, with the one-word name used in the file name and the header. */
+export const LOGGED_JOB_KINDS: Readonly<Record<string, { word: string; label: string }>> = {
+  'sync.pull': { word: 'pull', label: 'Pull' },
+  'sync.push': { word: 'push', label: 'Push' },
+  'site.deploy': { word: 'deploy', label: 'Deploy' },
+  'site.adopt': { word: 'setup', label: 'Set Up' },
+  'site.create': { word: 'create', label: 'New Site' },
+  'site.runtime': { word: 'runtime', label: 'Runtime Change' },
+  'runtime.start': { word: 'start', label: 'Start' },
+  'runtime.stop': { word: 'stop', label: 'Stop' },
+  'runtime.restart': { word: 'restart', label: 'Restart' },
+};
+
+export function isLoggedJobKind(kind: string): boolean {
+  return Object.hasOwn(LOGGED_JOB_KINDS, kind);
+}
+
+/** `logs.read` answers at most this many lines (the end of the log)… */
+export const LOG_READ_MAX_LINES = 5000;
+/** …from at most this many bytes of its end. */
+export const LOG_READ_MAX_BYTES = 2 * 1024 * 1024;
+/** `logs.copy`: the longest selection the renderer may send. */
+export const LOG_COPY_MAX_CHARS = 4 * 1024 * 1024;
+
+export type JobLogLevel = 'debug' | 'info' | 'warn' | 'error';
+export type JobLogStatus = 'succeeded' | 'failed' | 'cancelled';
+
+/** What the header of a saved log says (also one entry of `logs.list`). */
+export interface JobLogHeader {
+  jobId: string;
+  /** Core job kind (`sync.pull`, `site.deploy`…). */
+  kind: string;
+  /** "Pull", "Deploy", "Set Up"… */
+  operation: string;
+  title: string;
+  status: JobLogStatus;
+  site?: string;
+  environment?: string;
+  /** Epoch ms. */
+  startedAt?: number;
+  endedAt?: number;
+  durationMs?: number;
+  error?: { code?: string; message: string };
+}
+
+export interface JobLogLine {
+  /** Epoch ms; absent on a line the writer did not stamp (e.g. "earlier lines omitted"). */
+  ts?: number;
+  level: JobLogLevel;
+  text: string;
+}
+
+export interface JobLogView {
+  header: JobLogHeader;
+  lines: JobLogLine[];
+  /** The log is longer than what `logs.read` answers: only its last `lines` are here. */
+  truncated?: boolean;
+}
+
+export interface JobLogCopyResult {
+  /** Lines put on the clipboard. */
+  lines: number;
+}

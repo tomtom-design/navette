@@ -13,6 +13,7 @@ import type {
   SyncHistoryItem,
 } from '../../../shared/types';
 import type { SetupStateMap } from '../../../shared/adopt';
+import type { JobLogHeader } from '../../../shared/job-logs';
 import type { SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { SiteIconView } from '../../../shared/site-icon';
@@ -38,7 +39,9 @@ export type Sheet =
   | { kind: 'deploy'; siteId: string; envId: string }
   | { kind: 'settings'; tab?: 'general' | 'runtime' | 'hosting' | 'connections' }
   /** About Navette; `back`: the Settings sheet it was opened over (closing returns there). */
-  | { kind: 'about'; back?: Extract<Sheet, { kind: 'settings' }> };
+  | { kind: 'about'; back?: Extract<Sheet, { kind: 'settings' }> }
+  /** A finished job's saved log (T70): search, copy, Reveal in Finder. */
+  | { kind: 'job-log'; jobId: string };
 
 /**
  * The About sheet to open over `current`: over the window, or over Settings (closing goes back there,
@@ -77,6 +80,8 @@ export interface State {
   /** Events per job, ordered by seq: a batch replaces the lists of the jobs it touched, never the others. */
   jobEvents: Record<string, JobEvent[]>;
   history: Record<string, SyncHistoryItem[]>;
+  /** Saved job logs by job id (T70): headers from `logs.list`, then `job-log-saved` events. */
+  jobLogs: Record<string, JobLogHeader>;
   /** GitHub Actions runs of the site's git-deployed environments (Recent Syncs), loaded on demand. */
   deployRuns: Record<string, DeployRunsState>;
   hints: Record<string, SiteHints>;
@@ -129,6 +134,7 @@ let state: State = {
   jobs: {},
   jobEvents: {},
   history: {},
+  jobLogs: {},
   deployRuns: {},
   hints: {},
   wpePrimaryDomains: {},

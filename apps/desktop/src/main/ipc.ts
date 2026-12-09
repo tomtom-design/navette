@@ -17,6 +17,7 @@ import {
 } from '@navette/core';
 import type { SerializedError } from '@navette/core';
 import { z } from 'zod';
+import { LOG_COPY_MAX_CHARS } from '../shared/job-logs.js';
 import { FOLDER_NAME_MAX, FOLDER_NAME_RE, LOCAL_DB_SOURCES } from '../shared/adopt.js';
 import { NAME_MAX, PASSWORD_MAX, SLUG_RE } from '../shared/new-site.js';
 import { MAX_SUGGESTED_INSTALLS } from '../shared/wpe-suggest.js';
@@ -271,6 +272,11 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'jobs.subscribe': none,
   'jobs.events': z.tuple([IdSchema, z.number().int().nonnegative().optional()]),
   'jobs.cancel': id,
+  // Saved job logs (T70): a job id only; main maps it to its file (no path either way). A selection is bounded text.
+  'logs.list': none,
+  'logs.read': id,
+  'logs.reveal': id,
+  'logs.copy': z.tuple([IdSchema, z.object({ selection: z.string().min(1).max(LOG_COPY_MAX_CHARS).optional() }).strict().optional()]),
   // Auto-update: no arguments (the "Check for updates automatically" toggle is a settings.update boolean).
   'update.status': none,
   'update.check': none,

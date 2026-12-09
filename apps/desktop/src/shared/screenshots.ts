@@ -83,6 +83,10 @@ export const SCREENSHOT_SCENES = [
   'env-add-find-install',
   // Open sites in (T64): Settings › General set to a Gecko browser (fixture list, generic icons), with its certificate hint.
   'settings-browser',
+  // Saved job logs (T70): a finished pull's log searched (matching lines, highlighted), and the runtime-failed
+  // scene's failed change as its saved log shows it (error box, the end of the log).
+  'job-log',
+  'job-log-failed',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

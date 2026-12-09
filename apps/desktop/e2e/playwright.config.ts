@@ -22,7 +22,8 @@ export default defineConfig({
     // favorites.spec.ts: its own app (its last test relaunches it on the same scratch data).
     // wpe-suggest.spec.ts: its own app (it saves demo WP Engine API references).
     // quit-guard.spec.ts: its own app (it ends by quitting it, T67).
-    { name: 'smoke', testMatch: ['smoke.spec.ts', 'favorites.spec.ts', 'wpe-suggest.spec.ts', 'quit-guard.spec.ts', 'screenshots.spec.ts'] },
+    // job-logs.spec.ts: its own app (its last test relaunches it on the same scratch data, T70).
+    { name: 'smoke', testMatch: ['smoke.spec.ts', 'favorites.spec.ts', 'wpe-suggest.spec.ts', 'quit-guard.spec.ts', 'job-logs.spec.ts', 'screenshots.spec.ts'] },
     { name: 'packaged', testMatch: 'packaged.spec.ts' },
   ],
 });

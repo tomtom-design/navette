@@ -24,6 +24,7 @@ import type { BrowserChoices, SiteBrowserSetting } from './browsers.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
+import type { JobLogCopyResult, JobLogHeader, JobLogView } from './job-logs.js';
 import type { FtpDraft, FtpPasswordInput, FtpPasswordSaved, FtpTestOptions, FtpTestView, FtpTrustResult, FtpTrustTarget } from './ftp.js';
 import type { SftpDraft, SftpPasswordInput, SftpPasswordSaved, SftpTestOptions, SftpTestView, SftpTrustResult, SftpTrustTarget } from './sftp.js';
 import type { SshIdentityView } from './ssh-identity.js';
@@ -389,7 +390,9 @@ export type ServiceEvent =
   /** A site link opened in the system default because the chosen browser (`browser`, its name) is not installed (T64). */
   | { type: 'browser-fallback'; browser: string }
   /** Auto-update state (checks, download progress, ready / restart allowed, errors). */
-  | { type: 'update-status'; status: UpdateStatus };
+  | { type: 'update-status'; status: UpdateStatus }
+  /** A finished job's log was saved (T70): its Show Log buttons appear. */
+  | { type: 'job-log-saved'; log: JobLogHeader };
 
 export type RendererEvent = ServiceEvent | { type: 'menu'; command: MenuCommand; siteId?: string };
 
@@ -573,6 +576,20 @@ export interface NavetteService {
     subscribe(): Promise<JobsReplay>;
     events(jobId: string, sinceSeq?: number): Promise<JobEvent[]>;
     cancel(jobId: string): Promise<boolean>;
+  };
+  /**
+   * Saved job logs (T70): finished syncs, deploys, setups, new sites and runtime jobs, kept across restarts. By job id
+   * only: main maps ids to files and never sends a path.
+   */
+  logs: {
+    /** Every saved log's header, newest first. */
+    list(): Promise<JobLogHeader[]>;
+    /** A job's saved log (its last LOG_READ_MAX_LINES lines); null when there is none (rotated or deleted). */
+    read(jobId: string): Promise<JobLogView | null>;
+    /** Show the log file in Finder (JOB_LOG_NOT_FOUND when it is gone). */
+    reveal(jobId: string): Promise<void>;
+    /** Put the whole log on the clipboard, or `selection` (text the user selected in it). */
+    copy(jobId: string, opts?: { selection?: string }): Promise<JobLogCopyResult>;
   };
   /** Auto-update (release builds only; see UpdateStatus.disabled otherwise). No arguments from the renderer. */
   update: {

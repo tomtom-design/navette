@@ -13,6 +13,7 @@ import type { AdoptPlan } from '../../../shared/adopt';
 import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES, shotPathAliases } from '../../../shared/screenshots';
 import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
 import type { SiteBrowserSetting } from '../../../shared/browsers';
+import type { JobLogHeader } from '../../../shared/job-logs';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import type { UpdateState, UpdateStatus } from '../../../shared/updates';
 import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadSiteIcon, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
@@ -764,7 +765,50 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     field()?.scrollIntoView({ block: 'center' });
     return true;
   },
+  async 'job-log'() {
+    reset();
+    // The activity scene's pull of the showcase site (finished by now), or one run here (NAVETTE_SCREENSHOT_ONLY).
+    const site = shotSite('showcase');
+    const env = site?.environments.find((e) => !isProtected(e) && wpeInstall(e));
+    if (!site || !env) return false;
+    await show(site);
+    if (!latestLog('sync.pull', site, 'succeeded')) {
+      if (!(await ensureRunning(site))) return false;
+      const plan = await api.sync.plan({ siteId: site.id, envId: env.id, direction: 'pull', files: { paths: ['wp-content'] }, db: { mode: 'full' } });
+      const job = await api.sync.execute(plan.id, plan.confirmationPhrase ? { confirmation: plan.confirmationPhrase } : undefined);
+      if ((await waitForJob(job.id)).status !== 'succeeded' || !(await waitFor(() => !!getState().jobLogs[job.id], 4000))) return false;
+    }
+    setState({ toasts: [] });
+    await openFresh({ kind: 'job-log', jobId: latestLog('sync.pull', site, 'succeeded')!.jobId });
+    if (!(await waitFor(() => !!document.querySelector('[data-job-log="ready"]')))) return false;
+    if (!typeInto('Search log', SHOT_LOG_QUERY)) return false;
+    const found = await waitFor(() => Number(document.querySelector('[data-log-matches]')?.getAttribute('data-log-matches')) > 0 && !!document.querySelector('[data-log-body] mark'));
+    // A hidden window paints late: give the filtered list a moment to reach the captured frame.
+    await wait(300);
+    return found;
+  },
+  async 'job-log-failed'() {
+    // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
+    const site = shotSite('runtime');
+    if (!site) return false;
+    if (!latestLog('site.runtime', site, 'failed') && !(await scenes['runtime-failed']())) return false;
+    if (!(await waitFor(() => !!latestLog('site.runtime', site, 'failed'), 4000))) return false;
+    reset();
+    await show(site);
+    await openFresh({ kind: 'job-log', jobId: latestLog('site.runtime', site, 'failed')!.jobId });
+    return waitFor(() => !!document.querySelector('[data-job-log="ready"]') && !!document.querySelector('[role="dialog"] [role="alert"]'));
+  },
 };
+
+/** What the job-log scene searches for (the pull's rsync lines). */
+const SHOT_LOG_QUERY = 'uploads';
+
+/** The newest saved log (T70) of a job kind on a site, with that outcome. */
+function latestLog(kind: string, site: Site, status: 'succeeded' | 'failed'): JobLogHeader | undefined {
+  return Object.values(getState().jobLogs)
+    .filter((h) => h.kind === kind && h.site === site.name && h.status === status)
+    .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0];
+}
 
 /** Settings › Open sites in (T64): only its own scene sets a browser. */
 async function setSiteBrowser(siteBrowser: SiteBrowserSetting): Promise<void> {
