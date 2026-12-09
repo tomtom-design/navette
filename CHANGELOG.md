@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-09
+
 ### Added
 - Choose the browser that opens your sites: Settings › General › Open sites in offers System Default or any browser installed on this Mac, for Open Site, WP Admin, Mailpit and environment links. Other links still open in the system default browser. Right-click or ⌥-click one of those links and choose Open in to pick a browser just once. If the chosen browser is no longer installed, Navette uses the system default and says so.
 - When you choose Firefox or another browser of its family, Settings notes that it keeps its own certificate store, so local *.ddev.site sites may show a certificate warning there unless mkcert's certificate authority is installed for it.
@@ -94,7 +96,8 @@ This is Navette's first public release. Safety comes first: every push and pull 
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
 
-[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.4...HEAD
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/tomtom-design/navette/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/tomtom-design/navette/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/tomtom-design/navette/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/tomtom-design/navette/compare/v0.1.1...v0.1.2
