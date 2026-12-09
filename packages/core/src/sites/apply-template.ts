@@ -23,7 +23,7 @@
  */
 import { constants } from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { NavetteError } from '../errors.js';
@@ -85,6 +85,14 @@ export interface TemplateToolOptions {
   tmpDir?: string;
   /** Clone timeout (default 10 min). */
   cloneTimeoutMs?: number;
+  /**
+   * Absolute directories searched first for the git binary (clone, check, fresh repo) and each
+   * template command's executable, before PATH and the fallback dirs (unchanged). Also prepended,
+   * after the program's own folder, to the PATH given to the spawned commands. A directory that
+   * does not exist is silently ignored; a relative entry, an empty string or one containing
+   * `path.delimiter` throws TEMPLATE_INVALID before anything runs.
+   */
+  extraPath?: readonly string[];
 }
 
 export interface ApplyTemplateOptions extends TemplateToolOptions {
@@ -105,6 +113,39 @@ export const TEMPLATE_GIT_AUTHOR = { name: 'Navette', email: 'navette@example.in
 const COMMAND_FALLBACK_DIRS: readonly string[] = ['/opt/homebrew/bin', '/usr/local/bin'];
 const THEME_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MIN = 60_000;
+
+// ---------------------------------------------------------------------------
+// extraPath
+// ---------------------------------------------------------------------------
+
+/** Each entry must be an absolute directory with no `path.delimiter` in it. Called before anything runs. */
+function validateExtraPath(extraPath: readonly string[] | undefined): void {
+  for (const p of extraPath ?? []) {
+    if (!path.isAbsolute(p)) throw new NavetteError('TEMPLATE_INVALID', `extraPath entry "${p}" is not an absolute path`);
+    if (p.includes(path.delimiter)) throw new NavetteError('TEMPLATE_INVALID', `extraPath entry "${p}" contains "${path.delimiter}"`);
+  }
+}
+
+/** `name` found directly in one of `dirs`, searched in order (same executability check as `findExecutable`); else undefined. */
+async function findInDirs(name: string, dirs: readonly string[]): Promise<string | undefined> {
+  for (const dir of dirs) {
+    const candidate = path.join(dir, name);
+    try {
+      await access(candidate, constants.X_OK);
+      if ((await stat(candidate)).isFile()) return candidate;
+    } catch {
+      // not here: a missing extraPath dir is silently ignored
+    }
+  }
+  return undefined;
+}
+
+/** `o.git` (or `git`) resolved against `o.extraPath` first; otherwise unchanged (PATH resolves a bare name as before). */
+async function resolveGit(o: TemplateToolOptions): Promise<string> {
+  const git = o.git ?? 'git';
+  if (path.isAbsolute(git)) return git;
+  return (await findInDirs(git, o.extraPath ?? [])) ?? git;
+}
 
 // ---------------------------------------------------------------------------
 // git
@@ -162,7 +203,7 @@ async function cloneTemplate(
     ...(template.repo.branch ? ['--branch', template.repo.branch] : []),
     '--', template.repo.url, dest,
   ];
-  await exec(o.git ?? 'git', args, {
+  await exec(await resolveGit(o), args, {
     env: gitEnv(o),
     redact: urlSecrets(template.repo.url),
     ...(o.log ? { log: o.log } : {}),
@@ -402,8 +443,9 @@ async function applyReplacements(
 
 /** `git init` + `git add -A` + one commit in the theme folder. No remote: nothing is ever pushed. */
 async function freshRepo(themeDir: string, template: SiteTemplate, ctx: JobContext, o: TemplateToolOptions): Promise<string> {
+  const gitBin = await resolveGit(o);
   const git = (args: string[], okExitCodes?: number[]) =>
-    exec(o.git ?? 'git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+    exec(gitBin, ['-c', 'core.hooksPath=/dev/null', ...args], {
       cwd: themeDir,
       env: gitEnv(o),
       log: ctx,
@@ -435,18 +477,22 @@ async function runCommands(themeDir: string, template: SiteTemplate, ctx: JobCon
   for (const argv of template.commands) {
     ctx.throwIfCancelled();
     const [cmd, ...args] = argv as [string, ...string[]];
+    const extraPath = opts.extraPath ?? [];
     const bin = path.isAbsolute(cmd)
       ? cmd
-      : await findExecutable(cmd, { env, defaultFallbackDirs: COMMAND_FALLBACK_DIRS, ...(opts.fallbackDirs ? { fallbackDirs: opts.fallbackDirs } : {}) });
+      : (await findInDirs(cmd, extraPath)) ??
+        (await findExecutable(cmd, { env, defaultFallbackDirs: COMMAND_FALLBACK_DIRS, ...(opts.fallbackDirs ? { fallbackDirs: opts.fallbackDirs } : {}) }));
     if (!bin) {
+      const fallbackDirs = opts.fallbackDirs ?? COMMAND_FALLBACK_DIRS;
+      const extra = [...extraPath, ...fallbackDirs];
       throw new NavetteError(
         'TEMPLATE_COMMAND_NOT_FOUND',
-        `${cmd} is not installed (not found on PATH${(opts.fallbackDirs ?? COMMAND_FALLBACK_DIRS).length ? ` nor in ${(opts.fallbackDirs ?? COMMAND_FALLBACK_DIRS).join(', ')}` : ''}): install it, or change the template's commands`,
+        `${cmd} is not installed (not found on PATH${extra.length ? ` nor in ${extra.join(', ')}` : ''}): install it, or change the template's commands`,
       );
     }
     ctx.info(`$ ${formatCommand(cmd, args)}`);
     // The program's own folder first on PATH: `npm` finds the `node` it was installed with.
-    const PATH = [path.dirname(bin), env.PATH].filter(Boolean).join(path.delimiter);
+    const PATH = [path.dirname(bin), ...extraPath, env.PATH].filter(Boolean).join(path.delimiter);
     await exec(bin, args, {
       cwd: themeDir,
       // no inherited GIT_DIR / GIT_INDEX_FILE…: a `prepare` script running git must see the theme's repo
@@ -509,6 +555,7 @@ export async function applyTemplate(
   opts: ApplyTemplateOptions,
 ): Promise<TemplateResult> {
   const tpl = parseSiteTemplate(template);
+  validateExtraPath(opts.extraPath);
   if (!THEME_SLUG_RE.test(inputs.slug)) {
     throw new NavetteError('TEMPLATE_INVALID', `invalid theme slug "${inputs.slug}": lowercase letters, digits, "-" and "_"`);
   }
@@ -552,7 +599,7 @@ async function apply(site: Site, tpl: SiteTemplate, inputs: TemplateInputs, ctx:
       ctx.info(`cloning ${where} into a temporary folder`);
       await cloneTemplate(tpl, clone, { ...opts, log: ctx, signal: ctx.signal });
       cloneReal = await realpath(clone);
-      const sha = await exec(opts.git ?? 'git', ['-C', cloneReal, 'rev-parse', '--short', 'HEAD'], { env: gitEnv(opts), logCommand: false });
+      const sha = await exec(await resolveGit(opts), ['-C', cloneReal, 'rev-parse', '--short', 'HEAD'], { env: gitEnv(opts), logCommand: false });
       ctx.info(`cloned ${where} at ${sha.stdout.trim()}`);
       return `${where} at ${sha.stdout.trim()}`;
     });
@@ -669,6 +716,7 @@ export async function checkTemplate(template: SiteTemplate, opts: TemplateToolOp
   let tpl: SiteTemplate;
   try {
     tpl = parseSiteTemplate(template);
+    validateExtraPath(opts.extraPath);
   } catch (err) {
     return { ok: false, themePathFound: false, error: { code: 'TEMPLATE_INVALID', message: reasonOf(err) } };
   }

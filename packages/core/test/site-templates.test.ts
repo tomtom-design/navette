@@ -448,6 +448,40 @@ describe('applyTemplate', () => {
   });
 });
 
+describe('applyTemplate extraPath', () => {
+  it('runs a command found only in an extraPath dir (excluded from PATH and fallbackDirs)', async () => {
+    const extraDir = path.join(base, 'extra-bin');
+    await mkdir(extraDir, { recursive: true });
+    const bin = path.join(extraDir, 'navette-marker-tool');
+    await writeFile(bin, '#!/bin/sh\necho ran > marker.txt\n');
+    await chmod(bin, 0o755);
+    const s = await setup({ commands: [['navette-marker-tool']] });
+    const res = await applyTemplate(s.site, s.template, inputs, testCtx(), { ...s.opts, extraPath: [extraDir] });
+    expect(res.steps.find((x) => x.id === 'commands')?.status).toBe('ok');
+    expect(await read(path.join(s.themeDir, 'marker.txt'))).toBe('ran\n');
+  });
+
+  it('prepends extraPath to the PATH given to the spawned commands, after the program\'s own folder', async () => {
+    const extraDir = path.join(base, 'extra-path-dir');
+    await mkdir(extraDir, { recursive: true });
+    const s = await setup({ commands: [['node', '-e', "require('fs').writeFileSync('path.txt', process.env.PATH ?? '')"]] });
+    await applyTemplate(s.site, s.template, inputs, testCtx(), { ...s.opts, extraPath: [extraDir] });
+    const PATH = await read(path.join(s.themeDir, 'path.txt'));
+    expect(PATH.split(path.delimiter)).toContain(extraDir);
+  });
+
+  it('rejects a relative extraPath entry or one containing path.delimiter: nothing cloned', async () => {
+    const s = await setup();
+    await expect(applyTemplate(s.site, s.template, inputs, testCtx(), { ...s.opts, extraPath: ['relative/dir'] })).rejects.toMatchObject({ code: 'TEMPLATE_INVALID' });
+    await expect(applyTemplate(s.site, s.template, inputs, testCtx(), { ...s.opts, extraPath: [path.join(base, `weird${path.delimiter}dir`)] })).rejects.toMatchObject({
+      code: 'TEMPLATE_INVALID',
+    });
+    await expect(applyTemplate(s.site, s.template, inputs, testCtx(), { ...s.opts, extraPath: [''] })).rejects.toMatchObject({ code: 'TEMPLATE_INVALID' });
+    expect(await readdir(s.tmp)).toEqual([]);
+    expect(await readdir(path.join(s.site.docroot, 'wp-content', 'themes'))).toEqual(['twentytwentyfive']);
+  });
+});
+
 describe('checkTemplate', () => {
   it('clones into a temp dir (removed) and checks the theme path; writes nothing else', async () => {
     const repo = await makeStarterRepo(path.join(base, 'repos'));
@@ -464,6 +498,19 @@ describe('checkTemplate', () => {
     expect(noRepo).toMatchObject({ ok: false, themePathFound: false, error: { code: 'TEMPLATE_CLONE_FAILED' } });
 
     const invalid = await checkTemplate({ ...parseSiteTemplate(starterTemplate(repo.bare)), themePath: '../x' }, o);
+    expect(invalid).toMatchObject({ ok: false, error: { code: 'TEMPLATE_INVALID' } });
+    expect(await readdir(tmp)).toEqual([]);
+  });
+
+  it('accepts extraPath (valid entries clone as usual, invalid ones report TEMPLATE_INVALID)', async () => {
+    const repo = await makeStarterRepo(path.join(base, 'repos'));
+    const tmp = path.join(base, 'tmp');
+    await mkdir(tmp, { recursive: true });
+    const extraDir = path.join(base, 'extra');
+    const o = { processEnv: isolatedGitEnv(), tmpDir: tmp, extraPath: [extraDir] };
+    expect(await checkTemplate(parseSiteTemplate(starterTemplate(repo.bare)), o)).toEqual({ ok: true, themePathFound: true });
+
+    const invalid = await checkTemplate(parseSiteTemplate(starterTemplate(repo.bare)), { ...o, extraPath: ['relative'] });
     expect(invalid).toMatchObject({ ok: false, error: { code: 'TEMPLATE_INVALID' } });
     expect(await readdir(tmp)).toEqual([]);
   });
