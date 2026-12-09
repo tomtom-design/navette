@@ -9,9 +9,12 @@
  * checked (preflight) and written before the first command (see identity.ts).
  * Remote command lines are plain words only (WP Engine's gateway parses them once more than sshd, see
  * remoteCommand in connection.ts); PHP payloads go on stdin (`wp eval-file -`).
+ * An apply of a previewed plan (`transferFiles` with `allowed`) makes exactly the planned changes: each
+ * path re-checked on both sides first, deletions from the explicit list, writes through `rsync
+ * --files-from` (see planned.ts); rsync never compares or deletes on its own then.
  */
 import { randomBytes } from 'node:crypto';
-import { access, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
@@ -21,14 +24,20 @@ import { exec, ExecError } from '../../util/exec.js';
 import type { ExecOptions, ExecResult } from '../../util/exec.js';
 import { isPathInside, tildify } from '../../util/paths.js';
 import { createDumpSink, sanitizeDumpFile } from '../../util/sql-dump.js';
+import { localNameRules, nameFold } from '../shared/local-names.js';
+import type { LocalNameRules } from '../shared/local-names.js';
 import type {
   DbTableInfo,
   FileChange,
   FileChangeSet,
+  FileKind,
+  FileTransferOptions,
   FileTransferResult,
   FileTransferSpec,
+  PlannedFileChanges,
   RemoteDbExportOptions,
   RemoteSiteInfo,
+  SkippedFileChange,
   Transport,
 } from '../types.js';
 import {
@@ -48,11 +57,25 @@ import type { SshEndpoint } from './connection.js';
 import { NAVETTE_SSH_KEY_ITEM, prepareNavetteSshIdentity } from './identity.js';
 import type { ResolvedSshIdentity, SshIdentitySettings } from './identity.js';
 import {
+  decideDeletes,
+  decideWrites,
+  deleteOutcomesSkipped,
+  foldPullChanges,
+  LocalPaths,
+  localSpelling,
+  parseRemotePathsOutput,
+  remotePathsPhp,
+  stripSlash,
+} from './planned.js';
+import type { DeleteOutcome, PathState, PlannedStates } from './planned.js';
+import {
+  buildFilesFromArgs,
   buildRsyncArgs,
   countChange,
   describeRsyncExit,
   detectRsync,
   emptyCounts,
+  filesFromList,
   parseItemizeLine,
   summarizeChanges,
   TransferProgress,
@@ -82,11 +105,19 @@ export interface SshTransportOptions {
   /** Navette's own ssh identity (environments in `navette` identity mode); defaults: `DEFAULT_SSH_IDENTITY`. */
   identity?: SshIdentitySettings;
   home?: string;
+  /** How the local disk compares names, for pulls (default: detected per volume, see local-names.ts). */
+  localNameRules?: LocalNameRules;
 }
 
 const MARK_JSON = 'NAVETTE_JSON:';
 const MARK_HOME = 'NAVETTE_HOME:';
 const CLEANUP_TIMEOUT_MS = 60_000;
+/** Paths per remote stat/delete helper call (keeps each PHP payload around a megabyte at most). */
+const REMOTE_PATHS_BATCH = 2000;
+/** Local lstat calls in flight while re-checking a plan. */
+const LOCAL_STAT_CONCURRENCY = 32;
+/** Per-file lines in the job log for one transfer. */
+const LOG_LIMIT = 200;
 
 /** PHP evaluated remotely (and locally) to learn URLs, paths and prefix in one round trip. */
 export const PROBE_PHP =
@@ -185,6 +216,11 @@ export class SshTransport implements Transport {
   readonly label: string;
   private readonly opts: SshTransportOptions;
   private readonly controlPath: string;
+  /**
+   * Last pull plan onto an insensitive local disk: local spelling -> remote spelling of the paths whose
+   * names differ (case / Unicode form only). The apply sends the remote names, rsync writes them in place.
+   */
+  private pullSpelling: { localRoot: string; sourceOf: Map<string, string> } | undefined;
   private connected = false;
   private closed = false;
   private rsyncInfo: Promise<RsyncInfo> | undefined;
@@ -393,11 +429,18 @@ export class SshTransport implements Transport {
     return spec.direction === 'pull' ? { source: remote, dest: local } : { source: local, dest: remote };
   }
 
+  /**
+   * rsync dry run. Pulls onto a case/normalization-insensitive local disk also list unchanged entries
+   * (`-ii`) and get T62's name rules (foldPullChanges): SYNC_NAME_COLLISION before any write, case-only
+   * pairs as updates in place with the local spelling.
+   */
   async planFiles(spec: FileTransferSpec, ctx: JobContext): Promise<FileChangeSet> {
     await this.connect(ctx);
     const rsync = await this.rsync();
     const { source, dest } = this.transferEnds(spec);
+    const fold = spec.direction === 'pull' ? nameFold(this.opts.localNameRules ?? (await localNameRules(spec.localRoot))) : undefined;
     const changes: FileChange[] = [];
+    const entries: Array<{ path: string; kind: FileKind }> = [];
     const args = buildRsyncArgs({
       rsync,
       remoteShell: this.remoteShell(),
@@ -406,24 +449,36 @@ export class SshTransport implements Transport {
       filters: spec.filters,
       delete: spec.delete,
       dryRun: true,
+      itemizeUnchanged: fold !== undefined,
     });
     try {
       await this.rsyncExec(args, ctx, {
         capture: false,
         onLine: (line, stream) => {
           if (stream !== 'stdout') return;
-          const { change } = parseItemizeLine(line);
+          const { change, entry } = parseItemizeLine(line);
           if (change) changes.push(change);
+          if (fold && entry) entries.push(entry);
         },
       });
     } catch (err) {
       throw this.rsyncError(err, 'File comparison (dry run) failed');
     }
-    return summarizeChanges(changes);
+    if (spec.direction === 'pull') this.pullSpelling = undefined;
+    if (!fold) return summarizeChanges(changes);
+    const folded = await foldPullChanges(changes, entries, fold, localSpelling(spec.localRoot, fold), this.label);
+    this.pullSpelling = { localRoot: spec.localRoot, sourceOf: folded.sourceOf };
+    return summarizeChanges(folded.changes);
   }
 
-  async transferFiles(spec: FileTransferSpec, ctx: JobContext, opts: { totalBytes?: number } = {}): Promise<FileTransferResult> {
+  /**
+   * With `opts.allowed` (the previewed plan, as the sync engine always passes it): exactly those changes,
+   * re-checked first (transferPlanned). Without it: rsync compares and applies on its own (`--delete` when
+   * `spec.delete`).
+   */
+  async transferFiles(spec: FileTransferSpec, ctx: JobContext, opts: FileTransferOptions = {}): Promise<FileTransferResult> {
     await this.connect(ctx);
+    if (opts.allowed) return this.transferPlanned(spec, ctx, opts.allowed, opts.totalBytes);
     const rsync = await this.rsync();
     const { source, dest } = this.transferEnds(spec);
     const counts = emptyCounts();
@@ -431,7 +486,6 @@ export class SshTransport implements Transport {
     let bytes = 0;
     let logged = 0;
     let lastEmit = 0;
-    const LOG_LIMIT = 200;
     const args = buildRsyncArgs({
       rsync,
       remoteShell: this.remoteShell(),
@@ -479,31 +533,226 @@ export class SshTransport implements Transport {
     return { counts, bytes, warnings };
   }
 
-  async downloadFiles(paths: string[], destDir: string, ctx: JobContext): Promise<{ warnings: string[] }> {
+  /**
+   * Apply exactly the planned changes (`allowed`: FileChange paths, destination spelling):
+   * 1. every planned path is checked again on both sides (local lstat, the remote helper in batches); a
+   *    change that no longer applies is skipped and reported (planned.ts decideDeletes / decideWrites);
+   * 2. the planned deletions that still apply, from the explicit list, deepest first, a folder only when
+   *    empty: fs calls for a pull, the remote helper for a push. Never `rsync --delete`;
+   * 3. adds with `--ignore-existing` (an entry that appeared since step 1 is never replaced), then updates,
+   *    each through `rsync --files-from` with exactly those paths (no `-r`: rsync discovers nothing else).
+   */
+  private async transferPlanned(
+    spec: FileTransferSpec,
+    ctx: JobContext,
+    allowed: PlannedFileChanges,
+    totalBytes: number | undefined,
+  ): Promise<FileTransferResult> {
+    const pull = spec.direction === 'pull';
+    const spelled = pull && this.pullSpelling?.localRoot === spec.localRoot ? this.pullSpelling.sourceOf : undefined;
+    /** Source spelling of a destination path (FileChange form). */
+    const src = (p: string): string => {
+      const s = spelled?.get(stripSlash(p));
+      return s === undefined ? p : p.endsWith('/') ? `${s}/` : s;
+    };
+    const local = new LocalPaths(spec.localRoot);
+    const writes = [...allowed.add, ...allowed.update];
+    const all = [...writes, ...allowed.delete];
+
+    // 1. Re-check every planned path, right before acting.
+    const remoteStates = await this.remoteStates(pull ? [...new Set([...writes.map(src), ...allowed.delete])] : all, ctx);
+    const localStates = await localStatesOf(local, all, ctx.signal);
+    const states: PlannedStates = pull
+      ? { source: (p) => remoteStates.get(src(p)) ?? 'none', dest: (p) => localStates.get(p) ?? 'none' }
+      : { source: (p) => localStates.get(p) ?? 'none', dest: (p) => remoteStates.get(p) ?? 'none' };
+
+    const skipped: SkippedFileChange[] = [];
+    const warnings: string[] = [];
+    const counts = emptyCounts();
+    let bytes = 0;
+    let logged = 0;
+    const note = (c: FileChange): void => {
+      countChange(counts, c);
+      bytes += c.bytes;
+      if (logged++ < LOG_LIMIT) ctx.info(`${c.action === 'delete' ? 'deleted' : c.action === 'add' ? 'added' : 'updated'} ${c.path}`);
+    };
+
+    // 2. Planned deletions, from the explicit list.
+    const del = decideDeletes(allowed, states);
+    skipped.push(...del.skipped);
+    let deleted: string[] = [];
+    if (del.deletes.length > 0) {
+      const outcomes = pull ? await local.delete(del.deletes, ctx.signal) : await this.remoteDelete(del.deletes, ctx);
+      const r = deleteOutcomesSkipped(del.deletes, outcomes);
+      deleted = r.deleted;
+      skipped.push(...r.skipped);
+      warnings.push(...r.errors);
+      for (const p of deleted) note({ path: p, action: 'delete', kind: p.endsWith('/') ? 'dir' : 'file', bytes: 0 });
+    }
+
+    // 3. Planned adds (never over an existing entry), then updates: exactly those paths.
+    const w = decideWrites(allowed, states, new Set(deleted));
+    skipped.push(...w.skipped);
+    const progress = new TransferProgress();
+    ctx.progress(0, totalBytes, { unit: 'bytes' });
+    const destOf = new Map([...w.adds, ...w.updates].map((p) => [stripSlash(src(p)), stripSlash(p)]));
+    const onChange = (c: FileChange): void => {
+      const d = destOf.get(stripSlash(c.path));
+      note(d === undefined ? c : { ...c, path: c.path.endsWith('/') ? `${d}/` : d });
+    };
+    if (w.adds.length > 0) {
+      const r = await this.runFilesFrom(spec, w.adds.map(src), ctx, { ignoreExisting: true, progress, totalBytes, onChange });
+      if (r.exitCode === 24) warnings.push('Some source files vanished during the transfer (rsync exit 24)');
+      // --ignore-existing left it alone: the destination got an entry there after the check.
+      else for (const p of w.adds) if (!p.endsWith('/') && !r.itemized.has(stripSlash(src(p)))) skipped.push({ path: p, action: 'add', kind: 'file', reason: 'exists' });
+    }
+    if (w.updates.length > 0) {
+      const r = await this.runFilesFrom(spec, w.updates.map(src), ctx, { ignoreExisting: false, progress, totalBytes, onChange });
+      if (r.exitCode === 24) warnings.push('Some source files vanished during the transfer (rsync exit 24)');
+    }
+    if (logged > LOG_LIMIT) ctx.info(`... and ${logged - LOG_LIMIT} more file change(s)`);
+    ctx.progress(totalBytes ?? progress.bytes, totalBytes, { unit: 'bytes' });
+    for (const m of warnings) ctx.warn(m);
+    return { counts, bytes, warnings: [...new Set(warnings)], skipped };
+  }
+
+  /** One `rsync --files-from` run over `paths` (source spelling); returns the exit code and the itemized paths. */
+  private async runFilesFrom(
+    spec: FileTransferSpec,
+    paths: readonly string[],
+    ctx: JobContext,
+    o: { ignoreExisting: boolean; progress: TransferProgress; totalBytes: number | undefined; onChange: (c: FileChange) => void },
+  ): Promise<{ exitCode: number | null; itemized: Set<string> }> {
+    const rsync = await this.rsync();
+    const { source, dest } = this.transferEnds(spec);
+    const list = path.join(await this.scratchDir(), `files-from-${randomBytes(4).toString('hex')}`);
+    await writeFile(list, filesFromList(paths), { mode: 0o600 });
+    const itemized = new Set<string>();
+    let lastEmit = 0;
+    const args = buildFilesFromArgs({
+      rsync,
+      remoteShell: this.remoteShell(),
+      source,
+      dest,
+      listFile: list,
+      ignoreExisting: o.ignoreExisting,
+      progress: true,
+      ...(this.opts.extraRsyncArgs ? { extra: this.opts.extraRsyncArgs } : {}),
+    });
+    try {
+      const res = await this.rsyncExec(args, ctx, {
+        capture: false,
+        onLine: (line, stream) => {
+          if (stream !== 'stdout') return;
+          const now = o.progress.push(line);
+          if (now !== undefined) {
+            const t = Date.now();
+            if (t - lastEmit > 250) {
+              lastEmit = t;
+              ctx.progress(now, o.totalBytes, { unit: 'bytes' });
+            }
+            return;
+          }
+          const { change, entry } = parseItemizeLine(line);
+          if (entry) itemized.add(stripSlash(entry.path));
+          if (change) o.onChange(change);
+        },
+      });
+      return { exitCode: res.exitCode, itemized };
+    } catch (err) {
+      throw this.rsyncError(err, 'File transfer failed');
+    } finally {
+      await rm(list, { force: true });
+    }
+  }
+
+  /** PathState of each remote path (REMOTE_PATHS_PHP `stat`, in batches), by path. */
+  private async remoteStates(paths: readonly string[], ctx: JobContext): Promise<Map<string, PathState>> {
+    const out = new Map<string, PathState>();
+    for (let i = 0; i < paths.length; i += REMOTE_PATHS_BATCH) {
+      const chunk = paths.slice(i, i + REMOTE_PATHS_BATCH);
+      const answers = parseRemotePathsOutput(await this.remotePaths('stat', chunk, ctx), 'stat', chunk.length);
+      chunk.forEach((p, j) => out.set(p, answers[j]!));
+    }
+    return out;
+  }
+
+  /** Delete exactly these remote paths (deepest first; REMOTE_PATHS_PHP `delete`, in batches). */
+  private async remoteDelete(paths: readonly string[], ctx: JobContext): Promise<DeleteOutcome[]> {
+    const out: DeleteOutcome[] = [];
+    for (let i = 0; i < paths.length; i += REMOTE_PATHS_BATCH) {
+      const chunk = paths.slice(i, i + REMOTE_PATHS_BATCH);
+      out.push(...parseRemotePathsOutput(await this.remotePaths('delete', chunk, ctx), 'delete', chunk.length));
+    }
+    return out;
+  }
+
+  /** Run REMOTE_PATHS_PHP in the remote root (`wp eval-file - --skip-wordpress`, paths on stdin); its stdout. */
+  private async remotePaths(op: 'stat' | 'delete', paths: readonly string[], ctx: JobContext): Promise<string> {
+    try {
+      const res = await this.wp(['eval-file', '-', '--skip-wordpress'], ctx, {
+        input: remotePathsPhp(op, paths),
+        logCommand: false,
+        stdoutLevel: 'debug',
+        timeoutMs: 600_000,
+      });
+      return res.stdout;
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      throw new NavetteError('REMOTE_HELPER_FAILED', `Could not ${op === 'stat' ? 'check' : 'delete'} files on ${this.label}: ${firstLine(err)}`, {
+        cause: err,
+      });
+    }
+  }
+
+  /**
+   * The destination backup of a push: `rsync --files-from` of the listed files into `destDir`. Every file
+   * must arrive, or the push stops before any write (SYNC_BACKUP_FAILED, `details.path`); files the remote
+   * no longer has (or that are no longer files) are listed in `missing`, and the apply leaves them alone.
+   */
+  async downloadFiles(paths: string[], destDir: string, ctx: JobContext): Promise<{ warnings: string[]; missing: string[] }> {
     const files = paths.filter((p) => p && !p.endsWith('/'));
-    if (files.length === 0) return { warnings: [] };
+    const missing: string[] = [];
+    if (files.length === 0) return { warnings: [], missing };
     await this.connect(ctx);
     await mkdir(destDir, { recursive: true, mode: 0o700 });
-    const scratch = await this.scratchDir();
-    const list = path.join(scratch, `files-from-${randomBytes(4).toString('hex')}`);
-    await writeFile(list, files.join('\0') + '\0', { mode: 0o600 });
+    const notCopied = async (list: readonly string[]): Promise<string[]> => {
+      const out: string[] = [];
+      for (const p of list) if (!(await lstat(path.join(destDir, p)).catch(() => undefined))) out.push(p);
+      return out;
+    };
+    await this.downloadList(files, destDir, ctx);
+    const left = await notCopied(files);
+    if (left.length > 0) {
+      // Gone from the remote (missing), or copied once more: one missing entry can make an openrsync sender
+      // skip others.
+      const states = await this.remoteStates(left, ctx);
+      const retry = left.filter((p) => ['file', 'symlink', 'other'].includes(states.get(p) ?? 'none'));
+      const again = new Set(retry);
+      missing.push(...left.filter((p) => !again.has(p)));
+      if (retry.length > 0) {
+        await this.downloadList(retry, destDir, ctx);
+        const [failed] = await notCopied(retry);
+        if (failed !== undefined) {
+          throw new NavetteError('SYNC_BACKUP_FAILED', `Could not back up ${failed} from ${this.label}: stopped before changing anything`, {
+            details: { path: failed },
+          });
+        }
+      }
+      if (missing.length > 0) ctx.info(`${missing.length} file(s) to back up no longer exist on ${this.label}`);
+    }
+    return { warnings: [], missing };
+  }
+
+  private async downloadList(files: readonly string[], destDir: string, ctx: JobContext): Promise<void> {
+    const list = path.join(await this.scratchDir(), `files-from-${randomBytes(4).toString('hex')}`);
+    await writeFile(list, filesFromList(files), { mode: 0o600 });
     try {
-      const res = await this.rsyncExec(
-        [
-          '-lptz',
-          '--from0',
-          `--files-from=${list}`,
-          '-e',
-          this.remoteShell(),
-          this.remoteSpec(this.endpoint.root + '/'),
-          destDir.replace(/\/+$/, '') + '/',
-        ],
+      await this.rsyncExec(
+        ['-lptz', '--from0', `--files-from=${list}`, '-e', this.remoteShell(), this.remoteSpec(this.endpoint.root + '/'), destDir.replace(/\/+$/, '') + '/'],
         ctx,
         { okExitCodes: [0, 23, 24] },
       );
-      return {
-        warnings: res.exitCode === 0 ? [] : [`Some remote files could not be backed up (${describeRsyncExit(res.exitCode)})`],
-      };
     } catch (err) {
       throw this.rsyncError(err, 'Downloading remote files for the backup failed');
     } finally {
@@ -683,6 +932,18 @@ export function exportTableArgs(opts: RemoteDbExportOptions): string[] {
   };
   if (opts.tables?.length) out.push(`--tables=${list(opts.tables)}`);
   if (opts.excludeTables?.length) out.push(`--exclude_tables=${list(opts.excludeTables)}`);
+  return out;
+}
+
+/** LocalPaths.state of every path (a few lstat calls in flight at a time), by path. */
+async function localStatesOf(local: LocalPaths, paths: readonly string[], signal: AbortSignal): Promise<Map<string, PathState>> {
+  const out = new Map<string, PathState>();
+  for (let i = 0; i < paths.length; i += LOCAL_STAT_CONCURRENCY) {
+    signal.throwIfAborted();
+    const chunk = paths.slice(i, i + LOCAL_STAT_CONCURRENCY);
+    const states = await Promise.all(chunk.map((p) => local.state(p)));
+    chunk.forEach((p, j) => out.set(p, states[j]!));
+  }
   return out;
 }
 

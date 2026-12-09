@@ -346,6 +346,60 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
     expect((await remote(`test -e ${REMOTE_ROOT}/wp-config.php && echo yes`)).trim()).toBe('yes');
   });
 
+  it('applies only the preview: destination changes made between plan and execute are left alone and reported (T69)', async () => {
+    const ctx = createTestContext();
+    const themeRel = 'wp-content/themes/navette-test';
+    const rdir = `${REMOTE_ROOT}/${themeRel}`;
+    const ldir = path.join(localDocroot, themeRel);
+    const rexists = async (rel: string): Promise<boolean> => (await remote(`test -e ${rdir}/${rel} && echo yes || echo no`)).trim() === 'yes';
+    await writeFile(path.join(ldir, 't69-update.txt'), 'local version two\n');
+    await writeFile(path.join(ldir, 't69-add.txt'), 'ours\n');
+    await remote(`echo v1 > ${rdir}/t69-update.txt && echo del > ${rdir}/t69-delete.txt && echo gone > ${rdir}/t69-gone.txt`);
+
+    // push with delete
+    const plan = await planSync(request(envSsh, 'push', { files: { paths: [themeRel], delete: true } }), deps(envSsh), ctx);
+    const planned = plan.files!.entries.map((e) => `${e.action} ${e.path}`);
+    for (const e of ['add t69-add.txt', 'update t69-update.txt', 'delete t69-delete.txt', 'delete t69-gone.txt']) {
+      expect(planned).toContain(e.replace(' ', ` ${themeRel}/`));
+    }
+    // The server changes after the preview: an extra file (rsync --delete would delete it), a planned
+    // deletion already gone, a planned new file that now exists there.
+    await remote(`echo extra > ${rdir}/t69-extra.txt && rm ${rdir}/t69-gone.txt && echo theirs > ${rdir}/t69-add.txt`);
+    const result = await timed('execute push with changes since the preview', () => executeSync(plan, ctx, deps(envSsh)));
+    expect(await remote(`cat ${rdir}/t69-extra.txt`)).toBe('extra\n');
+    expect(await remote(`cat ${rdir}/t69-add.txt`)).toBe('theirs\n');
+    expect(await remote(`cat ${rdir}/t69-update.txt`)).toBe('local version two\n');
+    expect(await rexists('t69-delete.txt')).toBe(false);
+    const text = result.warnings.join('\n');
+    expect(text).toMatch(new RegExp(`not in the preview.*deleting ${themeRel}/t69-extra\\.txt`));
+    expect(text).toMatch(new RegExp(`changed since the preview.*deleting ${themeRel}/t69-gone\\.txt`));
+    expect(text).toMatch(new RegExp(`${themeRel}/t69-add\\.txt: previewed as a new file`));
+    const backup = result.backups.find((b) => b.kind === 'remote-files')!.path!;
+    expect((await readdir(path.join(backup, themeRel))).sort()).toEqual(['t69-delete.txt', 't69-update.txt']);
+
+    // pull with delete onto the APFS docroot: a case-only pair is one file updated in place (local spelling
+    // kept), a local file added after the preview is not deleted.
+    const up = 'wp-content/uploads/t69';
+    await mkdir(path.join(localDocroot, up), { recursive: true });
+    await writeFile(path.join(localDocroot, up, 'logo.png'), 'local logo\n');
+    await remote(`mkdir -p ${REMOTE_ROOT}/${up} && echo remote logo v2 > ${REMOTE_ROOT}/${up}/Logo.png`);
+    const pull = await planSync(request(envSsh, 'pull', { files: { paths: [up], delete: true } }), deps(envSsh), ctx);
+    expect(pull.files!.entries.map((e) => `${e.action} ${e.path}`)).toEqual([`update ${up}/logo.png`]);
+    await writeFile(path.join(localDocroot, up, 'mine.txt'), 'mine\n');
+    const pulled = await executeSync(pull, ctx, deps(envSsh));
+    expect((await readdir(path.join(localDocroot, up))).sort()).toEqual(['logo.png', 'mine.txt']);
+    expect(await readFile(path.join(localDocroot, up, 'logo.png'), 'utf8')).toBe('remote logo v2\n');
+    expect(pulled.warnings.join('\n')).toMatch(new RegExp(`not in the preview.*deleting ${up}/mine\\.txt`));
+
+    // remote names that would merge into one local file refuse the pull before any write
+    await remote(`echo other > ${REMOTE_ROOT}/${up}/LOGO.png`);
+    await expect(planSync(request(envSsh, 'pull', { files: { paths: [up] } }), deps(envSsh), ctx)).rejects.toMatchObject({ code: 'SYNC_NAME_COLLISION' });
+
+    await remote(`rm -rf ${REMOTE_ROOT}/${up} ${rdir}/t69-*`);
+    await rm(path.join(localDocroot, up), { recursive: true, force: true });
+    for (const f of ['t69-update.txt', 't69-add.txt']) await rm(path.join(ldir, f), { force: true });
+  });
+
   it('shares one ssh master between plan and execute in a session', async () => {
     const ctx = createTestContext();
     const session = new SyncSession(deps(envSsh));

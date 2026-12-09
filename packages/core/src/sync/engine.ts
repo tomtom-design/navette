@@ -276,13 +276,19 @@ export class SyncSession {
         return { remoteInfo, localInfo };
       });
 
-      // Fresh file list right before acting (the plan may be minutes old). What is backed up comes from it.
+      // Fresh file list right before acting (the plan may be minutes old). The previewed changes it still has
+      // (same path, same action) are the candidates: what is backed up, and all the apply may change.
       let fileSpec: FileTransferSpec | undefined;
-      let current: FileChangeSet | undefined;
-      if (plan.files) {
+      let candidates: FileChange[] = [];
+      /** Changes left out before the transfer: previewed ones that changed, unplanned ones, not backed up. */
+      const leftOut: SkippedFileChange[] = [];
+      if (plan.files && previewed) {
         fileSpec = { direction, localRoot: local.docroot, filters: plan.files.filters, delete: plan.files.delete };
         const spec = fileSpec;
-        current = await ctx.step('Refresh file list', () => transport.planFiles(spec, ctx));
+        const current = await ctx.step('Refresh file list', () => transport.planFiles(spec, ctx));
+        const cmp = comparePreview(previewed, current.changes);
+        candidates = cmp.candidates;
+        leftOut.push(...cmp.skipped);
       }
       /** Destination files the backup could not find (not overwritten either). */
       const notBackedUp = new Set<string>();
@@ -290,7 +296,7 @@ export class SyncSession {
       // 2. Backup destination ----------------------------------------------
       await ctx.step('Back up destination', async () => {
         const ts = this.now();
-        const touched = current ? current.changes.filter((c) => (c.action === 'update' || c.action === 'delete') && c.kind !== 'dir') : [];
+        const touched = candidates.filter((c) => (c.action === 'update' || c.action === 'delete') && c.kind !== 'dir');
         if (direction === 'pull') {
           if (plan.db) {
             const name = `navette-${fileTimestamp(ts)}-pre-pull`;
@@ -335,21 +341,18 @@ export class SyncSession {
       }
 
       // 3. Files -----------------------------------------------------------
-      // Only previewed changes that the refreshed list still has (so they are in the backup), with the same
-      // action; the transport skips anything else its own fresh listing finds (SFTP / FTP).
-      if (fileSpec && current && plan.files && previewed) {
+      // Only the candidates the backup holds. Every transport applies nothing else and checks each one again
+      // (SSH: re-check + rsync --files-from + explicit deletions; SFTP/FTP: its own fresh listing), so
+      // there is no after-the-fact count check: whatever was left out is listed, change by change.
+      if (fileSpec) {
         const spec = fileSpec;
-        const filePlan = plan.files;
-        const allowed = allowedChanges(previewed, current.changes, notBackedUp);
-        const total = current.changes.reduce((n, c) => n + (allowed[c.action].has(c.path) ? c.bytes : 0), 0);
+        for (const c of candidates) if (c.action !== 'add' && notBackedUp.has(c.path)) leftOut.push({ path: c.path, action: c.action, kind: c.kind, reason: 'gone' });
+        const allowed = allowedChanges(candidates, notBackedUp);
+        const total = candidates.reduce((n, c) => n + (allowed[c.action].has(c.path) ? c.bytes : 0), 0);
         const res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total, allowed }));
         warnings.push(...res.warnings);
-        if (res.skipped) {
-          warnings.push(...skippedWarnings(res.skipped, direction === 'pull' ? 'the local site' : env.name, ctx));
-        } else if (current.counts.delete > filePlan.counts.delete) {
-          // A transport that cannot restrict its apply (SSH: rsync compares on its own).
-          warnings.push(`More deletions than planned (${current.counts.delete} vs ${filePlan.counts.delete})`);
-        }
+        const skipped = mergeSkipped(leftOut, res.skipped ?? []);
+        if (skipped.length > 0) warnings.push(...skippedWarnings(skipped, direction === 'pull' ? 'the local site' : env.name, ctx));
         resultFiles = { counts: res.counts, bytes: res.bytes };
       }
 
@@ -696,49 +699,93 @@ function previewedChanges(files: FilePlan): readonly FileChange[] {
 }
 
 /**
- * The changes the apply may make: previewed AND in the list refreshed at execute time (which the backup
- * was made from), with the same action; minus destination files the backup did not find.
+ * The refreshed list (execute time) against the preview: `candidates` are the previewed changes it still
+ * has with the same action (backed up, then applied); every other change on either list is left out:
+ * a previewed add that is now an update `exists`, any other previewed change no longer there (or with
+ * another action) `changed`, a change only the refreshed list has `unplanned`.
  */
-function allowedChanges(previewed: readonly FileChange[], current: readonly FileChange[], notBackedUp: ReadonlySet<string>): Record<FileChange['action'], Set<string>> {
-  const planned = new Set(previewed.map((c) => `${c.action} ${c.path}`));
-  const out = { add: new Set<string>(), update: new Set<string>(), delete: new Set<string>() };
-  for (const c of current) {
-    if (!planned.has(`${c.action} ${c.path}`)) continue;
-    if (c.action !== 'add' && notBackedUp.has(c.path)) continue;
-    out[c.action].add(c.path);
+function comparePreview(previewed: readonly FileChange[], current: readonly FileChange[]): { candidates: FileChange[]; skipped: SkippedFileChange[] } {
+  const now = new Map(current.map((c) => [`${c.action} ${c.path}`, c]));
+  const nowByPath = new Map(current.map((c) => [c.path, c]));
+  const previewedPaths = new Set(previewed.map((c) => c.path));
+  const candidates: FileChange[] = [];
+  const skipped: SkippedFileChange[] = [];
+  for (const c of previewed) {
+    const same = now.get(`${c.action} ${c.path}`);
+    if (same) {
+      candidates.push(same);
+      continue;
+    }
+    const other = nowByPath.get(c.path);
+    if (other) skipped.push({ path: c.path, action: other.action, kind: other.kind, reason: c.action === 'add' && other.action === 'update' ? 'exists' : 'changed' });
+    else skipped.push({ path: c.path, action: c.action, kind: c.kind, reason: 'changed' });
   }
+  for (const c of current) if (!previewedPaths.has(c.path)) skipped.push({ path: c.path, action: c.action, kind: c.kind, reason: 'unplanned' });
+  return { candidates, skipped };
+}
+
+/** What the apply may change: the candidates, minus destination files the backup did not find. */
+function allowedChanges(candidates: readonly FileChange[], notBackedUp: ReadonlySet<string>): Record<FileChange['action'], Set<string>> {
+  const out = { add: new Set<string>(), update: new Set<string>(), delete: new Set<string>() };
+  for (const c of candidates) if (c.action === 'add' || !notBackedUp.has(c.path)) out[c.action].add(c.path);
   return out;
+}
+
+/** Both lists, each change once (by action and path, the first one wins). */
+function mergeSkipped(a: readonly SkippedFileChange[], b: readonly SkippedFileChange[]): SkippedFileChange[] {
+  const seen = new Set<string>();
+  return [...a, ...b].filter((s) => {
+    const k = `${s.action} ${s.path}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
 }
 
 const SKIPPED_LOG_LIMIT = 200;
 const SKIPPED_LISTED = 20;
 
 /**
- * Changes the apply skipped (outside the preview): each one in the job log (capped), and one warning per
- * reason for the result and the history, listing the first paths.
+ * Changes the sync did not make (not, or no longer, what the preview had): each one in the job log
+ * (capped), and one warning per reason for the result and the history, listing the first paths.
  */
 function skippedWarnings(skipped: readonly SkippedFileChange[], dest: string, ctx: JobContext): string[] {
   const verb = { add: 'adding', update: 'updating', delete: 'deleting' } as const;
+  const newFile = (s: SkippedFileChange): boolean => s.reason === 'exists' && s.action !== 'delete';
+  const why: Record<SkippedFileChange['reason'], string> = {
+    unplanned: 'not in the preview',
+    exists: `${dest} has something there that the preview did not have (never backed up)`,
+    gone: 'it is gone since the preview',
+    changed: 'it changed since the preview',
+  };
   skipped.slice(0, SKIPPED_LOG_LIMIT).forEach((s) =>
     ctx.warn(
-      s.reason === 'exists'
+      newFile(s)
         ? `Skipped ${s.path}: previewed as a new file, but ${dest} has it now and it was never backed up`
-        : `Skipped ${verb[s.action]} ${s.path}: not in the preview`,
+        : `Skipped ${verb[s.action]} ${s.path}: ${why[s.reason]}`,
     ),
   );
   if (skipped.length > SKIPPED_LOG_LIMIT) ctx.warn(`... and ${skipped.length - SKIPPED_LOG_LIMIT} more skipped change(s)`);
   const list = (items: readonly SkippedFileChange[], fmt: (s: SkippedFileChange) => string): string =>
     items.slice(0, SKIPPED_LISTED).map(fmt).join(', ') + (items.length > SKIPPED_LISTED ? `, … (${items.length - SKIPPED_LISTED} more in the job log)` : '');
+  const change = (s: SkippedFileChange): string => `${verb[s.action]} ${s.path}`;
+  const of = (reason: SkippedFileChange['reason']): SkippedFileChange[] => skipped.filter((s) => s.reason === reason && !newFile(s));
   const out: string[] = [];
-  const exists = skipped.filter((s) => s.reason === 'exists');
-  const unplanned = skipped.filter((s) => s.reason === 'unplanned');
-  if (exists.length > 0) {
-    out.push(`Skipped ${list(exists, (s) => s.path)}: previewed as a new file, but ${dest} has it now and it was never backed up (preview again to replace it)`);
+  const added = skipped.filter(newFile);
+  if (added.length > 0) {
+    out.push(`Skipped ${list(added, (s) => s.path)}: previewed as a new file, but ${dest} has it now and it was never backed up (preview again to replace it)`);
   }
+  const exists = of('exists');
+  if (exists.length > 0) out.push(`Skipped ${list(exists, change)}: ${dest} has something there that the preview did not have, never backed up (preview again)`);
+  const gone = of('gone');
+  if (gone.length > 0) out.push(`Skipped ${gone.length} change(s) whose file is gone since the preview: ${list(gone, change)}`);
+  const changed = of('changed');
+  if (changed.length > 0) {
+    out.push(`Skipped ${changed.length} previewed change(s) that changed since the preview (preview again to include them): ${list(changed, change)}`);
+  }
+  const unplanned = of('unplanned');
   if (unplanned.length > 0) {
-    out.push(
-      `Skipped ${unplanned.length} change(s) not in the preview (the files changed since; preview again to include them): ${list(unplanned, (s) => `${verb[s.action]} ${s.path}`)}`,
-    );
+    out.push(`Skipped ${unplanned.length} change(s) not in the preview (the files changed since; preview again to include them): ${list(unplanned, change)}`);
   }
   return out;
 }

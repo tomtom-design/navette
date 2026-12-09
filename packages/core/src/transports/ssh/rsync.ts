@@ -75,6 +75,8 @@ export interface RsyncTransferArgs {
   delete?: boolean;
   dryRun?: boolean;
   progress?: boolean;
+  /** Also itemize unchanged entries (`-ii`, GNU rsync and openrsync): every source entry is listed. */
+  itemizeUnchanged?: boolean;
   extra?: readonly string[];
 }
 
@@ -84,6 +86,7 @@ export interface RsyncTransferArgs {
  */
 export function buildRsyncArgs(a: RsyncTransferArgs): string[] {
   const args = ['-rlptz', `--out-format=${RSYNC_OUT_FORMAT}`];
+  if (a.itemizeUnchanged) args.push('-ii');
   if (a.dryRun) args.push('--dry-run');
   if (a.delete) args.push('--delete');
   if (a.progress && !a.dryRun) args.push('--progress');
@@ -91,6 +94,53 @@ export function buildRsyncArgs(a: RsyncTransferArgs): string[] {
   args.push(...(a.extra ?? []));
   args.push('-e', a.remoteShell, a.source, a.dest);
   return args;
+}
+
+export interface RsyncFilesFromArgs {
+  rsync: RsyncInfo;
+  remoteShell: string;
+  source: string;
+  dest: string;
+  /** Local file with the NUL-separated relative paths (see filesFromList). */
+  listFile: string;
+  /** Never replace an entry that exists on the destination (`--ignore-existing`): for planned adds. */
+  ignoreExisting?: boolean;
+  dryRun?: boolean;
+  progress?: boolean;
+  extra?: readonly string[];
+}
+
+/**
+ * argv for a transfer of exactly the listed paths (`--files-from`, NUL-separated). No `-r`: a listed
+ * directory is created, never descended into; no `--delete` (deletions are made from an explicit list).
+ * `--files-from` implies `--relative` in GNU rsync and openrsync: missing parent directories are created.
+ */
+export function buildFilesFromArgs(a: RsyncFilesFromArgs): string[] {
+  const args = ['-lptz', '--from0', `--files-from=${a.listFile}`, `--out-format=${RSYNC_OUT_FORMAT}`];
+  if (a.ignoreExisting) args.push('--ignore-existing');
+  if (a.dryRun) args.push('--dry-run');
+  if (a.progress && !a.dryRun) args.push('--progress');
+  args.push(...(a.extra ?? []));
+  args.push('-e', a.remoteShell, a.source, a.dest);
+  return args;
+}
+
+/**
+ * `--files-from` content for FileChange paths: NUL-separated, directories WITHOUT their trailing `/`
+ * (openrsync and GNU rsync copy a `dir/` entry's whole contents). Paths must be relative and plain
+ * (no empty, `.` or `..` segment, no NUL), else SYNC_BAD_PATH.
+ */
+export function filesFromList(paths: readonly string[]): string {
+  return paths.map((p) => assertPlannedPath(p).replace(/\/$/, '')).join('\0') + '\0';
+}
+
+/** A FileChange path that stays inside the root (`dir/` allowed), else SYNC_BAD_PATH. */
+export function assertPlannedPath(p: string): string {
+  const bare = p.endsWith('/') ? p.slice(0, -1) : p;
+  if (!bare || bare.startsWith('/') || bare.includes('\0') || bare.split('/').some((s) => s === '' || s === '.' || s === '..')) {
+    throw new NavetteError('SYNC_BAD_PATH', `Refusing a file path outside the site root: ${JSON.stringify(p)}`);
+  }
+  return p;
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +171,11 @@ const DELETE_RE = /^\*deleting(?:\s*\|\d+\|(.*)|\s+(.*))$/;
 
 export interface ParsedItem {
   change?: FileChange;
+  /**
+   * A source entry the line names (any itemize line but `*deleting` and `./`, unchanged ones included):
+   * with `-ii`, every source entry (directories end with `/`).
+   */
+  entry?: { path: string; kind: FileKind };
   /** True when the line was an itemize/deleting line (even if it produced no change, e.g. attrs only). */
   matched: boolean;
 }
@@ -142,11 +197,12 @@ export function parseItemizeLine(line: string): ParsedItem {
   if (path === './' || path === '.') return { matched: true };
   const updateType = item[0]!;
   const kind = kindOf(item[1]!);
-  if (updateType === '.') return { matched: true }; // attributes only, nothing transferred
+  const entry = { path, kind };
+  if (updateType === '.') return { matched: true, entry }; // attributes only (or unchanged), nothing transferred
   const flags = item.slice(2);
   const action: FileAction = /^\++$/.test(flags.trim()) ? 'add' : 'update';
   const transfers = (updateType === '<' || updateType === '>') && kind === 'file';
-  return { matched: true, change: { path, action, kind, bytes: transfers ? size : 0 } };
+  return { matched: true, entry, change: { path, action, kind, bytes: transfers ? size : 0 } };
 }
 
 function kindOf(c: string): FileKind {

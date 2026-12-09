@@ -1,7 +1,8 @@
 /*
  * Transport contract: how the sync engine talks to a remote environment.
  * SshTransport (rsync + remote WP-CLI), SftpTransport and FtpTransport (manifest diff with the same rsync
- * filter semantics + temporary PHP DB bridge) implement the same plan/execute shape.
+ * filter semantics + temporary PHP DB bridge) implement the same plan/execute shape. Every transport
+ * applies only the previewed plan (`FileTransferOptions.allowed`) and reports what it skipped.
  *
  * All paths in FileChange / FileTransferSpec are relative to the WordPress root on both sides
  * (local docroot <-> remote root), with `/` separators and no leading slash.
@@ -52,16 +53,23 @@ export interface PlannedFileChanges {
   delete: ReadonlySet<string>;
 }
 
-/** A change the apply found but did not make, because the previewed plan did not have it. */
+/** A change the apply did not make, because it is not (or no longer) what the previewed plan had. */
 export interface SkippedFileChange {
   path: string;
   action: FileAction;
   kind: FileKind;
   /**
-   * `unplanned`: not in the plan (with that action). `exists`: planned as an add, but the destination now
-   * has something at that path, which was never backed up.
+   * `unplanned`: not in the plan (with that action). `exists`: the destination now has something there
+   * that the plan did not have, so it was never backed up: for `add`/`update`, a path previewed as a new
+   * file (an `update` = what the fresh comparison makes of it); for `delete`, a folder that still holds
+   * other entries, another kind of entry, or a parent folder that is now a symlink. `gone`: no longer there
+   * (the source of a planned add/update, the destination of a planned update/delete, a file the backup did
+   * not find). `changed`: changed since the preview in another way (no longer in the comparison or with
+   * another action, a planned delete the source has again, an entry of another kind). The sync engine
+   * reports what the refreshed list left out (`unplanned`, `exists`, `changed`, `gone`); the transports
+   * what they find at apply time (SSH: all four, SFTP/FTP: `unplanned`, `exists`).
    */
-  reason: 'unplanned' | 'exists';
+  reason: 'unplanned' | 'exists' | 'gone' | 'changed';
 }
 
 /** One include/exclude rule with rsync semantics (first match wins, rsync pattern syntax). */
@@ -88,8 +96,8 @@ export interface FileTransferResult {
   /** Non-fatal problems (e.g. source files vanished during the transfer). */
   warnings: string[];
   /**
-   * Present when the transport applied only `opts.allowed`: the changes it found but skipped. Absent when it
-   * cannot restrict an apply to a plan (SSH: rsync compares and applies on its own).
+   * Present when the transport applied only `opts.allowed` (every transport does when it is given): the
+   * changes it found or was given but skipped.
    */
   skipped?: SkippedFileChange[];
 }
@@ -136,13 +144,14 @@ export interface Transport {
   planFiles(spec: FileTransferSpec, ctx: JobContext): Promise<FileChangeSet>;
   /**
    * Run the transfer; reports byte progress through ctx.progress (total = `totalBytes` when known). With
-   * `allowed`, a transport that can restrict the apply makes only those changes (see FileTransferResult.skipped).
+   * `allowed`, the transport makes only those changes, after checking that each one still applies (see
+   * FileTransferResult.skipped); without it, it compares and applies on its own.
    */
   transferFiles(spec: FileTransferSpec, ctx: JobContext, opts?: FileTransferOptions): Promise<FileTransferResult>;
   /**
    * Download remote files (relative paths) into `destDir`, keeping their relative layout. Missing files are
-   * skipped (listed in `missing` when the transport can tell). SFTP/FTP: a file that exists but cannot be
-   * downloaded throws SYNC_BACKUP_FAILED (`details.path`).
+   * skipped (listed in `missing` when the transport can tell). A file that exists but cannot be downloaded
+   * throws SYNC_BACKUP_FAILED (`details.path`).
    */
   downloadFiles(paths: string[], destDir: string, ctx: JobContext): Promise<{ warnings: string[]; missing?: string[] }>;
   /** Every table of the remote database (what a full export contains), with sizes. */
