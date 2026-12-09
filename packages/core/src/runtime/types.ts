@@ -49,8 +49,13 @@ export interface LocalTarget {
   readonly site: Site;
   /** Absolute host path of the WordPress docroot (rsync/sftp source/destination). */
   readonly docroot: string;
-  /** Run WP-CLI against the local site. `args` excludes the leading `wp`. */
-  wp(args: string[], ctx?: JobContext, opts?: { input?: string; timeoutMs?: number }): Promise<ExecResult>;
+  /**
+   * Run WP-CLI against the local site. `args` excludes the leading `wp`.
+   * `readOnly: true` is the caller's promise that the command changes nothing (option/theme/eval
+   * reads, table lists): the runtime may then take a faster path (DDEV: `docker exec` into the web
+   * container instead of `ddev exec`). Never inferred from the command; writes leave it unset.
+   */
+  wp(args: string[], ctx?: JobContext, opts?: { input?: string; timeoutMs?: number; readOnly?: boolean }): Promise<ExecResult>;
   /** Current home URL as stored in the local DB. */
   homeUrl(ctx?: JobContext): Promise<string>;
   /** Export the local DB to a host file (plain .sql or .sql.gz per opts.gzip). */
@@ -75,13 +80,27 @@ export interface LocalTarget {
   searchReplace(pairs: SearchReplacePair[], ctx: JobContext): Promise<void>;
 }
 
+/** A site's status, pushed by the runtime outside any call (see RuntimeProvider.onStatus). */
+export interface RuntimeStatusEvent {
+  /** `site.id` (the key `statusAll()` uses). */
+  siteId: string;
+  status: RuntimeSiteStatus;
+}
+
 export interface RuntimeProvider {
   readonly id: 'ddev';
   health(ctx?: JobContext): Promise<RuntimeHealth>;
   /** Create/refresh the runtime config for a site (idempotent). Never writes inside the docroot. */
   ensureProject(site: Site, ctx: JobContext): Promise<void>;
+  /**
+   * Start the site; resolves as soon as it runs. The state and URL come from the start itself:
+   * details that change per start (`dbHostPort`, `mailpitUrl`, versions) may be missing and
+   * follow as an `onStatus` event. A site that already runs is left as is (use `restart`).
+   */
   start(site: Site, ctx: JobContext): Promise<RuntimeSiteStatus>;
+  /** Stop the site; once it resolves the site is stopped (an `onStatus` event says so too). */
   stop(site: Site, ctx: JobContext): Promise<void>;
+  /** Restart the site (applies config changes); same result shape as `start`. */
   restart(site: Site, ctx: JobContext): Promise<RuntimeSiteStatus>;
   status(site: Site): Promise<RuntimeSiteStatus>;
   statusAll(): Promise<Map<string /* site.id */, RuntimeSiteStatus>>;
@@ -90,4 +109,11 @@ export interface RuntimeProvider {
   localTarget(site: Site): LocalTarget;
   /** Streams for logs panes (web/db), optional. */
   logs?(site: Site, service: 'web' | 'db', opts?: { follow?: boolean; signal?: AbortSignal }): Readable;
+  /**
+   * Statuses the runtime learns after a call returned: after `start`/`restart` the full status
+   * (db host port, Mailpit URL, versions) once it is read in the background; after `stop` the
+   * stopped state. A status older than a later start/stop/restart of the same site is dropped.
+   * Optional; returns the unsubscribe function.
+   */
+  onStatus?(listener: (event: RuntimeStatusEvent) => void): () => void;
 }

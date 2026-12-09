@@ -45,6 +45,7 @@ import type {
   Site,
 } from '../src/index.js';
 import { testCtx } from './helpers/ctx.js';
+import { dockerPs, reachedAt } from './helpers/ddev-docker.js';
 import { gated, holdLockElsewhere, lockHolder, plannedPull } from './helpers/site-lock.js';
 
 let base: string;
@@ -166,15 +167,19 @@ function fakeWorld(site: Site, init: Partial<World> = {}): { world: World; run: 
     }
     if (cmd.endsWith('/ddev-hostname')) return ok('', world.hosts.has(args[1]!) ? 0 : 1);
     if (cmd === 'curl') return ok('200');
-    if (cmd === '/bin/docker') return ok('27.0.0');
-    if (cmd !== '/bin/ddev') return Promise.reject(new Error(`unexpected command ${cmd}`));
+    // `docker ps`: the project's containers while it runs (`ddev stop` removes them); `docker exec`
+    // (read-only WP-CLI) answers like `ddev exec` below; else `docker info`.
+    const dockerExec = cmd === '/bin/docker' && args[0] === 'exec';
+    if (dockerExec && args.includes('set -eu && ( echo $PATH )')) return ok('/usr/local/bin:/usr/bin:/bin');
+    if (cmd === '/bin/docker' && !dockerExec) return ok(args[0] === 'ps' ? dockerPs(args, site.slug, site.root, world.state) : '27.0.0');
+    if (cmd !== '/bin/ddev' && !dockerExec) return Promise.reject(new Error(`unexpected command ${cmd}`));
     const a = args.join(' ');
     if (a === '--version') return ok('ddev version v1.25.6');
     if (a === 'list -j') return ok(envelope(world.projects));
     if (a === 'describe -j') return ok(envelope(describeFromConfig(site.root, world.state)));
     if (a === 'start -y' || a === 'restart') {
       world.state = 'running';
-      return ok();
+      return ok(reachedAt(`https://${site.slug}.ddev.site:8443`));
     }
     if (a.startsWith('stop')) {
       world.state = 'stopped';

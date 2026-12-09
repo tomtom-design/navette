@@ -184,7 +184,7 @@ export async function readThemeHeader(themePath: string): Promise<{ name?: strin
 async function askWordPress(target: Pick<LocalTarget, 'wp'>, opts: DetectActiveThemeOptions) {
   const timeoutMs = opts.timeoutMs ?? 20_000;
   const get = async (option: 'stylesheet' | 'template') => {
-    const r = await target.wp(['option', 'get', option, '--skip-plugins', '--skip-themes'], opts.ctx, { timeoutMs });
+    const r = await target.wp(['option', 'get', option, '--skip-plugins', '--skip-themes'], opts.ctx, { timeoutMs, readOnly: true });
     return lastLine(r.stdout);
   };
   const [stylesheet, template] = await Promise.all([get('stylesheet'), get('template')]);

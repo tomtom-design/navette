@@ -32,6 +32,7 @@ import {
 } from '../src/index.js';
 import type { ExecFn, ExecOptions, ExecResult, Site } from '../src/index.js';
 import { testCtx } from './helpers/ctx.js';
+import { dockerPs, reachedAt } from './helpers/ddev-docker.js';
 
 let base: string;
 beforeEach(async () => {
@@ -346,16 +347,17 @@ const runtimeWith = (fn: ExecFn, site?: Site) =>
   });
 
 describe('DdevRuntime / DdevLocalTarget with a mocked exec', () => {
-  it('status() is "missing" without a .ddev/config.yaml and parses describe otherwise', async () => {
+  it('status() is "missing" without a .ddev/config.yaml and parses describe when the project has containers', async () => {
     const site = await makeSite(LOCAL_WP_CONFIG);
     const env = JSON.stringify({ level: 'info', msg: '', raw: { name: 'acme', status: 'running', httpsurl: 'https://acme.ddev.site:8443' } });
-    const { fn, calls } = fakeExec(() => env);
+    const { fn, calls } = fakeExec((c, a) => (c === '/bin/docker' ? dockerPs(a, 'acme', site.root, 'running') : env));
     const rt = runtimeWith(fn);
     expect((await rt.status(site)).state).toBe('missing');
     await writeProjectFiles(site);
     const st = await rt.status(site);
     expect(st).toMatchObject({ state: 'running', url: 'https://acme.ddev.site:8443' });
-    expect(calls[0]).toMatchObject({ cmd: '/bin/ddev', args: ['describe', '-j'], cwd: site.root });
+    expect(calls[0]).toMatchObject({ cmd: '/bin/docker', args: expect.arrayContaining(['ps', '--all']) });
+    expect(calls[1]).toMatchObject({ cmd: '/bin/ddev', args: ['describe', '-j'], cwd: site.root });
   });
 
   it('statusAll() keys results by site id and ignores foreign projects', async () => {
@@ -370,15 +372,13 @@ describe('DdevRuntime / DdevLocalTarget with a mocked exec', () => {
     expect(map.get(site.id)?.state).toBe('running');
   });
 
-  it('start() makes sure Docker is up, then runs `ddev start` in the site root', async () => {
+  it('start() runs `ddev start` in the site root after a cheap `docker ps`: no `docker info`, no `ddev describe`', async () => {
     const site = await makeSite(LOCAL_WP_CONFIG);
     await writeProjectFiles(site);
-    const { fn, calls } = fakeExec((_c, a) =>
-      a[0] === 'describe' ? JSON.stringify({ level: 'info', msg: '', raw: { name: 'acme', status: 'running' } }) : '',
-    );
+    const { fn, calls } = fakeExec((_c, a) => (a[0] === 'start' ? reachedAt('https://acme.ddev.site:8443') : ''));
     const st = await runtimeWith(fn).start(site, testCtx());
-    expect(st.state).toBe('running');
-    expect(calls.map((c) => c.args[0])).toEqual(['info', 'start', 'describe']);
+    expect(st).toMatchObject({ state: 'running', url: 'https://acme.ddev.site:8443' });
+    expect(calls.map((c) => `${c.cmd} ${c.args[0]}`)).toEqual(['/bin/docker ps', '/bin/ddev start']);
     expect(calls[1]).toMatchObject({ cmd: '/bin/ddev', args: ['start', '-y'], cwd: site.root });
   });
 

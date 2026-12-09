@@ -33,7 +33,7 @@ export function dropTablesSql(names: readonly string[]): string {
 
 /** Every table of the local database (any prefix). */
 export async function listLocalTables(local: LocalTarget, ctx: JobContext): Promise<string[]> {
-  const res = await local.wp(['db', 'tables', '--all-tables'], ctx);
+  const res = await local.wp(['db', 'tables', '--all-tables'], ctx, { readOnly: true });
   return res.stdout
     .split(/\r?\n/)
     .map((l) => l.trim())

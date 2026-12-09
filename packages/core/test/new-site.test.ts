@@ -33,6 +33,7 @@ import type {
   Site,
 } from '../src/index.js';
 import { testCtx } from './helpers/ctx.js';
+import { reachedAt } from './helpers/ddev-docker.js';
 import { FakeLocal, FakeTransport } from './helpers/fake-sync.js';
 import { gated, holdLockElsewhere, lockHolder } from './helpers/site-lock.js';
 
@@ -90,6 +91,8 @@ function ddevMock(o: { projects?: unknown[]; url?: string; state?: string; http?
     if (cmd === 'curl') return ok(o.http ?? '200');
     if (args[0] === 'list') return o.listFails ? Promise.reject(new Error('ddev not installed')) : ok(envelope(o.projects ?? []));
     if (args[0] === 'describe') return ok(envelope({ name: 'acme', status: o.state ?? 'running', httpsurl: o.url ?? URL_8443 }));
+    // `ddev start` decides: exit 0 = running, URL from the line it prints last
+    if (args[0] === 'start') return ok(reachedAt(o.url ?? URL_8443));
     return ok('');
   };
   return { calls, fn };
@@ -377,10 +380,11 @@ describe('createSite: blank WordPress (mocked DDEV)', () => {
     expect(await registry.listSites()).toEqual([]);
   });
 
-  it('a DDEV project that does not run fails the start step and rolls back', async () => {
+  it('a failed `ddev start` fails the start step and rolls back', async () => {
     const input = blankInput();
-    const r = await run(await plan(input), input, ddevMock({ state: 'stopped' }).fn);
-    expect(r.snap.error?.code).toBe('SITE_CREATE_FAILED');
+    const r = await run(await plan(input), input, ddevMock({ fail: 'start -y' }).fn);
+    expect(r.snap.status).toBe('failed');
+    expect(r.snap.error?.message).toContain('start -y failed');
     expect(r.failedTitle).toBe(NEW_SITE_STEPS.start);
     expect(await exists(path.join(sitesRoot, 'acme-corp'))).toBe(false);
   });

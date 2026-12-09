@@ -622,7 +622,7 @@ async function probeLocal(local: SyncDeps['local'], ctx: JobContext): Promise<Sy
   let stdout: string;
   try {
     home = stripTrailingSlash((await local.homeUrl(ctx)).trim());
-    stdout = (await local.wp(['--skip-plugins', '--skip-themes', 'eval', PROBE_PHP], ctx)).stdout;
+    stdout = (await local.wp(['--skip-plugins', '--skip-themes', 'eval', PROBE_PHP], ctx, { readOnly: true })).stdout;
   } catch (err) {
     throw new NavetteError('SYNC_LOCAL_UNAVAILABLE', `Cannot reach the local site's WordPress (is it running?): ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`, {
       cause: err,
@@ -641,7 +641,7 @@ async function probeLocal(local: SyncDeps['local'], ctx: JobContext): Promise<Sy
 
 async function localTables(local: SyncDeps['local'], ctx: JobContext): Promise<DbTableInfo[]> {
   // --all-tables-with-prefix: what LocalTarget exports by default (plugin tables included).
-  const res = await local.wp(['db', 'size', '--tables', '--all-tables-with-prefix', '--size_format=b', '--format=json'], ctx);
+  const res = await local.wp(['db', 'size', '--tables', '--all-tables-with-prefix', '--size_format=b', '--format=json'], ctx, { readOnly: true });
   return parseDbSizeJson(res.stdout);
 }
 

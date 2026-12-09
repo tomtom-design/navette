@@ -8,14 +8,17 @@ import { NavetteError } from '../../errors.js';
 import type { JobContext } from '../../jobs/index.js';
 import type { Site } from '../../types/index.js';
 import { isNotFound } from '../../util/fs.js';
-import type { RuntimeHealth, RuntimeProvider, RuntimeSiteStatus } from '../types.js';
+import type { ExecResult } from '../../util/exec.js';
+import type { RuntimeHealth, RuntimeProvider, RuntimeSiteStatus, RuntimeStatusEvent } from '../types.js';
 import { DdevCli } from './cli.js';
 import type { DdevRuntimeOptions } from './cli.js';
+import { configuredStatus, containerName, parseReachableUrls, projectServes, psByName, readDdevConfig, ROUTER_CONTAINER } from './containers.js';
 import { checkHealth, ddevEnv, ensureDocker, isDockerRunning, parseRouterPorts } from './health.js';
 import { parseDescribe, parseList, readPerformanceMode, toSiteStatus } from './parse.js';
 import { projectName } from './paths.js';
 import { readProjectMeta, writeProjectFiles } from './project.js';
 import { DdevLocalTarget } from './target.js';
+import { WebExec } from './web-exec.js';
 
 /** True when `<approot>/.ddev/navette.json` exists (the marker Navette writes). */
 export async function isNavetteProject(approot: string): Promise<boolean> {
@@ -62,14 +65,131 @@ export function ddevSiteUrl(slug: string, httpsPort = 443, tld = 'ddev.site'): s
 
 const START_TIMEOUT_MS = 20 * 60_000; // first start pulls ~4 GB of images
 
+/** A `ddev start`/`restart` failed and `docker info` says Docker is down. */
+const DOCKER_NOT_RUNNING = 'DOCKER_NOT_RUNNING';
+
 export class DdevRuntime implements RuntimeProvider {
   readonly id = 'ddev' as const;
   readonly cli: DdevCli;
+  /** Read-only WP-CLI through `docker exec` (DdevLocalTarget's `readOnly` calls). */
+  readonly web: WebExec;
   private readonly home: string;
+  private readonly listeners = new Set<(event: RuntimeStatusEvent) => void>();
+  /** Per site id: bumped by every start/stop/restart, so a background status older than the last one is dropped. */
+  private readonly generations = new Map<string, number>();
+  /** Site roots whose DDEV files ensureProject rewrote since their last start: a running one must restart to use them. */
+  private readonly configChanged = new Set<string>();
 
   constructor(private readonly opts: DdevRuntimeOptions = {}) {
     this.cli = new DdevCli(opts.binaries, opts.exec);
+    this.web = new WebExec(this.cli);
     this.home = opts.home ?? homedir();
+  }
+
+  onStatus(listener: (event: RuntimeStatusEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(siteId: string, status: RuntimeSiteStatus): void {
+    for (const l of [...this.listeners]) {
+      try {
+        l({ siteId, status });
+      } catch {
+        // a listener's failure is its own
+      }
+    }
+  }
+
+  private nextGeneration(site: Site): number {
+    const gen = (this.generations.get(site.id) ?? 0) + 1;
+    this.generations.set(site.id, gen);
+    return gen;
+  }
+
+  /**
+   * After the call that started the site has returned: `ddev describe` for the details that change
+   * per start (db host port, Mailpit URL), pushed to onStatus listeners unless a later
+   * start/stop/restart of the site superseded it. Nothing runs without listeners (the CLI).
+   */
+  private refreshInBackground(site: Site, gen: number): void {
+    if (this.listeners.size === 0) return;
+    setImmediate(() => {
+      if (this.generations.get(site.id) !== gen) return;
+      void this.status(site).then(
+        (status) => {
+          if (this.generations.get(site.id) === gen) this.emit(site.id, status);
+        },
+        () => undefined,
+      );
+    });
+  }
+
+  private async globalDdev(): Promise<{ https: number; tld: string }> {
+    const text = await readFile(path.join(this.home, '.ddev', 'global_config.yaml'), 'utf8').catch(() => '');
+    return { https: parseRouterPorts(text).https, tld: parseProjectTld(text) };
+  }
+
+  /** The status DDEV would describe, from the config files (+ what `ddev start` printed): no DDEV call. */
+  private async configuredStatus(site: Site, state: 'running' | 'stopped', printed?: string[]): Promise<RuntimeSiteStatus> {
+    const [config, global, perf] = await Promise.all([readDdevConfig(site.root), this.globalDdev(), this.performanceMode(site.root)]);
+    return configuredStatus({
+      project: projectName(site.slug),
+      approot: site.root,
+      state,
+      localUrl: site.localUrl,
+      ...(perf ? { performanceMode: perf } : {}),
+      config,
+      global,
+      ...(printed ? { printed } : {}),
+    });
+  }
+
+  /**
+   * Cheap check (`docker ps`, ≈0.04 s against ≈0.5 s for `ddev list`/`describe`): the site's web and
+   * db containers (verified by label and approot) and the router run and are healthy. False when
+   * Docker does not answer: `ddev start` then explains.
+   */
+  async isServing(site: Site): Promise<boolean> {
+    const project = projectName(site.slug);
+    try {
+      const rows = await psByName(this.cli.run, (await this.cli.bins()).docker, [
+        containerName(project, 'web'),
+        containerName(project, 'db'),
+        ROUTER_CONTAINER,
+      ]);
+      return await projectServes(rows, project, site.root);
+    } catch {
+      return false;
+    }
+  }
+
+  /** `docker info` fails (only asked after a DDEV command failed). */
+  private async dockerDown(): Promise<boolean> {
+    return !(await isDockerRunning(await this.cli.bins(), this.cli.run));
+  }
+
+  /**
+   * `ddev start`/`restart`, no Docker check up front. When it fails and `docker info` says Docker is
+   * down, Docker Desktop is started (as before) and the command runs once more; if Docker can't be
+   * started the error says so.
+   */
+  private async ddevUp(args: string[], site: Site, ctx: JobContext): Promise<ExecResult> {
+    const run = (): Promise<ExecResult> => this.cli.ddev(args, { cwd: site.root, log: ctx, signal: ctx.signal, timeoutMs: START_TIMEOUT_MS });
+    try {
+      return await run();
+    } catch (err) {
+      if (ctx.signal.aborted || !(await this.dockerDown())) throw err;
+      try {
+        await this.ensureDocker(ctx);
+      } catch (dockerErr) {
+        const why = dockerErr instanceof Error ? dockerErr.message : String(dockerErr);
+        throw new NavetteError(DOCKER_NOT_RUNNING, `Docker isn't running, and Docker Desktop could not be started: ${why}`, { cause: err });
+      }
+      return run();
+    }
   }
 
   async health(_ctx?: JobContext): Promise<RuntimeHealth> {
@@ -115,6 +235,7 @@ export class DdevRuntime implements RuntimeProvider {
   async ensureProject(site: Site, ctx: JobContext): Promise<void> {
     await this.assertNoNameCollision(site);
     const res = await writeProjectFiles(site);
+    if (res.written.length > 0) this.configChanged.add(path.resolve(site.root));
     for (const f of res.written) ctx.info(`wrote ${path.relative(site.root, f)}`);
     if (res.written.length === 0) ctx.info('DDEV project files already up to date');
     if (res.backedUp) ctx.warn(`existing .ddev/config.yaml was not generated by Navette: saved as ${path.relative(site.root, res.backedUp)}`);
@@ -122,20 +243,51 @@ export class DdevRuntime implements RuntimeProvider {
     ctx.info(`database name: ${res.meta.dbName} (${res.meta.dbNameSource})`);
   }
 
+  /**
+   * Running from `ddev start`'s exit code, URL from its output: no `ddev describe` before returning
+   * (the db host port etc. follow through onStatus). A site already serving (cheap `docker ps`
+   * check) is left alone, unless ensureProject rewrote its config since its last start.
+   */
   async start(site: Site, ctx: JobContext): Promise<RuntimeSiteStatus> {
-    await this.ensureDocker(ctx);
-    await this.cli.ddev(['start', '-y'], { cwd: site.root, log: ctx, signal: ctx.signal, timeoutMs: START_TIMEOUT_MS });
-    return this.status(site);
+    const gen = this.nextGeneration(site);
+    const root = path.resolve(site.root);
+    if (!this.configChanged.has(root) && (await this.isServing(site))) {
+      ctx.info(`${projectName(site.slug)} is already running`);
+      const status = await this.configuredStatus(site, 'running');
+      this.refreshInBackground(site, gen);
+      return status;
+    }
+    return this.up(['start', '-y'], site, ctx, gen);
   }
 
-  async stop(site: Site, ctx: JobContext): Promise<void> {
-    await this.cli.ddev(['stop'], { cwd: site.root, log: ctx, signal: ctx.signal, timeoutMs: 5 * 60_000 });
-  }
-
+  /** Always a full `ddev restart` (applies config changes); same result as start. */
   async restart(site: Site, ctx: JobContext): Promise<RuntimeSiteStatus> {
-    await this.ensureDocker(ctx);
-    await this.cli.ddev(['restart'], { cwd: site.root, log: ctx, signal: ctx.signal, timeoutMs: START_TIMEOUT_MS });
-    return this.status(site);
+    return this.up(['restart'], site, ctx, this.nextGeneration(site));
+  }
+
+  private async up(args: string[], site: Site, ctx: JobContext, gen: number): Promise<RuntimeSiteStatus> {
+    const r = await this.ddevUp(args, site, ctx);
+    this.configChanged.delete(path.resolve(site.root));
+    const status = await this.configuredStatus(site, 'running', parseReachableUrls(`${r.stdout}\n${r.stderr}`));
+    this.refreshInBackground(site, gen);
+    return status;
+  }
+
+  /**
+   * A full `ddev stop`; stopped from its exit code (and pushed through onStatus). When it fails
+   * and Docker is down, the site is not running either: a warning says why, the stop succeeds.
+   */
+  async stop(site: Site, ctx: JobContext): Promise<void> {
+    const gen = this.nextGeneration(site);
+    try {
+      await this.cli.ddev(['stop'], { cwd: site.root, log: ctx, signal: ctx.signal, timeoutMs: 5 * 60_000 });
+    } catch (err) {
+      if (ctx.signal.aborted || !(await this.dockerDown())) throw err;
+      ctx.warn(`Docker isn't running, so ${projectName(site.slug)} isn't running either: nothing to stop`);
+    }
+    if (this.listeners.size > 0 && this.generations.get(site.id) === gen) {
+      this.emit(site.id, await this.configuredStatus(site, 'stopped'));
+    }
   }
 
   private async performanceMode(root: string): Promise<string | undefined> {
@@ -152,6 +304,17 @@ export class DdevRuntime implements RuntimeProvider {
     } catch (err) {
       if (isNotFound(err)) return { state: 'missing' };
       throw err;
+    }
+    // No web or db container at all (what `ddev stop` leaves): stopped, and DDEV would say so too.
+    // `docker ps` (≈0.04 s) instead of `ddev describe` (≈0.4 s); paused or other states still ask DDEV.
+    const project = projectName(site.slug);
+    try {
+      const rows = await psByName(this.cli.run, (await this.cli.bins()).docker, [containerName(project, 'web'), containerName(project, 'db')], {
+        all: true,
+      });
+      if (rows.length === 0) return await this.configuredStatus(site, 'stopped');
+    } catch {
+      // Docker did not answer: describe below decides (and checks Docker)
     }
     const perf = await this.performanceMode(site.root);
     try {
@@ -198,7 +361,7 @@ export class DdevRuntime implements RuntimeProvider {
   }
 
   localTarget(site: Site): DdevLocalTarget {
-    return new DdevLocalTarget(site, this.cli);
+    return new DdevLocalTarget(site, this.cli, this.web);
   }
 
   /** `ddev logs` for a service as a stream (the process is killed when `signal` aborts or the stream is destroyed). */

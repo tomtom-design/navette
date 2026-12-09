@@ -14,6 +14,7 @@ import type { DbExportOptions, LocalTarget } from '../types.js';
 import type { DdevCli } from './cli.js';
 import { CONTAINER_ROOT, relativeDocroot, TMP_DIR_REL } from './paths.js';
 import { readProjectDbName } from './project.js';
+import type { WebExec } from './web-exec.js';
 
 const DB_USER = 'root';
 const DB_PASS = 'root';
@@ -30,6 +31,8 @@ export class DdevLocalTarget implements LocalTarget {
   constructor(
     readonly site: Site,
     private readonly cli: DdevCli,
+    /** Faster path for read-only commands (`readOnly: true`); without it everything uses `ddev exec`. */
+    private readonly web?: WebExec,
   ) {
     this.docroot = site.docroot;
     const rel = relativeDocroot(site.root, site.docroot);
@@ -44,15 +47,24 @@ export class DdevLocalTarget implements LocalTarget {
   /**
    * Run a command in the web container with the docroot as cwd. `ddev exec --raw` does not forward
    * stdin (DDEV v1.25), so a command with `input` goes through the container's `bash -c` instead,
-   * every argument single-quoted: argv is passed verbatim either way.
+   * every argument single-quoted: argv is passed verbatim either way. `readOnly` (the caller's
+   * explicit promise, never inferred) lets a command without input use `docker exec` (WebExec),
+   * which falls back to `ddev exec` when the container can't be reached that way.
    */
-  private inWeb(
+  private async inWeb(
     argv: string[],
     ctx: JobContext | undefined,
-    opts: { input?: string; timeoutMs?: number; env?: Record<string, string> } = {},
+    opts: { input?: string; timeoutMs?: number; env?: Record<string, string>; readOnly?: boolean } = {},
   ): Promise<ExecResult> {
     const envArgs = Object.entries(opts.env ?? {}).map(([k, v]) => `${k}=${v}`);
     const inner = envArgs.length ? ['env', ...envArgs, ...argv] : argv;
+    if (opts.readOnly === true && opts.input === undefined && this.web) {
+      const fast = await this.web.run(this.site, this.containerDocroot, inner, {
+        ...(ctx ? { log: ctx, signal: ctx.signal } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      });
+      if (fast) return fast;
+    }
     const args =
       opts.input !== undefined
         ? ['exec', '-d', this.containerDocroot, inner.map(shellWord).join(' ')]
@@ -67,16 +79,21 @@ export class DdevLocalTarget implements LocalTarget {
   }
 
   /** `wp` with an optional database override (scratch DB). */
-  private wpOn(dbName: string | undefined, args: string[], ctx?: JobContext, opts: { input?: string; timeoutMs?: number } = {}) {
+  private wpOn(
+    dbName: string | undefined,
+    args: string[],
+    ctx?: JobContext,
+    opts: { input?: string; timeoutMs?: number; readOnly?: boolean } = {},
+  ) {
     return this.inWeb(['wp', ...args], ctx, { ...opts, ...(dbName ? { env: { NAVETTE_DB_NAME: dbName } } : {}) });
   }
 
-  wp(args: string[], ctx?: JobContext, opts: { input?: string; timeoutMs?: number } = {}): Promise<ExecResult> {
+  wp(args: string[], ctx?: JobContext, opts: { input?: string; timeoutMs?: number; readOnly?: boolean } = {}): Promise<ExecResult> {
     return this.wpOn(undefined, args, ctx, opts);
   }
 
   async homeUrl(ctx?: JobContext): Promise<string> {
-    const r = await this.wpOn(undefined, ['option', 'get', 'home', '--skip-plugins', '--skip-themes'], ctx);
+    const r = await this.wpOn(undefined, ['option', 'get', 'home', '--skip-plugins', '--skip-themes'], ctx, { readOnly: true });
     const url = r.stdout.trim().split('\n').pop()?.trim() ?? '';
     if (!url) throw new NavetteError('RUNTIME_HOME_URL', 'wp option get home returned nothing');
     return url;
@@ -90,6 +107,7 @@ export class DdevLocalTarget implements LocalTarget {
         dbName,
         ['db', 'tables', '--all-tables-with-prefix', '--format=csv', '--skip-plugins', '--skip-themes'],
         ctx,
+        { readOnly: true },
       );
       tables = r.stdout
         .trim()

@@ -29,7 +29,7 @@ import {
   SiteSchema,
   siteSetupState,
 } from '../src/index.js';
-import type { AdoptResult, JobEvent, Site } from '../src/index.js';
+import type { AdoptResult, JobEvent, RuntimeStatusEvent, Site } from '../src/index.js';
 import { testCtx } from './helpers/ctx.js';
 
 const E2E = process.env.NAVETTE_E2E === '1';
@@ -118,11 +118,19 @@ require_once ABSPATH . 'wp-settings.php';
   });
 
   it('starts, installs WordPress and reports status', { timeout: 20 * MIN }, async () => {
+    const pushed: RuntimeStatusEvent[] = [];
+    const off = runtime.onStatus((e) => pushed.push(e));
     const st = await timed('start', () => runtime.start(site, ctx));
     expect(st.state).toBe('running');
     expect(st.url).toMatch(/^https:\/\/e2e-[0-9a-f]+\.ddev\.site:8443$/);
-    expect(st.dbHostPort).toBeGreaterThan(0);
     expect((st.raw as { performanceMode?: string }).performanceMode).toBe('none');
+    // T79: the per-start details (db host port) follow from a background `ddev describe`
+    for (let i = 0; i < 100 && !pushed.some((e) => e.status.dbHostPort); i++) await new Promise((r) => setTimeout(r, 100));
+    off();
+    const detailed = pushed.find((e) => e.status.dbHostPort)?.status;
+    expect(detailed).toMatchObject({ state: 'running', url: st.url });
+    expect(detailed?.dbHostPort).toBeGreaterThan(0);
+    expect((await runtime.status(site)).dbHostPort).toBe(detailed?.dbHostPort);
     url = st.url!;
     const t = runtime.localTarget(site);
     await t.wp(['core', 'download'], ctx, { timeoutMs: 10 * MIN });
@@ -137,6 +145,31 @@ require_once ABSPATH . 'wp-settings.php';
     await expect(stat(path.join(site.docroot, 'wp-config-ddev.php'))).rejects.toThrow();
     const all = await runtime.statusAll();
     expect(all.get(site.id)?.state).toBe('running');
+  });
+
+  it('T79: start on a running site returns at once (no ddev start); read-only WP-CLI goes through docker exec like ddev exec', { timeout: 5 * MIN }, async () => {
+    const c = testCtx();
+    const again = await timed('start (already running)', () => runtime.start(site, c));
+    expect(again).toMatchObject({ state: 'running', url });
+    expect(c.lines.some((l) => l.includes('$ ') && l.includes(' start'))).toBe(false);
+    expect(timings['start (already running)']).toBeLessThan(3);
+
+    // same user, working dir and environment as `ddev exec --raw`
+    const dir = '/var/www/html/app/public';
+    const probe = ['sh', '-c', 'id; pwd; env | sort'];
+    const viaDocker = await runtime.web.run(site, dir, probe);
+    const viaDdev = await runtime.cli.ddev(['exec', '--raw', '-d', dir, '--', ...probe], { cwd: site.root });
+    expect(viaDocker?.stdout).toBe(viaDdev.stdout);
+
+    const t = runtime.localTarget(site);
+    const spy = testCtx();
+    expect(await timed('homeUrl (docker exec)', () => t.homeUrl(spy))).toBe(url);
+    const commands = spy.lines.filter((l) => l.startsWith('debug: $ '));
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatch(/\/docker exec -w \/var\/www\/html\/app\/public /);
+    // the same read through ddev exec (no opt-in) answers the same
+    const viaDdevHome = await timed('option get home (ddev exec)', () => t.wp(['option', 'get', 'home', '--skip-plugins', '--skip-themes'], testCtx()));
+    expect(viaDdevHome.stdout.trim()).toBe(url);
   });
 
   it('wp, export/import (plain, gz, tables), snapshot/restore', { timeout: 10 * MIN }, async () => {

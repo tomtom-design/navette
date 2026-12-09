@@ -32,6 +32,7 @@ import {
 } from '../src/index.js';
 import type { AdoptOptions, AdoptResult, ExecFn, ExecOptions, ExecResult, JobEvent, Site } from '../src/index.js';
 import { testCtx } from './helpers/ctx.js';
+import { reachedAt } from './helpers/ddev-docker.js';
 import { gated, holdLockElsewhere, lockHolder, plannedPull } from './helpers/site-lock.js';
 
 const CLONE = process.platform === 'darwin' ? 'clone' : 'copy';
@@ -479,6 +480,8 @@ describe('adoptLocalSite (mocked DDEV, real copy)', () => {
       if (opts.fail && args.includes(opts.fail)) throw new Error(`${opts.fail} failed`);
       if (args[0] === 'list') return envelope([]);
       if (args[0] === 'describe') return envelope({ name: 'acme', status: opts.state ?? 'running', httpsurl: opts.url ?? 'https://acme.ddev.site:8443' });
+      // `ddev start` decides: exit 0 = running, URL from the line it prints last
+      if (args[0] === 'start') return reachedAt(opts.url ?? 'https://acme.ddev.site:8443');
       if (args.includes('search-replace')) return '3\n';
       return '';
     });
@@ -598,8 +601,8 @@ describe('adoptLocalSite (mocked DDEV, real copy)', () => {
     expect(Date.parse(after.importedFrom!.adoptedAt!)).toBeGreaterThan(Date.parse(first));
 
     // a reimport failing before its import leaves the state as it was; once the import started it is not set up
-    const early = await runAdopt(fx, after, ddevMock({ state: 'stopped' }).fn, { reimport: true });
-    expect(early.snap.error?.code).toBe('ADOPT_START_FAILED');
+    const early = await runAdopt(fx, after, ddevMock({ fail: 'start' }).fn, { reimport: true });
+    expect(early.failedTitle).toBe(ADOPT_STEPS.start);
     expect(await siteSetupState(after)).toBe('set-up');
     const late = await runAdopt(fx, after, ddevMock({ fail: 'import-db' }).fn, { reimport: true });
     expect(late.failedTitle).toBe(ADOPT_STEPS.import);
@@ -638,10 +641,10 @@ describe('adoptLocalSite (mocked DDEV, real copy)', () => {
     expect((await fx.registry.requireSite(fx.site.id)).root).toBe(fx.site.root);
   });
 
-  it('a DDEV project that does not run fails the start step (ADOPT_START_FAILED) and rolls back', async () => {
+  it('a failed `ddev start` fails the start step and rolls back', async () => {
     const fx = await fixture();
-    const r = await runAdopt(fx, fx.site, ddevMock({ state: 'stopped' }).fn);
-    expect(r.snap.error?.code).toBe('ADOPT_START_FAILED');
+    const r = await runAdopt(fx, fx.site, ddevMock({ fail: 'start' }).fn);
+    expect(r.snap.error?.message).toContain('start failed');
     expect(r.failedTitle).toBe(ADOPT_STEPS.start);
     await expect(stat(fx.dest)).rejects.toThrow();
   });
