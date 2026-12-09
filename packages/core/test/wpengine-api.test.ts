@@ -201,12 +201,15 @@ describe('errors', () => {
     [404, 'WPE_API_NOT_FOUND', /HTTP 404/],
     [500, 'WPE_API_HTTP', /HTTP 500/],
   ])('HTTP %i → %s, credentials never echoed', async (status, code, message) => {
-    // A (hypothetical) server echoing the credentials must not leak them either.
-    const { c } = client(mockApi(() => json(status, { message: `Bad Credentials for user-1:${PASSWORD} (${TOKEN})` })));
+    // A (hypothetical) server echoing the credentials must not leak them either. Sticky: a 401 retries once.
+    const api = mockApi({ sticky: () => json(status, { message: `Bad Credentials for user-1:${PASSWORD} (${TOKEN})` }) });
+    const { c } = client(api);
     const err = await rejection(c.testConnection());
     expect(err).toMatchObject({ code, status });
     expect(err.message).toMatch(message);
     expectNoCredentials(err);
+    // A 401 is retried once (fresh credentials); every other status is not.
+    expect(api.calls.length).toBe(status === 401 ? 2 : 1);
   });
 
   it('network failures and timeouts → WPE_API_NETWORK', async () => {
@@ -251,6 +254,79 @@ describe('errors', () => {
     expect(parseRetryAfter(new Date(10_000).toUTCString(), 4_000)).toBe(6000);
     expect(parseRetryAfter('soon', 0)).toBeUndefined();
     expect(parseRetryAfter(null, 0)).toBeUndefined();
+  });
+});
+
+describe('401: evicts the cached credentials and retries once', () => {
+  it('a stale resolved password gets a 401; eviction + re-resolving (now fresh) makes the retry succeed; the resolver ran twice', async () => {
+    const api = mockApi(
+      () => json(401, { message: 'Bad Credentials' }),
+      () => json(200, { next: null, count: 1, results: [{ id: 'a' }] }),
+      () => json(200, { next: null, count: 1, results: [{ id: 'a' }] }),
+    );
+    const resolveSecret = vi
+      .fn<(ref: string) => Promise<string>>()
+      .mockResolvedValueOnce('stale-password')
+      .mockResolvedValueOnce(PASSWORD);
+    const evictSecret = vi.fn<(ref: string) => void>();
+    const c = createWpeApiClient(SETTINGS, { fetch: api.fetch, baseUrl: BASE, resolveSecret, evictSecret });
+
+    expect(await c.testConnection()).toEqual({ ok: true, accountCount: 1 });
+
+    expect(api.calls).toHaveLength(2);
+    expect(api.calls[0]!.auth).toBe(`Basic ${Buffer.from(`user-1:stale-password`).toString('base64')}`);
+    expect(api.calls[1]!.auth).toBe(`Basic ${TOKEN}`);
+    expect(resolveSecret).toHaveBeenCalledTimes(2);
+    expect(evictSecret).toHaveBeenCalledTimes(1);
+    expect(evictSecret).toHaveBeenCalledWith(SETTINGS.password);
+
+    // The now-fresh credentials are cached: a further call does not resolve or evict again.
+    await c.testConnection();
+    expect(resolveSecret).toHaveBeenCalledTimes(2);
+    expect(evictSecret).toHaveBeenCalledTimes(1);
+  });
+
+  it('also evicts the user id when it is a reference, not when it is a plain API user id', async () => {
+    const api = mockApi(() => json(401, { message: 'Bad Credentials' }), () => json(401, { message: 'Bad Credentials' }));
+    const evictSecret = vi.fn<(ref: string) => void>();
+    const c = createWpeApiClient(
+      { user: 'op://Private/WPE/username', password: 'keychain:navette.wpengine.api/uid-9' },
+      { fetch: api.fetch, baseUrl: BASE, resolveSecret: (ref) => Promise.resolve(ref.startsWith('keychain:') ? 'pw' : 'uid-9'), evictSecret },
+    );
+    await expect(c.testConnection()).rejects.toMatchObject({ code: 'WPE_API_AUTH' });
+    expect(evictSecret).toHaveBeenCalledWith('op://Private/WPE/username');
+    expect(evictSecret).toHaveBeenCalledWith('keychain:navette.wpengine.api/uid-9');
+    expect(evictSecret).toHaveBeenCalledTimes(2);
+
+    // SETTINGS.user ('user-1') is a plain id, not a reference: only the password is ever evicted for it.
+    const evictSecret2 = vi.fn<(ref: string) => void>();
+    const api2 = mockApi(() => json(401, { message: 'Bad Credentials' }), () => json(401, { message: 'Bad Credentials' }));
+    const c2 = createWpeApiClient(SETTINGS, { fetch: api2.fetch, baseUrl: BASE, resolveSecret: () => Promise.resolve(PASSWORD), evictSecret: evictSecret2 });
+    await expect(c2.testConnection()).rejects.toMatchObject({ code: 'WPE_API_AUTH' });
+    expect(evictSecret2).toHaveBeenCalledTimes(1);
+    expect(evictSecret2).toHaveBeenCalledWith(SETTINGS.password);
+  });
+
+  it('two 401s in a row: WPE_API_AUTH as before, exactly one retry (two calls, not three)', async () => {
+    const api = mockApi({ sticky: () => json(401, { message: 'Bad Credentials' }) });
+    const resolveSecret = vi.fn(() => Promise.resolve(PASSWORD));
+    const evictSecret = vi.fn();
+    const c = createWpeApiClient(SETTINGS, { fetch: api.fetch, baseUrl: BASE, resolveSecret, evictSecret });
+
+    const err = await rejection(c.testConnection());
+    expect(err).toMatchObject({ code: 'WPE_API_AUTH', status: 401 });
+    expect(api.calls).toHaveLength(2);
+    expect(resolveSecret).toHaveBeenCalledTimes(2);
+    expect(evictSecret).toHaveBeenCalledTimes(1); // only once: the retry's own 401 is not retried again
+  });
+
+  it('a 403 (access, not credentials) is not retried', async () => {
+    const api = mockApi(() => json(403, { message: 'Forbidden' }));
+    const evictSecret = vi.fn();
+    const { c } = client(api, { evictSecret });
+    await expect(c.testConnection()).rejects.toMatchObject({ code: 'WPE_API_AUTH', status: 403 });
+    expect(api.calls).toHaveLength(1);
+    expect(evictSecret).not.toHaveBeenCalled();
   });
 });
 

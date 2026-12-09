@@ -11,13 +11,18 @@
  *
  * Methods take install NAMES; API paths use install ids, resolved through GET /installs (cached).
  * Credentials are secret references resolved lazily on the first call; they never appear in errors.
+ * A 401 (the credentials themselves rejected, as opposed to a 403 access problem) drops the cached
+ * credentials, evicts the secret refs they came from (stale value, or the wrong 1Password account), and
+ * retries the request exactly once with freshly resolved credentials. Safe for every method here
+ * (including the POSTs createBackup/purgeCache): a 401 means the API refused the request before acting
+ * on it, so nothing was done the first time.
  */
 import { z } from 'zod';
 import { NavetteError } from '../errors.js';
 import { CancelledError } from '../jobs/job.js';
 import type { JobContext } from '../jobs/job.js';
 import { isSecretRef } from '../secrets/refs.js';
-import { resolveSecret as defaultResolveSecret } from '../secrets/resolver.js';
+import { evictSecret as defaultEvictSecret, resolveSecret as defaultResolveSecret } from '../secrets/resolver.js';
 import type { ResolveSecretOptions } from '../secrets/resolver.js';
 import { WPE_INSTALL_RE } from '../types/common.js';
 import type { Environment } from '../types/site.js';
@@ -111,6 +116,8 @@ export interface WpeApiClientOptions {
   baseUrl?: string;
   /** Secret resolution (default: the process-wide resolver, 1Password / Keychain). */
   resolveSecret?: (ref: string, opts?: ResolveSecretOptions) => Promise<string>;
+  /** Forgets a reference's cached value (default: the process-wide resolver's). Called once on a 401. */
+  evictSecret?: (ref: string) => void;
   /** Per-request timeout (default 30 s). */
   requestTimeoutMs?: number;
   /** Longest Retry-After honoured on a 429 (default 120 s); longer waits fail with WPE_API_RATE_LIMITED. */
@@ -204,6 +211,7 @@ class HttpWpeApiClient implements WpeApiClient {
   private readonly fetchImpl: typeof fetch;
   private readonly baseUrl: string;
   private readonly resolve: (ref: string, opts?: ResolveSecretOptions) => Promise<string>;
+  private readonly evictCache: (ref: string) => void;
   private readonly requestTimeoutMs: number;
   private readonly maxRetryAfterMs: number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -220,6 +228,7 @@ class HttpWpeApiClient implements WpeApiClient {
     this.fetchImpl = opts.fetch ?? fetch;
     this.baseUrl = (opts.baseUrl ?? WPE_API_BASE_URL).replace(/\/+$/, '');
     this.resolve = opts.resolveSecret ?? defaultResolveSecret;
+    this.evictCache = opts.evictSecret ?? defaultEvictSecret;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
     this.maxRetryAfterMs = opts.maxRetryAfterMs ?? 120_000;
     this.sleep = opts.sleep ?? abortableSleep;
@@ -326,6 +335,13 @@ class HttpWpeApiClient implements WpeApiClient {
     return this.creds;
   }
 
+  /** Drop the cached credentials and evict the secret refs they came from (a 401: the value may be stale or wrong). */
+  private evictCredentials(): void {
+    if (isSecretRef(this.settings.user)) this.evictCache(this.settings.user);
+    this.evictCache(this.settings.password);
+    this.creds = undefined;
+  }
+
   private async getAllPages<T extends z.ZodType>(path: string, query: Record<string, string>, item: T, opts: WpeCallOptions): Promise<z.infer<T>[]> {
     const out: z.infer<T>[] = [];
     let offset = 0;
@@ -363,33 +379,43 @@ class HttpWpeApiClient implements WpeApiClient {
     return parsed.data;
   }
 
-  /** One API call, with a single retry after a 429 that carries a usable Retry-After. */
+  /**
+   * One API call: a single retry after a 429 that carries a usable Retry-After, and (independently) a
+   * single retry after a 401 with freshly resolved credentials. A 401 on the retry throws as usual.
+   */
   private async request(method: 'GET' | 'POST', pathQuery: string, opts: WpeCallOptions & { body?: unknown }): Promise<{ text: string; label: string }> {
     const label = `${method} ${pathQuery.split('?')[0] ?? pathQuery}`;
-    const creds = await this.credentials(opts);
-    for (const s of creds.secrets) opts.ctx?.addSecret(s);
     const signal = signalOf(opts);
-    for (let attempt = 0; ; attempt++) {
-      const res = await this.send(method, pathQuery, creds, label, opts.body, signal);
-      if (res.status === 429) {
-        const waitMs = parseRetryAfter(res.headers.get('retry-after'), this.now());
-        const said = await serverMessage(res, creds.redact);
-        if (attempt === 0 && waitMs !== undefined && waitMs <= this.maxRetryAfterMs) {
-          opts.ctx?.info(`WP Engine API rate limit (${label}): retrying in ${Math.ceil(waitMs / 1000)} s`);
-          await this.sleep(waitMs, signal);
-          continue;
+    for (let authAttempt = 0; ; authAttempt++) {
+      const creds = await this.credentials(opts);
+      for (const s of creds.secrets) opts.ctx?.addSecret(s);
+      for (let attempt = 0; ; attempt++) {
+        const res = await this.send(method, pathQuery, creds, label, opts.body, signal);
+        if (res.status === 429) {
+          const waitMs = parseRetryAfter(res.headers.get('retry-after'), this.now());
+          const said = await serverMessage(res, creds.redact);
+          if (attempt === 0 && waitMs !== undefined && waitMs <= this.maxRetryAfterMs) {
+            opts.ctx?.info(`WP Engine API rate limit (${label}): retrying in ${Math.ceil(waitMs / 1000)} s`);
+            await this.sleep(waitMs, signal);
+            continue;
+          }
+          throw new WpeApiError('WPE_API_RATE_LIMITED', `WP Engine API rate limit reached (${label})${said ? `: ${said}` : ''}: try again later`, {
+            status: 429,
+            ...(waitMs !== undefined ? { details: { retryAfterMs: waitMs } } : {}),
+          });
         }
-        throw new WpeApiError('WPE_API_RATE_LIMITED', `WP Engine API rate limit reached (${label})${said ? `: ${said}` : ''}: try again later`, {
-          status: 429,
-          ...(waitMs !== undefined ? { details: { retryAfterMs: waitMs } } : {}),
-        });
-      }
-      if (!res.ok) throw await httpError(res, label, creds.redact);
-      try {
-        return { text: await res.text(), label };
-      } catch (err) {
-        if (signal?.aborted) throw abortReason(signal);
-        throw new WpeApiError('WPE_API_NETWORK', `Lost the connection to the WP Engine API while reading the response (${label}): ${creds.redact(errorText(err))}`);
+        if (res.status === 401 && authAttempt === 0) {
+          opts.ctx?.info(`WP Engine API rejected the credentials (${label}): resolving them again`);
+          this.evictCredentials();
+          break; // re-resolve credentials in the outer loop and retry once
+        }
+        if (!res.ok) throw await httpError(res, label, creds.redact);
+        try {
+          return { text: await res.text(), label };
+        } catch (err) {
+          if (signal?.aborted) throw abortReason(signal);
+          throw new WpeApiError('WPE_API_NETWORK', `Lost the connection to the WP Engine API while reading the response (${label}): ${creds.redact(errorText(err))}`);
+        }
       }
     }
   }
