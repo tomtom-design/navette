@@ -22,7 +22,7 @@ import { atomicWriteFile } from '../../util/fs.js';
 import type { RemoteTree } from '../shared/bridged-transport.js';
 import { remoteAbs } from '../shared/remote-checks.js';
 import { errMessage, tempNameFor } from '../shared/tree.js';
-import type { EntryKind, ListedEntry, WriteAttrs } from '../shared/tree.js';
+import type { EntryKind, ListedEntry, TreeEntry, WriteAttrs } from '../shared/tree.js';
 import { renameLeftTargetMissing } from './ftp-client.js';
 import type { FtpSession } from './ftp-client.js';
 
@@ -131,6 +131,8 @@ export class FtpTreeFs implements RemoteTree {
    * this tree then says nothing about dot-files.
    */
   dotFilesUnknown = false;
+  /** Directories (root-relative, `''` = root) whose listing came back empty during this tree's walk. */
+  readonly emptyListings: string[] = [];
 
   constructor(
     private readonly session: () => FtpSession,
@@ -150,6 +152,7 @@ export class FtpTreeFs implements RemoteTree {
     await this.opts.mtimes.load();
     const entries = await s.list(this.abs(rel));
     if (s.listingMayHideDotFiles) this.dotFilesUnknown = true;
+    if (entries.length === 0) this.emptyListings.push(rel);
     return entries.map((e) => {
       const childRel = rel ? `${rel}/${e.name}` : e.name;
       // A symlink whose target the listing does not show cannot be compared or recreated: skipped like a device.
@@ -164,6 +167,24 @@ export class FtpTreeFs implements RemoteTree {
         ...(kind === 'symlink' && e.target !== undefined ? { target: e.target } : {}),
       };
     });
+  }
+
+  /** Confirm every empty listing of the walk by other means (FtpSession.confirmEmpty): FTP_LIST_FAILED otherwise. */
+  async confirmEmptyListings(): Promise<void> {
+    for (const rel of this.emptyListings) await this.session().confirmEmpty(this.abs(rel));
+  }
+
+  /**
+   * A path the listings may not show (dot-files hidden by a plain LIST), asked for directly: its entry,
+   * undefined when it does not exist, null when the server cannot tell.
+   */
+  async probe(rel: string): Promise<TreeEntry | null | undefined> {
+    await this.opts.mtimes.load();
+    const e = await this.session().probe(this.abs(rel));
+    if (!e) return e;
+    // Without an exact time (no MDTM) a file never compares equal: it is sent again, backed up first.
+    const mtime = e.kind === 'file' && e.precise && e.size >= 0 ? this.opts.mtimes.resolve(rel, e.size, e.mtime) : e.mtime;
+    return { kind: e.kind === 'symlink' && e.target === undefined ? 'other' : e.kind, size: e.kind === 'file' ? e.size : 0, mtime, mode: e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644) };
   }
 
   readlink(rel: string): Promise<string> {
@@ -205,17 +226,29 @@ export class FtpTreeFs implements RemoteTree {
       try {
         leftover = await s.renameOver(tmp, target);
       } catch (err) {
+        // The aside copy (`missing.previous`) is never deleted here: at worst it is the only previous version.
         const missing = renameLeftTargetMissing(err);
         if (!missing) throw destError(err);
-        if (s.alive || !(await this.putBack(missing.previous, target))) {
+        const outcome = s.alive ? 'unknown' : await this.putBack(missing.previous, target);
+        if (outcome === 'unknown') {
           renamed = true; // both versions stay where the error says
           throw destError(err);
         }
+        if (outcome === 'restored') {
+          throw destError(
+            new NavetteError('FTP_DISCONNECTED', `${this.label}: could not replace ${rel} (${errMessage(err)}); its previous version was put back over a new connection`, {
+              cause: err,
+              details: { target, temp: tmp },
+            }),
+          );
+        }
+        // `target` is there (the new version renamed into place, or never moved aside): nothing to put back.
         throw destError(
-          new NavetteError('FTP_DISCONNECTED', `${this.label}: could not replace ${rel} (${errMessage(err)}); its previous version was put back over a new connection`, {
-            cause: err,
-            details: { target, temp: tmp },
-          }),
+          new NavetteError(
+            'FTP_DISCONNECTED',
+            `${this.label}: the connection was lost while ${rel} was being replaced (${errMessage(err)}); ${rel} is on the server, and its previous version may remain as ${path.posix.basename(missing.previous)} (hidden file: check it, then delete it)`,
+            { cause: err, details: { target, temp: tmp, previous: missing.previous } },
+          ),
         );
       }
       renamed = true;
@@ -234,14 +267,19 @@ export class FtpTreeFs implements RemoteTree {
     return warnings;
   }
 
-  /** After a lost connection left `target` moved aside: rename it back over a fresh session. Never throws. */
-  private async putBack(previous: string, target: string): Promise<boolean> {
+  /**
+   * After a lost connection that may have left `target` moved aside: over a fresh session, rename the
+   * aside copy back only when `target` is confirmed absent ('restored'); 'present' when `target` is there
+   * (nothing is put over it); 'unknown' when that cannot be done or told. Never throws.
+   */
+  private async putBack(previous: string, target: string): Promise<'restored' | 'present' | 'unknown'> {
     try {
       const live = await this.opts.cleanupSession();
+      if (!(await live.absent(target))) return (await live.entry(target)) ? 'present' : 'unknown';
       await live.rename(previous, target);
-      return true;
+      return 'restored';
     } catch {
-      return false;
+      return 'unknown';
     }
   }
 

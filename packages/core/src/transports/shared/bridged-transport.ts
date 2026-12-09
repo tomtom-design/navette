@@ -8,7 +8,8 @@
  * (probe, table list, export, import, cache flush) and deleted over the file protocol in a `finally`,
  * cancel and errors included (plus self-deletion by the bridge: `X-Navette-Final` and on expiry). Cleanup
  * never uses the job's abort signal and reconnects when the session was lost. Bridges are recorded locally
- * (bridge-journal.ts) until their deletion is verified; leftovers are deleted on the next connection.
+ * (bridge-journal.ts), with the temp name they are uploaded under, before the upload starts and until their
+ * deletion is verified; leftovers (a dropped upload's temp file included) are deleted on the next connection.
  *
  * The bridge is reached over the environment's public URL: plain `http:` is refused except for loopback
  * hosts, or when the host sets `allowInsecureHttp` (never for a protected environment).
@@ -48,7 +49,7 @@ import type { BridgeJournalEntry } from './bridge-journal.js';
 import { bridgeStateFileName } from './bridge-php.js';
 import { checkBridgePublicUrl, remoteJoin } from './remote-checks.js';
 import { frameStatements, sqlChunks } from './sql-split.js';
-import { applyDiff, countChanges, diffTrees, errMessage, isMissingError, LocalTreeFs, walkTree } from './tree.js';
+import { applyDiff, countChanges, diffTrees, errMessage, isMissingError, LocalTreeFs, tempNameFor, walkTree } from './tree.js';
 import type { Manifest, TreeFs } from './tree.js';
 
 /** File attributes of a remote path (lstat semantics for lstatMaybe). */
@@ -70,8 +71,8 @@ export interface RemoteSession {
   readlink(p: string): Promise<string>;
   /** Delete a file; false when it did not exist. */
   unlinkMaybe(p: string): Promise<boolean>;
-  /** Upload a small in-memory file atomically (temp name + rename). */
-  writeFileAtomic(p: string, data: Buffer, mode: number): Promise<void>;
+  /** Upload a small in-memory file atomically (temp name + rename; `opts.temp`: that temp path, next to `p`). */
+  writeFileAtomic(p: string, data: Buffer, mode: number, opts?: { temp?: string }): Promise<void>;
   setstat(p: string, attrs: { mode?: number }): Promise<void>;
   end(): Promise<void>;
 }
@@ -128,6 +129,8 @@ interface DeployedBridge {
   remotePath: string;
   /** The bridge's request-state file next to it (docroot). */
   statePath: string;
+  /** The temp name it is uploaded under, until the upload is renamed into place (a dropped upload's leftover). */
+  tempPath?: string | undefined;
   client: BridgeClient;
   deployedAt: number;
 }
@@ -148,6 +151,8 @@ const LOG_LIMIT = 200;
 const CLOCK_SLACK_SECONDS = 15;
 const BRIDGE_FILE_RE = /^[a-z2-7]{32}\.php$/;
 const STATE_FILE_RE = /^\.nvb-[a-f0-9]{32}$/;
+/** tempNameFor(<bridge file name>). */
+const TEMP_FILE_RE = /^\.[a-z2-7]{32}_php\.navette-[0-9a-f]{8}\.tmp$/;
 
 /** Bridges uploaded by this process and not yet removed (`<endpoint label>|<remote path>`). */
 const liveInProcess = new Set<string>();
@@ -203,8 +208,11 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     // nothing by default
   }
 
-  /** Last word on the walked manifests before they are compared (e.g. entries the protocol cannot write). */
-  protected adjustManifests(_spec: FileTransferSpec, _src: Manifest, _dst: Manifest, _ctx: JobContext, _trees: { from: TreeFs; to: TreeFs }): void {
+  /**
+   * Last word on the walked manifests before they are compared (e.g. entries the protocol cannot write,
+   * checks that may still abort). Runs for plans and transfers alike.
+   */
+  protected adjustManifests(_spec: FileTransferSpec, _src: Manifest, _dst: Manifest, _ctx: JobContext, _trees: { from: TreeFs; to: TreeFs }): void | Promise<void> {
     // nothing by default
   }
 
@@ -299,7 +307,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       walkTree(to, spec.filters, { signal: ctx.signal }),
     ]);
     for (const w of [...a.warnings, ...b.warnings]) ctx.warn(w);
-    this.adjustManifests(spec, a.manifest, b.manifest, ctx, { from, to });
+    await this.adjustManifests(spec, a.manifest, b.manifest, ctx, { from, to });
     return { src: a.manifest, dst: b.manifest, from, to };
   }
 
@@ -446,8 +454,10 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     const now = Math.floor(Date.now() / 1000);
     for (const e of entries) {
       const name = path.posix.basename(e.path);
-      // Only ever delete what a bridge record can name: <root>/<32 chars>.php and its .nvb- state file.
-      if (e.path !== remoteJoin(this.root, name) || !BRIDGE_FILE_RE.test(name) || !STATE_FILE_RE.test(e.stateFile)) {
+      // Only ever delete what a bridge record can name: <root>/<32 chars>.php, its .nvb- state file and the
+      // temp name it was uploaded under.
+      const tempOk = e.tempFile === undefined || (TEMP_FILE_RE.test(e.tempFile) && e.tempFile.startsWith(`.${name.replace('.php', '_php')}.`));
+      if (e.path !== remoteJoin(this.root, name) || !BRIDGE_FILE_RE.test(name) || !STATE_FILE_RE.test(e.stateFile) || !tempOk) {
         await journal.remove(this.label, e.path).catch(() => undefined);
         continue;
       }
@@ -457,7 +467,9 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       try {
         await session.unlinkMaybe(e.path).catch(() => undefined);
         await session.unlinkMaybe(remoteJoin(this.root, e.stateFile)).catch(() => undefined);
-        if (await this.bridgeGone(session, e.path)) {
+        // A refused delete of the temp leftover keeps the record (tried again at the next connection).
+        const tempGone = e.tempFile === undefined || (await session.unlinkMaybe(remoteJoin(this.root, e.tempFile)).then(() => true, () => false));
+        if (tempGone && (await this.bridgeGone(session, e.path))) {
           await journal.remove(this.label, e.path);
           ctx?.warn(`Deleted a DB bridge left behind by an earlier run on ${this.label} (${this.redactedPath(e)})`);
         } else {
@@ -497,19 +509,23 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     ctx.addSecret(file.secret);
     const remotePath = remoteJoin(this.root, file.fileName);
     const stateFile = bridgeStateFileName(file.secret);
+    const tempFile = tempNameFor(file.fileName);
+    const tempPath = remoteJoin(this.root, tempFile);
     const client = new BridgeClient(this.publicUrl(), file, { skewSeconds: skew, ...(this.opts.fetch ? { fetch: this.opts.fetch } : {}) });
-    const deployed: DeployedBridge = { file, remotePath, statePath: remoteJoin(this.root, stateFile), client, deployedAt: Date.now() };
+    const deployed: DeployedBridge = { file, remotePath, statePath: remoteJoin(this.root, stateFile), tempPath, client, deployedAt: Date.now() };
     this.live.set(remotePath, deployed);
     liveInProcess.add(`${this.label}|${remotePath}`);
     try {
-      // Recorded before the upload: a crash at any point leaves a record for the next connection.
+      // Recorded before the upload, temp name included: a crash or a dropped connection at any point leaves
+      // a record of everything to delete at the next connection.
       const journal = this.journal();
       await journal
-        .add(this.label, { path: remotePath, stateFile, expires: file.expires, pid: process.pid, recordedAt: new Date().toISOString() })
+        .add(this.label, { path: remotePath, stateFile, tempFile, expires: file.expires, pid: process.pid, recordedAt: new Date().toISOString() })
         .catch((err: unknown) => ctx.warn(`Could not record the DB bridge in ${journal.file} (${errMessage(err)}): a leftover would not be cleaned up automatically`));
       // 0600 first (PHP running as the login user, as on most shared hosts); 0644 when PHP runs as another
       // user and cannot read it. Decided once per transport with the first ping.
-      await session.writeFileAtomic(remotePath, Buffer.from(file.source), this.bridgeMode ?? 0o600);
+      await session.writeFileAtomic(remotePath, Buffer.from(file.source), this.bridgeMode ?? 0o600, { temp: tempPath });
+      deployed.tempPath = undefined; // renamed into place
       ctx.debug(`DB bridge uploaded (${file.fileName.slice(0, 4)}…, expires ${new Date(file.expires * 1000).toISOString()})`);
       let res = await client.request('ping', { signal });
       let mode = this.bridgeMode ?? 0o600;
@@ -571,6 +587,11 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
           unlinkErr = err;
         });
         await s.unlinkMaybe(b.statePath).catch(() => undefined);
+        // An upload that never completed (lost connection) may have left its temp file.
+        if (b.tempPath !== undefined) {
+          await s.unlinkMaybe(b.tempPath);
+          b.tempPath = undefined;
+        }
         // Absent counts as removed even if unlink failed (the bridge deleted itself).
         removed = await this.bridgeGone(s, b.remotePath);
         if (!removed) {
@@ -581,8 +602,9 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
         lastErr = err;
       }
     }
-    // File protocol unusable, but the bridge confirmed (deleted: true) that its file is gone.
-    if (!removed && cleanedByRequest && !seenPresent) removed = true;
+    // File protocol unusable, but the bridge confirmed (deleted: true) that its file is gone (and no temp
+    // upload of it may be left).
+    if (!removed && cleanedByRequest && !seenPresent && b.tempPath === undefined) removed = true;
     liveInProcess.delete(`${this.label}|${b.remotePath}`);
     if (removed) {
       this.live.delete(b.remotePath);

@@ -4,8 +4,8 @@
  *
  * A bridge is recorded before it is uploaded and forgotten once its deletion is verified, so a bridge
  * left behind by a crash, a lost connection or a killed process is deleted on the next connection to
- * that environment (see SftpTransport). Nothing secret is stored: the bridge path, the name of its
- * state file (an HMAC of the secret, not the secret) and its expiry.
+ * that environment (see BridgedTransport). Nothing secret is stored: the bridge path, the temp name it is
+ * uploaded under, the name of its state file (an HMAC of the secret, not the secret) and its expiry.
  */
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
@@ -16,6 +16,11 @@ const EntrySchema = z.object({
   path: z.string(),
   /** Its state file in the same directory (`.nvb-<hex>`). */
   stateFile: z.string(),
+  /**
+   * The temp name it is uploaded under in the same directory (`.<name>_php.navette-<hex>.tmp`), recorded
+   * before the upload starts: a dropped upload's leftover is deleted with the rest. Absent in older records.
+   */
+  tempFile: z.string().optional(),
   /** Unix seconds (server clock). */
   expires: z.number(),
   /** Process that uploaded it (a live other process may still be using it). */

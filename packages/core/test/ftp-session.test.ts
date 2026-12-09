@@ -191,6 +191,26 @@ describe('FtpSession (mini FTP server)', () => {
     await expect(s2.list('/public_html')).rejects.toMatchObject({ code: 'FTP_LIST_UNSUPPORTED' });
   });
 
+  it('a listing the server reports as successful but failed, truncated or cut short is FTP_LIST_FAILED {path, reply}', async () => {
+    const failedOpen = '226 Transfer done (but failed to open directory).';
+    const vsftpd = await server({ security: 'plain', mlsd: false, listing: (d) => (d === '/public_html' ? { keep: 0, final: failedOpen } : undefined) });
+    const a = await open(vsftpd, { security: 'plain' });
+    await expect(a.list('/public_html')).rejects.toMatchObject({ code: 'FTP_LIST_FAILED', details: { path: '/public_html', reply: failedOpen } });
+    expect(a.alive).toBe(true);
+    // A missing directory (vsftpd answers its LIST the same way) is still a missing path, not an error.
+    expect(await a.entry('/missing-dir/file.txt')).toBeUndefined();
+
+    const pure = await server({ security: 'plain', listing: () => ({ keep: 1, final: `226-Output truncated to 1 matches (${PASSWORD})\r\n226 1 matches total` }) });
+    const b = await open(pure, { security: 'plain' });
+    const err = await errorOf(b.list('/public_html'));
+    expect(err).toMatchObject({ code: 'FTP_LIST_FAILED', details: { path: '/public_html', reply: expect.stringContaining('Output truncated to 1 matches') } });
+    expect(JSON.stringify(serializeError(err, { includeStack: true }))).not.toContain(PASSWORD);
+
+    const cut = await server({ security: 'plain', listing: () => ({ cut: true }) });
+    const c = await open(cut, { security: 'plain' });
+    await expect(c.list('/public_html')).rejects.toMatchObject({ code: 'FTP_LIST_FAILED', details: { path: '/public_html' } });
+  });
+
   it('upload, download, chmod, mtime, rename over, delete', async () => {
     const s = await server();
     const pinsFile = path.join(dir, 'files.json');
@@ -289,6 +309,27 @@ describe('FtpSession.renameOver (temp file over an existing target)', () => {
     expect(await leftovers()).toEqual([]);
     expect(s.commands).not.toContain(`DELE ${target}`);
     expect(session.alive).toBe(true);
+  });
+
+  it('connection lost once the target is moved aside: the error says it may be missing and names the aside copy (targetMissing)', async () => {
+    const s = await server({
+      security: 'plain',
+      override: (verb, arg, st) => (verb === 'RNTO' && isTemp(st.renameFrom) && existsSync(local(arg)) ? '553 Rename failed: file exists' : undefined),
+      // The server renames the target aside, then the connection drops before its reply.
+      dropAfter: (verb, arg) => verb === 'RNTO' && arg.includes('/.navette-old-'),
+    });
+    const session = await open(s, { security: 'plain' });
+    const { target, tmp } = await files('index.php');
+    const err = await errorOf(session.renameOver(tmp, target));
+    const aside = s.commands.find((c) => c.startsWith('RNTO') && c.includes('/.navette-old-'))!.slice(5);
+    expect(err).toMatchObject({ details: { target, temp: tmp, previous: aside, targetMissing: true } });
+    expect((err as Error).message).toMatch(/may be missing/);
+    expect((err as Error).message).toContain(aside);
+    // Nothing was deleted: the previous version is the aside copy, the new one the temp file.
+    expect(existsSync(local(target))).toBe(false);
+    expect(await readFile(local(aside), 'utf8')).toBe('previous version');
+    expect(await readFile(local(tmp), 'utf8')).toBe('new version');
+    expect(s.commands.filter((c) => c.startsWith('DELE'))).toEqual([]);
   });
 
   it('RNFR refused (source missing): no second try, the target is untouched', async () => {

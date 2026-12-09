@@ -5,7 +5,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm, stat, unlink, writeFile, chmod, lstat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rename, rm, stat, unlink, writeFile, chmod, lstat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -112,8 +112,11 @@ export async function startPhpHost(): Promise<PhpHost> {
         lstatMaybe: async (p: string) => statsOf(p).catch(() => undefined),
         /** FtpSession.absent (the FTP bridge tests use this fake too). */
         absent: async (p: string) => (await statsOf(p).catch(() => undefined)) === undefined,
-        async writeFileAtomic(p: string, data: Buffer, mode: number) {
-          await writeFile(local(p), data, { mode });
+        /** Writes `opts.temp` (when given) then renames it into place, like the real sessions. */
+        async writeFileAtomic(p: string, data: Buffer, mode: number, opts: { temp?: string } = {}) {
+          const target = opts.temp ?? p;
+          await writeFile(local(target), data, { mode });
+          if (target !== p) await rename(local(target), local(p));
         },
         async setstat(p: string, attrs: { mode?: number }) {
           if (attrs.mode !== undefined) await chmod(local(p), attrs.mode);

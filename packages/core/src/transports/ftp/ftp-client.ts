@@ -10,9 +10,11 @@
  *
  * One command at a time: every operation takes the session lock (a download holds it until its stream is
  * consumed). Paths are absolute. Errors: FTP_CONNECT_FAILED, FTP_AUTH_FAILED, FTP_TLS_UNSUPPORTED,
- * FTP_TLS_UNTRUSTED, FTP_TLS_PIN_MISMATCH, FTP_TLS_PINS_INVALID, FTP_DISCONNECTED, FTP_LIST_UNSUPPORTED;
- * a missing path is an error with code ENOENT (isMissingError); other server refusals are FtpCommandError.
- * The password is only held by basic-ftp for the login and never appears in an error.
+ * FTP_TLS_UNTRUSTED, FTP_TLS_PIN_MISMATCH, FTP_TLS_PINS_INVALID, FTP_DISCONNECTED, FTP_LIST_UNSUPPORTED,
+ * FTP_LIST_FAILED (a listing the server reported as successful but that failed or is incomplete: details
+ * `{path, reply}`); a missing path is an error with code ENOENT (isMissingError); other server refusals are
+ * FtpCommandError. The password is only sent by basic-ftp for the login and never appears in an error (a
+ * server reply quoted in an error has it redacted).
  */
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
@@ -23,6 +25,8 @@ import type { ConnectionOptions } from 'node:tls';
 import { Client, FTPError } from 'basic-ftp';
 import type { FTPContext, FTPResponse } from 'basic-ftp';
 import { NavetteError } from '../../errors.js';
+import { createRedactor } from '../../util/redact.js';
+import type { Redactor } from '../../util/redact.js';
 import { errMessage, tempNameFor } from '../shared/tree.js';
 import type { RemoteSession, RemoteStatsLike } from '../shared/bridged-transport.js';
 import { formatFtpTimeval, parseFtpListing, parseFtpTimeval, parseMlsdLine } from './ftp-list.js';
@@ -94,6 +98,15 @@ const NOT_IMPLEMENTED = new Set([500, 501, 502, 504]);
 /** RNTO refusals that may mean "the target exists" (the only case renameOver tries again). */
 const RNTO_EXISTS_CODES = new Set([550, 553]);
 
+/**
+ * A listing's final reply that reports a failure or an incomplete listing behind a success code (vsftpd
+ * `226 Transfer done (but failed to open directory).`, Pure-FTPd `226-Output truncated to 2000 matches`).
+ */
+const LISTING_FAILED_RE = /\b(?:fail(?:ed|ure|s)?|truncat\w*|incomplete|partial|abort(?:ed)?|denied|error|unable|cannot|can't|could ?not|couldn't)\b/i;
+
+/** Size of a file a probe found without learning its size (never equal to a real size). */
+const UNKNOWN_SIZE = -1;
+
 type ListCommand = 'MLSD' | 'LIST -a' | 'LIST';
 
 /** The server's text of a refusal, without its code. */
@@ -130,7 +143,13 @@ function isTlsFailure(err: unknown): boolean {
   return (typeof code === 'string' && (code.startsWith('ERR_SSL') || code === 'EPROTO' || code.startsWith('ERR_TLS'))) || /\b(SSL|TLS)\b|wrong version number/i.test(message);
 }
 
-/** basic-ftp's Client with raw listings (Navette parses them itself, strictly). */
+/** A listing as received: its text and the server's final reply (a 2xx reply may still report a failure). */
+interface RawListing {
+  text: string;
+  reply: string;
+}
+
+/** basic-ftp's Client with raw listings (Navette parses them itself, strictly) and their final reply. */
 class RawListClient extends Client {
   private captured: string | undefined;
 
@@ -142,11 +161,26 @@ class RawListClient extends Client {
     };
   }
 
-  async rawList(command: string): Promise<string> {
+  async rawList(command: string): Promise<RawListing> {
     this.captured = undefined;
     await this.prepareTransfer(this.ftp);
-    await this._requestListWithCommand(command);
-    return this.captured ?? '';
+    // basic-ftp resolves a listing on its final reply without returning it: read it on the way.
+    const ftp = this.ftp;
+    const own = Object.getOwnPropertyDescriptor(ftp, 'handle');
+    const handle = ftp.handle.bind(ftp);
+    let reply = '';
+    ftp.handle = (cmd, handler) =>
+      handle(cmd, (res, task) => {
+        if (!(res instanceof Error) && res.code >= 200) reply = res.message;
+        handler(res, task);
+      }) as Promise<unknown>;
+    try {
+      await this._requestListWithCommand(command);
+    } finally {
+      if (own) Object.defineProperty(ftp, 'handle', own);
+      else Reflect.deleteProperty(ftp, 'handle');
+    }
+    return { text: this.captured ?? '', reply };
   }
 }
 
@@ -208,6 +242,8 @@ export class FtpSession implements RemoteSession {
     private readonly endpoint: string,
     tls: FtpTlsInfo,
     features: FtpFeatures,
+    /** Removes the password from server replies quoted in errors. */
+    private readonly redact: Redactor,
   ) {
     this.tls = tls;
     this.features = features;
@@ -349,7 +385,7 @@ export class FtpSession implements RemoteSession {
           throw err;
         }
       }
-      const session = new FtpSession(client, endpoint, tls, features);
+      const session = new FtpSession(client, endpoint, tls, features, createRedactor([opts.password]));
       if (control) session.guardDataChannels(control);
       return session;
     } catch (err) {
@@ -480,7 +516,7 @@ export class FtpSession implements RemoteSession {
 
   private async listUnlocked(dir: string, preciseFiles: boolean): Promise<FtpListEntry[]> {
     const candidates: ListCommand[] = this.listCommand ? [this.listCommand] : this.features.mlst ? ['MLSD', 'LIST -a', 'LIST'] : ['LIST -a', 'LIST'];
-    let raw: string | undefined;
+    let raw: RawListing | undefined;
     let used: ListCommand | undefined;
     let lastErr: unknown;
     for (const cmd of candidates) {
@@ -502,7 +538,7 @@ export class FtpSession implements RemoteSession {
     }
     this.listCommand = used;
     const format: FtpListFormat = used === 'MLSD' ? 'mlsd' : 'list';
-    const entries = parseFtpListing(raw, format, { where: dir });
+    const entries = this.checkedListing(dir, raw, format);
     if (format === 'list' && preciseFiles && this.features.mdtm) {
       for (const e of entries) {
         if (e.kind !== 'file') continue;
@@ -514,6 +550,134 @@ export class FtpSession implements RemoteSession {
       }
     }
     return entries;
+  }
+
+  /** A server reply for an error: one line, printable, bounded, without the password. */
+  private replyText(reply: string): string {
+    const line = reply
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\p{Cc}/gu, '');
+    return this.redact(line).slice(0, 500);
+  }
+
+  private listFailed(dir: string, reply: string, why: string): NavetteError {
+    const text = this.replyText(reply);
+    return new NavetteError('FTP_LIST_FAILED', `${this.endpoint}: the listing of ${dir} cannot be trusted: ${why}${text ? ` (server: ${text})` : ''}`, {
+      details: { path: dir, reply: text },
+    });
+  }
+
+  /**
+   * The entries of a listing, or FTP_LIST_FAILED when the server's final reply says it failed or is
+   * incomplete (whatever its code), when the text stops mid-line, or when it names an entry twice.
+   */
+  private checkedListing(dir: string, raw: RawListing, format: FtpListFormat): FtpListEntry[] {
+    if (LISTING_FAILED_RE.test(raw.reply.replace(/^\d{3}[ -]?/gm, ''))) {
+      throw this.listFailed(dir, raw.reply, 'the server reported the transfer as complete, but its reply says the listing failed or is incomplete');
+    }
+    if (raw.text !== '' && !raw.text.endsWith('\n')) throw this.listFailed(dir, raw.reply, 'the listing stops in the middle of a line (cut short)');
+    const entries = parseFtpListing(raw.text, format, { where: dir });
+    const seen = new Set<string>();
+    for (const e of entries) {
+      if (seen.has(e.name)) throw this.listFailed(dir, raw.reply, `the listing names ${JSON.stringify(e.name)} twice`);
+      seen.add(e.name);
+    }
+    return entries;
+  }
+
+  /** The entry an MLST answer describes; FTP_LIST_UNSUPPORTED when it cannot be read. */
+  private mlstEntry(p: string, res: FTPResponse): FtpListEntry {
+    const line = res.message.split(/\r?\n/).find((l) => /^ ?\S*=\S*;/.test(l));
+    const entry = line === undefined ? null : parseMlsdLine(line.startsWith(' ') ? line.slice(1) : line);
+    if (!entry) throw new NavetteError('FTP_LIST_UNSUPPORTED', `Cannot read the MLST answer for ${p}: ${JSON.stringify(res.message.slice(0, 200))}`);
+    return { ...entry, name: path.posix.basename(p) };
+  }
+
+  /**
+   * `dir` was listed empty: confirm it by other means before that can justify deletions or overwrites.
+   * CWD into it (it can be opened), MLST when offered (it is a directory), then a second listing, of the
+   * working directory this time (no path argument), which must be empty too. FTP_LIST_FAILED otherwise.
+   */
+  confirmEmpty(dir: string): Promise<void> {
+    return this.run(`Check ${dir}`, async () => {
+      try {
+        await this.client.send(`CWD ${dir}`);
+      } catch (err) {
+        if (err instanceof FTPError) throw this.listFailed(dir, err.message, 'it was listed empty, but it cannot be opened (CWD refused)');
+        throw err;
+      }
+      if (this.features.mlst) {
+        let res: FTPResponse | undefined;
+        try {
+          res = await this.client.send(`MLST ${dir}`);
+        } catch (err) {
+          if (!(err instanceof FTPError)) throw err;
+          if (!NOT_IMPLEMENTED.has(err.code)) throw this.listFailed(dir, err.message, 'it was listed empty, but MLST cannot read it');
+        }
+        if (res && this.mlstEntry(dir, res).kind !== 'dir') throw this.listFailed(dir, res.message, 'it was listed empty, but MLST does not show a directory');
+      }
+      const cmd: ListCommand = this.listCommand ?? (this.features.mlst ? 'MLSD' : 'LIST -a');
+      const second = this.checkedListing(dir, await this.client.rawList(cmd), cmd === 'MLSD' ? 'mlsd' : 'list');
+      if (second.length > 0) throw this.listFailed(dir, '', `it was listed empty, but a second listing shows ${second.length} entr${second.length === 1 ? 'y' : 'ies'}`);
+    });
+  }
+
+  /**
+   * What `p` is when listings may not show it (a dot-file a plain LIST hides): MLST, else SIZE (a file and
+   * its size) and MDTM (its time), else CWD (a directory). Undefined when MLST, SIZE or MDTM answer that
+   * no file is there (and it is no directory); null when the server cannot tell (none of them available).
+   */
+  private async probeUnlocked(p: string): Promise<FtpListEntry | null | undefined> {
+    const name = path.posix.basename(p);
+    let toldAbsent = false;
+    const refusal = (err: unknown): void => {
+      if (!(err instanceof FTPError)) throw err;
+      if (!NOT_IMPLEMENTED.has(err.code)) toldAbsent = true;
+    };
+    if (this.features.mlst) {
+      try {
+        return this.mlstEntry(p, await this.client.send(`MLST ${p}`));
+      } catch (err) {
+        refusal(err); // a 550 may also be a refusal: SIZE and MDTM get their say
+      }
+    }
+    let size: number | undefined;
+    let found = false;
+    try {
+      const n = Number((await this.client.send(`SIZE ${p}`)).message.slice(4).trim());
+      found = true;
+      if (Number.isSafeInteger(n) && n >= 0) size = n;
+    } catch (err) {
+      refusal(err);
+    }
+    let mtime: number | undefined;
+    if (this.features.mdtm) {
+      try {
+        mtime = parseFtpTimeval((await this.client.send(`MDTM ${p}`)).message.slice(4));
+        found = true;
+      } catch (err) {
+        refusal(err);
+      }
+    }
+    if (found) return { name, kind: 'file', size: size ?? UNKNOWN_SIZE, mtime: mtime ?? 0, precise: mtime !== undefined };
+    try {
+      await this.client.send(`CWD ${p}`);
+      return { name, kind: 'dir', size: 0, mtime: 0, precise: false };
+    } catch (err) {
+      if (!(err instanceof FTPError)) throw err; // a refused CWD says nothing about a file
+    }
+    return toldAbsent ? undefined : null;
+  }
+
+  /**
+   * Whether a path the listings may not show exists (see probeUnlocked): the entry, undefined when it does
+   * not exist, null when the server cannot tell.
+   */
+  probe(p: string): Promise<FtpListEntry | null | undefined> {
+    return this.run(`Check ${p}`, () => this.probeUnlocked(p));
   }
 
   private async mdtmUnlocked(p: string): Promise<number | undefined> {
@@ -536,10 +700,7 @@ export class FtpSession implements RemoteSession {
         if (err instanceof FTPError && err.code === 550) return undefined;
         throw err;
       }
-      const line = res.message.split(/\r?\n/).find((l) => /^ ?\S*=\S*;/.test(l));
-      const entry = line === undefined ? null : parseMlsdLine(line.startsWith(' ') ? line.slice(1) : line);
-      if (!entry) throw new NavetteError('FTP_LIST_UNSUPPORTED', `Cannot read the MLST answer for ${p}: ${JSON.stringify(res.message.slice(0, 200))}`);
-      return { ...entry, name: path.posix.basename(p) };
+      return this.mlstEntry(p, res);
     }
     const parent = path.posix.dirname(p);
     const name = path.posix.basename(p);
@@ -548,9 +709,13 @@ export class FtpSession implements RemoteSession {
       entries = await this.listUnlocked(parent, false);
     } catch (err) {
       if (err instanceof FTPError && err.code === 550) return undefined;
+      // vsftpd answers the LIST of a missing directory like a failed one: `p` is missing when its parent is.
+      if (err instanceof NavetteError && err.code === 'FTP_LIST_FAILED' && (await this.statUnlocked(parent)) === undefined) return undefined;
       throw err;
     }
     const entry = entries.find((e) => e.name === name);
+    // A dot-file the listing may hide: asked for directly (a backup must not take it for missing).
+    if (!entry && name.startsWith('.') && this.listingMayHideDotFiles) return (await this.probeUnlocked(p)) ?? undefined;
     if (entry?.kind === 'file' && this.features.mdtm) {
       const t = await this.mdtmUnlocked(p);
       if (t !== undefined) return { ...entry, mtime: t, precise: true };
@@ -757,7 +922,7 @@ export class FtpSession implements RemoteSession {
       if (entries.some((e) => e.name === name)) return true;
       return name.startsWith('.') && this.listingMayHideDotFiles ? undefined : false;
     } catch (err) {
-      if (err instanceof FTPError) return undefined;
+      if (err instanceof FTPError || (err instanceof NavetteError && err.code === 'FTP_LIST_FAILED')) return undefined;
       throw err;
     }
   }
@@ -777,7 +942,10 @@ export class FtpSession implements RemoteSession {
    * second try moves `to` aside to a unique hidden `.navette-old-…` name, renames `from` into place, then
    * deletes the aside copy; if `from` cannot be renamed, the aside copy is renamed back. `to` is only
    * missing if that fails too: the error then says which name holds which version (details
-   * `targetMissing`, `previous`), and both are kept.
+   * `targetMissing`, `previous`), and both are kept. The same error, saying `to` MAY be missing, when the
+   * connection is lost once the RNTO moving `to` aside was sent (the server may have renamed it) or while
+   * `from` is renamed into place: nothing can be put back over a lost connection (the caller does it over
+   * a new one, see FtpTreeFs.writeAtomic).
    *
    * Returns the aside copy's path when it could not be deleted afterwards (undefined normally).
    */
@@ -801,22 +969,38 @@ export class FtpSession implements RemoteSession {
       }
 
       const aside = asideNameFor(to);
+      const missingDetails = { ...details, previous: aside, targetMissing: true };
+      const notMoved = `${what}: refused (${refused.code} ${ftpText(refused)}), and ${to} could not be moved aside: ${to} is unchanged`;
       try {
-        await this.renameUnlocked(to, aside);
+        await this.client.send(`RNFR ${to}`);
       } catch (err) {
-        throw this.renameError(err, `${what}: refused (${refused.code} ${ftpText(refused)}), and ${to} could not be moved aside: ${to} is unchanged`, details);
+        throw this.renameError(err, notMoved, details);
+      }
+      try {
+        await this.client.send(`RNTO ${aside}`);
+      } catch (err) {
+        if (err instanceof FTPError) throw this.renameError(err, notMoved, details);
+        // RNTO was sent: the server may have renamed `to` before the connection dropped.
+        throw this.renameError(
+          err,
+          `${what}: the connection was lost while ${to} was being moved aside: ${to} may be missing, its previous version would then be ${aside} (the new one is ${from})`,
+          missingDetails,
+        );
       }
       try {
         await this.renameUnlocked(from, to);
       } catch (err) {
+        if (!(err instanceof FTPError)) {
+          throw this.renameError(
+            err,
+            `${what}: the connection was lost while ${from} was being renamed to ${to}: ${to} may be missing, its previous version is ${aside} and the new one ${from} (unless it was renamed)`,
+            missingDetails,
+          );
+        }
         try {
           await this.renameUnlocked(aside, to);
         } catch {
-          throw this.renameError(err, `${what} failed and ${to} could not be put back: ${to} is missing, its previous version is ${aside} and the new one ${from}`, {
-            ...details,
-            previous: aside,
-            targetMissing: true,
-          });
+          throw this.renameError(err, `${what} failed and ${to} could not be put back: ${to} is missing, its previous version is ${aside} and the new one ${from}`, missingDetails);
         }
         throw this.renameError(err, `${what}: refused even with ${to} moved aside, ${to} is unchanged (put back)`, details);
       }
@@ -905,10 +1089,13 @@ export class FtpSession implements RemoteSession {
     }
   }
 
-  /** Upload a small in-memory file atomically (temp name + rename), mode applied when the server allows it. */
-  async writeFileAtomic(p: string, data: Buffer, mode: number): Promise<void> {
+  /**
+   * Upload a small in-memory file atomically (temp name + rename), mode applied when the server allows it.
+   * `opts.temp`: the temp path to use (next to `p`), when the caller records it before the upload.
+   */
+  async writeFileAtomic(p: string, data: Buffer, mode: number, opts: { temp?: string } = {}): Promise<void> {
     const dir = path.posix.dirname(p);
-    const tmp = `${dir === '/' ? '' : dir}/${tempNameFor(path.posix.basename(p))}`;
+    const tmp = opts.temp ?? `${dir === '/' ? '' : dir}/${tempNameFor(path.posix.basename(p))}`;
     let renamed = false;
     try {
       await this.upload(tmp, [data]);

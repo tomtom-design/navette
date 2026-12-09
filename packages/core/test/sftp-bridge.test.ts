@@ -486,6 +486,44 @@ describe.skipIf(!PHP_BIN)('SftpTransport bridge cleanup (fake SFTP + php -S)', (
     expect(await journal()).toEqual({});
   });
 
+  it('records the temp name of the upload before it starts; an upload lost midway leaves nothing behind', async () => {
+    const seen: Array<{ temp: string | undefined; journal: string }> = [];
+    let first = true;
+    const t = transport({
+      openSession: () => {
+        const s = host.session();
+        const write = s.writeFileAtomic.bind(s);
+        let lost = false;
+        return Promise.resolve(
+          Object.create(s, {
+            alive: { get: () => !lost && s.alive },
+            writeFileAtomic: {
+              value: async (p: string, data: Buffer, mode: number, opts: { temp?: string } = {}) => {
+                seen.push({ temp: opts.temp, journal: await readFile(journalFile(), 'utf8').catch(() => '') });
+                if (!first) return write(p, data, mode, opts);
+                first = false;
+                // The temp file is written, then the connection drops before the rename.
+                await writeFile(path.join(host.docroot, path.posix.basename(opts.temp!)), data);
+                lost = true;
+                throw new Error('connection lost (test)');
+              },
+            },
+          }) as SftpSession,
+        );
+      },
+    });
+    try {
+      await expect(t.dbTables(createTestContext())).rejects.toThrow(/connection lost/);
+    } finally {
+      await t.close();
+    }
+    expect(seen[0]!.temp).toMatch(/^\/public_html\/\.[a-z2-7]{32}_php\.navette-[0-9a-f]{8}\.tmp$/);
+    expect(seen[0]!.journal).toContain(`"tempFile": "${path.posix.basename(seen[0]!.temp!)}"`);
+    expect(await host.extraFiles()).toEqual([]);
+    expect(t.leftoverBridges).toEqual([]);
+    expect(await journal()).toEqual({});
+  });
+
   it('a tampered bridge record never deletes anything but bridges', async () => {
     await mkdir(path.dirname(journalFile()), { recursive: true });
     const entry = { stateFile: `.nvb-${'a'.repeat(32)}`, expires: 1, pid: 999_999, recordedAt: '' };

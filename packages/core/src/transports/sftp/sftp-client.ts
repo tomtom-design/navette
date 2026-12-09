@@ -377,10 +377,10 @@ export class SftpSession {
     }
   }
 
-  /** Upload a small in-memory file atomically (temp name + rename). */
-  async writeFileAtomic(p: string, data: Buffer, mode: number): Promise<void> {
+  /** Upload a small in-memory file atomically (temp name + rename; `opts.temp`: the temp path, recorded by the caller first). */
+  async writeFileAtomic(p: string, data: Buffer, mode: number, opts: { temp?: string } = {}): Promise<void> {
     const dir = p.slice(0, p.lastIndexOf('/')) || '/';
-    const tmp = `${dir === '/' ? '' : dir}/${tempNameFor(p.slice(p.lastIndexOf('/') + 1))}`;
+    const tmp = opts.temp ?? `${dir === '/' ? '' : dir}/${tempNameFor(p.slice(p.lastIndexOf('/') + 1))}`;
     const handle = await this.open(tmp, 'wx', { mode });
     let ok = false;
     try {

@@ -95,13 +95,28 @@ export function ftpHomeHostBlocker(host: FtpHost, remoteHome: string): string | 
   return bridgeHomeHostBlocker(ftpEndpointLabel(host), host.publicUrl, remoteHome);
 }
 
-/** `p` is a dot-name, or under one, that the (dot-file hiding) source listing did not show. */
-function underUnseenDotName(p: string, src: Manifest): boolean {
+/** `p` is a dot-name, or under one, that the (dot-file hiding) remote listing behind `listedSide` did not show. */
+function underUnseenDotName(p: string, listedSide: Manifest): boolean {
   const parts = p.split('/');
   for (let i = 0; i < parts.length; i++) {
-    if (parts[i]!.startsWith('.') && !src.has(parts.slice(0, i + 1).join('/'))) return true;
+    if (parts[i]!.startsWith('.') && !listedSide.has(parts.slice(0, i + 1).join('/'))) return true;
   }
   return false;
+}
+
+/** Remove each path and everything under it from both manifests (nothing there is compared or touched). */
+function leaveOut(paths: readonly string[], src: Manifest, dst: Manifest): void {
+  for (const p of paths) {
+    for (const m of [src, dst]) {
+      m.delete(p);
+      for (const k of [...m.keys()]) if (k.startsWith(`${p}/`)) m.delete(k);
+    }
+  }
+}
+
+/** The first few paths, for a warning. */
+function listed(paths: readonly string[]): string {
+  return `${paths.slice(0, 5).join(', ')}${paths.length > 5 ? ', …' : ''}`;
 }
 
 function ftpHostOf(env: Environment): FtpHost {
@@ -174,26 +189,65 @@ export class FtpTransport extends BridgedTransport<FtpHost, FtpSession, FtpTrans
   }
 
   /**
-   * Pull from a server whose listings may hide dot-files: local dot-files (and whatever is under a dot
-   * directory) the remote listing did not show are kept out of the comparison, so a delete never removes
-   * them. Push: FTP cannot create symlinks, they are left out (like an exclude: nothing at that path is
-   * touched). A push never deletes a remote dot-file it cannot see anyway (only listed entries are).
+   * Before the manifests are compared (plan and transfer alike, so the preview and the backup list match
+   * what is applied):
+   *   - every remote directory listed empty is confirmed by other means (CWD, MLST, a second listing)
+   *     when that emptiness could justify deletions (pull with delete) or overwrites without a backup
+   *     (push): FTP_LIST_FAILED otherwise;
+   *   - pull: a remote entry of kind 'other' (a symlink the listing shows without its target, a device)
+   *     keeps the local path and everything under it out of the comparison: nothing there is deleted;
+   *     local dot-files the remote listing cannot show are kept too (see keepUnseenDotFiles);
+   *   - push: FTP cannot create symlinks, they are left out (like an exclude: nothing at that path is
+   *     touched); on a server whose listing hides dot-files, every local file at or under a dot-name the
+   *     listing did not show is asked for directly (probeUnseenDotFiles). A push never deletes a remote
+   *     dot-file it cannot see (only listed entries are).
    */
-  protected override adjustManifests(spec: FileTransferSpec, src: Manifest, dst: Manifest, ctx: JobContext, trees: { from: TreeFs; to: TreeFs }): void {
+  protected override async adjustManifests(spec: FileTransferSpec, src: Manifest, dst: Manifest, ctx: JobContext, trees: { from: TreeFs; to: TreeFs }): Promise<void> {
+    const remote = spec.direction === 'pull' ? trees.from : trees.to;
+    if (remote instanceof FtpTreeFs && (spec.direction === 'push' || spec.delete)) await remote.confirmEmptyListings();
     if (spec.direction === 'pull') {
+      this.keepUnderUntyped(src, dst, ctx);
       if (trees.from instanceof FtpTreeFs && trees.from.dotFilesUnknown) this.keepUnseenDotFiles(spec, src, dst, ctx);
       return;
     }
     const links = [...src].filter(([, e]) => e.kind === 'symlink').map(([p]) => p);
-    if (links.length === 0) return;
-    for (const p of links) {
-      for (const m of [src, dst]) {
-        m.delete(p);
-        for (const k of [...m.keys()]) if (k.startsWith(`${p}/`)) m.delete(k);
-      }
+    if (links.length > 0) {
+      leaveOut(links, src, dst);
+      ctx.warn(`FTP cannot create symlinks: ${links.length} skipped (${listed(links)})`);
     }
-    const shown = links.slice(0, 5).join(', ');
-    ctx.warn(`FTP cannot create symlinks: ${links.length} skipped (${shown}${links.length > 5 ? ', …' : ''})`);
+    if (trees.to instanceof FtpTreeFs && trees.to.dotFilesUnknown) await this.probeUnseenDotFiles(src, dst, ctx, trees.to);
+  }
+
+  /** Pull: remote entries of kind 'other' protect the local path and everything under it (one warning). */
+  private keepUnderUntyped(src: Manifest, dst: Manifest, ctx: JobContext): void {
+    const others = [...src].filter(([, e]) => e.kind === 'other').map(([p]) => p);
+    if (others.length === 0) return;
+    leaveOut(others, src, dst);
+    ctx.warn(
+      `${this.label} lists ${others.length} entr${others.length === 1 ? 'y' : 'ies'} Navette cannot copy (symlinks shown without their target, devices): not pulled, and the local files at and under ${others.length === 1 ? 'it' : 'them'} are kept as they are (${listed(others)})`,
+    );
+  }
+
+  /**
+   * Push to a server whose listing hides dot-files: each local file at or under a dot-name the remote
+   * listing did not show is asked for directly (MLST / SIZE + MDTM). One that exists joins the remote
+   * manifest, so the quick check makes it an update (in the preview, backed up before it is overwritten)
+   * or leaves it alone when unchanged; one the server cannot tell about is left out of the push.
+   */
+  private async probeUnseenDotFiles(src: Manifest, dst: Manifest, ctx: JobContext, remote: FtpTreeFs): Promise<void> {
+    const unknown: string[] = [];
+    for (const [p, e] of [...src]) {
+      if (e.kind !== 'file' || dst.has(p) || !underUnseenDotName(p, dst)) continue;
+      ctx.throwIfCancelled();
+      const found = await remote.probe(p);
+      if (found === null) unknown.push(p);
+      else if (found) dst.set(p, found);
+    }
+    if (unknown.length === 0) return;
+    for (const p of unknown) src.delete(p);
+    ctx.warn(
+      `${this.label} hides dot-files from its listings and answers neither MLST, SIZE nor MDTM: ${unknown.length} local dot-file(s) not pushed, since they could overwrite a server file without a backup (${listed(unknown)})`,
+    );
   }
 
   private keepUnseenDotFiles(spec: FileTransferSpec, src: Manifest, dst: Manifest, ctx: JobContext): void {

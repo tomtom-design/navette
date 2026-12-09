@@ -1,11 +1,14 @@
 /*
  * A tiny in-process FTP / FTPS server for FtpSession and FtpTransport tests, serving a local directory.
  * Just enough of RFC 959/2228/3659 for basic-ftp: AUTH TLS (explicit) or implicit TLS, USER/PASS, FEAT,
- * PBSZ/PROT, EPSV (data connections TLS when PROT P), MLSD/MLST or LIST, MDTM (read, and the vsftpd
- * `MDTM <time> <path>` form), MFMT, SIZE, RETR/STOR, DELE/RMD/MKD, RNFR/RNTO, SITE CHMOD. Every command is
- * recorded (`commands`), so tests can check what the client sent (and when). `LIST` without `-a` hides
- * dot-files (like `ls -l`); `override` answers any command in place of the server (refusals, dropped
- * connections).
+ * PBSZ/PROT, EPSV (data connections TLS when PROT P), CWD/PWD, MLSD/MLST or LIST (of a path, or of the
+ * working directory), MDTM (read, and the vsftpd `MDTM <time> <path>` form), MFMT, SIZE, RETR/STOR,
+ * DELE/RMD/MKD, RNFR/RNTO, SITE CHMOD. Every command is recorded (`commands`), so tests can check what the
+ * client sent (and when). `LIST` without `-a` hides dot-files (like `ls -l`), and a LIST of a directory it
+ * cannot open answers like vsftpd (an empty listing, then `226 Transfer done (but failed to open
+ * directory).`). `override` answers any command in place of the server (refusals, dropped connections),
+ * `dropAfter` lets the server run a command and then drops the connection instead of its final reply,
+ * `listing` alters a listing (truncated, final reply replaced).
  */
 import { execFile } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
@@ -86,6 +89,19 @@ export interface MiniFtpOptions {
    * control connection; undefined lets the server handle it. `renameFrom` is the pending RNFR path.
    */
   override?: (verb: string, arg: string, state: { renameFrom: string | undefined }) => string | undefined;
+  /**
+   * The server runs the command, then drops the control connection instead of sending its final reply
+   * (the reply lost on the way back: a STOR whose file is written, an RNTO that renamed).
+   */
+  dropAfter?: (verb: string, arg: string, state: { renameFrom: string | undefined }) => boolean;
+  /**
+   * Alter the listing of `dir` (absolute server path; `viaCwd` when the working directory is listed, no
+   * path argument): `keep` lines only (entries, after `.`/`..`/`total`), `cut` the text mid-line, `final`
+   * replaces the `226` reply (may be multi-line).
+   */
+  listing?: (dir: string, info: { verb: string; viaCwd: boolean }) => { keep?: number; cut?: boolean; final?: string } | undefined;
+  /** Symlinks are listed without their target (MLSD `type=OS.unix=slink;`, LIST without ` -> target`). */
+  hideLinkTargets?: boolean;
 }
 
 export interface MiniFtpServer {
@@ -129,7 +145,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
   let dataBytesReceived = 0;
   const sockets = new Set<Socket>();
   const servers = new Set<net.Server>();
-  const local = (p: string): string => {
+  const localOf = (p: string): string => {
     const clean = path.posix.normalize(`/${p}`);
     return path.join(opts.root, ...clean.split('/').filter(Boolean));
   };
@@ -143,9 +159,19 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
     let renameFrom: string | undefined;
     let pending: Promise<Socket> | undefined;
     let queue = Promise.resolve();
+    let cwd = '/';
+    /** Drop the connection instead of the current command's final reply (dropAfter). */
+    let dropFinal = false;
     const reply = (text: string): void => {
+      if (dropFinal && /^[2-5]\d\d/.test(text)) {
+        sock.destroy();
+        return;
+      }
       if (!sock.destroyed) sock.write(`${text}\r\n`);
     };
+    /** A command's path argument as an absolute server path (relative ones from the working directory). */
+    const serverPath = (p: string): string => path.posix.normalize(p.startsWith('/') ? p : `${cwd}/${p}`);
+    const local = (p: string): string => localOf(serverPath(p));
     let lateTls = false;
     const takeData = async (): Promise<Socket> => {
       if (!pending) throw new Error('no data connection');
@@ -162,7 +188,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
       sockets.add(secure);
       return secure;
     };
-    const sendData = async (data: Buffer | string): Promise<void> => {
+    const sendData = async (data: Buffer | string, final = '226 Transfer complete'): Promise<void> => {
       const raw = await takeData();
       reply('150 Opening data connection');
       const ds = afterPreliminary(raw);
@@ -171,17 +197,18 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
         ds.end(data, () => resolve());
       });
       await new Promise((r) => setTimeout(r, 5));
-      reply('226 Transfer complete');
+      reply(final);
     };
     const entryLine = async (dir: string, name: string, format: 'mlsd' | 'list'): Promise<string> => {
       const p = path.join(dir, name);
       const st = await lstat(p);
       const kind = st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'link' : 'file';
+      const linkTarget = kind === 'link' && !opts.hideLinkTargets ? await readlink(p) : undefined;
       if (format === 'mlsd') {
-        const type = kind === 'dir' ? 'dir' : kind === 'link' ? `OS.unix=slink:${await readlink(p)}` : 'file';
+        const type = kind === 'dir' ? 'dir' : kind === 'link' ? `OS.unix=slink${linkTarget !== undefined ? `:${linkTarget}` : ''}` : 'file';
         return `type=${type};size=${st.size};modify=${timeval(st.mtimeMs)};unix.mode=0${(st.mode & 0o7777).toString(8)}; ${name}`;
       }
-      const tail = kind === 'link' ? ` -> ${await readlink(p)}` : '';
+      const tail = linkTarget !== undefined ? ` -> ${linkTarget}` : '';
       return `${permString(st.mode, kind)}    1 1000     1000     ${String(st.size).padStart(8, ' ')} ${listTime(st.mtimeMs)} ${name}${tail}`;
     };
 
@@ -190,6 +217,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
       const verb = (sp < 0 ? line : line.slice(0, sp)).toUpperCase();
       const arg = sp < 0 ? '' : line.slice(sp + 1);
       commands.push(line);
+      dropFinal = false;
       const needAuth = !['USER', 'PASS', 'AUTH', 'FEAT', 'QUIT', 'PBSZ', 'PROT', 'OPTS', 'SYST'].includes(verb);
       if (needAuth && !authed) return reply('530 Please login');
       const forced = opts.override?.(verb, arg, { renameFrom });
@@ -202,6 +230,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
         }
         return reply(forced);
       }
+      dropFinal = opts.dropAfter?.(verb, arg, { renameFrom }) ?? false;
       try {
         switch (verb) {
           case 'AUTH': {
@@ -243,7 +272,13 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
             prot = arg.toUpperCase() === 'P';
             return reply('200 PROT now Private');
           case 'PWD':
-            return reply('257 "/"');
+            return reply(`257 "${cwd}"`);
+          case 'CWD': {
+            const st = await lstat(local(arg)).catch(() => undefined);
+            if (!st?.isDirectory()) return reply('550 Failed to change directory');
+            cwd = serverPath(arg);
+            return reply('250 Directory successfully changed');
+          }
           case 'EPSV': {
             const dataCert = opts.dataCert ?? opts.cert;
             lateTls = prot && !!dataCert && opts.lateDataTls === true;
@@ -275,7 +310,8 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
               }
               target = target.replace(/^-a\s*/, '');
             }
-            const dir = local(target || '/');
+            const where = serverPath(target || '.');
+            const dir = localOf(where);
             const st = await lstat(dir).catch(() => undefined);
             if (verb === 'LIST' && opts.listOverride !== undefined) return sendData(opts.listOverride);
             if (!st?.isDirectory()) {
@@ -283,14 +319,18 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
                 await takeData().then((d) => d.destroy()).catch(() => undefined);
                 return reply('550 No such directory');
               }
-              return sendData(''); // vsftpd: an empty listing
+              return sendData('', '226 Transfer done (but failed to open directory).'); // vsftpd
             }
             const names = (await readdir(dir)).filter((n) => all || !n.startsWith('.')).sort();
+            const head: string[] = [];
             const lines: string[] = [];
-            if (verb === 'MLSD') lines.push(`type=cdir;modify=${timeval(st.mtimeMs)}; .`, `type=pdir;modify=${timeval(st.mtimeMs)}; ..`);
-            else lines.push(`total ${names.length}`);
+            if (verb === 'MLSD') head.push(`type=cdir;modify=${timeval(st.mtimeMs)}; .`, `type=pdir;modify=${timeval(st.mtimeMs)}; ..`);
+            else head.push(`total ${names.length}`);
             for (const n of names) lines.push(await entryLine(dir, n, verb === 'MLSD' ? 'mlsd' : 'list'));
-            return sendData(lines.map((l) => `${l}\r\n`).join(''));
+            const alter = opts.listing?.(where, { verb, viaCwd: target === '' });
+            let text = [...head, ...lines.slice(0, alter?.keep ?? lines.length)].map((l) => `${l}\r\n`).join('');
+            if (alter?.cut) text = text.slice(0, text.length - 6);
+            return sendData(text, alter?.final);
           }
           case 'MLST': {
             if (!opts.mlsd) return reply('500 Unknown command');
