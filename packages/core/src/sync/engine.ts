@@ -194,6 +194,12 @@ export class SyncSession {
       }
     }
 
+    // No file changes (adds/updates/deletes; dirs don't count, nor does an empty `files` plan) and no
+    // database step at all: there is nothing for execute to do.
+    const filesEmpty = !files || files.counts.add + files.counts.update + files.counts.delete === 0;
+    const planEmpty = filesEmpty && !db;
+    if (planEmpty) warnings.push(`Nothing to ${direction === 'pull' ? 'pull' : 'push'}: ${env.name} already matches`);
+
     const needsConfirm = requiresConfirmation(direction, env);
     const plan: SyncPlan = {
       version: SYNC_PLAN_VERSION,
@@ -211,6 +217,7 @@ export class SyncSession {
       warnings,
       blockers,
       requiresConfirmation: needsConfirm,
+      planEmpty,
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
     const wpeApi = planWpeApi(direction, env, this.deps.wpeApi);
@@ -230,6 +237,12 @@ export class SyncSession {
     if (plan.site.id !== site.id || plan.env.id !== env.id) throw new NavetteError('SYNC_BAD_REQUEST', 'Plan does not match this site/environment');
     if (plan.request.dryRun) throw new NavetteError('SYNC_DRY_RUN', 'This plan is a dry run: nothing to execute');
     if (plan.blockers.length > 0) throw new NavetteError('SYNC_BLOCKED', `Sync blocked: ${plan.blockers.join('; ')}`);
+    if (plan.planEmpty) {
+      throw new NavetteError(
+        'SYNC_NOTHING_TO_DO',
+        `Nothing to ${plan.direction === 'pull' ? 'pull' : 'push'}: the destination already matches`,
+      );
+    }
     // Recompute protection from the live env too (never trust a plan to lower it).
     const mustConfirm = plan.requiresConfirmation || requiresConfirmation(plan.direction, env);
     assertConfirmed({ ...plan, requiresConfirmation: mustConfirm, confirmationPhrase: confirmationPhrase(site, env) }, opts.confirmation);
@@ -436,7 +449,7 @@ export class SyncSession {
       }
       if (wpe?.purgeCache) {
         await ctx.step('Purge WP Engine cache', async () => {
-          warnings.push(...(await purgeWpeCaches(wpe, ctx)));
+          warnings.push(...(await purgeWpeCaches(wpe, ctx, { dataDir, now: () => this.now() })));
         });
       }
 

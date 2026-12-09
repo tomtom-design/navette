@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { executeSync, Job, planSync, readSyncHistory, SiteSchema, WpeApiError } from '../src/index.js';
+import { executeSync, Job, planSync, readSyncHistory, SiteSchema, WpeApiError, wpePurgesFile } from '../src/index.js';
 import type { JobEvent, Site, SyncDeps, SyncRequest } from '../src/index.js';
 import { createTestContext } from './helpers/fake-context.js';
 import { FakeLocal, FakeTransport } from './helpers/fake-sync.js';
@@ -133,13 +133,13 @@ describe('push with the WP Engine API', () => {
     expect(entry).toMatchObject({ status: 'failed', error: { code: 'SYNC_BACKUP_FAILED' } });
   });
 
-  it('a cache purge failure is only a warning', async () => {
+  it('a cache purge failure (not a 429) is only a warning', async () => {
     const d = deps('env-stg', { wpeApi: wpe });
     const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
-    wpe.failPurge.object = new WpeApiError('WPE_API_RATE_LIMITED', 'WP Engine API rate limit reached', { status: 429 });
+    wpe.failPurge.object = new WpeApiError('WPE_API_HTTP', 'WP Engine API error HTTP 500', { status: 500 });
     const ctx = createTestContext();
     const result = await executeSync(plan, ctx, d);
-    expect(result.warnings).toContain('WP Engine object cache purge failed: WP Engine API rate limit reached');
+    expect(result.warnings).toContain('WP Engine object cache purge failed: WP Engine API error HTTP 500');
     expect(transport.calls).toContain('wpe:purgeCache:acmestg:page');
     expect(ctx.lines.some((l) => l.startsWith('[warn] WP Engine object cache purge failed'))).toBe(true);
     const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
@@ -169,5 +169,112 @@ describe('push with the WP Engine API', () => {
     transport.calls.length = 0;
     await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toMatchObject({ code: 'SYNC_PLAN_STALE' });
     expect(transport.calls).toEqual([]);
+  });
+});
+
+describe('planEmpty / SYNC_NOTHING_TO_DO', () => {
+  it('a plan with changes is not empty', async () => {
+    const d = deps('env-stg', { wpeApi: wpe });
+    const plan = await planSync(push('env-stg'), d, createTestContext());
+    expect(plan.planEmpty).toBe(false);
+    expect(plan.warnings.some((w) => w.startsWith('Nothing to'))).toBe(false);
+  });
+
+  it('a plan with no file changes and no database step is empty, and execute refuses before anything happens', async () => {
+    transport.changes = [];
+    const d = deps('env-stg', { wpeApi: wpe });
+    const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
+    expect(plan.files!.counts).toEqual({ add: 0, update: 0, delete: 0, dirsAdded: 0, dirsDeleted: 0 });
+    expect(plan.db).toBeUndefined();
+    expect(plan.planEmpty).toBe(true);
+    expect(plan.warnings).toContain('Nothing to push: staging already matches');
+
+    transport.calls.length = 0;
+    const err = await executeSync(plan, createTestContext(), d).then(
+      () => undefined,
+      (e: unknown) => e as Error & { code?: string },
+    );
+    expect(err).toMatchObject({ code: 'SYNC_NOTHING_TO_DO' });
+    expect(err?.message).toBe('Nothing to push: the destination already matches');
+    // No probe, no backup, no WP Engine backup point / cache purge, no file/db transfer.
+    expect(transport.calls).toEqual([]);
+    expect(wpe.calls).toEqual([]);
+    const history = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(history).toEqual([]);
+  });
+
+  it('is empty for a pull too (direction-specific wording)', async () => {
+    transport.changes = [];
+    const d = deps('env-stg');
+    const plan = await planSync({ ...push('env-stg', { db: undefined }), direction: 'pull' }, d, createTestContext());
+    expect(plan.planEmpty).toBe(true);
+    expect(plan.warnings).toContain('Nothing to pull: staging already matches');
+    await expect(executeSync(plan, createTestContext(), d)).rejects.toMatchObject({
+      code: 'SYNC_NOTHING_TO_DO',
+      message: 'Nothing to pull: the destination already matches',
+    });
+  });
+});
+
+describe('WP Engine page-cache purge throttle', () => {
+  it('skips the page purge within 300 s of the last one (info line); the object purge still runs', async () => {
+    const d = deps('env-stg', { wpeApi: wpe });
+    await mkdir(path.join(dir, 'data'), { recursive: true });
+    const lastPurge = Date.UTC(2026, 0, 1, 12, 0, 0);
+    await writeFile(wpePurgesFile(path.join(dir, 'data')), JSON.stringify({ acmestg: { page: lastPurge } }));
+
+    const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
+    const ctx = createTestContext();
+    const result = await executeSync(plan, ctx, { ...d, now: () => new Date(lastPurge + 60_000) });
+
+    expect(transport.calls.filter((c) => c.startsWith('wpe:purgeCache'))).toEqual(['wpe:purgeCache:acmestg:object']);
+    expect(ctx.lines.some((l) => l === '[info] page cache purged 60 s ago; WP Engine allows one purge every 5 minutes (acmestg)')).toBe(true);
+    expect(result.warnings.some((w) => w.includes('page'))).toBe(false);
+  });
+
+  it('purges the page cache again once 300 s have passed', async () => {
+    const d = deps('env-stg', { wpeApi: wpe });
+    await mkdir(path.join(dir, 'data'), { recursive: true });
+    const lastPurge = Date.UTC(2026, 0, 1, 12, 0, 0);
+    await writeFile(wpePurgesFile(path.join(dir, 'data')), JSON.stringify({ acmestg: { page: lastPurge } }));
+
+    const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
+    await executeSync(plan, createTestContext(), { ...d, now: () => new Date(lastPurge + 300_000) });
+
+    expect(transport.calls.filter((c) => c.startsWith('wpe:purgeCache'))).toEqual(['wpe:purgeCache:acmestg:object', 'wpe:purgeCache:acmestg:page']);
+  });
+
+  it('a 429 on the page purge is logged as info (not a warning) and is recorded as a purge', async () => {
+    const d = deps('env-stg', { wpeApi: wpe });
+    wpe.failPurge.page = new WpeApiError('WPE_API_RATE_LIMITED', 'WP Engine API rate limit reached', { status: 429 });
+    const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
+    const ctx = createTestContext();
+    const now = Date.UTC(2026, 0, 1, 12, 0, 0);
+    const result = await executeSync(plan, ctx, { ...d, now: () => new Date(now) });
+
+    expect(result.warnings.some((w) => w.includes('page'))).toBe(false);
+    expect(ctx.lines.some((l) => l.startsWith('[info]') && l.includes('page') && l.includes('429'))).toBe(true);
+    expect(ctx.lines.some((l) => l.startsWith('[warn]') && l.includes('page'))).toBe(false);
+
+    // Recorded: a second push right away skips the page purge (the attempt counted as a purge).
+    transport.calls.length = 0;
+    wpe.failPurge.page = undefined;
+    const plan2 = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
+    const ctx2 = createTestContext();
+    await executeSync(plan2, ctx2, { ...d, now: () => new Date(now + 1000) });
+    expect(transport.calls.filter((c) => c.startsWith('wpe:purgeCache'))).toEqual(['wpe:purgeCache:acmestg:object']);
+    expect(ctx2.lines.some((l) => l.includes('page cache purged 1 s ago'))).toBe(true);
+  });
+
+  it('a corrupt purges file is ignored: the page purge runs as if nothing was recorded', async () => {
+    const d = deps('env-stg', { wpeApi: wpe });
+    await mkdir(path.join(dir, 'data'), { recursive: true });
+    await writeFile(wpePurgesFile(path.join(dir, 'data')), '{ not valid json');
+
+    const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
+    const result = await executeSync(plan, createTestContext(), d);
+
+    expect(transport.calls.filter((c) => c.startsWith('wpe:purgeCache'))).toEqual(['wpe:purgeCache:acmestg:object', 'wpe:purgeCache:acmestg:page']);
+    expect(result.warnings.some((w) => w.includes('purge'))).toBe(false);
   });
 });

@@ -106,6 +106,12 @@ export interface SyncPlan {
   confirmationPhrase?: string;
   /** WP Engine API steps of a push to a WP Engine environment (absent otherwise). */
   wpeApi?: SyncWpeApiPlan;
+  /**
+   * True when the plan has no file changes (zero adds/updates/deletes, after any code-deploy exclusion)
+   * and no database step (`db` absent). `warnings` also carries "Nothing to push/pull: <env> already
+   * matches". `execute` refuses such a plan (`SYNC_NOTHING_TO_DO`) before touching anything.
+   */
+  planEmpty?: boolean;
 }
 
 export interface SyncWpeApiPlan {

@@ -2,16 +2,25 @@
  * WP Engine API steps of a push (deps.wpeApi): a backup point after Navette's own backup (a failure aborts
  * the push before anything is written) and an object + page cache purge after a successful push (a failure
  * is only a warning).
+ *
+ * WP Engine allows only one page-cache purge per install every 300 s. `wpengine/purge-store.ts` remembers
+ * the last one (per install) across pushes; within the window the page purge is skipped with an info line
+ * (the object purge still runs: nothing suggests the API limits it the same way). A 429 from either purge
+ * is informational, not a warning, and still recorded as a purge so the next push also waits.
  */
 import { NavetteError, serializeError } from '../errors.js';
 import type { JobContext } from '../jobs/job.js';
 import type { Environment, Site, SyncDirection } from '../types/index.js';
+import { WpeApiError } from '../wpengine/client.js';
 import type { WpeApiClient, WpeCacheType } from '../wpengine/client.js';
+import { recordWpePagePurge, secondsSinceWpePagePurge } from '../wpengine/purge-store.js';
 import type { SyncBackup, SyncPlan, SyncWpeApiPlan } from './types.js';
 
 /** How long a push waits for WP Engine to finish its backup point. */
 export const WPE_BACKUP_POINT_TIMEOUT_MS = 30 * 60_000;
 export const WPE_PURGE_CACHE_TYPES: readonly WpeCacheType[] = ['object', 'page'];
+/** WP Engine allows one page-cache purge per install every 5 minutes. */
+export const WPE_PAGE_PURGE_WINDOW_SECONDS = 300;
 
 /** `SyncPlan.wpeApi` for a direction/environment (undefined unless pushing to WP Engine). */
 export function planWpeApi(direction: SyncDirection, env: Environment, client: WpeApiClient | undefined): SyncWpeApiPlan | undefined {
@@ -66,15 +75,36 @@ export async function createWpeBackupPoint(steps: WpeApiSteps, scope: string, si
   }
 }
 
+export interface PurgeWpeCachesOptions {
+  /** Navette data dir: `wpengine/purge-store.ts` remembers the last page-cache purge per install here. */
+  dataDir: string;
+  /** Clock (tests). */
+  now?: () => Date;
+}
+
 /** Purge object + page caches. Returns warnings (a purge failure never fails the push). */
-export async function purgeWpeCaches(steps: WpeApiSteps, ctx: JobContext): Promise<string[]> {
+export async function purgeWpeCaches(steps: WpeApiSteps, ctx: JobContext, opts: PurgeWpeCachesOptions): Promise<string[]> {
   const warnings: string[] = [];
+  const nowMs = (opts.now?.() ?? new Date()).getTime();
   for (const type of WPE_PURGE_CACHE_TYPES) {
+    if (type === 'page') {
+      const since = await secondsSinceWpePagePurge(opts.dataDir, steps.install, nowMs);
+      if (since !== undefined && since < WPE_PAGE_PURGE_WINDOW_SECONDS) {
+        ctx.info(`page cache purged ${since} s ago; WP Engine allows one purge every 5 minutes (${steps.install})`);
+        continue;
+      }
+    }
     try {
       await steps.client.purgeCache(steps.install, type, { ctx });
       ctx.info(`Purged the WP Engine ${type} cache of ${steps.install}`);
+      if (type === 'page') await recordWpePagePurge(opts.dataDir, steps.install, nowMs);
     } catch (err) {
       if (ctx.signal.aborted) throw err;
+      if (err instanceof WpeApiError && err.status === 429) {
+        ctx.info(`WP Engine ${type} cache purge rate-limited (429) on ${steps.install}: will try again on a later push`);
+        if (type === 'page') await recordWpePagePurge(opts.dataDir, steps.install, nowMs);
+        continue;
+      }
       const msg = `WP Engine ${type} cache purge failed: ${err instanceof Error ? err.message : String(err)}`;
       ctx.warn(msg);
       warnings.push(msg);

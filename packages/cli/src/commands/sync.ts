@@ -223,9 +223,7 @@ function buildRequest(
 }
 
 function isEmpty(plan: SyncPlan): boolean {
-  const f = plan.files;
-  const noFiles = !f || f.counts.add + f.counts.update + f.counts.delete + f.counts.dirsAdded + f.counts.dirsDeleted === 0;
-  return noFiles && !plan.db;
+  return plan.planEmpty === true;
 }
 
 /** Run a task as a Job: logs to stderr (raw job output only with --verbose), Ctrl-C cancels (kills rsync/ssh process groups). */

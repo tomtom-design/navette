@@ -430,9 +430,13 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
 
   it('shares one ssh master between plan and execute in a session', async () => {
     const ctx = createTestContext();
+    // A file change so the plan is not T92's "nothing to do" (that's refused before reusing anything).
+    const themeDir = 'wp-content/themes/navette-test';
+    await remote(`echo session-test > ${REMOTE_ROOT}/${themeDir}/.navette-session-test.tmp`);
     const session = new SyncSession(deps(envSsh));
     try {
-      const plan = await session.plan(request(envSsh, 'pull', { files: { paths: ['wp-content/themes/navette-test'] } }), ctx);
+      const plan = await session.plan(request(envSsh, 'pull', { files: { paths: [themeDir] } }), ctx);
+      expect(plan.planEmpty).toBeFalsy();
       expect((await readdir(controlDir)).length).toBe(1);
       await session.execute(plan, ctx);
       expect(ctx.lines.filter((l) => l.includes('Connecting to')).length).toBe(1);
@@ -440,6 +444,8 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
       await session.close();
     }
     expect(await readdir(controlDir)).toEqual([]);
+    await remote(`rm -f ${REMOTE_ROOT}/${themeDir}/.navette-session-test.tmp`);
+    await rm(path.join(localDocroot, themeDir, '.navette-session-test.tmp'), { force: true });
   });
 
   it('cancelling a push mid-transfer leaves no processes and no remote temp files', async () => {
