@@ -156,7 +156,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 118 PNGs = 59 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 120 PNGs = 60 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 

@@ -24,7 +24,8 @@ import { isBackgroundJob } from '../../../shared/site-jobs';
 export type Sheet =
   | { kind: 'sync'; siteId: string; direction: SyncDirection; envId?: string; autoPreview?: boolean }
   | { kind: 'import' }
-  | { kind: 'env'; siteId: string; envId?: string }
+  /** Add or edit an environment; `findInstall`: with the WP Engine install list open (the card's "Find on WP Engine…"). */
+  | { kind: 'env'; siteId: string; envId?: string; findInstall?: boolean }
   /** Set Up in Navette; `reimport`: re-import Local's database into a site already set up. */
   | { kind: 'setup'; siteId: string; reimport?: boolean }
   /** Change PHP (+ web server), the database or the local URL of a set-up site. */
@@ -33,8 +34,6 @@ export type Sheet =
   | { kind: 'new-site'; mode?: 'blank' | 'environment' }
   /** Git deploy of an environment's code (plan preview, then the job's GitHub Actions run). */
   | { kind: 'deploy'; siteId: string; envId: string }
-  /** Pick the WP Engine install of an environment that has none (WP Engine API lookup). */
-  | { kind: 'wpe-install'; siteId: string; envId: string }
   | { kind: 'settings'; tab?: 'general' | 'runtime' | 'hosting' | 'connections' }
   /** About Navette; `back`: the Settings sheet it was opened over (closing returns there). */
   | { kind: 'about'; back?: Extract<Sheet, { kind: 'settings' }> };

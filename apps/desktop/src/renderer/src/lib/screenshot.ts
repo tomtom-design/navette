@@ -197,6 +197,9 @@ async function ftpEnvScene(then?: () => string | undefined): Promise<boolean> {
 }
 
 /** Open a sheet as a fresh mount (reset + reopen of the same kind in one tick would reuse the mounted sheet). */
+/** The open sheet's "Find on WP Engine…" list has loaded its installs. */
+const installListShown = () => waitFor(() => !!document.querySelector('[role="dialog"] [data-wpe-install-list="ready"] [data-wpe-install]'));
+
 async function openFresh(sheet: NonNullable<ReturnType<typeof getState>['sheet']>): Promise<void> {
   await waitFor(() => !document.querySelector('[role="dialog"]'), 1500);
   setState({ sheet });
@@ -379,7 +382,7 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
   'settings-wpe-error'() {
     return wpeTestScene({ ...WPE_REFS, password: 'op://Private/WP Engine API/credentail' }, 'error');
   },
-  async 'wpe-install-picker'() {
+  async 'env-find-install'() {
     reset();
     await api.wpengine.saveRefs(WPE_REFS);
     // WP Engine environments with no install name but a WP Engine site id (from Local).
@@ -388,7 +391,7 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await show(site);
     if (!(await waitFor(() => !!document.querySelector('[data-find-install]')))) return false;
     document.querySelector<HTMLButtonElement>('[data-find-install]')?.click();
-    return waitFor(() => !!document.querySelector('[data-install-picker="ready"] [role="radio"]'));
+    return installListShown();
   },
   async 'settings-connections'() {
     reset();
@@ -735,6 +738,18 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
       const button = stop();
       return !!button && getComputedStyle(button).opacity === '1';
     });
+  },
+  async 'env-add-find-install'() {
+    reset();
+    await api.wpengine.saveRefs(WPE_REFS);
+    // Production and staging linked to one WP Engine site: Add Environment preselects Development, whose
+    // install there is the best match; the other two read "Already added".
+    const site = shotSite('runtime');
+    if (!site?.environments.some((e) => e.host.type === 'wpengine' && !!e.host.wpeSiteId)) return false;
+    await show(site);
+    await openFresh({ kind: 'env', siteId: site.id });
+    if (!(await waitFor(() => clickIn('[data-find-on-wpe]')))) return false;
+    return installListShown();
   },
 };
 

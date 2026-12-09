@@ -140,7 +140,7 @@ describe('WP Engine settings: reference validation (IPC + shared hints)', () => 
     invalid(await dispatch(service, 'wpengine.saveKeychain', [{ user: REFS.user, password: 'x' }]));
     invalid(await dispatch(service, 'wpengine.saveKeychain', [{ user: 'api-user', password: '' }]));
     invalid(await dispatch(service, 'wpengine.setEmail', ['nope']));
-    invalid(await dispatch(service, 'wpengine.installs', ['site_acme']));
+    invalid(await dispatch(service, 'wpengine.listInstalls', ['site_acme']));
   });
 
   it('renderer hints mirror the main rules', () => {
@@ -291,31 +291,39 @@ describe('Keychain alternative (mocked core Keychain functions)', () => {
   });
 });
 
-describe('install resolution (needsInstall environments)', () => {
-  it("lists the installs of the environment's WP Engine site, best match first, marking linked ones", async () => {
+describe('Find on WP Engine: wpengine.listInstalls (T60)', () => {
+  it('lists every install with its WP Engine site, production first per site, marking linked ones', async () => {
     const t = await realSetup();
-    expect(await codeOf(t.service.wpengine.installs('site_acme', 'env_stg'))).toBe('WPE_API_NOT_CONFIGURED');
+    expect(await codeOf(t.service.wpengine.listInstalls())).toBe('WPE_API_NOT_CONFIGURED');
+    expect(t.calls.length).toBe(0);
     await t.service.wpengine.saveRefs(REFS);
-    const lookup = await t.service.wpengine.installs('site_acme', 'env_stg');
-    expect(lookup.wpeSiteId).toBe('wpe-site-1');
-    expect(lookup.installs.map((i) => i.name)).toEqual(['acmestg', 'acme', 'acmedev']);
-    expect(lookup.installs[0]).toEqual({ name: 'acmestg', environment: 'staging', recommended: true, primaryDomain: 'acmestg.wpengine.com', siteName: 'Acme' });
-    expect(lookup.installs[1]).toMatchObject({ name: 'acme', recommended: false, usedBy: 'production', primaryDomain: 'acme.example' });
-    // No WP Engine site id: nothing to list (no API call).
-    const before = t.calls.length;
-    expect(await t.service.wpengine.installs('site_acme', 'env_dev')).toEqual({ installs: [] });
-    expect(t.calls.length).toBe(before);
-    // The picker links through the existing update path.
+    const installs = await t.service.wpengine.listInstalls();
+    expect(installs.map((i) => i.name)).toEqual(['acme', 'acmestg', 'acmedev', 'otherprod']);
+    expect(installs[0]).toEqual({ name: 'acme', environment: 'production', primaryDomain: 'acme.example', siteId: 'wpe-site-1', siteName: 'Acme', usedBy: 'Acme · production' });
+    // No primary domain: the cname instead.
+    expect(installs[1]).toEqual({ name: 'acmestg', environment: 'staging', primaryDomain: 'acmestg.wpengine.com', siteId: 'wpe-site-1', siteName: 'Acme' });
+    // "Linked to" follows the registry on every call; the API's list is reused.
     await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { host: { type: 'wpengine', wpeSiteId: 'wpe-site-1', install: 'acmestg' } } }] });
-    expect((await t.service.sites.get('site_acme')).environments.find((e) => e.id === 'env_stg')!.host).toMatchObject({ install: 'acmestg' });
+    const before = t.calls.length;
+    expect((await t.service.wpengine.listInstalls()).find((i) => i.name === 'acmestg')?.usedBy).toBe('Acme · staging');
+    expect(t.calls.length).toBe(before);
   });
 
-  it('reports API errors with their code', async () => {
+  it('shares the suggestions’ installs cache: one API call for a few minutes per credentials, failures not kept', async () => {
     const t = await realSetup();
     await t.service.wpengine.saveRefs(REFS);
     t.mode.current = 401;
-    expect(await codeOf(t.service.wpengine.installs('site_acme', 'env_stg'))).toBe('WPE_API_AUTH');
-    expect(await codeOf(t.service.wpengine.installs('site_acme', 'env_nope'))).toBe('ENV_NOT_FOUND');
+    expect(await codeOf(t.service.wpengine.listInstalls())).toBe('WPE_API_AUTH');
+    t.mode.current = 'ok';
+    await t.service.wpengine.listInstalls();
+    const once = t.calls.length;
+    await t.service.wpengine.primaryDomains('site_acme');
+    await t.service.wpengine.listInstalls();
+    expect(t.calls.length).toBe(once);
+    // Other credentials (the notification email is part of them): asked again.
+    await t.service.wpengine.setEmail('other@example.com');
+    await t.service.wpengine.listInstalls();
+    expect(t.calls.length).toBeGreaterThan(once);
   });
 });
 
@@ -355,10 +363,11 @@ describe('no secret crosses IPC', () => {
     await call('wpengine.saveRefs', REFS);
     await call('wpengine.status');
     await call('wpengine.test');
-    await call('wpengine.installs', 'site_acme', 'env_stg');
+    await call('wpengine.listInstalls');
     t.mode.current = 401;
     await call('wpengine.test');
-    await call('wpengine.installs', 'site_acme', 'env_stg');
+    await call('wpengine.setEmail', 'y@example.com'); // other credentials: the cached install list is not reused
+    await call('wpengine.listInstalls');
     t.mode.current = 'network';
     await call('wpengine.test');
     t.mode.current = 'ok';
@@ -384,8 +393,8 @@ describe('no secret crosses IPC', () => {
       if (secret) expect(everything).not.toContain(secret);
     }
     // The user resolved from a 1Password reference counts as secret too (core redacts it); only the
-    // Keychain path (from index 11) shows it, because the user typed it there as a plain id.
-    expect(JSON.stringify(out.slice(0, 11))).not.toContain(FAKE_USER);
+    // Keychain path (from index 12) shows it, because the user typed it there as a plain id.
+    expect(JSON.stringify(out.slice(0, 12))).not.toContain(FAKE_USER);
   });
 });
 
@@ -406,11 +415,11 @@ describe('demo backend (fake accounts and installs, nothing real)', () => {
     expect(await t.service.wpengine.remove()).toEqual({ configured: false, source: 'none' });
 
     await t.service.wpengine.saveRefs(REFS);
-    const lookup = await t.service.wpengine.installs('site_acme', 'env_prod');
-    expect(lookup.installs.map((i) => [i.name, i.environment, i.recommended, i.usedBy ?? null])).toEqual([
-      ['acme', 'production', true, null],
-      ['acmedev', 'development', false, null],
-      ['acmestg', 'staging', false, 'staging'],
+    const acme = (await t.service.wpengine.listInstalls()).filter((i) => i.siteId === 'demo-site-7');
+    expect(acme.map((i) => [i.name, i.environment, i.usedBy ?? null])).toEqual([
+      ['acme', 'production', null],
+      ['acmestg', 'staging', 'Acme · staging'],
+      ['acmedev', 'development', null],
     ]);
   });
 

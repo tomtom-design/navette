@@ -183,23 +183,18 @@ export interface WpeTestResult {
   accountCount: number;
 }
 
-/** One WP Engine install offered for an environment that has no install name yet. */
+/** One WP Engine install offered by "Find on WP Engine…" (New Site, Add/Edit Environment). */
 export interface WpeInstallChoice {
   name: string;
   environment: 'production' | 'staging' | 'development' | null;
+  /** Primary domain, else the WP Engine cname. */
   primaryDomain?: string;
+  /** WP Engine site id (groups the production, staging and development installs). */
+  siteId?: string;
   /** WP Engine site name. */
   siteName?: string;
-  /** Its environment matches the Navette environment's name (best candidate). */
-  recommended: boolean;
-  /** Name of another environment of this site already linked to this install. */
+  /** `<site name> · <environment name>` of a registered environment already linked to this install. */
   usedBy?: string;
-}
-
-export interface WpeInstallLookup {
-  /** WP Engine site id the installs were listed for; absent when the environment has none (nothing to list). */
-  wpeSiteId?: string;
-  installs: WpeInstallChoice[];
 }
 
 // ---------------------------------------------------------------------------
@@ -418,9 +413,10 @@ export interface NavetteService {
     remove(): Promise<WpeCredentialStatus>;
     /** Resolve the secrets in main and call GET /accounts. */
     test(): Promise<WpeTestResult>;
-    /** Installs of the environment's WP Engine site, best match first (environments without an install name). */
-    installs(siteId: string, envId: string): Promise<WpeInstallLookup>;
-    /** Every install the API user can see (New Site › From an Environment › Find on WP Engine…). */
+    /**
+     * Every install the API user can see ("Find on WP Engine…": New Site, Add/Edit Environment). Reuses the
+     * suggestions' installs cache (a few minutes, same credentials); the renderer orders and filters locally.
+     */
     listInstalls(): Promise<WpeInstallChoice[]>;
     /**
      * WP Engine sites whose installs probably belong to a site with no environment (computed in main from

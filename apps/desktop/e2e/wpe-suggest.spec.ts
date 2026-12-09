@@ -146,3 +146,55 @@ test('site page without environments: "Found on WP Engine", Not Now kept per sit
   ]);
   expect(site!.environments.every((e) => e.host.type === 'wpengine' && e.host.wpeSiteId === 'demo-wpe-studio-lumen')).toBe(true);
 });
+
+test('Add Environment: Find on WP Engine lists this site’s installs first, fills the form, and the card shows the install (T60)', async () => {
+  const p = ui();
+  await resetUi(p);
+  let site = await lumen();
+  expect(envSummary(site)).toEqual([
+    ['production', 'studiolumen', true],
+    ['staging', 'studiolumenstg', false],
+  ]);
+  // Staging to add again: Add Environment preselects it.
+  await bridge('sites.update', [site!.id, { removeEnvironments: site!.environments.filter((e) => e.name === 'staging').map((e) => e.id) }]);
+
+  await sidebar(p).getByRole('button', { name: new RegExp(`^${LUMEN}`) }).click();
+  const main = p.getByRole('main');
+  await main.getByRole('button', { name: 'Add Environment' }).first().click();
+  const sheet = p.getByRole('dialog', { name: 'Add environment' });
+  await expect(sheet.getByRole('radio', { name: 'Staging' })).toBeChecked();
+  await expect(sheet.getByRole('radio', { name: 'WP Engine' })).toBeChecked();
+  await sheet.getByRole('button', { name: 'Find on WP Engine…' }).click();
+
+  const list = sheet.locator('[data-wpe-install-list="ready"]');
+  await expect(list).toBeVisible();
+  // This site's WP Engine site first: production already added (not offered), staging the best match.
+  await expect(list.locator('[data-wpe-install]').first()).toHaveAttribute('data-wpe-install', 'studiolumen');
+  await expect(list.locator('[data-wpe-install="studiolumen"]')).toBeDisabled();
+  await expect(list.locator('[data-wpe-install="studiolumen"]')).toContainText('Already added');
+  await expect(list.locator('[data-wpe-install="studiolumen"]').getByTitle('Already added as production')).toBeVisible();
+  await expect(list.locator('[data-wpe-install="studiolumenstg"]')).toContainText('Best match');
+  // Other WP Engine sites follow (the demo API's fictional ones).
+  await expect(list.locator('[data-wpe-install="fermelavoie"]')).toBeEnabled();
+
+  // Filtered locally; Enter picks the only match (and doesn't submit the form).
+  await list.getByRole('textbox', { name: 'Filter installs' }).fill('lumenstg');
+  await expect(list.locator('[data-wpe-install]')).toHaveCount(1);
+  await list.getByRole('textbox', { name: 'Filter installs' }).press('Enter');
+  await expect(list).toBeHidden();
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByRole('textbox', { name: 'Install name' })).toHaveValue('studiolumenstg');
+  await expect(sheet.getByRole('radio', { name: 'Staging' })).toBeChecked();
+  await expect(sheet.getByRole('textbox', { name: 'Site URL' })).toHaveValue('https://studiolumenstg.wpenginepowered.com');
+  await expect(sheet.getByText('Primary domain from the WP Engine API')).toBeVisible();
+
+  await sheet.getByRole('button', { name: 'Add Environment' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(main.getByText('studiolumenstg', { exact: true })).toBeVisible();
+  site = await lumen();
+  expect(envSummary(site)).toEqual([
+    ['production', 'studiolumen', true],
+    ['staging', 'studiolumenstg', false],
+  ]);
+  expect(site!.environments.every((e) => e.host.type === 'wpengine' && e.host.wpeSiteId === 'demo-wpe-studio-lumen')).toBe(true);
+});

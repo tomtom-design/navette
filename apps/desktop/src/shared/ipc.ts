@@ -41,7 +41,6 @@ const METHOD_TABLE = {
   'wpengine.setEmail': true,
   'wpengine.remove': true,
   'wpengine.test': true,
-  'wpengine.installs': true,
   'wpengine.listInstalls': true,
   'wpengine.suggest': true,
   'wpengine.primaryDomains': true,

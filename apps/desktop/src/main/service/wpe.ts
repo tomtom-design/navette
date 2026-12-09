@@ -12,15 +12,13 @@ import {
   keychainRef,
   NavetteError,
   parseSecretRef,
-  resolveInstallCandidates,
   serializeError,
   WPE_API_KEYCHAIN_SERVICE,
   WpeApiSettingsSchema,
-  wpeEnvironmentFor,
 } from '@navette/core';
-import type { Environment, JobContext, Site, WpeApiSettings, WpeInstall } from '@navette/core';
+import type { JobContext, Site, WpeApiSettings, WpeInstall } from '@navette/core';
 import { z } from 'zod';
-import type { WpeCredentialStatus, WpeInstallChoice, WpeInstallLookup, WpeKeychainInput, WpeRefsInput, WpeTestResult } from '../../shared/types.js';
+import type { WpeCredentialStatus, WpeInstallChoice, WpeKeychainInput, WpeRefsInput, WpeTestResult } from '../../shared/types.js';
 import { isEmail, isKeychainAccount, isOpRef, isPlainUserId, WPE_NOT_CONFIGURED } from '../../shared/wpe.js';
 import type { WpeApiHandle, WpeBackend } from './backends.js';
 
@@ -210,56 +208,7 @@ export class WpeCredentials {
     return { accountCount: res.accountCount };
   }
 
-  /** Installs of the environment's WP Engine site, best match first, marked when another environment uses them. */
-  async installs(site: Site, env: Environment, ctx: JobContext): Promise<WpeInstallLookup> {
-    if (env.host.type !== 'wpengine') throw new NavetteError('ENV_NOT_WPENGINE', `${env.name} is not a WP Engine environment.`);
-    const h = await this.handle();
-    if (!h) throw notConfigured();
-    const wpeSiteId = env.host.wpeSiteId;
-    if (!wpeSiteId) return { installs: [] };
-    const found = await resolveInstallCandidates(h.client, env, { ctx });
-    const linked = new Map<string, string>();
-    for (const e of site.environments) if (e.id !== env.id && e.host.type === 'wpengine' && e.host.install) linked.set(e.host.install, e.name);
-    const wanted = wpeEnvironmentFor(env.name);
-    const installs: WpeInstallChoice[] = found.map((i) => ({
-      name: i.name,
-      environment: i.environment,
-      recommended: !!wanted && i.environment === wanted && !linked.has(i.name),
-      ...(i.primaryDomain ? { primaryDomain: i.primaryDomain } : i.cname ? { primaryDomain: i.cname } : {}),
-      ...(i.siteName ? { siteName: i.siteName } : {}),
-      ...(linked.has(i.name) ? { usedBy: linked.get(i.name)! } : {}),
-    }));
-    return { wpeSiteId, installs };
-  }
-
-  /**
-   * Every install the API user can see (New Site: "Find on WP Engine…"), production first within
-   * each WP Engine site; marked when an environment of a registered site already uses it.
-   */
-  async allInstalls(sites: Site[], ctx: JobContext): Promise<WpeInstallChoice[]> {
-    const h = await this.handle();
-    if (!h) throw notConfigured();
-    const found = await h.client.listInstalls({}, { ctx });
-    const linked = new Map<string, string>();
-    for (const site of sites) {
-      for (const e of site.environments) if (e.host.type === 'wpengine' && e.host.install) linked.set(e.host.install, `${site.name} · ${e.name}`);
-    }
-    const rank = (env: WpeInstallChoice['environment']) => (env === 'production' ? 0 : env === 'staging' ? 1 : env === 'development' ? 2 : 3);
-    return found
-      .map(
-        (i): WpeInstallChoice => ({
-          name: i.name,
-          environment: i.environment,
-          recommended: false,
-          ...(i.primaryDomain ? { primaryDomain: i.primaryDomain } : i.cname ? { primaryDomain: i.cname } : {}),
-          ...(i.siteName ? { siteName: i.siteName } : {}),
-          ...(linked.has(i.name) ? { usedBy: linked.get(i.name)! } : {}),
-        }),
-      )
-      .sort((a, b) => (a.siteName ?? '').localeCompare(b.siteName ?? '') || rank(a.environment) - rank(b.environment) || a.name.localeCompare(b.name));
-  }
-
-  /** Every install the API user can see, as the API lists them (WP Engine environment suggestions). */
+  /** Every install the API user can see, as the API lists them (environment suggestions, "Find on WP Engine…"). */
   async rawInstalls(ctx: JobContext): Promise<WpeInstall[]> {
     const h = await this.handle();
     if (!h) throw notConfigured();
@@ -279,4 +228,30 @@ export class WpeCredentials {
     this.cached = undefined;
     if (refs) this.backend.clearSecretCache();
   }
+}
+
+const ENV_RANK = { production: 0, staging: 1, development: 2 } as const;
+
+/**
+ * "Find on WP Engine…" (New Site, Add/Edit Environment): the API's installs, production first within each
+ * WP Engine site, each marked when an environment of a registered site already uses it.
+ */
+export function installChoices(sites: readonly Site[], found: readonly WpeInstall[]): WpeInstallChoice[] {
+  const linked = new Map<string, string>();
+  for (const site of sites) {
+    for (const e of site.environments) if (e.host.type === 'wpengine' && e.host.install) linked.set(e.host.install, `${site.name} · ${e.name}`);
+  }
+  const rank = (env: WpeInstallChoice['environment']) => (env ? ENV_RANK[env] : 3);
+  return found
+    .map(
+      (i): WpeInstallChoice => ({
+        name: i.name,
+        environment: i.environment,
+        ...(i.primaryDomain ? { primaryDomain: i.primaryDomain } : i.cname ? { primaryDomain: i.cname } : {}),
+        ...(i.siteId ? { siteId: i.siteId } : {}),
+        ...(i.siteName ? { siteName: i.siteName } : {}),
+        ...(linked.has(i.name) ? { usedBy: linked.get(i.name)! } : {}),
+      }),
+    )
+    .sort((a, b) => (a.siteName ?? '').localeCompare(b.siteName ?? '') || rank(a.environment) - rank(b.environment) || a.name.localeCompare(b.name));
 }

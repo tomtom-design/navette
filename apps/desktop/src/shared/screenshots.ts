@@ -24,7 +24,8 @@ export const SCREENSHOT_SCENES = [
   'settings-wpe-empty',
   'settings-wpe-connected',
   'settings-wpe-error',
-  'wpe-install-picker',
+  // "Find on WP Engine…" from a card whose environment has no install name (T60: its sheet, the list open).
+  'env-find-install',
   'settings-connections',
   'settings-connections-missing',
   'env-ssh-identity',
@@ -77,6 +78,9 @@ export const SCREENSHOT_SCENES = [
   // listing sites with their icons (generated fixtures) and without (status dot only).
   'site-icon',
   'quick-open-icons',
+  // Find on WP Engine in Add Environment (T60): this site's WP Engine site first, its environments' installs
+  // shown as already added, the best match for the preselected name, then every other install.
+  'env-add-find-install',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

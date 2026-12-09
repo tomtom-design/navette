@@ -4,7 +4,7 @@
  * change; the plan stays in main. The admin password is generated here, sent once with
  * `sites.create`, and never comes back.
  */
-import { CheckCircle2, ChevronsUpDown, CloudDownload, Copy, Eye, EyeOff, Globe, Lock, Plus, RefreshCw, RotateCw, Search, ShieldCheck, X } from 'lucide-react';
+import { CheckCircle2, ChevronsUpDown, CloudDownload, Copy, Eye, EyeOff, Globe, Lock, Plus, RefreshCw, RotateCw, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { DEFAULT_SITES_ROOT, folderNameProblem } from '../../../shared/adopt';
 import {
@@ -24,18 +24,18 @@ import type { NewSiteChoicesView, NewSiteDraft, NewSitePlanView } from '../../..
 import { dbLabel, webserverLabel } from '../../../shared/runtime-edit';
 import { sshIdentityOf } from '../../../shared/ssh-identity';
 import type { SshIdentityMode } from '../../../shared/ssh-identity';
-import type { EnvironmentInput, Host, JobEvent, JobSnapshot, WpeInstallChoice } from '../../../shared/types';
+import type { EnvironmentInput, Host, JobEvent, JobSnapshot } from '../../../shared/types';
 import { isEmail } from '../../../shared/wpe';
 import { api, ApiError, errorMessage } from '../lib/api';
 import { PLAN_DEBOUNCE_MS, usePlanner } from '../lib/debounced-plan';
 import { openActivity, openShell, refreshSites, selectSite } from '../lib/actions';
 import { bytes, capitalize, count, hostOf, tildify } from '../lib/format';
 import { isActive, setState, useStore } from '../lib/store';
-import { envTone } from './EnvironmentCard';
 import { readProgress, Section, StepList } from './SetupSheet';
 import type { PlannedStep, StepState } from './SetupSheet';
 import { Banner } from './SyncSheet';
-import { Badge, Button, CloseButton, cx, Group, Segmented, Sheet, SheetFooter, Spinner, Switch, TextField } from './ui';
+import { WpeInstallFinder } from './WpeInstallFinder';
+import { Button, CloseButton, cx, Group, Segmented, Sheet, SheetFooter, Spinner, Switch, TextField } from './ui';
 
 type Mode = 'blank' | 'environment';
 type EnvName = 'production' | 'staging' | 'development';
@@ -613,15 +613,7 @@ function EnvironmentSection(p: {
   onProtect: (v: boolean) => void;
   problems: Partial<Record<string, string>>;
 }) {
-  const [wpeConfigured, setWpeConfigured] = useState(false);
-  const [picker, setPicker] = useState(false);
   const idInfo = sshIdentityOf(p.hostType, p.identity ? { identity: p.identity } : undefined);
-  useEffect(() => {
-    api.wpengine.status().then(
-      (s) => setWpeConfigured(s.configured),
-      () => undefined,
-    );
-  }, []);
   return (
     <Section title="Environment">
       <Group>
@@ -647,24 +639,16 @@ function EnvironmentSection(p: {
             problem={p.problems.install}
             note={p.install ? undefined : 'From the WP Engine User Portal; the summary shows the SSH endpoint.'}
           >
-            <div className="flex items-center gap-1.5">
-              <TextField mono aria-label="Install name" value={p.install} maxLength={14} placeholder="mysite" onChange={(e) => p.onInstall(e.target.value.trim().toLowerCase())} />
-              {wpeConfigured && (
-                <Button size="sm" icon={Search} onClick={() => setPicker((v) => !v)} aria-expanded={picker} data-find-on-wpe>
-                  Find on WP Engine…
-                </Button>
-              )}
-            </div>
-            {picker && (
-              <InstallList
-                selected={p.install}
-                onChoose={(i) => {
-                  p.onInstall(i.name);
-                  if (ENV_NAMES.includes(i.environment as EnvName)) p.onEnvName(i.environment as EnvName);
-                  setPicker(false);
-                }}
-              />
-            )}
+            <WpeInstallFinder
+              field={
+                <TextField mono aria-label="Install name" value={p.install} maxLength={14} placeholder="mysite" onChange={(e) => p.onInstall(e.target.value.trim().toLowerCase())} />
+              }
+              selected={p.install}
+              onChoose={(i) => {
+                p.onInstall(i.name);
+                if (ENV_NAMES.includes(i.environment as EnvName)) p.onEnvName(i.environment as EnvName);
+              }}
+            />
           </FieldRow>
         ) : (
           <>
@@ -701,62 +685,6 @@ function EnvironmentSection(p: {
         </FieldRow>
       </Group>
     </Section>
-  );
-}
-
-/** Every install the WP Engine API user sees (WP Engine job `wpe.installs`). */
-function InstallList({ selected, onChoose }: { selected: string; onChoose: (i: WpeInstallChoice) => void }) {
-  const [installs, setInstalls] = useState<WpeInstallChoice[]>();
-  const [error, setError] = useState<string>();
-  const [filter, setFilter] = useState('');
-  useEffect(() => {
-    api.wpengine.listInstalls().then(setInstalls, (err: unknown) => setError(errorMessage(err)));
-  }, []);
-  const q = filter.trim().toLowerCase();
-  const shown = (installs ?? []).filter((i) => !q || i.name.includes(q) || (i.siteName ?? '').toLowerCase().includes(q) || (i.primaryDomain ?? '').includes(q));
-  return (
-    <div className="mt-2 overflow-hidden rounded-[8px] border border-card-border bg-card" data-wpe-install-list={installs ? 'ready' : error ? 'error' : 'loading'}>
-      {error ? (
-        <div className="px-3 py-2.5 text-[12px] text-red">{error}</div>
-      ) : !installs ? (
-        <div className="flex items-center gap-2 px-3 py-2.5 text-[12px] text-fg-2">
-          <Spinner className="size-3" /> Asking WP Engine…
-        </div>
-      ) : (
-        <>
-          <div className="border-b border-sep p-1.5">
-            <TextField aria-label="Filter installs" placeholder={`Filter ${count(installs.length)} installs`} value={filter} onChange={(e) => setFilter(e.target.value)} />
-          </div>
-          <div className="scroll-thin max-h-[188px] overflow-y-auto">
-            {shown.length === 0 && <div className="px-3 py-2.5 text-[12px] text-fg-2">No install matches.</div>}
-            {shown.map((i) => (
-              <button
-                key={i.name}
-                type="button"
-                onClick={() => onChoose(i)}
-                className={cx('flex w-full items-center gap-2.5 border-b border-sep px-3 py-[7px] text-left last:border-b-0', i.name === selected ? 'bg-accent-soft' : 'hover:bg-fill')}
-              >
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-2">
-                    <span className="font-mono text-[12px] font-semibold">{i.name}</span>
-                    {i.environment && (
-                      <Badge tone={envTone(i.environment)} className="tracking-[0.04em] uppercase">
-                        {i.environment}
-                      </Badge>
-                    )}
-                  </span>
-                  <span className="block truncate text-[11.5px] text-fg-2">
-                    {i.siteName ? `${i.siteName} · ` : ''}
-                    {i.primaryDomain ?? 'No domain'}
-                    {i.usedBy && <span className="text-fg-3"> · linked to {i.usedBy}</span>}
-                  </span>
-                </span>
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
   );
 }
 

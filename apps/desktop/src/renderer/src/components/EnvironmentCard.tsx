@@ -213,11 +213,11 @@ function InstallField({ site, env, hints }: { site: Site; env: Environment; hint
             {c.install}
           </button>
         ))}
-        {/* WP Engine API lookup (main resolves the credentials): pick from the installs of this WP Engine site. */}
+        {/* WP Engine API lookup: the environment's sheet with the install list open (this WP Engine site's installs first). */}
         <button
           type="button"
           data-find-install
-          onClick={() => setState({ sheet: { kind: 'wpe-install', siteId: site.id, envId: env.id } })}
+          onClick={() => setState({ sheet: { kind: 'env', siteId: site.id, envId: env.id, findInstall: true } })}
           className="ml-auto h-[20px] text-[11.5px] font-medium text-accent hover:underline"
         >
           Find on WP Engine…

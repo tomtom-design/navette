@@ -10,6 +10,8 @@ import { siteUrlPrefill } from '../../../shared/site-url';
 import { sshIdentityOf, withSshIdentity } from '../../../shared/ssh-identity';
 import type { EnvSshIdentity, SshIdentityMode } from '../../../shared/ssh-identity';
 import type { EnvironmentInput, Host } from '../../../shared/types';
+import { installFill } from '../../../shared/wpe-install-list';
+import type { InstallListContext } from '../../../shared/wpe-install-list';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { capitalize } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
@@ -19,6 +21,7 @@ import { HostKeyChanged, PasswordField, SftpTestResult } from './SftpParts';
 import type { SftpTestOutcome } from './SftpParts';
 import { Banner } from './SyncSheet';
 import { Button, Checkbox, CloseButton, Segmented, Sheet, SheetFooter, Switch, TextField } from './ui';
+import { WpeInstallFinder } from './WpeInstallFinder';
 
 type HostType = Host['type'];
 type SshOptions = NonNullable<Extract<Host, { type: 'ssh' }>['ssh']>;
@@ -34,7 +37,8 @@ function isUrl(v: string): boolean {
   }
 }
 
-export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: string }) {
+/** `findInstall`: open with the WP Engine install list shown (the card's "Find on WP Engine…"). */
+export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: string; envId?: string; findInstall?: boolean }) {
   const site = useStore((s) => s.sites.find((x) => x.id === siteId));
   const existing = site?.environments.find((e) => e.id === envId);
   const hints = useStore((s) => s.hints[siteId]);
@@ -52,9 +56,15 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
   const firstFree = NAMES.find((n) => !taken.has(n)) ?? 'custom';
   const [nameChoice, setNameChoice] = useState<string>(existing ? (NAMES.includes(existing.name as never) ? existing.name : 'custom') : firstFree);
   const [customName, setCustomName] = useState(existing && !NAMES.includes(existing.name as never) ? existing.name : '');
+  /** The user picked or typed a name (Add Environment preselects the first free one: picking an install may still change it). */
+  const [nameTouched, setNameTouched] = useState(false);
   const [type, setType] = useState<HostType>(existing?.host.type ?? 'wpengine');
   const h = existing?.host;
   const [install, setInstall] = useState(h?.type === 'wpengine' ? (h.install ?? '') : '');
+  /** WP Engine site and account of the install: the saved host's, or the install picked with "Find on WP Engine…". */
+  const [wpeRefs, setWpeRefs] = useState<{ wpeSiteId?: string; wpeAccountId?: string }>(() =>
+    h?.type === 'wpengine' ? { ...(h.wpeSiteId ? { wpeSiteId: h.wpeSiteId } : {}), ...(h.wpeAccountId ? { wpeAccountId: h.wpeAccountId } : {}) } : {},
+  );
   const [host, setHost] = useState(h && h.type !== 'wpengine' ? h.host : '');
   const [port, setPort] = useState(h && h.type !== 'wpengine' && h.port ? String(h.port) : '');
   const [user, setUser] = useState(h && h.type !== 'wpengine' ? h.user : '');
@@ -79,10 +89,14 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
   /** `ssh.identity` as set on the environment (undefined: the host type's default). */
   const [identity, setIdentity] = useState<SshIdentityMode | undefined>(h?.type === 'wpengine' || h?.type === 'ssh' ? h.ssh?.identity : undefined);
   const [url, setUrl] = useState(prefill.url);
-  /** The source note (below the field) disappears the moment the user edits it. */
-  const [urlTouched, setUrlTouched] = useState(false);
-  const urlSourceNote = urlTouched ? undefined : prefill.note;
+  /** Where an inferred URL came from (prefill, or the install picked); gone the moment the user edits the field. */
+  const [urlSourceNote, setUrlSourceNote] = useState(prefill.note);
   const name = nameChoice === 'custom' ? customName.trim().toLowerCase() : nameChoice;
+  /** "Find on WP Engine…": this site's WP Engine site first, its other environments' installs not offered. */
+  const installContext = useMemo<InstallListContext | undefined>(
+    () => (site ? { environments: site.environments, ...(envId ? { envId } : {}), envName: name } : undefined),
+    [site, envId, name],
+  );
   const [prot, setProt] = useState<boolean>(existing?.protected ?? name === 'production');
   const portNum = port ? Number(port) : undefined;
   /** SFTP and FTP hosts: a password, a public URL and Test Connection. */
@@ -266,8 +280,8 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
         return {
           type: 'wpengine',
           ...(install ? { install } : {}),
-          ...(prev?.wpeSiteId ? { wpeSiteId: prev.wpeSiteId } : {}),
-          ...(prev?.wpeAccountId ? { wpeAccountId: prev.wpeAccountId } : {}),
+          ...(wpeRefs.wpeSiteId ? { wpeSiteId: wpeRefs.wpeSiteId } : {}),
+          ...(wpeRefs.wpeAccountId ? { wpeAccountId: wpeRefs.wpeAccountId } : {}),
           ...(prev?.gateway ? { gateway: prev.gateway } : {}),
           ...sshOptions('wpengine'),
         };
@@ -364,12 +378,23 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
               value={nameChoice}
               onChange={(v) => {
                 setNameChoice(v);
+                setNameTouched(true);
                 if (!existing) setProt(v === 'production');
               }}
               options={[...NAMES.map((n) => ({ value: n, label: capitalize(n), disabled: taken.has(n) })), { value: 'custom', label: 'Other' }]}
             />
           </div>
-          {nameChoice === 'custom' && <TextField className="mt-2" value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="e.g. preprod" />}
+          {nameChoice === 'custom' && (
+            <TextField
+              className="mt-2"
+              value={customName}
+              onChange={(e) => {
+                setCustomName(e.target.value);
+                setNameTouched(true);
+              }}
+              placeholder="e.g. preprod"
+            />
+          )}
         </FormRow>
         <FormRow label="Host">
           <Segmented<HostType>
@@ -385,7 +410,26 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
         </FormRow>
         {type === 'wpengine' ? (
           <FormRow label="Install name" hint={install ? `${install}@${install}.ssh.wpengine.net · /sites/${install}` : 'From the WP Engine User Portal. Leave empty to fill in later.'}>
-            <TextField mono value={install} onChange={(e) => setInstall(e.target.value.trim().toLowerCase())} placeholder="mysite" />
+            <WpeInstallFinder
+              field={<TextField mono aria-label="Install name" value={install} onChange={(e) => setInstall(e.target.value.trim().toLowerCase())} placeholder="mysite" />}
+              selected={install}
+              context={installContext}
+              initiallyOpen={findInstall}
+              onChoose={(pick) => {
+                const nameOpen = (!existing && !nameTouched) || (nameChoice === 'custom' && !customName.trim());
+                const fill = installFill(pick, { ...wpeRefs, nameOpen, urlOpen: !url || !!urlSourceNote }, installContext);
+                setInstall(fill.install);
+                setWpeRefs({ ...(fill.wpeSiteId ? { wpeSiteId: fill.wpeSiteId } : {}), ...(fill.wpeAccountId ? { wpeAccountId: fill.wpeAccountId } : {}) });
+                if (fill.name) {
+                  setNameChoice(fill.name);
+                  if (!existing) setProt(fill.name === 'production');
+                }
+                if (fill.url) {
+                  setUrl(fill.url.value);
+                  setUrlSourceNote(fill.url.note);
+                }
+              }}
+            />
           </FormRow>
         ) : (
           <>
@@ -525,10 +569,11 @@ export function EnvironmentSheet({ siteId, envId }: { siteId: string; envId?: st
         <FormRow label="Site URL" hint="Used for search-replace. Leave empty to read it from the remote at the first sync.">
           <TextField
             mono
+            aria-label="Site URL"
             value={url}
             onChange={(e) => {
               setUrl(e.target.value.trim());
-              setUrlTouched(true);
+              setUrlSourceNote(undefined);
             }}
             placeholder="https://www.example.com"
           />

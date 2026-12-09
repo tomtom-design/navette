@@ -208,7 +208,7 @@ describe('new site: demo service', () => {
     const installs = await t.service.wpengine.listInstalls();
     // The demo API also lists fictional WP Engine sites (environment suggestions, T49): Acme's come first.
     expect(installs.filter((i) => i.siteName === 'Acme').map((i) => i.environment)).toEqual(['production', 'staging', 'development']);
-    expect(installs[0]).toMatchObject({ name: 'acme', usedBy: expect.stringContaining('production') as string, recommended: false });
+    expect(installs[0]).toMatchObject({ name: 'acme', usedBy: expect.stringContaining('production') as string, siteId: 'wpe-site-1' });
     expect(installs[1]!.usedBy).toBeUndefined();
   });
 });

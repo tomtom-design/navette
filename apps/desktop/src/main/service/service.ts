@@ -85,7 +85,7 @@ import type { SiteIconView } from '../../shared/site-icon.js';
 import { UpdateController } from './updater.js';
 import type { UpdaterAdapter } from './updater.js';
 import type { UpdateDisabledReason } from '../../shared/updates.js';
-import { WpeCredentials, WpeSettingsStore } from './wpe.js';
+import { installChoices, WpeCredentials, WpeSettingsStore } from './wpe.js';
 import { WPE_NOT_CONFIGURED } from '../../shared/wpe.js';
 import { wantsWpeSuggestions } from '../../shared/wpe-suggest.js';
 import type { WpeSuggestStatus } from '../../shared/wpe-suggest.js';
@@ -530,9 +530,10 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   };
 
   /**
-   * The WP Engine API's install list for environment suggestions (import, site page), reused for a few
-   * minutes with the same credentials: browsing sites must not call the API (and maybe Touch ID) each time.
-   * A failed fetch is not kept.
+   * The WP Engine API's install list for environment suggestions (import, site page) and "Find on WP
+   * Engine…" (New Site, Add/Edit Environment), reused for a few minutes with the same credentials: browsing
+   * sites or opening the list again must not call the API (and maybe Touch ID) each time. A failed fetch is
+   * not kept.
    */
   const INSTALLS_REUSE_MS = 5 * 60_000;
   let installsCache: { key: string; at: number; installs: Promise<WpeInstall[]> } | undefined;
@@ -689,17 +690,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         }
       },
       test: () => wpeJob('wpe.test', 'Test WP Engine API connection', { action: 'wpe-test' }, (ctx) => wpe.test(ctx)),
-      installs: async (siteId, envId) => {
-        const site = await requireSite(siteId);
-        const env = requireEnv(site, envId);
-        return wpeJob('wpe.installs', `Find WP Engine installs for ${env.name}`, { siteId: site.id, envId: env.id, action: 'wpe-installs' }, (ctx) =>
-          wpe.installs(site, env, ctx),
-        );
-      },
-      listInstalls: async () => {
-        const sites = await registry.listSites();
-        return wpeJob('wpe.installs', 'List WP Engine installs', { action: 'wpe-installs' }, (ctx) => wpe.allInstalls(sites, ctx));
-      },
+      // "Linked to" is read from the registry on every call; only the API's list is reused.
+      listInstalls: async () => installChoices(await registry.listSites(), await suggestInstalls()),
       suggest: async (siteId) => {
         const site = await requireSite(siteId);
         // Suggestions are for sites without environments: no API call for the others.

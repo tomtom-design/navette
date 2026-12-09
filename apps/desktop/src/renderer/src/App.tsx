@@ -5,7 +5,6 @@ import { ActivityDrawer } from './components/ActivityDrawer';
 import { DeploySheet } from './components/DeploySheet';
 import { EnvironmentSheet } from './components/EnvironmentSheet';
 import { ImportSheet } from './components/ImportSheet';
-import { InstallPickerSheet } from './components/InstallPicker';
 import { NewSiteSheet } from './components/NewSiteSheet';
 import { QuickOpen } from './components/QuickOpen';
 import { RuntimeSheet } from './components/RuntimeSheet';
@@ -118,8 +117,7 @@ export function App() {
       {sheet?.kind === 'import' && <ImportSheet />}
       {sheet?.kind === 'settings' && <SettingsSheet tab={sheet.tab} />}
       {sheet?.kind === 'about' && <AboutSheet back={sheet.back} />}
-      {sheet?.kind === 'env' && <EnvironmentSheet key={sheet.envId ?? 'new'} siteId={sheet.siteId} envId={sheet.envId} />}
-      {sheet?.kind === 'wpe-install' && <InstallPickerSheet key={`${sheet.siteId}:${sheet.envId}`} siteId={sheet.siteId} envId={sheet.envId} />}
+      {sheet?.kind === 'env' && <EnvironmentSheet key={sheet.envId ?? 'new'} siteId={sheet.siteId} envId={sheet.envId} findInstall={sheet.findInstall} />}
       {sheet?.kind === 'setup' && <SetupSheet key={`${sheet.siteId}:${sheet.reimport ? 'reimport' : 'setup'}`} siteId={sheet.siteId} reimport={sheet.reimport} />}
       {sheet?.kind === 'runtime' && <RuntimeSheet key={sheet.siteId} siteId={sheet.siteId} mode={sheet.mode} />}
       {sheet?.kind === 'new-site' && <NewSiteSheet mode={sheet.mode} />}

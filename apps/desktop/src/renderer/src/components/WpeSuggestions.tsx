@@ -19,7 +19,7 @@ const CONFIDENCE_TONE: Record<WpeSiteSuggestion['confidence'], Tone> = { high: '
 
 const openHosting = () => setState({ sheet: { kind: 'settings', tab: 'hosting' } });
 
-function HostingLink() {
+export function HostingLink() {
   return (
     <button type="button" className="font-medium text-accent hover:underline" onClick={openHosting}>
       Settings › Hosting
@@ -27,13 +27,16 @@ function HostingLink() {
   );
 }
 
-/** "Connect the WP Engine API in Settings › Hosting to get suggestions." (WPE_SUGGEST_HINT, with the link). */
-export function WpeSuggestHint({ className }: { className?: string }) {
+/**
+ * "Connect the WP Engine API in Settings › Hosting to get suggestions." (WPE_SUGGEST_HINT, with the link).
+ * `purpose`: what the API would do here ("find installs" next to an install name field).
+ */
+export function WpeSuggestHint({ className, purpose = 'get suggestions' }: { className?: string; purpose?: string }) {
   return (
     <div className={cx('flex items-center gap-2 text-[12px] text-fg-2', className)} data-wpe-hint>
       <Cloud className="size-3.5 shrink-0 text-fg-3" strokeWidth={2} />
       <span>
-        Connect the WP Engine API in <HostingLink /> to get suggestions.
+        Connect the WP Engine API in <HostingLink /> to {purpose}.
       </span>
     </div>
   );

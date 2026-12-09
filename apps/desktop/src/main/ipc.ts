@@ -198,7 +198,6 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'wpengine.setEmail': z.tuple([NotificationEmailSchema]),
   'wpengine.remove': none,
   'wpengine.test': none,
-  'wpengine.installs': z.tuple([IdSchema, IdSchema]),
   'wpengine.listInstalls': none,
   // Suggestions are computed in main from the site and the API's install list: the site id only.
   'wpengine.suggest': id,
