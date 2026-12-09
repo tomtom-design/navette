@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-09
+
 ### Added
 - FTP environments in the app: add or edit one with host, port, user, WordPress folder and public URL. The connection is encrypted with FTPS by default, explicit or implicit (implicit usually on port 990). Files go over FTP and the database through the same temporary PHP bridge as SFTP. The password is kept as a 1Password reference or in the macOS Keychain. Test Connection checks the login, the encryption and the server's certificate, and tells you whether the folder looks like WordPress, without changing anything on the server.
 - If no certificate authority your Mac trusts vouches for an FTP server's certificate (a self-signed one, for example), Test Connection shows its fingerprint, and Navette accepts that certificate only after you check it with your host and choose Trust This Certificate. If the certificate changes later, Navette shows the one it trusted before and the new one, and connects again only after you choose Trust New Certificate.
@@ -114,7 +116,8 @@ This is Navette's first public release. Safety comes first: every push and pull 
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
 
-[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.5...HEAD
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/tomtom-design/navette/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/tomtom-design/navette/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/tomtom-design/navette/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/tomtom-design/navette/compare/v0.1.2...v0.1.3

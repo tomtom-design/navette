@@ -1,6 +1,6 @@
 {
   "name": "@navette/release",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "description": "pnpm release <version>: preflight, version bump, CHANGELOG, desktop build and verification, signed tag, draft GitHub Release. Never pushes, never publishes.",
   "type": "module",
