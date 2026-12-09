@@ -1,20 +1,33 @@
 /*
  * testFtpConnection: pre-connect rules (nothing resolved, nothing opened), password sources, the TLS
- * answers (untrusted with details, pinned, nothing ever pinned), the root inspection, and that only read
- * commands reach the server (in-process FTP server, test/helpers/mini-ftp-server.ts).
+ * answers (untrusted with details, pinned, nothing ever pinned), the root inspection (one real listing of
+ * the root, suggested docroots), the per-step timeout, the job log, and that only read commands reach the
+ * server (in-process FTP server, test/helpers/mini-ftp-server.ts).
  */
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
-import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { createServer, Socket } from 'node:net';
+import type { AddressInfo, Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSecretResolver, defaultSecretResolver, FtpSession, pinFtpTlsCertificate, SecretError, serializeError, testFtpConnection } from '../src/index.js';
-import type { FtpConnectionTestOptions, FtpTestHost } from '../src/index.js';
+import {
+  createSecretResolver,
+  defaultSecretResolver,
+  enqueueFtpConnectionTest,
+  FTP_TEST_JOB_KIND,
+  FtpSession,
+  JobManager,
+  pinFtpTlsCertificate,
+  SecretError,
+  serializeError,
+  siteJobKey,
+  testFtpConnection,
+} from '../src/index.js';
+import type { FtpConnectionTestOptions, FtpTestHost, JobEvent } from '../src/index.js';
 import { createFakeSecretTools } from './helpers/fake-secret-tools.js';
 import type { FakeSecretTools } from './helpers/fake-secret-tools.js';
 import { makeSelfSignedCert, startMiniFtpServer } from './helpers/mini-ftp-server.js';
-import type { MiniFtpServer, TestCert } from './helpers/mini-ftp-server.js';
+import type { MiniFtpOptions, MiniFtpServer, TestCert } from './helpers/mini-ftp-server.js';
 
 const PASSWORD = 'Corr3ct-Ftp-Battery-Staple';
 const WRITE_COMMANDS = /^(STOR|APPE|STOU|DELE|RMD|XRMD|MKD|XMKD|RNFR|RNTO|SITE|MFMT|MFF|ALLO)\b|^MDTM \d{14} /i;
@@ -27,6 +40,14 @@ let silent: NetServer;
 let silentPort: number;
 const silentSockets = new Set<Socket>();
 let n = 0;
+let extraCommon: Omit<MiniFtpOptions, 'security'>;
+const extras: MiniFtpServer[] = [];
+/** Another server on the same tree (closed and checked for writes at the end). */
+const extraServer = async (o: Partial<MiniFtpOptions> & Pick<MiniFtpOptions, 'security'>): Promise<MiniFtpServer> => {
+  const srv = await startMiniFtpServer({ ...extraCommon, ...o });
+  extras.push(srv);
+  return srv;
+};
 
 beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'navette-ftp-conntest-'));
@@ -39,10 +60,25 @@ beforeAll(async () => {
   await writeFile(path.join(root, 'nested/wp-config.php'), '<?php\n');
   await mkdir(path.join(root, 'empty'), { recursive: true });
   await writeFile(path.join(root, 'file.txt'), 'x');
+  // Accounts whose WordPress is one level down (T99 suggestedRoots).
+  const wordpress = async (d: string, config = true): Promise<void> => {
+    await mkdir(path.join(root, d, 'wp-includes'), { recursive: true });
+    await mkdir(path.join(root, d, 'wp-content'), { recursive: true });
+    if (config) await writeFile(path.join(root, d, 'wp-config.php'), '<?php\n');
+  };
+  await wordpress('home/public_html');
+  await mkdir(path.join(root, 'home/www'), { recursive: true }); // a usual name, but no WordPress
+  await wordpress('home/web', false); // no wp-config.php here nor in /home
+  await wordpress('home/notes'); // WordPress, but not a usual docroot name
+  await wordpress('home2/public_html');
+  await symlink('public_html', path.join(root, 'home2/www')); // cPanel: www -> public_html
+  await wordpress('home3/web', false);
+  await writeFile(path.join(root, 'home3/wp-config.php'), '<?php\n'); // one level up counts
   cert = await makeSelfSignedCert('ftp-wp.test');
   const common = { root, user: 'u', password: PASSWORD, cert, chmod: true, mfmt: true, mdtm: true, mdtmSet: true };
   explicit = await startMiniFtpServer({ ...common, security: 'explicit', mlsd: true });
   listOnly = await startMiniFtpServer({ ...common, security: 'plain', mlsd: false });
+  extraCommon = common;
   silent = createServer((s) => {
     silentSockets.add(s);
     s.on('error', () => undefined);
@@ -56,7 +92,7 @@ afterEach(() => {
 });
 
 afterAll(async () => {
-  for (const srv of [explicit, listOnly]) {
+  for (const srv of [explicit, listOnly, ...extras]) {
     expect(srv.commands.filter((c) => WRITE_COMMANDS.test(c))).toEqual([]);
     await srv.close();
   }
@@ -333,5 +369,159 @@ describe('testFtpConnection: timeouts and cancel', () => {
     const freePort = (closed.address() as AddressInfo).port;
     await new Promise<void>((resolve) => closed.close(() => resolve()));
     await expect(testFtpConnection(plainHost({ port: freePort }), options())).rejects.toMatchObject({ code: 'FTP_CONNECT_FAILED' });
+  });
+});
+
+describe('testFtpConnection: one real listing of the root (T99)', () => {
+  it('lists the root through the sync listing path (a data connection) and reads the markers from that listing', async () => {
+    const before = explicit.commands.length;
+    const res = await testFtpConnection(ftpHost({ root: '/wp' }), options({ tlsPinsFile: await pinned() }));
+    expect(res.root).toEqual({ path: '/wp', exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] });
+    const sent = explicit.commands.slice(before);
+    expect(sent).toContain('EPSV');
+    expect(sent).toContain('MLSD /wp');
+    expect(sent.filter((c) => /^MLST \/wp\/wp-/.test(c))).toEqual([]); // no per-marker probe
+
+    const plainBefore = listOnly.commands.length;
+    const top = await testFtpConnection(plainHost({ root: '/' }), options());
+    expect(top.root).toEqual({ path: '/', exists: true, looksLikeWordPress: false, found: [] });
+    expect(listOnly.commands.slice(plainBefore)).toContain('LIST -a /');
+  });
+
+  it('a listing refused with another code than 550 is an error carrying the server text, not "absent" (root / too)', async () => {
+    const refuse: MiniFtpOptions['override'] = (verb) => (verb === 'MLSD' || verb === 'LIST' ? "425 Can't open data connection" : undefined);
+    const mlsd = await extraServer({ security: 'plain', mlsd: true, override: refuse });
+    const list = await extraServer({ security: 'plain', mlsd: false, override: refuse });
+    for (const port of [mlsd.port, list.port]) {
+      for (const root of ['/', '/wp']) {
+        const err = await failure(testFtpConnection(plainHost({ port, root }), options()));
+        expect(err, `${port} ${root}`).toMatchObject({ code: 'FTP_LIST_FAILED', details: { path: root, reply: "425 Can't open data connection", secret: { provider: 'typed' } } });
+        expect(err.message).toContain("425 Can't open data connection");
+        expectNoSecret(err, PASSWORD);
+      }
+    }
+  });
+
+  it('only a per-path 550 counts as absent: another refusal of a marker is an error', async () => {
+    const srv = await extraServer({ security: 'plain', mlsd: true, override: (verb, arg) => (verb === 'MLST' && arg === '/nested/wp-config.php' ? '451 Requested action aborted: local error' : undefined) });
+    const err = await failure(testFtpConnection(plainHost({ port: srv.port, root: '/nested/site' }), options()));
+    expect(err).toMatchObject({ code: 'FTP_LIST_FAILED', details: { path: '/nested/wp-config.php', reply: '451 Requested action aborted: local error' } });
+    expect(err.message).toContain('451 Requested action aborted: local error');
+    // A 550 is the answer "not there": /wp has no wp-config.php one level up.
+    const ok = await testFtpConnection(plainHost({ port: srv.port, root: '/wp' }), options());
+    expect(ok.root.found).toEqual(['wp-config.php', 'wp-includes', 'wp-content']);
+  });
+});
+
+describe('testFtpConnection: suggestedRoots (T99)', () => {
+  const both = async (root: string): Promise<Array<Record<string, unknown>>> => [
+    { ...(await testFtpConnection(ftpHost({ root }), options({ tlsPinsFile: await pinned() }))).root },
+    { ...(await testFtpConnection(plainHost({ root }), options())).root },
+  ];
+
+  it('a root that is not WordPress: the usual docroots below it that look like WordPress, as absolute paths', async () => {
+    for (const r of await both('/home')) expect(r).toStrictEqual({ path: '/home', exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/home/public_html'] });
+    // www -> public_html is the same folder: suggested once.
+    for (const r of await both('/home2')) expect(r).toStrictEqual({ path: '/home2', exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/home2/public_html'] });
+    // wp-config.php one level up (in the root itself) counts for a docroot below it.
+    for (const r of await both('/home3')) expect(r).toStrictEqual({ path: '/home3', exists: true, looksLikeWordPress: false, found: ['wp-config.php'], suggestedRoots: ['/home3/web'] });
+  });
+
+  it('none when the root is WordPress, missing, a file, or has no usual docroot that looks like WordPress', async () => {
+    for (const root of ['/wp', '/missing', '/file.txt', '/empty', '/']) {
+      for (const r of await both(root)) expect(r, root).not.toHaveProperty('suggestedRoots');
+    }
+  });
+
+  it('a docroot the server refuses to list (550) is skipped; any other refusal is an error', async () => {
+    const deny = await extraServer({ security: 'plain', mlsd: true, override: (verb, arg) => (verb === 'MLSD' && arg === '/home/public_html' ? '550 Permission denied' : undefined) });
+    const res = await testFtpConnection(plainHost({ port: deny.port, root: '/home' }), options());
+    expect(res.root).toStrictEqual({ path: '/home', exists: true, looksLikeWordPress: false, found: [] });
+    const broken = await extraServer({ security: 'plain', mlsd: true, override: (verb, arg) => (verb === 'MLSD' && arg === '/home/public_html' ? '426 Connection closed; transfer aborted' : undefined) });
+    const err = await failure(testFtpConnection(plainHost({ port: broken.port, root: '/home' }), options()));
+    expect(err).toMatchObject({ code: 'FTP_LIST_FAILED', details: { path: '/home/public_html', reply: '426 Connection closed; transfer aborted' } });
+  });
+});
+
+describe('testFtpConnection: per-step timeout (T99)', () => {
+  it('an EPSV data port that never answers leaves time for the PASV fallback within the budget', { timeout: 20_000 }, async () => {
+    const BLACKHOLE_PORT = 1;
+    const connect = Object.getOwnPropertyDescriptor(Socket.prototype, 'connect')!.value as (this: Socket, ...a: unknown[]) => Socket;
+    vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (this: Socket, ...args: unknown[]) {
+      const o = args[0] as { port?: unknown } | undefined;
+      if (o && typeof o === 'object' && Number(o.port) === BLACKHOLE_PORT) return this; // SYN dropped: never connects
+      return connect.apply(this, args);
+    });
+    const srv = await extraServer({
+      security: 'plain',
+      mlsd: false,
+      pasv: true,
+      override: (verb) => (verb === 'EPSV' ? `229 Entering Extended Passive Mode (|||${BLACKHOLE_PORT}|)` : undefined),
+    });
+    const t0 = Date.now();
+    const res = await testFtpConnection(plainHost({ port: srv.port, root: '/wp' }), options({ timeoutMs: 3_000 }));
+    expect(res.root.looksLikeWordPress).toBe(true);
+    expect(srv.commands).toContain('EPSV');
+    expect(srv.commands).toContain('PASV');
+    expect(Date.now() - t0).toBeLessThan(3_000);
+  });
+});
+
+describe('testFtpConnection: job log (T99)', () => {
+  const logs = (events: JobEvent[]): string[] => events.flatMap((e) => (e.type === 'log' ? [e.message] : []));
+
+  it('enqueueFtpConnectionTest: kind ftp.test, one log line per step, the result, never the password', async () => {
+    const jobs = new JobManager();
+    const job = enqueueFtpConnectionTest(jobs, ftpHost({ root: '/home' }), options({ tlsPinsFile: await pinned() }));
+    expect(FTP_TEST_JOB_KIND).toBe('ftp.test');
+    expect(job.kind).toBe('ftp.test');
+    const snap = await job.done;
+    expect(snap.status).toBe('succeeded');
+    expect(snap.result).toMatchObject({ tls: { trust: 'pinned' }, root: { path: '/home', suggestedRoots: ['/home/public_html'] }, secret: { provider: 'typed', value: 'ok' } });
+    const lines = logs(job.getEvents());
+    for (const step of [
+      /Connecting to u@127\.0\.0\.1:\d+ \(FTPS explicit\)/,
+      /TLS.*certificate.*pinned/i,
+      /Logged in as u/,
+      /Password: typed/,
+      /Listed \/home/,
+      /WordPress markers in \/home/,
+      /WordPress found in \/home\/public_html/,
+    ]) {
+      expect(lines.some((l) => step.test(l)), String(step)).toBe(true);
+    }
+    expect(JSON.stringify(job.getEvents())).not.toContain(PASSWORD);
+  });
+
+  it('a stored secret: its source is logged (T97 shape), never its value', async () => {
+    vi.spyOn(defaultSecretResolver, 'resolve').mockResolvedValue(PASSWORD);
+    const job = enqueueFtpConnectionTest(new JobManager(), plainHost({ secretRef: 'keychain:navette.ftp/u@127.0.0.1:21' }), options({ password: undefined }));
+    const snap = await job.done;
+    expect(snap.status).toBe('succeeded');
+    expect(logs(job.getEvents()).some((l) => /Password: from the Keychain/.test(l))).toBe(true);
+    expect(JSON.stringify(job.getEvents())).not.toContain(PASSWORD);
+  });
+
+  it('a failed test fails the job with the error (logged), never the password', async () => {
+    const wrong = 'Wr0ng-Ftp-Password-Never-Logged';
+    const job = enqueueFtpConnectionTest(new JobManager(), plainHost(), options({ password: wrong }));
+    const snap = await job.done;
+    expect(snap.status).toBe('failed');
+    expect(snap.error).toMatchObject({ code: 'FTP_AUTH_FAILED' });
+    expect(logs(job.getEvents()).some((l) => /FTP_AUTH_FAILED/.test(l))).toBe(true);
+    const all = JSON.stringify([job.getEvents(), snap]);
+    expect(all).not.toContain(wrong);
+    expect(all).not.toContain(PASSWORD);
+  });
+
+  it('its key never waits for a site job', async () => {
+    const jobs = new JobManager();
+    let release!: () => void;
+    const site = jobs.enqueue('site.sync', () => new Promise<void>((resolve) => (release = resolve)), { exclusiveKey: siteJobKey('site-1') });
+    const test = enqueueFtpConnectionTest(jobs, plainHost(), options());
+    expect((await test.done).status).toBe('succeeded');
+    expect(site.status).toBe('running');
+    release();
+    await site.done;
   });
 });

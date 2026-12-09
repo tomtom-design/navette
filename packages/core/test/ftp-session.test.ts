@@ -107,14 +107,17 @@ describe('FtpSession (mini FTP server)', () => {
     expect(s.commands.some((c) => /^(USER|PASS)\b/.test(c))).toBe(false);
   });
 
-  it('a data connection with another certificate is refused (FTP_TLS_PIN_MISMATCH) and the session dies', async () => {
+  it('a data connection with another certificate is refused (FTP_TLS_DATA_MISMATCH) and the session dies', async () => {
     const s = await server({ dataCert: other });
     const pinsFile = path.join(dir, 'data.json');
     await pinFtpTlsCertificate(pinsFile, '127.0.0.1', s.port, cert!.fingerprint256);
     const session = await open(s, { tlsPinsFile: pinsFile });
-    await expect(session.list('/public_html')).rejects.toMatchObject({ code: 'FTP_TLS_PIN_MISMATCH', details: { fingerprint256: other!.fingerprint256 } });
+    await expect(session.list('/public_html')).rejects.toMatchObject({
+      code: 'FTP_TLS_DATA_MISMATCH',
+      details: { host: '127.0.0.1', port: s.port, controlFingerprint256: cert!.fingerprint256, dataFingerprint256: other!.fingerprint256 },
+    });
     expect(session.alive).toBe(false);
-    await expect(session.list('/public_html')).rejects.toMatchObject({ code: 'FTP_TLS_PIN_MISMATCH' });
+    await expect(session.list('/public_html')).rejects.toMatchObject({ code: 'FTP_TLS_DATA_MISMATCH' });
   });
 
   it('implicit FTPS', async () => {
@@ -209,6 +212,23 @@ describe('FtpSession (mini FTP server)', () => {
     const cut = await server({ security: 'plain', listing: () => ({ cut: true }) });
     const c = await open(cut, { security: 'plain' });
     await expect(c.list('/public_html')).rejects.toMatchObject({ code: 'FTP_LIST_FAILED', details: { path: '/public_html' } });
+  });
+
+  it('the final-reply check ignores quoted strings and the echoed path (FileZilla-style 226), but still catches failures', async () => {
+    const replies: Record<string, string> = {
+      '/public_html': '226 Successfully transferred "/public_html/wp-content/plugins/error-log-monitor"',
+      '/public_html/wp-content': "226 Transfer OK for '/public_html/wp-content' (folder 'partial-backups failed')",
+    };
+    const echo = await server({ security: 'plain', mlsd: false, listing: (d) => (replies[d] ? { final: replies[d] } : undefined) });
+    const a = await open(echo, { security: 'plain' });
+    expect((await a.list('/public_html')).map((e) => e.name)).toContain('wp-content');
+    expect(await a.list('/public_html/wp-content')).toBeDefined();
+    // The same words outside quotes and paths still fail the listing.
+    for (const final of ['226 Transfer done (but failed to open directory).', '226-Output truncated to 2000 matches\r\n226 2000 matches total', '226 Partial listing of "/public_html"']) {
+      const bad = await server({ security: 'plain', mlsd: false, listing: (d) => (d === '/public_html' ? { final } : undefined) });
+      const b = await open(bad, { security: 'plain' });
+      await expect(b.list('/public_html'), final).rejects.toMatchObject({ code: 'FTP_LIST_FAILED', details: { path: '/public_html' } });
+    }
   });
 
   it('upload, download, chmod, mtime, rename over, delete', async () => {

@@ -2,7 +2,7 @@
  * FTPS data connections in the vsftpd order (150 is sent before the data connection's TLS handshake), with
  * and without TLS session resumption offered by the client: no upload byte reaches a data connection
  * before its certificate is checked, and a refused data connection rejects the transfer
- * (FTP_TLS_PIN_MISMATCH) without an uncaught exception.
+ * (FTP_TLS_DATA_MISMATCH) without an uncaught exception.
  */
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -146,20 +146,20 @@ describe.each([{ resumption: true }, { resumption: false }])('FTPS data connecti
     }
     expect(watch.offered).toEqual([resumption]);
     expect(uncaught).toEqual([]);
-    expect(err).toMatchObject({ code: 'FTP_TLS_PIN_MISMATCH', details: { fingerprint256: other!.fingerprint256, expectedFingerprint256: cert!.fingerprint256 } });
+    expect(err).toMatchObject({ code: 'FTP_TLS_DATA_MISMATCH', details: { dataFingerprint256: other!.fingerprint256, controlFingerprint256: cert!.fingerprint256 } });
     expect(read).toBe(false);
     expect(s.dataBytesReceived).toBe(0);
     expect(session.alive).toBe(false);
-    await expect(session.list('/public_html')).rejects.toMatchObject({ code: 'FTP_TLS_PIN_MISMATCH' });
+    await expect(session.list('/public_html')).rejects.toMatchObject({ code: 'FTP_TLS_DATA_MISMATCH' });
   });
 
   it('download and listing from a data connection with another certificate: typed rejection, no uncaught exception', async () => {
     const s = await server({ dataCert: other });
     const s1 = await open(s);
-    await expect(drain(s1.download('/public_html/index.php'))).rejects.toMatchObject({ code: 'FTP_TLS_PIN_MISMATCH' });
+    await expect(drain(s1.download('/public_html/index.php'))).rejects.toMatchObject({ code: 'FTP_TLS_DATA_MISMATCH' });
     expect(s1.alive).toBe(false);
     const s2 = await open(s);
-    await expect(s2.list('/public_html')).rejects.toMatchObject({ code: 'FTP_TLS_PIN_MISMATCH' });
+    await expect(s2.list('/public_html')).rejects.toMatchObject({ code: 'FTP_TLS_DATA_MISMATCH' });
     expect(s2.alive).toBe(false);
     await settle();
     expect(uncaught).toEqual([]);

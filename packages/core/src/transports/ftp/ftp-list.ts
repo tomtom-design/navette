@@ -1,6 +1,7 @@
 /*
  * FTP directory listings: MLSD (RFC 3659 facts: exact UTC modify time, size, type, unix.mode) and the
- * Unix `ls -l` style LIST fallback (times to the minute, or to the day for old files).
+ * LIST fallback, Unix `ls -l` style (times to the minute, or to the day for old files) or DOS/IIS style
+ * (`MM-DD-YY  HH:MMAM  <DIR>|size  name`, IIS's default, which has no MLSD).
  *
  * Strict on purpose: a listing line that cannot be parsed fails the whole listing (FTP_LIST_UNSUPPORTED)
  * instead of being skipped, because a file missing from a source listing would be deleted on the
@@ -182,16 +183,56 @@ export function parseUnixListLine(line: string, now: Date = new Date()): FtpList
   return { name, kind, size, mtime, precise: false, mode: modeFromPerms(perms!), ...(target !== undefined ? { target } : {}) };
 }
 
+const DOS_LINE_RE = /^(\d{2})-(\d{2})-(\d{4}|\d{2})\s+(\d{1,2}):(\d{2})\s*([AaPp][Mm])?\s+(<DIR>|\d+)\s+(.+)$/;
+
+/**
+ * One DOS/IIS-style LIST line (`12-09-26  03:15PM       <DIR>          wp-content`, `12-09-2026  15:15
+ * 1234 wp-config.php`): MM-DD-YY or MM-DD-YYYY, a 12-hour (AM/PM) or 24-hour time, `<DIR>` or the size,
+ * then the name. Returns undefined for `.`/`..`, null when the line is not in that format or its date or
+ * time is impossible. Read as UTC, to the minute (like Unix LIST times); two-digit years 70-99 are 19xx.
+ */
+export function parseDosListLine(line: string): FtpListEntry | undefined | null {
+  const m = DOS_LINE_RE.exec(line);
+  if (!m) return null;
+  const [, mm, dd, yy, hh, mi, ampm, sizeOrDir, name] = m as unknown as [string, string, string, string, string, string, string | undefined, string, string];
+  const month = Number(mm);
+  const day = Number(dd);
+  let year = Number(yy);
+  if (yy.length === 2) year += year < 70 ? 2000 : 1900;
+  let hour = Number(hh);
+  const minute = Number(mi);
+  if (ampm !== undefined) {
+    if (hour < 1 || hour > 12) return null;
+    hour = (hour % 12) + (ampm.toUpperCase() === 'PM' ? 12 : 0);
+  } else if (hour > 23) {
+    return null;
+  }
+  if (month < 1 || month > 12 || day < 1 || minute > 59) return null;
+  const t = Date.UTC(year, month - 1, day, hour, minute);
+  if (new Date(t).getUTCDate() !== day) return null; // 02-31 would roll over into March
+  if (name === '.' || name === '..') return undefined;
+  const dir = sizeOrDir === '<DIR>';
+  const size = dir ? 0 : Number(sizeOrDir);
+  if (!Number.isSafeInteger(size)) return null;
+  return { name, kind: dir ? 'dir' : 'file', size, mtime: Math.floor(t / 1000), precise: false };
+}
+
+/** A LIST line: Unix style, else DOS/IIS style (undefined: skipped; null: neither). */
+function parseListLine(line: string, now: Date | undefined): FtpListEntry | undefined | null {
+  const unix = parseUnixListLine(line, now);
+  return unix === null ? parseDosListLine(line) : unix;
+}
+
 /**
  * A whole listing (`\r\n` or `\n` lines; blank and `total N` lines ignored). Throws FTP_LIST_UNSUPPORTED
- * when a line is in neither format (DOS-style listings included).
+ * when a line is in none of the formats (MLSD; for LIST, Unix or DOS/IIS style).
  */
 export function parseFtpListing(text: string, format: FtpListFormat, opts: { now?: Date; where?: string } = {}): FtpListEntry[] {
   const out: FtpListEntry[] = [];
   for (const line of text.split(/\r?\n/)) {
     if (line.trim() === '') continue;
     if (format === 'list' && /^total\s+\d+/i.test(line)) continue;
-    const entry = format === 'mlsd' ? parseMlsdLine(line) : parseUnixListLine(line, opts.now);
+    const entry = format === 'mlsd' ? parseMlsdLine(line) : parseListLine(line, opts.now);
     if (entry === null) {
       throw new NavetteError(
         'FTP_LIST_UNSUPPORTED',

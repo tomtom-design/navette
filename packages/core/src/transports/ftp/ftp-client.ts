@@ -12,7 +12,8 @@
  *
  * One command at a time: every operation takes the session lock (a download holds it until its stream is
  * consumed). Paths are absolute. Errors: FTP_CONNECT_FAILED, FTP_AUTH_FAILED, FTP_TLS_UNSUPPORTED,
- * FTP_TLS_UNTRUSTED, FTP_TLS_PIN_MISMATCH, FTP_TLS_PINS_INVALID, FTP_DISCONNECTED, FTP_LIST_UNSUPPORTED,
+ * FTP_TLS_UNTRUSTED, FTP_TLS_PIN_MISMATCH, FTP_TLS_DATA_MISMATCH (a data connection's certificate differs
+ * from the control connection's), FTP_TLS_PINS_INVALID, FTP_DISCONNECTED, FTP_LIST_UNSUPPORTED,
  * FTP_LIST_FAILED (a listing the server reported as successful but that failed or is incomplete: details
  * `{path, reply}`), FTP_TLS_SESSION_REUSE (a transfer refused with 425/522 after a data connection that did
  * not resume the control session: details `{reply}`); a missing path is an error with code ENOENT
@@ -108,6 +109,19 @@ const RNTO_EXISTS_CODES = new Set([550, 553]);
  * `226 Transfer done (but failed to open directory).`, Pure-FTPd `226-Output truncated to 2000 matches`).
  */
 const LISTING_FAILED_RE = /\b(?:fail(?:ed|ure|s)?|truncat\w*|incomplete|partial|abort(?:ed)?|denied|error|unable|cannot|can't|could ?not|couldn't)\b/i;
+
+/**
+ * What a listing's final reply says, for LISTING_FAILED_RE: without its codes, quoted strings and paths
+ * (the listed `dir`, `/…` tokens), which may hold any name (FileZilla's `226 Successfully transferred
+ * "/wp-content/plugins/error-log-monitor"`).
+ */
+function listingReplyWords(reply: string, dir: string): string {
+  let said = reply.replace(/^\d{3}[ -]?/gm, '');
+  said = said.replace(/"[^"\r\n]*"/g, ' ');
+  said = said.replace(/(^|[\s([])'[^'\r\n]*'(?=$|[\s.,;:)\]])/gm, '$1 '); // not the apostrophe of "can't"
+  if (dir.length > 1) said = said.split(dir).join(' '); // `/` itself: the `/…` tokens below
+  return said.replace(/(^|[\s([])\/\S*/gm, '$1 ');
+}
 
 /** Size of a file a probe found without learning its size (never equal to a real size). */
 const UNKNOWN_SIZE = -1;
@@ -630,7 +644,7 @@ export class FtpSession implements RemoteSession {
    * incomplete (whatever its code), when the text stops mid-line, or when it names an entry twice.
    */
   private checkedListing(dir: string, raw: RawListing, format: FtpListFormat): FtpListEntry[] {
-    if (LISTING_FAILED_RE.test(raw.reply.replace(/^\d{3}[ -]?/gm, ''))) {
+    if (LISTING_FAILED_RE.test(listingReplyWords(raw.reply, dir))) {
       throw this.listFailed(dir, raw.reply, 'the server reported the transfer as complete, but its reply says the listing failed or is incomplete');
     }
     if (raw.text !== '' && !raw.text.endsWith('\n')) throw this.listFailed(dir, raw.reply, 'the listing stops in the middle of a line (cut short)');
@@ -778,9 +792,12 @@ export class FtpSession implements RemoteSession {
     return entry;
   }
 
-  /** Entries of a directory (exact mtimes for files when the server can give them). */
-  list(dir: string): Promise<FtpListEntry[]> {
-    return this.run(`List ${dir}`, () => this.listUnlocked(dir, true));
+  /**
+   * Entries of a directory (exact mtimes for files when the server can give them). `exactTimes: false`
+   * skips the one MDTM per file a LIST needs for that (a quick look, as the connection test takes).
+   */
+  list(dir: string, opts: { exactTimes?: boolean } = {}): Promise<FtpListEntry[]> {
+    return this.run(`List ${dir}`, () => this.listUnlocked(dir, opts.exactTimes ?? true));
   }
 
   /** The entry at `p`, or undefined when it does not exist. */

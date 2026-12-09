@@ -9,7 +9,7 @@
  *     FTP_TLS_UNTRUSTED, another pin FTP_TLS_PIN_MISMATCH. Nothing is ever pinned implicitly (no TOFU):
  *     pinFtpTlsCertificate() runs only after the user confirmed the fingerprint.
  * Data connections must resume the control connection's TLS session (bound to the certificate checked
- * above) or present that same certificate.
+ * above) or present that same certificate; otherwise FTP_TLS_DATA_MISMATCH, which is never pinnable.
  */
 import { z } from 'zod';
 import { NavetteError } from '../../errors.js';
@@ -202,10 +202,23 @@ export interface FtpDataChannelTls {
 }
 
 /**
+ * Details of FTP_TLS_DATA_MISMATCH. Never offered for pinning: the control connection's certificate is
+ * the one trusted, so there is nothing to trust here.
+ */
+export interface FtpTlsDataMismatchDetails {
+  host: string;
+  port: number;
+  controlFingerprint256: string;
+  /** `''` when the data connection showed no certificate. */
+  dataFingerprint256: string;
+}
+
+/**
  * Is a data connection bound to the certificate accepted on the control connection? Yes when it resumed
  * the control connection's session (its keys derive from that verified handshake), when it presents the
  * same certificate, or (control trusted through the CAs) when its own certificate is CA-valid for the
- * host. Otherwise throws FTP_TLS_PIN_MISMATCH (the control certificate as the expected one).
+ * host. Otherwise throws FTP_TLS_DATA_MISMATCH (details `{ host, port, controlFingerprint256,
+ * dataFingerprint256 }`), raised before any byte of the transfer is used.
  */
 export function checkFtpDataChannel(
   data: FtpDataChannelTls,
@@ -215,16 +228,14 @@ export function checkFtpDataChannel(
   const fp = data.fingerprint256?.toUpperCase();
   if (fp && fp === control.cert.fingerprint256) return;
   if (control.trust === 'ca' && data.authorized) return;
-  const details: FtpTlsPinMismatchDetails = {
+  const details: FtpTlsDataMismatchDetails = {
     host: control.host,
     port: control.port,
-    expectedFingerprint256: control.cert.fingerprint256,
-    fingerprint256: fp ?? '',
-    subject: control.cert.subject,
-    validTo: control.cert.validTo,
+    controlFingerprint256: control.cert.fingerprint256,
+    dataFingerprint256: fp ?? '',
   };
   throw new NavetteError(
-    'FTP_TLS_PIN_MISMATCH',
+    'FTP_TLS_DATA_MISMATCH',
     `A data connection to ${control.host}:${control.port} presented another TLS certificate than the control connection (${fp || 'none'}): possible interception, transfer refused`,
     { details: { ...details } },
   );

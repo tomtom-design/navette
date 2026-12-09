@@ -20,11 +20,38 @@ export interface RootInspection {
   looksLikeWordPress: boolean;
   /** Subset of `wp-config.php`, `../wp-config.php`, `wp-includes`, `wp-content`, in that order. */
   found: string[];
+  /**
+   * When the root exists but is not WordPress: the usual docroots right below it (DOCROOT_NAMES) that look
+   * like WordPress, as absolute paths, probed read-only. Absent when none (or when the test cannot list).
+   */
+  suggestedRoots?: string[];
 }
 
 export interface RootStat {
   isDirectory(): boolean;
   isFile(): boolean;
+}
+
+/** Usual docroot names on shared hosting, probed in this order below a root that is not WordPress. */
+export const DOCROOT_NAMES: readonly string[] = ['public_html', 'www', 'htdocs', 'httpdocs', 'html', 'web'];
+
+/** An entry of a real directory listing (FtpListEntry fits). */
+export interface RootListEntry {
+  name: string;
+  kind: 'file' | 'dir' | 'symlink' | 'other';
+  /** Symlink target, when the listing shows it. */
+  target?: string;
+}
+
+export interface InspectRootOptions {
+  /**
+   * List a directory the way a sync does. With it the root is listed once, the markers are read from that
+   * listing, and a root that is not WordPress gets `suggestedRoots`. `optional` (a docroot probe):
+   * undefined when the server will not list it; otherwise any failure throws.
+   */
+  list?: (dir: string, optional: boolean) => Promise<RootListEntry[] | undefined>;
+  /** One line per step (a job log). */
+  log?: (message: string) => void;
 }
 
 /**
@@ -80,18 +107,37 @@ export function withSecretDetails(err: unknown, secret: ConnectionTestSecret): u
   return err;
 }
 
+/** Whether a listing holds `name` as a file or a directory. */
+function listed(entries: readonly RootListEntry[], name: string, dir: boolean): boolean {
+  return entries.some((e) => e.name === name && e.kind === (dir ? 'dir' : 'file'));
+}
+
 /**
  * Look at a remote root through `statMaybe` (undefined = absent; `optional` markers that cannot be seen
- * may be reported absent too). `looksLikeWordPress` = wp-includes + wp-content + a wp-config.php in the
+ * may be reported absent too) or, with `opts.list`, through one real listing of the root (the parent's
+ * wp-config.php is still a stat). `looksLikeWordPress` = wp-includes + wp-content + a wp-config.php in the
  * root or its parent (WordPress allows one level up). A missing root is a result, not an error.
  */
 export async function inspectWordPressRoot(
   root: string,
   statMaybe: (p: string, optional: boolean) => Promise<RootStat | undefined>,
+  opts: InspectRootOptions = {},
 ): Promise<RootInspection> {
+  const log = opts.log ?? ((): void => undefined);
   const st = await statMaybe(root, false);
-  if (!st) return { path: root, exists: false, looksLikeWordPress: false, found: [] };
-  if (!st.isDirectory()) return { path: root, exists: true, looksLikeWordPress: false, found: [] };
+  if (!st) {
+    log(`${root} does not exist`);
+    return { path: root, exists: false, looksLikeWordPress: false, found: [] };
+  }
+  if (!st.isDirectory()) {
+    log(`${root} is not a folder`);
+    return { path: root, exists: true, looksLikeWordPress: false, found: [] };
+  }
+  let entries: RootListEntry[] | undefined;
+  if (opts.list) {
+    entries = (await opts.list(root, false)) ?? [];
+    log(`Listed ${root}: ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`);
+  }
   const markers: Array<{ name: RootMarker; path: string | undefined; dir: boolean }> = [
     { name: 'wp-config.php', path: remoteJoin(root, 'wp-config.php'), dir: false },
     // WordPress also loads a wp-config.php one level up; there is no parent above `/`.
@@ -103,6 +149,7 @@ export async function inspectWordPressRoot(
   const seen = await Promise.all(
     markers.map(async (m) => {
       if (m.path === undefined) return false;
+      if (entries && m.name !== '../wp-config.php') return listed(entries, m.name, m.dir);
       const s = await statMaybe(m.path, true);
       return s !== undefined && (m.dir ? s.isDirectory() : s.isFile());
     }),
@@ -110,7 +157,49 @@ export async function inspectWordPressRoot(
   const found = markers.filter((_, i) => seen[i]).map((m) => m.name);
   const has = (name: RootMarker): boolean => found.includes(name);
   const looksLikeWordPress = has('wp-includes') && has('wp-content') && (has('wp-config.php') || has('../wp-config.php'));
-  return { path: root, exists: true, looksLikeWordPress, found };
+  const missing = [...(has('wp-config.php') || has('../wp-config.php') ? [] : ['wp-config.php']), ...(['wp-includes', 'wp-content'] as const).filter((n) => !has(n))];
+  log(
+    `WordPress markers in ${root}: ${found.length > 0 ? `found ${found.join(', ')}` : 'none found'}${missing.length > 0 ? `; missing ${missing.join(', ')}` : ''}: ${looksLikeWordPress ? 'looks like WordPress' : 'not WordPress'}`,
+  );
+  const result: RootInspection = { path: root, exists: true, looksLikeWordPress, found };
+  if (!looksLikeWordPress && entries && opts.list) {
+    const suggestedRoots = await suggestDocroots(root, entries, opts.list, log);
+    if (suggestedRoots.length > 0) result.suggestedRoots = suggestedRoots;
+  }
+  return result;
+}
+
+/**
+ * The usual docroots (DOCROOT_NAMES) listed in `root` that look like WordPress, as absolute paths: each is
+ * listed (read-only), its parent's wp-config.php being the one in `root`. A link to a docroot already
+ * suggested (cPanel's `www -> public_html`) is the same folder: left out.
+ */
+async function suggestDocroots(
+  root: string,
+  entries: readonly RootListEntry[],
+  list: NonNullable<InspectRootOptions['list']>,
+  log: (message: string) => void,
+): Promise<string[]> {
+  const out: string[] = [];
+  const probed: string[] = [];
+  const configAbove = listed(entries, 'wp-config.php', false);
+  for (const name of DOCROOT_NAMES) {
+    const e = entries.find((x) => x.name === name && (x.kind === 'dir' || x.kind === 'symlink'));
+    if (!e) continue;
+    if (e.kind === 'symlink' && e.target !== undefined) {
+      // Relative to `root`, or absolute (maybe the server's real path, which ends with the chrooted one).
+      const target = path.posix.normalize(path.posix.join(e.target.startsWith('/') ? '/' : root, e.target)).replace(/(.)\/$/, '$1');
+      if (out.some((p) => target.endsWith(p))) continue;
+    }
+    const dir = remoteJoin(root, name);
+    probed.push(dir);
+    const sub = await list(dir, true);
+    if (!sub) continue;
+    if (listed(sub, 'wp-includes', true) && listed(sub, 'wp-content', true) && (listed(sub, 'wp-config.php', false) || configAbove)) out.push(dir);
+  }
+  if (probed.length === 0) log(`No usual WordPress folder (${DOCROOT_NAMES.join(', ')}) in ${root}`);
+  else log(out.length > 0 ? `WordPress found in ${out.join(', ')}` : `No WordPress in ${probed.join(', ')}`);
+  return out;
 }
 
 /**

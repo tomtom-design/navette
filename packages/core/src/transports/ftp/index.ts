@@ -25,6 +25,7 @@ export type {
   FtpCertificateInfo,
   FtpDataChannelTls,
   FtpSecurity,
+  FtpTlsDataMismatchDetails,
   FtpTlsInfo,
   FtpTlsPinMismatchDetails,
   FtpTlsTrust,
@@ -32,9 +33,9 @@ export type {
   FtpTlsUntrustedDetails,
   FtpTlsUntrustedReason,
 } from './ftp-tls.js';
-export { formatFtpTimeval, parseFtpListing, parseFtpTimeval, parseMlsdLine, parseUnixListLine } from './ftp-list.js';
+export { formatFtpTimeval, parseDosListLine, parseFtpListing, parseFtpTimeval, parseMlsdLine, parseUnixListLine } from './ftp-list.js';
 export type { FtpListEntry, FtpListFormat } from './ftp-list.js';
 export { FtpMtimeRecord, FtpTreeFs } from './ftp-tree.js';
 export type { FtpMtimeEntry } from './ftp-tree.js';
-export { testFtpConnection } from './ftp-connection-test.js';
+export { enqueueFtpConnectionTest, FTP_TEST_JOB_KIND, testFtpConnection } from './ftp-connection-test.js';
 export type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from './ftp-connection-test.js';

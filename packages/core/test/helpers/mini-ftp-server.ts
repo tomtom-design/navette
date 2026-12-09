@@ -1,8 +1,8 @@
 /*
  * A tiny in-process FTP / FTPS server for FtpSession and FtpTransport tests, serving a local directory.
  * Just enough of RFC 959/2228/3659 for basic-ftp: AUTH TLS (explicit) or implicit TLS, USER/PASS, FEAT,
- * PBSZ/PROT, EPSV (data connections TLS when PROT P), CWD/PWD, MLSD/MLST or LIST (of a path, or of the
- * working directory), MDTM (read, and the vsftpd `MDTM <time> <path>` form), MFMT, SIZE, RETR/STOR,
+ * PBSZ/PROT, EPSV (and PASV when asked; data connections TLS when PROT P), CWD/PWD, MLSD/MLST or LIST (of a
+ * path, or of the working directory), MDTM (read, and the vsftpd `MDTM <time> <path>` form), MFMT, SIZE, RETR/STOR,
  * DELE/RMD/MKD, RNFR/RNTO, SITE CHMOD. Every command is recorded (`commands`), so tests can check what the
  * client sent (and when). `LIST` without `-a` hides dot-files (like `ls -l`), and a LIST of a directory it
  * cannot open answers like vsftpd (an empty listing, then `226 Transfer done (but failed to open
@@ -132,6 +132,8 @@ export interface MiniFtpOptions {
    * replaces the `226` reply (may be multi-line).
    */
   listing?: (dir: string, info: { verb: string; viaCwd: boolean }) => { keep?: number; cut?: boolean; final?: string } | undefined;
+  /** PASV works too (default: `502 Use EPSV`, EPSV only). */
+  pasv?: boolean;
   /** Symlinks are listed without their target (MLSD `type=OS.unix=slink;`, LIST without ` -> target`). */
   hideLinkTargets?: boolean;
   /**
@@ -345,7 +347,9 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
             cwd = serverPath(arg);
             return reply('250 Directory successfully changed');
           }
-          case 'EPSV': {
+          case 'EPSV':
+          case 'PASV': {
+            if (verb === 'PASV' && !opts.pasv) return reply('502 Use EPSV');
             const dataCert = opts.dataCert ?? opts.cert;
             lateTls = prot && !!dataCert && opts.lateDataTls === true;
             const server = prot && dataCert && !lateTls ? tls.createServer({ key: dataCert.key, cert: dataCert.cert, ...resumable }) : net.createServer();
@@ -360,10 +364,10 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
               });
             });
             await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-            return reply(`229 Entering Extended Passive Mode (|||${(server.address() as AddressInfo).port}|)`);
+            const dataPort = (server.address() as AddressInfo).port;
+            if (verb === 'PASV') return reply(`227 Entering Passive Mode (127,0,0,1,${dataPort >> 8},${dataPort & 255})`);
+            return reply(`229 Entering Extended Passive Mode (|||${dataPort}|)`);
           }
-          case 'PASV':
-            return reply('502 Use EPSV');
           case 'MLSD':
           case 'LIST': {
             if (verb === 'MLSD' && !opts.mlsd) return reply('500 Unknown command');

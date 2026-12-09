@@ -1,8 +1,9 @@
 /*
- * FTP listings: MLSD facts and Unix-style LIST lines (strict: an unreadable line fails the listing).
+ * FTP listings: MLSD facts, Unix-style and DOS/IIS-style LIST lines (strict: an unreadable line fails the
+ * listing).
  */
 import { describe, expect, it } from 'vitest';
-import { formatFtpTimeval, parseFtpListing, parseFtpTimeval, parseMlsdLine, parseUnixListLine } from '../src/index.js';
+import { formatFtpTimeval, parseDosListLine, parseFtpListing, parseFtpTimeval, parseMlsdLine, parseUnixListLine } from '../src/index.js';
 
 const utc = (...a: [number, number, number, number?, number?, number?]): number => Date.UTC(a[0], a[1] - 1, a[2], a[3] ?? 0, a[4] ?? 0, a[5] ?? 0) / 1000;
 
@@ -75,9 +76,57 @@ describe('LIST (Unix style)', () => {
     expect(parseUnixListLine('12-08-26  11:00AM       <DIR>          wp-content', now)).toBeNull();
   });
 
-  it('a whole listing (total line skipped); DOS-style listings are unsupported', () => {
+  it('a whole listing (total line skipped); a line in no known format fails it', () => {
     const text = 'total 8\r\ndrwxr-xr-x 2 o g 4096 Dec 08 11:00 .\r\n-rw-r--r-- 1 o g 5 Dec 08 11:00 a.txt\r\n';
     expect(parseFtpListing(text, 'list', { now }).map((e) => e.name)).toEqual(['a.txt']);
-    expect(() => parseFtpListing('12-08-26  11:00AM       <DIR>          wp-content\r\n', 'list')).toThrow(expect.objectContaining({ code: 'FTP_LIST_UNSUPPORTED' }));
+    expect(() => parseFtpListing('12-08-26  11:00XM       <DIR>          wp-content\r\n', 'list')).toThrow(expect.objectContaining({ code: 'FTP_LIST_UNSUPPORTED' }));
+  });
+});
+
+describe('DOS/IIS-style LIST lines (MM-DD-YY[YY], 12 or 24 hour clock, read as UTC)', () => {
+  const now = new Date(Date.UTC(2026, 11, 10, 12, 0, 0));
+  it('directories and files, 2-digit and 4-digit years, AM/PM and 24h times', () => {
+    expect(parseDosListLine('12-09-26  03:15PM       <DIR>          wp-content')).toStrictEqual({ name: 'wp-content', kind: 'dir', size: 0, mtime: utc(2026, 12, 9, 15, 15), precise: false });
+    expect(parseDosListLine('12-09-26  03:15PM              1234 wp-config.php')).toStrictEqual({
+      name: 'wp-config.php',
+      kind: 'file',
+      size: 1234,
+      mtime: utc(2026, 12, 9, 15, 15),
+      precise: false,
+    });
+    expect(parseDosListLine('12-09-2026  03:15PM       <DIR>          wp-includes')).toMatchObject({ name: 'wp-includes', kind: 'dir', mtime: utc(2026, 12, 9, 15, 15) });
+    expect(parseDosListLine('12-09-26  15:15       <DIR>          web')).toMatchObject({ name: 'web', kind: 'dir', mtime: utc(2026, 12, 9, 15, 15) });
+    expect(parseDosListLine('07-04-2026  09:05              42 index.php')).toMatchObject({ kind: 'file', size: 42, mtime: utc(2026, 7, 4, 9, 5) });
+    expect(parseDosListLine('01-02-99  12:05AM                10 old.txt')).toMatchObject({ mtime: utc(1999, 1, 2, 0, 5) });
+    expect(parseDosListLine('01-02-26  12:30PM                10 noon.txt')).toMatchObject({ mtime: utc(2026, 1, 2, 12, 30) });
+    expect(parseDosListLine('01-02-26  11:59 pm                10 late.txt')).toMatchObject({ mtime: utc(2026, 1, 2, 23, 59) });
+  });
+
+  it('names with spaces kept; . and .. skipped; impossible dates and other formats are not DOS lines', () => {
+    expect(parseDosListLine('12-09-26  03:15PM                 7 my file.txt')).toMatchObject({ name: 'my file.txt', size: 7 });
+    expect(parseDosListLine('12-09-26  03:15PM       <DIR>          .')).toBeUndefined();
+    expect(parseDosListLine('12-09-26  03:15PM       <DIR>          ..')).toBeUndefined();
+    for (const bad of [
+      '13-09-26  03:15PM       <DIR>          month13',
+      '12-32-26  03:15PM       <DIR>          day32',
+      '12-09-26  25:15       <DIR>          hour25',
+      '12-09-26  13:15PM       <DIR>          pm13',
+      '12-09-26  03:60PM       <DIR>          minute60',
+      '12-09-26  03:15PM       <JUNK>         odd',
+      '12-09-26  03:15PM                 7',
+      'drwxr-xr-x    2 o g 4096 Dec 08 11:00 wp-content',
+    ]) {
+      expect(parseDosListLine(bad), bad).toBeNull();
+    }
+    expect(parseUnixListLine('12-08-26  11:00AM       <DIR>          wp-content', now)).toBeNull();
+  });
+
+  it('a whole IIS listing is read through parseFtpListing (format list)', () => {
+    const text = ['12-09-26  03:15PM       <DIR>          wp-admin', '12-09-26  03:15PM       <DIR>          wp-content', '12-09-26  03:16PM              3311 wp-config.php', ''].join('\r\n');
+    expect(parseFtpListing(text, 'list', { now })).toEqual([
+      { name: 'wp-admin', kind: 'dir', size: 0, mtime: utc(2026, 12, 9, 15, 15), precise: false },
+      { name: 'wp-content', kind: 'dir', size: 0, mtime: utc(2026, 12, 9, 15, 15), precise: false },
+      { name: 'wp-config.php', kind: 'file', size: 3311, mtime: utc(2026, 12, 9, 15, 16), precise: false },
+    ]);
   });
 });

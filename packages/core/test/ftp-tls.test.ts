@@ -78,14 +78,31 @@ describe('checkFtpDataChannel', () => {
     expect(() => checkFtpDataChannel({ reused: false, authorized: false, fingerprint256: FP_A.toLowerCase() }, pinned)).not.toThrow();
   });
 
-  it('another certificate: FTP_TLS_PIN_MISMATCH, even if CA-valid, unless the control connection was CA-trusted', () => {
-    expect(() => checkFtpDataChannel({ reused: false, authorized: true, fingerprint256: FP_B }, pinned)).toThrow(
-      expect.objectContaining({ code: 'FTP_TLS_PIN_MISMATCH', details: expect.objectContaining({ expectedFingerprint256: FP_A, fingerprint256: FP_B }) }),
-    );
-    expect(() => checkFtpDataChannel({ reused: false, authorized: false }, pinned)).toThrow(expect.objectContaining({ code: 'FTP_TLS_PIN_MISMATCH' }));
+  /** The error checkFtpDataChannel throws (fails the test when it throws nothing). */
+  const thrown = (fn: () => void): Error & { code?: string; details?: Record<string, unknown> } => {
+    try {
+      fn();
+    } catch (err) {
+      return err as Error & { code?: string };
+    }
+    throw new Error('expected checkFtpDataChannel to throw');
+  };
+
+  it('another certificate: FTP_TLS_DATA_MISMATCH (never a pin mismatch: nothing to trust), even if CA-valid, unless the control connection was CA-trusted', () => {
+    const other = thrown(() => checkFtpDataChannel({ reused: false, authorized: true, fingerprint256: FP_B.toLowerCase() }, pinned));
+    expect(other).toMatchObject({ code: 'FTP_TLS_DATA_MISMATCH' });
+    // Exactly the contract's details: no `fingerprint256` a client could offer to pin.
+    expect(other.details).toStrictEqual({ host: 'ftp.example.test', port: 21, controlFingerprint256: FP_A, dataFingerprint256: FP_B });
+    expect(other.message).toMatch(/data connection/);
+    const none = thrown(() => checkFtpDataChannel({ reused: false, authorized: false }, pinned));
+    expect(none).toMatchObject({ code: 'FTP_TLS_DATA_MISMATCH' });
+    expect(none.details).toStrictEqual({ host: 'ftp.example.test', port: 21, controlFingerprint256: FP_A, dataFingerprint256: '' });
     const ca = { ...pinned, trust: 'ca' as const };
     expect(() => checkFtpDataChannel({ reused: false, authorized: true, fingerprint256: FP_B }, ca)).not.toThrow();
-    expect(() => checkFtpDataChannel({ reused: false, authorized: false, fingerprint256: FP_B }, ca)).toThrow(expect.objectContaining({ code: 'FTP_TLS_PIN_MISMATCH' }));
+    expect(thrown(() => checkFtpDataChannel({ reused: false, authorized: false, fingerprint256: FP_B }, ca))).toMatchObject({
+      code: 'FTP_TLS_DATA_MISMATCH',
+      details: { controlFingerprint256: FP_A, dataFingerprint256: FP_B },
+    });
   });
 });
 
