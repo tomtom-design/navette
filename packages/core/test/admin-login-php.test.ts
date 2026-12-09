@@ -9,11 +9,22 @@ import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { adminLoginDir, adminLoginUrl, CONTAINER_ADMIN_LOGIN_DIR, generatePrepend, LOGIN_HOOK_MARKER, SiteSchema, writeProjectFiles } from '../src/index.js';
+import {
+  ADMIN_LOGIN_MAX_FUTURE_MS,
+  adminLoginDir,
+  adminLoginUrl,
+  CONTAINER_ADMIN_LOGIN_DIR,
+  generatePrepend,
+  loginAllowedHosts,
+  LOGIN_HOOK_MARKER,
+  SiteSchema,
+  writeProjectFiles,
+} from '../src/index.js';
 import type { RuntimeSiteStatus, Site, WpDbSettings } from '../src/index.js';
 import { PHP_BIN } from './helpers/php-bridge-host.js';
 
@@ -93,6 +104,30 @@ async function startServer(docroot: string, prepend: string, env: Record<string,
   return { url, stop: () => child.kill('SIGTERM') };
 }
 
+interface RawAnswer {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+}
+
+/**
+ * A GET with an explicit `Host` header, independent of the hostname/port actually dialled: `fetch()`
+ * treats `Host` as a forbidden header and silently ignores it, so this is how the tests simulate the
+ * DDEV router rewriting `Host` to the project's hostname (and, for the host-check tests, to the wrong one).
+ */
+async function rawGet(url: string, host: string): Promise<RawAnswer> {
+  const u = new URL(url);
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({ hostname: u.hostname, port: u.port, path: `${u.pathname}${u.search}`, headers: { Host: host } }, (res) => {
+      let body = '';
+      res.on('data', (c: Buffer) => (body += c.toString('utf8')));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 const iso = (offsetMs: number): string => new Date(Math.floor((Date.now() + offsetMs) / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const running = { status: () => Promise.resolve<RuntimeSiteStatus>({ state: 'running', url: 'https://acme.ddev.site:8443' }) };
@@ -147,9 +182,9 @@ describe.skipIf(!PHP_BIN)('generated login hook (local php -S)', () => {
     });
     await writeProjectFiles(site);
     dir = adminLoginDir(site);
-    // same hook, pointed at the host folder instead of the container path
+    // same hook, pointed at the host folder instead of the container path, same baked-in host list
     prependFile = path.join(base, 'harness-prepend.php');
-    await writeFile(prependFile, generatePrepend(DB, { loginTokenDir: dir }));
+    await writeFile(prependFile, generatePrepend(DB, { loginTokenDir: dir, loginHosts: loginAllowedHosts(site) }));
     server = await startServer(docroot, prependFile, { IS_DDEV_PROJECT: 'true' });
   });
 
@@ -157,6 +192,9 @@ describe.skipIf(!PHP_BIN)('generated login hook (local php -S)', () => {
     server?.stop();
     await rm(base, { recursive: true, force: true });
   });
+
+  // The project's own Host, as the DDEV router would send it (hostname + router port).
+  const DEFAULT_HOST = 'acme.ddev.site:8443';
 
   const tokenOf = (url: string): string => new URL(url).searchParams.get('navette_login') ?? '';
   const mint = async (user?: string): Promise<string> =>
@@ -167,11 +205,15 @@ describe.skipIf(!PHP_BIN)('generated login hook (local php -S)', () => {
     await mkdir(dir, { recursive: true });
     await writeFile(path.join(dir, `${sha256(token)}.json`), JSON.stringify(content), { mode: 0o600 });
   };
-  const visit = async (query: string) => {
-    const r = await fetch(`${server.url}/index.php${query}`, { redirect: 'manual' });
-    return { status: r.status, location: r.headers.get('location'), login: r.headers.get('x-fake-login'), body: await r.text() };
+  const visit = async (query: string, host: string = DEFAULT_HOST) => {
+    const r = await rawGet(`${server.url}/index.php${query}`, host);
+    const header = (name: string): string | null => {
+      const v = r.headers[name];
+      return typeof v === 'string' ? v : Array.isArray(v) ? v[0] ?? null : null;
+    };
+    return { status: r.status, location: header('location'), login: header('x-fake-login'), body: r.body };
   };
-  const login = (token: string) => visit(`?navette_login=${encodeURIComponent(token)}`);
+  const login = (token: string, host?: string) => visit(`?navette_login=${encodeURIComponent(token)}`, host);
 
   it('passes php -l (the harness copy and the prepend writeProjectFiles wrote)', () => {
     for (const file of [prependFile, path.join(site.root, '.ddev', 'navette-prepend.php')]) {
@@ -225,6 +267,25 @@ describe.skipIf(!PHP_BIN)('generated login hook (local php -S)', () => {
     expect((await login(live)).login).toBe('2');
   });
 
+  it('(L1) does not log in with a token whose expiresAt claims to reach further than ADMIN_LOGIN_MAX_FUTURE_MS out, and still consumes it', async () => {
+    await writeToken('far-future', { hash: sha256('far-future'), expiresAt: iso(ADMIN_LOGIN_MAX_FUTURE_MS + 5_000) });
+    expect(await login('far-future')).toMatchObject({ status: 302, login: null });
+    expect(await tokenFiles()).toEqual([]);
+  });
+
+  it("(L3) acts only for the project's own Host (case-insensitive, with or without the router port); a mismatched Host never touches the token", async () => {
+    const token = await mint();
+    expect(await login(token, 'evil.example.com')).toMatchObject({ status: 200, login: null });
+    expect((await visit('', 'evil.example.com')).body).toBe('home page, init hooks: 0');
+    expect(await tokenFiles()).toEqual([`${sha256(token)}.json`]); // untouched: the hook never ran
+    // the right host, without a port, and the right host upper-cased with the router port, both work
+    expect((await login(token, 'acme.ddev.site')).login).toBe('2');
+    expect(await tokenFiles()).toEqual([]);
+    const token2 = await mint();
+    expect((await login(token2, 'ACME.DDEV.SITE:8443')).login).toBe('2');
+    expect(await tokenFiles()).toEqual([]);
+  });
+
   it('does not log in from a corrupt file or one whose stored hash is not the token’s (hash_equals)', async () => {
     await writeToken('swapped', { hash: sha256('something else'), expiresAt: iso(60_000) });
     expect(await login('swapped')).toMatchObject({ status: 302, login: null });
@@ -246,12 +307,14 @@ describe.skipIf(!PHP_BIN)('generated login hook (local php -S)', () => {
     expect((await login(token)).login).toBe('2');
   });
 
-  it('leaves the token alone when output was already sent (no cookie could be set)', async () => {
+  it('(L3) claims the token even when output already happened, though it cannot log in (headers already sent); a second use fails', async () => {
     const token = await mint();
     const r = await visit(`?navette_login=${token}&echo_first=1`);
     expect(r).toMatchObject({ status: 200, login: null });
-    expect(await tokenFiles()).toEqual([`${sha256(token)}.json`]);
-    expect((await login(token)).login).toBe('2');
+    expect(r.body.startsWith('early output')).toBe(true);
+    // claimed above headers_sent(): gone, even though no cookie could be set
+    expect(await tokenFiles()).toEqual([]);
+    expect((await login(token)).login).toBeNull();
   });
 
   it('of concurrent requests with one token, exactly one logs in', async () => {

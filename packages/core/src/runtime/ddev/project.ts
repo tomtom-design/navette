@@ -2,7 +2,7 @@ import { mkdir, readFile, copyFile } from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteFile, isNotFound } from '../../util/fs.js';
 import type { Site } from '../../types/index.js';
-import { localHostnameConfig } from './hostname.js';
+import { DDEV_SITE_TLD, defaultLocalHostname, localHostnameConfig } from './hostname.js';
 import { CONTAINER_ROOT, projectName, relativeDocroot } from './paths.js';
 import { readWpConfig, resolveDbSettings } from './wpconfig.js';
 import type { WpDbSettings } from './wpconfig.js';
@@ -82,83 +82,123 @@ export function generateIni(): string {
 /** One-click WP Admin login tokens (sites/admin-login.ts): `<root>/.ddev/<this>/<sha256 hex>.json`, never in the docroot. */
 export const ADMIN_LOGIN_DIR = 'navette-login';
 
-/** Version tag of the login hook in the generated prepend: adminLoginUrl regenerates a Navette prepend without it. */
-export const LOGIN_HOOK_MARKER = 'navette-login-hook v1';
+/**
+ * Version tag of the login hook in the generated prepend: adminLoginUrl regenerates a Navette
+ * prepend without it (refreshLoginHook now regenerates on ANY content drift, not just this marker,
+ * but it is still bumped whenever the hook's behaviour changes, for readers of the generated file).
+ */
+export const LOGIN_HOOK_MARKER = 'navette-login-hook v2';
 
 /** The token folder as the web container sees it (next to the prepend, see generateIni). */
 export const CONTAINER_ADMIN_LOGIN_DIR = `${CONTAINER_ROOT}/.ddev/${ADMIN_LOGIN_DIR}`;
+
+/** PHP refuses (and the host-side `pruneExpired` prunes) a token whose `expiresAt` claims to reach further than this past "now". */
+export const ADMIN_LOGIN_MAX_FUTURE_MS = 120_000;
+
+/**
+ * The local hostnames this project answers to: the default `<slug>.ddev.site` plus whatever
+ * `localHostnameConfig` adds to `.ddev/config.yaml` for `site.localUrl` (`additional_hostnames` /
+ * `additional_fqdns`). Baked into the generated login hook (generateLoginHook) so it only acts on
+ * `HTTP_HOST` values that are really this project's, and checked again by adminLoginUrl itself
+ * against the running site's own URL. Lowercase (DDEV hostnames always are), deduped.
+ */
+export function loginAllowedHosts(site: Pick<Site, 'slug' | 'localUrl'>): string[] {
+  const hosts = localHostnameConfig(site);
+  return [
+    ...new Set([
+      defaultLocalHostname(site.slug),
+      ...hosts.additionalHostnames.map((h) => `${h}.${DDEV_SITE_TLD}`),
+      ...hosts.additionalFqdns,
+    ]),
+  ];
+}
 
 /**
  * The WP Admin login hook of the prepend (PHP 5.6+). Registered before WordPress loads through the
  * pre-initialised hooks array (`$wp_filter[hook][priority][] = [function, accepted_args]`, turned into
  * WP_Hook objects by wp-includes/plugin.php), on `init` priority 0: users, pluggable functions and the
- * auth cookie API exist by then. Only a web request (never WP-CLI) with `?navette_login=` registers it.
+ * auth cookie API exist by then. Only a web request (never WP-CLI) with `?navette_login=` AND an
+ * `HTTP_HOST` (case-insensitively, port stripped) in `hosts` registers it: a request for another
+ * vhost sharing the same DDEV router never touches a token.
  * One file per token, `<tokenDir>/<sha256(token) hex>.json` holding `{ hash, user?, expiresAt }`: the
- * callback renames that file to `<name>.used`, and only the request whose rename succeeded goes on (of
- * concurrent requests with one token exactly one wins; concurrent unlink() is not exclusive on macOS APFS).
- * It reads and deletes the claimed copy; the host never writes that name again, so a used token cannot come
- * back. It then checks the stored hash (hash_equals:
- * the file is the one minted for this token) and the expiry, and gives the requested user (login, else
- * email) or the first administrator (lowest ID) the auth cookie. Logged in or not, the visitor is
- * redirected to /wp-admin/, where WordPress shows its normal login page to anyone without a session.
- * Any failure (missing, corrupt, used or expired token, no such user, headers already sent) only means
- * no login: nothing is ever thrown at the site.
+ * callback renames that file to `<name>.used` BEFORE checking `headers_sent()`, and only the request
+ * whose rename succeeded goes on (of concurrent requests with one token exactly one wins; concurrent
+ * unlink() is not exclusive on macOS APFS) — so a page that already produced output still consumes
+ * its token, even though it cannot log in (cookies need headers not yet sent). It reads and deletes
+ * the claimed copy; the host never writes that name again, so a used token cannot come back. It then
+ * checks the stored hash (hash_equals: the file is the one minted for this token) and the expiry — a
+ * token claiming to reach more than `ADMIN_LOGIN_MAX_FUTURE_MS` past "now" is refused like an expired
+ * one — and gives the requested user (login, else email) or the first administrator (lowest ID) the
+ * auth cookie. Logged in or not, the visitor is redirected to /wp-admin/, where WordPress shows its
+ * normal login page to anyone without a session. Any failure (missing, corrupt, used, expired or
+ * too-far-future token, no such user, headers already sent) only means no login: nothing is ever
+ * thrown at the site.
  */
-export function generateLoginHook(tokenDir: string = CONTAINER_ADMIN_LOGIN_DIR): string[] {
+export function generateLoginHook(tokenDir: string = CONTAINER_ADMIN_LOGIN_DIR, hosts: string[] = []): string[] {
+  const hostsPhp = `array(${hosts.map(phpString).join(', ')})`;
+  const maxFutureSec = ADMIN_LOGIN_MAX_FUTURE_MS / 1000;
   return [
     `// ${LOGIN_HOOK_MARKER}: one-click WP Admin login (a single-use, 60 s token from Navette).`,
     "if (getenv('IS_DDEV_PROJECT') === 'true' && PHP_SAPI !== 'cli' && isset($_GET['navette_login']) && is_string($_GET['navette_login'])) {",
-    "    $GLOBALS['wp_filter']['init'][0][] = array('accepted_args' => 0, 'function' => static function () {",
-    '        if (headers_sent()) {',
-    '            return;',
-    '        }',
-    '        try {',
-    "            $token = $_GET['navette_login'];",
-    "            $hash = ($token !== '' && strlen($token) <= 256) ? hash('sha256', $token) : '';",
-    `            $file = ${phpString(`${tokenDir}/`)} . $hash . '.json';`,
-    '            $raw = false;',
-    '            // Single use: only the request whose rename succeeds holds the token. rename() is exclusive;',
-    '            // unlink() is not (on macOS APFS, the host side of the bind mount, concurrent unlinks can all succeed).',
-    "            if ($hash !== '' && @rename($file, $file . '.used')) {",
-    "                $raw = @file_get_contents($file . '.used');",
-    "                @unlink($file . '.used');",
-    '            }',
-    '            if (is_string($raw)) {',
-    '                $entry = json_decode($raw, true);',
-    "                $valid = is_array($entry) && isset($entry['hash'], $entry['expiresAt']) && is_string($entry['hash'])",
-    "                    && is_string($entry['expiresAt']) && hash_equals($entry['hash'], $hash);",
-    "                $expires = $valid ? strtotime($entry['expiresAt']) : false;",
-    '                if ($expires !== false && $expires > time()) {',
-    "                    $login = (isset($entry['user']) && is_string($entry['user'])) ? $entry['user'] : '';",
-    "                    if ($login !== '') {",
-    "                        $user = get_user_by('login', $login);",
-    "                        if (!$user && strpos($login, '@') !== false) {",
-    "                            $user = get_user_by('email', $login);",
+    `    $navette_login_hosts = ${hostsPhp};`,
+    "    $navette_login_host = isset($_SERVER['HTTP_HOST']) && is_string($_SERVER['HTTP_HOST'])",
+    "        ? strtolower(preg_replace('/:\\d+$/', '', $_SERVER['HTTP_HOST'])) : '';",
+    '    if (in_array($navette_login_host, $navette_login_hosts, true)) {',
+    "        $GLOBALS['wp_filter']['init'][0][] = array('accepted_args' => 0, 'function' => static function () {",
+    '            try {',
+    "                $token = $_GET['navette_login'];",
+    "                $hash = ($token !== '' && strlen($token) <= 256) ? hash('sha256', $token) : '';",
+    `                $file = ${phpString(`${tokenDir}/`)} . $hash . '.json';`,
+    '                $raw = false;',
+    '                // Single use: only the request whose rename succeeds holds the token. rename() is exclusive;',
+    '                // unlink() is not (on macOS APFS, the host side of the bind mount, concurrent unlinks can all succeed).',
+    "                if ($hash !== '' && @rename($file, $file . '.used')) {",
+    "                    $raw = @file_get_contents($file . '.used');",
+    "                    @unlink($file . '.used');",
+    '                }',
+    '                // Claimed above already: a page that already sent output still consumes its token.',
+    '                if (headers_sent()) {',
+    '                    return;',
+    '                }',
+    '                if (is_string($raw)) {',
+    '                    $entry = json_decode($raw, true);',
+    "                    $valid = is_array($entry) && isset($entry['hash'], $entry['expiresAt']) && is_string($entry['hash'])",
+    "                        && is_string($entry['expiresAt']) && hash_equals($entry['hash'], $hash);",
+    '                    $now = time();',
+    "                    $expires = $valid ? strtotime($entry['expiresAt']) : false;",
+    `                    // A real token lives 60 s: refuse one claiming to reach further than ${maxFutureSec} s out.`,
+    `                    if ($expires !== false && $expires > $now && $expires <= $now + ${maxFutureSec}) {`,
+    "                        $login = (isset($entry['user']) && is_string($entry['user'])) ? $entry['user'] : '';",
+    "                        if ($login !== '') {",
+    "                            $user = get_user_by('login', $login);",
+    "                            if (!$user && strpos($login, '@') !== false) {",
+    "                                $user = get_user_by('email', $login);",
+    '                            }',
+    '                        } else {',
+    "                            $ids = get_users(array('role' => 'administrator', 'orderby' => 'ID', 'order' => 'ASC', 'number' => 1, 'fields' => 'ID'));",
+    '                            $user = $ids ? get_user_by(\'id\', (int) $ids[0]) : false;',
+    '                            if (!$user && is_multisite()) {',
+    '                                $supers = get_super_admins();',
+    "                                $user = $supers ? get_user_by('login', $supers[0]) : false;",
+    '                            }',
     '                        }',
-    '                    } else {',
-    "                        $ids = get_users(array('role' => 'administrator', 'orderby' => 'ID', 'order' => 'ASC', 'number' => 1, 'fields' => 'ID'));",
-    '                        $user = $ids ? get_user_by(\'id\', (int) $ids[0]) : false;',
-    '                        if (!$user && is_multisite()) {',
-    '                            $supers = get_super_admins();',
-    "                            $user = $supers ? get_user_by('login', $supers[0]) : false;",
+    '                        if ($user instanceof WP_User && $user->ID) {',
+    '                            wp_set_current_user($user->ID);',
+    '                            wp_set_auth_cookie($user->ID, false, is_ssl());',
     '                        }',
-    '                    }',
-    '                    if ($user instanceof WP_User && $user->ID) {',
-    '                        wp_set_current_user($user->ID);',
-    '                        wp_set_auth_cookie($user->ID, false, is_ssl());',
     '                    }',
     '                }',
+    '            } catch (\\Throwable $e) {',
+    '                // no login',
+    '            } catch (\\Exception $e) {',
+    '                // no login',
     '            }',
-    '        } catch (\\Throwable $e) {',
-    '            // no login',
-    '        } catch (\\Exception $e) {',
-    '            // no login',
-    '        }',
-    '        // Logged in or not: WP Admin (WordPress sends a visitor without a session to its login page).',
-    "        if (function_exists('wp_safe_redirect') && function_exists('admin_url') && wp_safe_redirect(admin_url()) !== false) {",
-    '            exit;',
-    '        }',
-    '    });',
+    '            // Logged in or not: WP Admin (WordPress sends a visitor without a session to its login page).',
+    "            if (function_exists('wp_safe_redirect') && function_exists('admin_url') && wp_safe_redirect(admin_url()) !== false) {",
+    '                exit;',
+    '            }',
+    '        });',
+    '    }',
     '}',
   ];
 }
@@ -168,10 +208,15 @@ export function generateLoginHook(tokenDir: string = CONTAINER_ADMIN_LOGIN_DIR):
  * site's own wp-config.php (Local: DB_HOST=localhost, root/root) works unchanged in DDEV.
  * `NAVETTE_DB_NAME` (set per command, e.g. by `ddev exec ... env NAVETTE_DB_NAME=x wp ...`)
  * redirects WordPress to another database in the same DB container (scratch copies).
- * It also carries the one-click WP Admin login hook (generateLoginHook). Tests only: `loginHook: false`
- * gives the prepend of before the hook, `loginTokenDir` another token folder.
+ * It also carries the one-click WP Admin login hook (generateLoginHook), restricted to `opts.loginHosts`
+ * (generateFiles passes `loginAllowedHosts(site)`; empty/omitted here means the hook never matches any
+ * `HTTP_HOST`). Tests only: `loginHook: false` gives the prepend of before the hook, `loginTokenDir`
+ * another token folder.
  */
-export function generatePrepend(db: WpDbSettings, opts: { loginHook?: boolean; loginTokenDir?: string } = {}): string {
+export function generatePrepend(
+  db: WpDbSettings,
+  opts: { loginHook?: boolean; loginTokenDir?: string; loginHosts?: string[] } = {},
+): string {
   return [
     '<?php',
     `// ${GENERATED_MARKER}. Do not edit; see .ddev/navette.json.`,
@@ -190,7 +235,7 @@ export function generatePrepend(db: WpDbSettings, opts: { loginHook?: boolean; l
     "    define('DB_HOST', 'db');",
     '    unset($navette_db);',
     '}',
-    ...(opts.loginHook === false ? [] : generateLoginHook(opts.loginTokenDir)),
+    ...(opts.loginHook === false ? [] : generateLoginHook(opts.loginTokenDir, opts.loginHosts)),
     '',
   ].join('\n');
 }
@@ -199,18 +244,22 @@ export function generatePrepend(db: WpDbSettings, opts: { loginHook?: boolean; l
  * Give an existing project the current login hook. Only `writeProjectFiles` (configure: new site, adopt,
  * runtime edits) writes the prepend, and `start` does not call it, so a project configured before the hook
  * existed lacks it. PHP reads the prepend on every request: once rewritten, a running site uses it.
- * - `current`: the prepend already has this version of the hook (left as is);
- * - `refreshed`: a Navette prepend (GENERATED_MARKER) without it, regenerated whole from the site's data
- *   with the generator writeProjectFiles uses (generateFiles), written atomically;
+ * - `current`: the prepend already matches what `generateFiles` would write today (left as is);
+ * - `refreshed`: a Navette prepend (GENERATED_MARKER) that differs — missing the hook entirely, an
+ *   older hook version, or a stale baked-in host list (e.g. `site.localUrl`'s hostname changed) —
+ *   regenerated whole from the site's data with the generator writeProjectFiles uses (generateFiles),
+ *   written atomically;
  * - `foreign`: no prepend, or one Navette did not write: left alone.
- * Throws only when reading the site's files or the write fails.
+ * Also keeps `.ddev/.gitignore`'s Navette-managed block up to date (ensureDdevGitignore), for both
+ * `current` and `refreshed`. Throws only when reading the site's files or the write fails.
  */
 export async function refreshLoginHook(site: Site): Promise<'current' | 'refreshed' | 'foreign'> {
   const file = path.join(site.root, '.ddev', 'navette-prepend.php');
   const current = await readIfExists(file);
   if (current === undefined || !current.includes(GENERATED_MARKER)) return 'foreign';
-  if (current.includes(`// ${LOGIN_HOOK_MARKER}:`)) return 'current';
+  await ensureDdevGitignore(site.root);
   const { prependPhp } = await generateFiles(site);
+  if (current === prependPhp) return 'current';
   await atomicWriteFile(file, prependPhp, { mode: 0o644, dirMode: 0o755 });
   return 'refreshed';
 }
@@ -227,7 +276,50 @@ export async function generateFiles(site: Site, now: Date = new Date()): Promise
     warnings: db.warnings,
   };
   if (info.tablePrefix !== undefined) meta.tablePrefix = info.tablePrefix;
-  return { configYaml: generateConfigYaml(site), iniFile: generateIni(), prependPhp: generatePrepend(db), meta };
+  return {
+    configYaml: generateConfigYaml(site),
+    iniFile: generateIni(),
+    prependPhp: generatePrepend(db, { loginHosts: loginAllowedHosts(site) }),
+    meta,
+  };
+}
+
+const DDEV_GITIGNORE_BEGIN = '# navette:begin';
+const DDEV_GITIGNORE_END = '# navette:end';
+
+/** The Navette-managed block of `.ddev/.gitignore` (ensureDdevGitignore): never git the login token folder or the generated prepend. */
+function ddevGitignoreBlockLines(): string[] {
+  return [
+    DDEV_GITIGNORE_BEGIN,
+    '# Generated by Navette: WP Admin login tokens and the generated prepend, never meant for git.',
+    `/${ADMIN_LOGIN_DIR}/`,
+    '/navette-prepend.php',
+    DDEV_GITIGNORE_END,
+  ];
+}
+
+/**
+ * Idempotently keep `.ddev/.gitignore`'s Navette-managed block (marked `# navette:begin` /
+ * `# navette:end`) current: creates the file if missing, rewrites only the block wherever it is
+ * (appending it when absent), and leaves every other line, and its order, untouched. Called by
+ * `writeProjectFiles` and `refreshLoginHook`. A no-op write (content unchanged) never touches the file.
+ */
+export async function ensureDdevGitignore(root: string): Promise<void> {
+  const file = path.join(root, '.ddev', '.gitignore');
+  const existing = await readIfExists(file);
+  const lines = existing === undefined ? [] : existing.split('\n');
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  const begin = lines.findIndex((l) => l.trim() === DDEV_GITIGNORE_BEGIN);
+  const end = lines.findIndex((l) => l.trim() === DDEV_GITIGNORE_END);
+  const block = ddevGitignoreBlockLines();
+  const next = begin !== -1 && end !== -1 && end > begin
+    ? [...lines.slice(0, begin), ...block, ...lines.slice(end + 1)]
+    : lines.length === 0
+      ? block
+      : [...lines, '', ...block];
+  const content = `${next.join('\n')}\n`;
+  if (content === existing) return;
+  await atomicWriteFile(file, content, { mode: 0o644, dirMode: 0o755 });
 }
 
 async function readIfExists(file: string): Promise<string | undefined> {
@@ -279,6 +371,7 @@ export async function writeProjectFiles(site: Site, now: Date = new Date()): Pro
   await put(configPath, files.configYaml);
   await put(path.join(ddevDir, 'php', 'navette.ini'), files.iniFile);
   await put(path.join(ddevDir, 'navette-prepend.php'), files.prependPhp);
+  await ensureDdevGitignore(site.root);
 
   // navette.json: keep generatedAt when the rest is unchanged, so the file is stable across runs;
   // always keep adoptedAt (the "set up" marker, see markProjectAdopted).

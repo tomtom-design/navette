@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  ADMIN_LOGIN_MAX_FUTURE_MS,
   ADMIN_LOGIN_TTL_MS,
   adminLoginDir,
   adminLoginUrl,
@@ -17,9 +18,11 @@ import {
   generateFiles,
   generatePrepend,
   GENERATED_MARKER,
+  loginAllowedHosts,
   LOGIN_HOOK_MARKER,
   normalizeSelectedPaths,
   parseAdminUsers,
+  refreshLoginHook,
   resolveDbSettings,
   readWpConfig,
   selectPaths,
@@ -122,23 +125,46 @@ describe('adminLoginUrl', () => {
   });
 
   it("uses the runtime's URL, else site.localUrl (as Open Site does)", async () => {
-    const custom = await adminLoginUrl(site, { dataDir: base, runtime: running('https://acme.test:8443') });
-    expect(custom.url.startsWith('https://acme.test:8443/?navette_login=')).toBe(true);
+    // a different port on the same project hostname proves the runtime's own URL wins
+    const custom = await adminLoginUrl(site, { dataDir: base, runtime: running('https://acme.ddev.site:9999') });
+    expect(custom.url.startsWith('https://acme.ddev.site:9999/?navette_login=')).toBe(true);
     const fallback = await adminLoginUrl(site, { dataDir: base, runtime: running() });
     expect(fallback.url.startsWith('https://acme.ddev.site:8443/?navette_login=')).toBe(true);
   });
 
-  it('is unavailable unless the site is a running Navette DDEV site served over https', async () => {
+  it('is unavailable unless the site is a running Navette DDEV site served over https, on one of its own DDEV hosts', async () => {
     const stopped = { status: () => Promise.resolve<RuntimeSiteStatus>({ state: 'stopped' }) };
     const failing = { status: () => Promise.reject(new Error('docker down')) };
     await expect(adminLoginUrl(site, { dataDir: base, runtime: stopped })).rejects.toMatchObject({ code: 'ADMIN_LOGIN_UNAVAILABLE', message: expect.stringMatching(/not running/) });
     await expect(adminLoginUrl(site, { dataDir: base, runtime: failing })).rejects.toMatchObject({ code: 'ADMIN_LOGIN_UNAVAILABLE' });
     await expect(adminLoginUrl(site, { dataDir: base, runtime: running('http://acme.ddev.site:8080') })).rejects.toMatchObject({ code: 'ADMIN_LOGIN_UNAVAILABLE' });
+    // (L3) a URL whose host isn't one of this project's DDEV hosts is refused, even though it is https
+    await expect(adminLoginUrl(site, { dataDir: base, runtime: running('https://evil.example.com:8443') })).rejects.toMatchObject({ code: 'ADMIN_LOGIN_UNAVAILABLE' });
+    expect(await names()).toEqual([]);
 
     const bare = makeSite(path.join(base, 'bare'), path.join(base, 'bare', 'public'));
     await expect(adminLoginUrl(bare, { dataDir: base, runtime: running() })).rejects.toMatchObject({ code: 'ADMIN_LOGIN_UNAVAILABLE', message: expect.stringMatching(/not set up/) });
     await expect(stat(adminLoginDir(bare))).rejects.toThrow();
     await expect(stat(adminLoginDir(site))).rejects.toThrow();
+  });
+
+  it('loginAllowedHosts: the default <slug>.ddev.site plus whatever localUrl adds (additional_hostnames / additional_fqdns)', () => {
+    expect(loginAllowedHosts(site)).toEqual(['acme.ddev.site']);
+    expect(loginAllowedHosts({ slug: 'acme', localUrl: 'https://other.acme.ddev.site:8443' })).toEqual(['acme.ddev.site', 'other.acme.ddev.site']);
+    expect(loginAllowedHosts({ slug: 'acme', localUrl: 'https://acme.test:8443' })).toEqual(['acme.ddev.site', 'acme.test']);
+  });
+
+  it('prunes a token file whose expiresAt claims to reach past ADMIN_LOGIN_MAX_FUTURE_MS, same as PHP refuses it', async () => {
+    const dir = adminLoginDir(site);
+    await mkdir(dir, { recursive: true });
+    const farFuture = sha256('far-future');
+    await writeFile(
+      path.join(dir, `${farFuture}.json`),
+      JSON.stringify({ hash: farFuture, expiresAt: new Date(NOW.getTime() + ADMIN_LOGIN_MAX_FUTURE_MS + 5_000).toISOString() }),
+      { mode: 0o600 },
+    );
+    const token = tokenOf((await adminLoginUrl(site, { dataDir: base, runtime: running(), now: () => NOW })).url);
+    expect(await names()).toEqual([path.basename(tokenFile(token))]);
   });
 
   it('fails with ADMIN_LOGIN_FAILED when the token file cannot be written (and never says the token)', async () => {
@@ -163,6 +189,23 @@ describe('adminLoginUrl', () => {
     const { mtimeMs } = await stat(prepend);
     await adminLoginUrl(site, { dataDir: base, runtime: running() });
     expect((await stat(prepend)).mtimeMs).toBe(mtimeMs);
+  });
+
+  it("refreshLoginHook regenerates the prepend when its baked-in host list is stale (site.localUrl's hostname changed)", async () => {
+    const prepend = path.join(site.root, '.ddev', 'navette-prepend.php');
+    const before = await readFile(prepend, 'utf8');
+    expect(before).toContain("array('acme.ddev.site')");
+
+    // same root, a site.localUrl that now adds a hostname (as if the site had been reconfigured)
+    const movedHost: Site = { ...site, localUrl: 'https://acme.test:8443' };
+    expect(await refreshLoginHook(movedHost)).toBe('refreshed');
+    const after = await readFile(prepend, 'utf8');
+    expect(after).not.toBe(before);
+    expect(after).toContain("array('acme.ddev.site', 'acme.test')");
+
+    // baked-in list now matches: a second call is a no-op
+    expect(await refreshLoginHook(movedHost)).toBe('current');
+    expect(await readFile(prepend, 'utf8')).toBe(after);
   });
 
   it('refuses (ADMIN_LOGIN_UNAVAILABLE) a prepend that is not Navette’s, or none, and leaves it alone', async () => {
@@ -263,5 +306,42 @@ describe('the token file and the prepend are never synced', () => {
     expect(path.relative(site.docroot, adminLoginDir(site)).startsWith('..')).toBe(true);
     expect(() => normalizeSelectedPaths([`../../.ddev/navette-login/${'a'.repeat(64)}.json`])).toThrow(/relative to the docroot/);
     expect(() => new LocalTreeFs(site.docroot).abs('../../.ddev/navette-prepend.php')).toThrow(/Unsafe relative path/);
+  });
+});
+
+describe('.ddev/.gitignore (L7: never git the login token folder or the generated prepend)', () => {
+  const gitignorePath = (): string => path.join(site.root, '.ddev', '.gitignore');
+
+  it('writeProjectFiles creates it with the Navette-managed block', async () => {
+    const text = await readFile(gitignorePath(), 'utf8');
+    expect(text).toMatch(/^# navette:begin\n[\s\S]*\/navette-login\/\n\/navette-prepend\.php\n# navette:end\n$/);
+  });
+
+  it('is idempotent: writing again (writeProjectFiles or refreshLoginHook) does not touch the file', async () => {
+    const before = await stat(gitignorePath());
+    await writeProjectFiles(site);
+    expect((await stat(gitignorePath())).mtimeMs).toBe(before.mtimeMs);
+    await adminLoginUrl(site, { dataDir: base, runtime: running() });
+    expect((await stat(gitignorePath())).mtimeMs).toBe(before.mtimeMs);
+  });
+
+  it("preserves the user's own lines, wherever the Navette block sits, and rewrites only that block", async () => {
+    await writeFile(gitignorePath(), 'node_modules/\n# navette:begin\nold stuff\n# navette:end\n*.log\n');
+    await writeProjectFiles(site);
+    const text = await readFile(gitignorePath(), 'utf8');
+    expect(text).toBe(
+      ['node_modules/', '# navette:begin', '# Generated by Navette: WP Admin login tokens and the generated prepend, never meant for git.', '/navette-login/', '/navette-prepend.php', '# navette:end', '*.log', ''].join(
+        '\n',
+      ),
+    );
+  });
+
+  it('creates the block (appended) in a .gitignore that lacked it, keeping the existing lines', async () => {
+    await writeFile(gitignorePath(), 'README-only.txt\n');
+    await adminLoginUrl(site, { dataDir: base, runtime: running() });
+    const text = await readFile(gitignorePath(), 'utf8');
+    expect(text.startsWith('README-only.txt\n')).toBe(true);
+    expect(text).toContain('# navette:begin');
+    expect(text).toContain('# navette:end');
   });
 });

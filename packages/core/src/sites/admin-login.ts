@@ -15,7 +15,7 @@ import { z } from 'zod';
 import { NavetteError } from '../errors.js';
 import { CancelledError } from '../jobs/index.js';
 import type { JobContext } from '../jobs/index.js';
-import { ADMIN_LOGIN_DIR, refreshLoginHook } from '../runtime/ddev/project.js';
+import { ADMIN_LOGIN_DIR, ADMIN_LOGIN_MAX_FUTURE_MS, loginAllowedHosts, refreshLoginHook } from '../runtime/ddev/project.js';
 import { DdevRuntime, siteSetupState } from '../runtime/ddev/runtime.js';
 import type { RuntimeProvider } from '../runtime/types.js';
 import type { Site } from '../types/index.js';
@@ -74,7 +74,9 @@ const TOKEN_LEFTOVER_RE = /^(?:\.[0-9a-f]{64}\.json\.\d+\.[0-9a-f]+\.tmp|[0-9a-f
 /**
  * Remove expired token files, best effort. A file whose expiry can't be read (or a leftover temp or
  * claimed file) counts as expired once it is older than the TTL. Live files are never touched, and a file is never
- * rewritten: a used token (its file unlinked by PHP) cannot come back.
+ * rewritten: a used token (its file unlinked by PHP) cannot come back. Same cap as the PHP hook
+ * (ADMIN_LOGIN_MAX_FUTURE_MS): a stored `expiresAt` claiming to reach further than that past `nowMs`
+ * is never trusted either, and is pruned right away.
  */
 async function pruneExpired(dir: string, nowMs: number): Promise<void> {
   const names = await readdir(dir).catch(() => [] as string[]);
@@ -98,6 +100,7 @@ async function pruneExpired(dir: string, nowMs: number): Promise<void> {
         if (!st) return;
         expiresMs = st.mtimeMs + ADMIN_LOGIN_TTL_MS;
       }
+      if (expiresMs - nowMs > ADMIN_LOGIN_MAX_FUTURE_MS) expiresMs = nowMs - 1;
       if (expiresMs <= nowMs) await unlink(file).catch(() => undefined);
     }),
   );
@@ -121,6 +124,11 @@ async function runningSiteUrl(site: Site, runtime: Pick<RuntimeProvider, 'status
     throw unavailable(site, 'its local URL is not valid');
   }
   if (url.protocol !== 'https:') throw unavailable(site, 'its local URL is not https');
+  // Same allowlist the generated hook checks HTTP_HOST against (L3 hardening): never mint a token
+  // for, or claim to serve from, a host that isn't really this project's.
+  if (!loginAllowedHosts(site).includes(url.hostname.toLowerCase())) {
+    throw unavailable(site, 'its local URL is not one of this project\'s DDEV hosts');
+  }
   return url;
 }
 
