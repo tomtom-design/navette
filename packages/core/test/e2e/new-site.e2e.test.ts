@@ -124,10 +124,24 @@ describe.skipIf(!E2E)('new site e2e: blank WordPress in DDEV', () => {
     // WordPress stores the title esc_html()'d
     expect(await wp(['option', 'get', 'blogname'])).toBe(name.replace(/'/g, '&#039;').replace(/"/g, '&quot;'));
     expect(await wp(['option', 'get', 'home'])).toBe(res.url);
-    expect(await wp(['option', 'get', 'WPLANG'])).toBe('fr_FR');
     const home = await curl(res.url);
     expect(home.code).toBe(200);
+
+    // T83: WordPress.org may or may not have published French's core language pack for whatever is
+    // "latest" today — either way the site is always the newest WordPress, always in the registry, and
+    // WPLANG is always fr_FR (so a later update can pick up a pack that was not there yet); only whether
+    // the pack is actually installed (home page truly in French vs just the lang attribute) differs.
+    expect(await wp(['option', 'get', 'WPLANG'])).toBe('fr_FR');
     expect(home.body).toContain('lang="fr-FR"');
+    if (res.warnings.length === 0) {
+      // the pack was available: fully installed and active
+      const languages = JSON.parse(await wp(['language', 'core', 'list', '--format=json'])) as Array<{ language: string; status: string }>;
+      expect(languages).toEqual(expect.arrayContaining([expect.objectContaining({ language: 'fr_FR', status: 'active' })]));
+    } else {
+      // not published yet (or any other failure installing it): kept, English, one documented warning
+      expect(res.warnings).toHaveLength(1);
+      expect(res.warnings[0]).toMatch(/French \(France\)|fr_FR/);
+    }
 
     // stdin reaches WP-CLI byte for byte (the path the password takes)
     const echoed = await local.wp(['eval', 'echo "SHA:" . sha1(rtrim(fgets(STDIN), "\\n"));'], ctx, { input: `${password}\n` });

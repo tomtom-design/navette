@@ -2,20 +2,25 @@
  * New site (contract: .teams/shared/CONTRACTS.md#new-site): a site created from scratch in
  * `<sitesRoot>/<folderName>/` (Local layout `app/public` + `app/sql`) running in DDEV, either
  *
- *   blank        wp core download (locale / version) + wp core install (admin user / email / password), or
+ *   blank        wp core download (en_US, latest or a given version) + wp core install (admin user /
+ *                email / password) + wp language core install <locale> --activate when locale != en_US
+ *                (never a download with --locale: WordPress.org's localized package lags its en_US
+ *                one, T83), or
  *   environment  the same blank skeleton (placeholder install) + a FULL pull of the environment
  *                (files + database) through the sync engine, with a pull's safety (plan, local snapshot).
  *
  * `planNewSite` is read-only. `createSite` is the `site.create` job body: the site is added to the
  * registry only once everything succeeded; a failure or cancel removes the DDEV project and the
  * folders this job created, and nothing else. Verify (home page answers 2xx/3xx) is fatal for a blank
- * site only: a clone whose pull completed is registered and kept, with a warning in the result.
+ * site only: a clone whose pull completed is registered and kept, with a warning in the result. A
+ * blank site whose locale has no language pack yet is also only a warning (`result.warnings`): the
+ * site is kept, installed in English, with its WPLANG set so a later update installs the real pack.
  *
  * The admin password is a job secret: it never appears in argv (it reaches `wp core install
  * --prompt=admin_password` on stdin), in the plan, in the result or in logs.
  */
 import { randomBytes } from 'node:crypto';
-import { lstat, mkdir, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -41,6 +46,7 @@ import type { RemoteSiteInfo, Transport } from '../transports/types.js';
 import { IdSchema, MAJOR_MINOR_RE, SLUG_RE } from '../types/common.js';
 import { EnvironmentSchema, environmentNeedsInstall, SiteSchema } from '../types/site.js';
 import type { Environment, Runtime, Site } from '../types/site.js';
+import { ExecError } from '../util/exec.js';
 import { newId } from '../util/ids.js';
 import { expandHome, isPathInside } from '../util/paths.js';
 
@@ -460,35 +466,105 @@ export function newSiteWpConfig(tablePrefix = 'wp_'): string {
 
 const errText = (err: unknown): string => (err instanceof Error ? (err.message.split('\n')[0] ?? '') : String(err));
 
-async function downloadCore(local: LocalTarget, ctx: JobContext, o: { locale: string; version: string }): Promise<void> {
-  ctx.info(`downloading WordPress ${o.version} (${o.locale}) from wordpress.org`);
-  await local.wp(['core', 'download', `--locale=${o.locale}`, ...(o.version === 'latest' ? [] : [`--version=${o.version}`])], ctx, {
+/**
+ * Always `en_US`: WordPress.org publishes a release's full localized package later than its (much
+ * lighter) translation files, so downloading the target locale directly can fail for weeks on a brand
+ * new version (T83) — and we never want to fall back to an older version just to get one. The target
+ * locale (if any) is installed afterwards with `activateLocale`, against the newest WordPress either way.
+ */
+async function downloadCore(local: LocalTarget, ctx: JobContext, o: { version: string }): Promise<void> {
+  ctx.info(`downloading WordPress ${o.version} (en_US) from wordpress.org`);
+  await local.wp(['core', 'download', '--locale=en_US', ...(o.version === 'latest' ? [] : [`--version=${o.version}`])], ctx, {
     timeoutMs: 15 * 60_000,
   });
 }
 
-/** `wp core install`, the password on stdin (`--prompt=admin_password`): never in argv. */
+/** `wp core install`, the password on stdin (`--prompt=admin_password`): never in argv. Always en_US;
+ * a non-English locale is installed and activated afterwards (`activateLocale`). */
 async function installCore(
   local: LocalTarget,
   ctx: JobContext,
-  o: { url: string; title: string; admin: { user: string; email: string; password: string }; locale: string },
+  o: { url: string; title: string; admin: { user: string; email: string; password: string } },
 ): Promise<void> {
   ctx.addSecret(o.admin.password);
   await local.wp(
-    [
-      'core',
-      'install',
-      `--url=${o.url}`,
-      `--title=${o.title}`,
-      `--admin_user=${o.admin.user}`,
-      `--admin_email=${o.admin.email}`,
-      '--skip-email',
-      ...(o.locale === 'en_US' ? [] : [`--locale=${o.locale}`]),
-      '--prompt=admin_password',
-    ],
+    ['core', 'install', `--url=${o.url}`, `--title=${o.title}`, `--admin_user=${o.admin.user}`, `--admin_email=${o.admin.email}`, '--skip-email', '--prompt=admin_password'],
     ctx,
     { input: `${o.admin.password}\n`, timeoutMs: 5 * 60_000 },
   );
+}
+
+/** First line of `err`, or the ExecError's captured stderr when there is one (more than the single
+ * line `errText` below keeps, which is what we need to recognize "no language pack yet"). */
+function errStderr(err: unknown): string {
+  if (err instanceof ExecError) return err.result?.stderr ?? errText(err);
+  return errText(err);
+}
+
+/**
+ * `wp language core list --format=json`'s `english_name` for `locale`, or `locale` itself when the
+ * list can't be read or doesn't have it (offline, or a locale WordPress.org doesn't know).
+ */
+async function languageEnglishName(local: LocalTarget, ctx: JobContext, locale: string): Promise<string> {
+  try {
+    const r = await local.wp(['language', 'core', 'list', '--format=json'], ctx, { timeoutMs: 60_000 });
+    const list = JSON.parse(r.stdout) as Array<{ language?: unknown; english_name?: unknown }>;
+    const found = list.find((l) => l.language === locale);
+    if (typeof found?.english_name === 'string' && found.english_name) return found.english_name;
+  } catch {
+    // offline, or a non-JSON/unexpected response: the locale code is still a fine label.
+  }
+  return locale;
+}
+
+/**
+ * `sanitize_option('WPLANG', …)` silently reverts to the old value unless the locale is already
+ * installed (has a `.mo` file) or matches a `WPLANG` constant already `define()`d in wp-config.php —
+ * so a brand new locale with no language pack yet can never be written to the option that way. Adding
+ * that `define()` first (the locale passed validation, so it is a safe PHP string literal) is what
+ * `wp option update WPLANG <locale>` needs to actually take: WordPress then keeps asking
+ * WordPress.org for that locale (background update checks) until it is published and installed.
+ * Best effort: never fatal, only logged.
+ */
+async function setLocaleAnyway(local: LocalTarget, ctx: JobContext, locale: string): Promise<void> {
+  const marker = "require_once ABSPATH . 'wp-settings.php';";
+  try {
+    const configPath = path.join(local.docroot, 'wp-config.php');
+    const content = await readFile(configPath, 'utf8');
+    const define = `define( 'WPLANG', '${locale}' );`;
+    if (content.includes(marker) && !content.includes(define)) await writeFile(configPath, content.replace(marker, `${define}\n${marker}`));
+    await local.wp(['option', 'update', 'WPLANG', locale], ctx, { timeoutMs: 60_000 });
+  } catch (err) {
+    ctx.warn(`could not set the site language to ${locale} ahead of its release: ${errText(err)}`);
+  }
+}
+
+/** Installed WordPress version (`wp core version`), for the "not published yet" warning. 'unknown' if it can't be read. */
+async function coreVersion(local: LocalTarget, ctx: JobContext): Promise<string> {
+  const r = await local.wp(['core', 'version'], ctx, { timeoutMs: 60_000 }).catch(() => undefined);
+  return r?.stdout.trim().split('\n').pop()?.trim() || 'unknown';
+}
+
+/**
+ * Installs and activates `locale`'s core language pack (a no-op for `en_US`). Never fatal: WordPress.org
+ * may not have published this release's pack yet (T83), or the install may fail for any other reason
+ * (network…) — either way the site stays installed and working in English, the locale is still set
+ * (`setLocaleAnyway`) so a later update picks up the real pack, and the caller gets one warning.
+ */
+async function activateLocale(local: LocalTarget, ctx: JobContext, locale: string): Promise<string | undefined> {
+  if (locale === 'en_US') return undefined;
+  try {
+    await local.wp(['language', 'core', 'install', locale, '--activate'], ctx, { timeoutMs: 5 * 60_000 });
+    return undefined;
+  } catch (err) {
+    const name = await languageEnglishName(local, ctx, locale);
+    await setLocaleAnyway(local, ctx, locale);
+    if (/not available/i.test(errStderr(err))) {
+      const version = await coreVersion(local, ctx);
+      return `${name} translation not available yet for WordPress ${version}; WordPress will update it when it's published`;
+    }
+    return `could not install the ${name} language pack (${errText(err)}); the site is set up in English for now`;
+  }
 }
 
 /**
@@ -632,13 +708,21 @@ async function create(
     });
     site = { ...site, localUrl: url };
     const local = opts.localTarget?.(site) ?? opts.runtime.localTarget(site);
+    const warnings: string[] = [];
 
     if (src.kind === 'blank') {
       const locale = src.locale ?? 'en_US';
-      await step('download', () => downloadCore(local, ctx, { locale, version: src.wpVersion ?? 'latest' }));
+      await step('download', () => downloadCore(local, ctx, { version: src.wpVersion ?? 'latest' }));
       await step('install', async () => {
-        await installCore(local, ctx, { url, title: r.name, admin: src.admin, locale });
+        await installCore(local, ctx, { url, title: r.name, admin: src.admin });
         ctx.info(`WordPress installed at ${url} (admin user: ${src.admin.user})`);
+        const warning = await activateLocale(local, ctx, locale);
+        if (warning) {
+          warnings.push(warning);
+          ctx.warn(warning);
+        } else if (locale !== 'en_US') {
+          ctx.info(`WordPress language set to ${locale}`);
+        }
       });
     } else {
       const environment = env!;
@@ -647,9 +731,9 @@ async function create(
         // The sync engine pulls into a working WordPress: install a placeholder (same version as the
         // remote when it is a release), which the full pull then replaces (files with --delete, database).
         const version = remote?.wpVersion && /^\d+\.\d+(?:\.\d+)?$/.test(remote.wpVersion) ? remote.wpVersion : 'latest';
-        await downloadCore(local, ctx, { locale: 'en_US', version });
+        await downloadCore(local, ctx, { version });
         const placeholder = { user: 'navette-placeholder', email: 'placeholder@example.invalid', password: randomString(32, SALT_CHARS) };
-        await installCore(local, ctx, { url, title: r.name, admin: placeholder, locale: 'en_US' });
+        await installCore(local, ctx, { url, title: r.name, admin: placeholder });
         ctx.info(`placeholder WordPress installed: the pull from ${environment.name} replaces its files and database`);
 
         const session = new SyncSession({
@@ -672,7 +756,6 @@ async function create(
       });
     }
 
-    const warnings: string[] = [];
     await step('verify', async () => {
       const deadline = Date.now() + (opts.verifyTimeoutMs ?? 120_000);
       for (;;) {

@@ -67,9 +67,23 @@ interface Call {
 
 /**
  * DDEV mock: `ddev list` returns `projects`, Docker is up, `describe` says running at `url`, curl answers `http`.
- * `fail` makes the first call whose argv contains it throw; `cancelOn` cancels the current job there.
+ * `fail` makes the first call whose argv contains it throw (message `failMessage`, default `"<fail> failed"`);
+ * `cancelOn` cancels the current job there. `languageList` answers `wp language core list --format=json`.
  */
-function ddevMock(o: { projects?: unknown[]; url?: string; state?: string; http?: string; fail?: string; listFails?: boolean; cancelOn?: string; onCall?: (c: Call) => void } = {}) {
+function ddevMock(
+  o: {
+    projects?: unknown[];
+    url?: string;
+    state?: string;
+    http?: string;
+    fail?: string;
+    failMessage?: string;
+    listFails?: boolean;
+    cancelOn?: string;
+    languageList?: Array<{ language: string; english_name: string }>;
+    onCall?: (c: Call) => void;
+  } = {},
+) {
   const calls: Call[] = [];
   let failed = false;
   const fn: ExecFn = (cmd, args = [], opts: ExecOptions = {}) => {
@@ -86,13 +100,15 @@ function ddevMock(o: { projects?: unknown[]; url?: string; state?: string; http?
     if (o.cancelOn && joined.includes(o.cancelOn)) currentJob?.cancel();
     if (o.fail && !failed && joined.includes(o.fail)) {
       failed = true;
-      return Promise.reject(new Error(`${o.fail} failed`));
+      return Promise.reject(new Error(o.failMessage ?? `${o.fail} failed`));
     }
     if (cmd === 'curl') return ok(o.http ?? '200');
     if (args[0] === 'list') return o.listFails ? Promise.reject(new Error('ddev not installed')) : ok(envelope(o.projects ?? []));
     if (args[0] === 'describe') return ok(envelope({ name: 'acme', status: o.state ?? 'running', httpsurl: o.url ?? URL_8443 }));
     // `ddev start` decides: exit 0 = running, URL from the line it prints last
     if (args[0] === 'start') return ok(reachedAt(o.url ?? URL_8443));
+    if (joined.includes('language core list')) return ok(JSON.stringify(o.languageList ?? []));
+    if (joined.includes('core version')) return ok('6.8\n');
     return ok('');
   };
   return { calls, fn };
@@ -296,15 +312,19 @@ describe('createSite: blank WordPress (mocked DDEV)', () => {
     const ddev = mock.calls.filter((c) => c.cmd === '/bin/ddev' && c.args[0] !== 'list');
     for (const c of ddev) expect(c.cwd).toBe(root);
     const download = ddev.find((c) => c.args.includes('download'))!;
-    expect(download.args).toEqual(['exec', '--raw', '-d', '/var/www/html/app/public', '--', 'wp', 'core', 'download', '--locale=fr_FR', '--version=6.7']);
+    // always en_US, whatever the target locale (WordPress.org's localized package can lag, T83)
+    expect(download.args).toEqual(['exec', '--raw', '-d', '/var/www/html/app/public', '--', 'wp', 'core', 'download', '--locale=en_US', '--version=6.7']);
     const install = ddev.find((c) => c.args.join(' ').includes('core') && c.args.join(' ').includes('install'))!;
     // stdin is only forwarded without --raw: one bash word list, every argument single-quoted
     expect(install.args.slice(0, 3)).toEqual(['exec', '-d', '/var/www/html/app/public']);
     expect(install.args[3]).toBe(
       "'wp' 'core' 'install' '--url=https://acme.ddev.site:8443' '--title=Acme Corp' '--admin_user=boss' " +
-        "'--admin_email=boss@example.com' '--skip-email' '--locale=fr_FR' '--prompt=admin_password'",
+        "'--admin_email=boss@example.com' '--skip-email' '--prompt=admin_password'",
     );
     expect(install.input).toBe(`${PASSWORD}\n`);
+    // the locale is installed and activated separately, after the (always en_US) install
+    const language = ddev.find((c) => c.args.includes('language'))!;
+    expect(language.args).toEqual(['exec', '--raw', '-d', '/var/www/html/app/public', '--', 'wp', 'language', 'core', 'install', 'fr_FR', '--activate']);
     expect(mock.calls.find((c) => c.cmd === 'curl')?.args).toContain('acme.ddev.site:8443:127.0.0.1');
 
     // the password: only ever on stdin
@@ -320,6 +340,53 @@ describe('createSite: blank WordPress (mocked DDEV)', () => {
     expect(await registry.requireSite('acme-corp')).toEqual(result.site);
     expect(await readFile(registry.filePath, 'utf8')).not.toContain('Pa55');
     expect(await siteSetupState(result.site)).toBe('set-up');
+  });
+
+  it('en_US (the default): no language install call at all', async () => {
+    const input = blankInput(); // no locale given: defaults to en_US
+    const mock = ddevMock();
+    const r = await run(await plan(input), input, mock.fn);
+    expect(r.snap.status).toBe('succeeded');
+    expect(r.job.result?.warnings).toEqual([]);
+    expect(mock.calls.some((c) => c.args.includes('language'))).toBe(false);
+  });
+
+  it("a locale with no language pack yet for this WordPress version: kept in English, one warning, WPLANG set anyway so updates pick it up", async () => {
+    const input = blankInput({ source: { kind: 'blank', locale: 'fr_FR', admin: { user: 'admin', email: 'admin@example.com', password: PASSWORD } } });
+    const p = await plan(input);
+    const mock = ddevMock({
+      fail: 'language',
+      failMessage: "Warning: Language 'fr_FR' not available.\nError: Language not installed.",
+      languageList: [{ language: 'fr_FR', english_name: 'French (France)' }],
+    });
+    const r = await run(p, input, mock.fn);
+
+    expect(r.snap.status).toBe('succeeded'); // never fatal for a blank site
+    expect(r.failedTitle).toBeUndefined();
+    const result = r.job.result!;
+    expect(result.warnings).toEqual(["French (France) translation not available yet for WordPress 6.8; WordPress will update it when it's published"]);
+    const warned = r.events.flatMap((e) => (e.type === 'log' && e.level === 'warn' ? [e.message] : []));
+    expect(warned).toContain(result.warnings[0]);
+
+    // WPLANG set anyway: the sanitize_option() guard is bypassed with a WPLANG constant in wp-config.php
+    const cfg = await readFile(path.join(sitesRoot, 'acme-corp', 'app', 'public', 'wp-config.php'), 'utf8');
+    expect(cfg).toContain("define( 'WPLANG', 'fr_FR' );");
+    expect(mock.calls.some((c) => c.args.join(' ').includes("option update WPLANG fr_FR"))).toBe(true);
+    expect(await registry.requireSite('acme-corp')).toEqual(result.site); // kept and registered, like any blank site that installs fine
+  });
+
+  it('any other failure of the language install (network…) is only a warning too, locale set anyway', async () => {
+    const input = blankInput({ source: { kind: 'blank', locale: 'fr_FR', admin: { user: 'admin', email: 'admin@example.com', password: PASSWORD } } });
+    const p = await plan(input);
+    const mock = ddevMock({ fail: 'language', failMessage: 'cURL error 6: Could not resolve host' });
+    const r = await run(p, input, mock.fn);
+
+    expect(r.snap.status).toBe('succeeded');
+    const result = r.job.result!;
+    // no "language core list" entry configured: falls back to the locale code as the label
+    expect(result.warnings).toEqual(['could not install the fr_FR language pack (cURL error 6: Could not resolve host); the site is set up in English for now']);
+    const cfg = await readFile(path.join(sitesRoot, 'acme-corp', 'app', 'public', 'wp-config.php'), 'utf8');
+    expect(cfg).toContain("define( 'WPLANG', 'fr_FR' );");
   });
 
   it('never logs the password, even without the job redaction', async () => {
