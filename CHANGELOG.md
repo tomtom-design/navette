@@ -11,6 +11,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - FTP environments in the app: add or edit one with host, port, user, WordPress folder and public URL. The connection is encrypted with FTPS by default, explicit or implicit (implicit usually on port 990). Files go over FTP and the database through the same temporary PHP bridge as SFTP. The password is kept as a 1Password reference or in the macOS Keychain. Test Connection checks the login, the encryption and the server's certificate, and tells you whether the folder looks like WordPress, without changing anything on the server.
 - If no certificate authority your Mac trusts vouches for an FTP server's certificate (a self-signed one, for example), Test Connection shows its fingerprint, and Navette accepts that certificate only after you check it with your host and choose Trust This Certificate. If the certificate changes later, Navette shows the one it trusted before and the new one, and connects again only after you choose Trust New Certificate.
 - Plain FTP, which sends the password and files unencrypted, is used only when you allow it explicitly for an environment that isn't protected. It is never available for a protected environment.
+- Saved logs: every pull, push, deploy, set-up, start and stop keeps its log in a file. Show Log in Recent Syncs and in the Activity window opens it, also after Navette restarts, with search, Copy All and Reveal in Finder. Navette keeps the newest 200 logs, for up to 30 days, and leaves passwords and keys out of them.
+- If you quit Navette while a pull, push, deploy or set-up is running, it asks first and names the jobs. Wait keeps them running; Cancel Jobs and Quit stops them and lets Navette clean up before it quits. Installing a downloaded update on quit waits the same way.
+
+### Changed
+- Starting a site is faster: a site that is already running answers at once, and a cold start finishes about 2 seconds sooner. Its database port, Mailpit link, versions, theme and icon fill in a moment after it starts, without a refresh.
+- If Docker isn't running when you start or stop a site, Navette opens Docker Desktop once and tries again, and tells you plainly if Docker still isn't available.
+- Site states and Docker's health refresh when you come back to Navette's window or open its menu-bar item, so a site stopped in Terminal shows as stopped. Navette also stays lighter while a sync writes its log.
+- After a pull or push to an environment that has no Site URL, Navette remembers the address WordPress reports on the server and shows it as "Read from the server at the last sync".
+
+### Fixed
+- Pulls and pushes apply only the changes the preview showed, over SFTP, FTP, SSH and WP Engine alike. They stop before changing anything when a file about to be replaced can't be backed up. Over SSH and WP Engine, files are deleted only after the uploads succeeded.
+- A pull refuses, before anything is written, files whose names would become the same file on this Mac (Logo.png and logo.png, for example). Over SFTP and FTP, the preview also warns when a remote folder is listed empty while local files would be deleted.
+- New Site always installs the latest WordPress, then the language pack. If the translation for the chosen language isn't published yet, the site is still created, in English for now, with a warning, and the language stays selected.
 
 ## [0.1.5] - 2026-12-09
 
