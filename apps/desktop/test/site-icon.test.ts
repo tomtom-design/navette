@@ -260,15 +260,19 @@ describe('resolveSiteIcon: bounded and inside the site', () => {
 describe('WordPress Site Icon through WP-CLI', () => {
   const result = (stdout: string, exitCode = 0): ExecResult => ({ command: 'wp', exitCode, signal: null, stdout, stderr: '', durationMs: 1 });
 
-  it('asks read-only commands only: the option, then the attachment’s file', async () => {
+  it('asks read-only commands only: the option, then the attachment’s file, both flagged readOnly (T79)', async () => {
     const calls: string[][] = [];
+    const flags: unknown[] = [];
     const answers: Record<string, string> = { option: 'Notice: something\n42\n', post: '2026/05/cropped-icon.png\n' };
-    const target = { wp: (args: string[]) => (calls.push(args), Promise.resolve(result(answers[args[0]!] ?? ''))) };
+    const target = {
+      wp: (args: string[], _ctx?: unknown, opts?: { readOnly?: boolean }) => (calls.push(args), flags.push(opts?.readOnly), Promise.resolve(result(answers[args[0]!] ?? ''))),
+    };
     expect(await wpSiteIconFile(target)).toBe('2026/05/cropped-icon.png');
     expect(calls).toEqual([
       ['option', 'get', 'site_icon', '--skip-plugins', '--skip-themes'],
       ['post', 'meta', 'get', '42', '_wp_attached_file', '--skip-plugins', '--skip-themes'],
     ]);
+    expect(flags).toEqual([true, true]);
   });
 
   it('no Site Icon (0) is null; a failing WP-CLI throws', async () => {

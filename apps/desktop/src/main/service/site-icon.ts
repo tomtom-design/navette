@@ -305,7 +305,8 @@ export function uploadsFile(docroot: string, relative: string): string | undefin
 export async function wpSiteIconFile(target: Pick<LocalTarget, 'wp'>, opts: { timeoutMs?: number } = {}): Promise<string | null> {
   const timeoutMs = opts.timeoutMs ?? 20_000;
   const ask = async (args: string[]): Promise<string> => {
-    const r = await target.wp([...args, '--skip-plugins', '--skip-themes'], undefined, { timeoutMs });
+    // readOnly (T79): both commands only read, so the runtime may take its faster path (`docker exec`).
+    const r = await target.wp([...args, '--skip-plugins', '--skip-themes'], undefined, { timeoutMs, readOnly: true });
     if (r.exitCode !== 0) throw new Error(`wp ${args[0]} ${args[1]} exited with ${r.exitCode}`);
     return lastLine(r.stdout);
   };

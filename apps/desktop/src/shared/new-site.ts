@@ -11,6 +11,7 @@
  * runtime code); test/new-site.test.ts keeps them equal.
  */
 import type { EnvironmentInput, NewSiteInput, NewSitePlan, NewSiteStepId, Runtime, RuntimeChoices } from '@navette/core';
+import { runtimeProblemHint } from './runtime-problem.js';
 
 export type { NewSiteInput, NewSitePlan, NewSiteResult, NewSiteSource, NewSiteStepId } from '@navette/core';
 
@@ -177,6 +178,8 @@ export function newSiteErrorHint(code: string | undefined): { hint: string; acti
       return { hint: 'Navette refused these settings. Go back and check the form.', action: 'back' };
     case 'SITE_CREATE_FAILED':
       return { hint: 'Navette removed the folder and the DDEV project this attempt created. Check Docker Desktop, then retry.' };
+    case 'DOCKER_NOT_RUNNING':
+      return { hint: runtimeProblemHint(code)! };
     case 'SSH_CONNECT_FAILED':
       return { hint: 'Navette could not connect to the environment. Check the host, the user and the SSH key, then retry.', action: 'back' };
     case 'SSH_IDENTITY_MISSING':

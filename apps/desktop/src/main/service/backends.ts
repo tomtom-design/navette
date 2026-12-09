@@ -42,8 +42,12 @@ import type {
 import type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from './ftp-core.js';
 import type { BackendKind } from '../../shared/types.js';
 
-/** The part of core's RuntimeProvider the desktop uses (DdevRuntime satisfies it as is). */
-export type RuntimeBackend = Pick<RuntimeProvider, 'health' | 'status' | 'statusAll' | 'start' | 'stop' | 'restart'> & {
+/**
+ * The part of core's RuntimeProvider the desktop uses (DdevRuntime satisfies it as is). `onStatus` (T79):
+ * statuses pushed after a call returned (DB port, Mailpit URL and versions shortly after a start, the
+ * stopped state after a stop); optional, the service subscribes once.
+ */
+export type RuntimeBackend = Pick<RuntimeProvider, 'health' | 'status' | 'statusAll' | 'start' | 'stop' | 'restart' | 'onStatus'> & {
   /** WP-CLI on a running site (active theme detection). The demo runtime has none: its sites never really run. */
   localTarget?(site: Site): LocalTarget;
 };

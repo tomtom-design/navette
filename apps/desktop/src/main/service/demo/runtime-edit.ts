@@ -270,7 +270,8 @@ export class DemoRuntimeEdit implements RuntimeEditBackend {
               ctx.log('info', `Exporting database db (${dumpMb} MB)...`, { stream: 'stdout' });
               await d(700);
               ctx.log('info', `Deleting project with snapshot, then starting it with ${change.type}:${change.version}`, { stream: 'stdout' });
-              await runtime.start(next, ctx);
+              // The site runs (snapshot step): a start would leave it as is since T79, a restart applies the new database.
+              await runtime.restart(next, ctx);
               ctx.log('info', `Importing database (${dumpMb} MB)...`, { stream: 'stdout' });
               await d(700);
               if (failsImport) throw importCollationError();

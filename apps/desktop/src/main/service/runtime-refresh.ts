@@ -32,6 +32,8 @@ export class SharedFetch<T> {
   private cached: { value: T; at: number } | undefined;
   private inflight: Promise<T> | undefined;
   private generation = 0;
+  /** `amend` patches made while the current request is under way: its answer, older than them, takes them. */
+  private amendments: Array<(value: T) => T> | undefined;
   private readonly ttlMs: number;
 
   constructor(private readonly opts: SharedFetchOptions<T>) {
@@ -55,10 +57,29 @@ export class SharedFetch<T> {
     this.cached = undefined;
   }
 
+  /**
+   * A newer value for part of the answer, learnt outside `fetch` (T79: a status the runtime pushed). The
+   * kept answer takes it at once (its age unchanged), and so does the answer of a request already under
+   * way, so one that started before never brings the older value back. Nothing is published (`onFresh`
+   * is not called): the caller publishes what it learnt.
+   */
+  amend(patch: (value: T) => T): void {
+    if (this.cached) this.cached = { value: patch(this.cached.value), at: this.cached.at };
+    this.amendments?.push(patch);
+  }
+
   private async load(): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       const generation = this.generation;
-      const value = await this.opts.fetch();
+      const amendments: Array<(value: T) => T> = [];
+      this.amendments = amendments;
+      let value: T;
+      try {
+        value = await this.opts.fetch();
+      } finally {
+        if (this.amendments === amendments) this.amendments = undefined;
+      }
+      for (const patch of amendments) value = patch(value);
       if (generation === this.generation) {
         this.cached = { value, at: this.opts.clock() };
         try {

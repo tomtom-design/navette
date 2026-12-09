@@ -51,6 +51,7 @@ import { activeJobForSite, getState, setState, useStore, waitForJob } from '../l
 import type { State } from '../lib/store';
 import { certificateDetailsOf } from '../../../shared/ftp';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
+import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { siteUrlOf } from '../../../shared/site-url';
 import { sshIdentityProblem } from '../../../shared/ssh-identity';
 import { ConfirmPhrase, phraseConfirmed } from './Confirmation';
@@ -475,7 +476,7 @@ export function SyncSheet({
       ) : flow.phase === 'starting' ? (
         <StartProgress siteName={site.name} jobId={flow.jobId} />
       ) : flow.phase === 'error' ? (
-        <StartFailed siteName={site.name} message={flow.error.message} jobId={flow.jobId} />
+        <StartFailed siteName={site.name} message={flow.error.message} code={flow.error.code} jobId={flow.jobId} />
       ) : (
         <PlanPreview
           plan={ready}
@@ -816,13 +817,16 @@ function StartProgress({ siteName, jobId }: { siteName: string; jobId?: string }
   );
 }
 
-function StartFailed({ siteName, message, jobId }: { siteName: string; message: string; jobId?: string }) {
+function StartFailed({ siteName, message, code, jobId }: { siteName: string; message: string; code?: string; jobId?: string }) {
+  // Docker down (T79): what to do rather than DDEV's words.
+  const hint = runtimeProblemHint(code);
   return (
-    <div className="flex min-h-[300px] flex-1 flex-col items-center justify-center px-8 py-10 text-center" data-start-failed>
+    <div className="flex min-h-[300px] flex-1 flex-col items-center justify-center px-8 py-10 text-center" data-start-failed={code ?? ''}>
       <div className="mb-3 flex size-11 items-center justify-center rounded-[12px] bg-red-soft text-red">
         <AlertOctagon className="size-6" strokeWidth={1.9} />
       </div>
       <div className="text-[14px] font-semibold">Couldn’t start {siteName}</div>
+      {hint && <div className="mt-1.5 max-w-[520px] text-[12.5px] leading-snug">{hint}</div>}
       <div className="selectable mt-1.5 max-w-[520px] text-[12.5px] leading-snug break-words whitespace-pre-wrap text-fg-2">{message}</div>
       {jobId && (
         <Button variant="plain" size="sm" className="mt-2" onClick={() => openActivity(jobId)}>

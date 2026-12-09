@@ -1,4 +1,4 @@
-import type { JobContext, RuntimeHealth, RuntimeSiteStatus, Site } from '@navette/core';
+import type { JobContext, RuntimeHealth, RuntimeSiteStatus, RuntimeStatusEvent, Site } from '@navette/core';
 import type { RuntimeBackend } from '../backends.js';
 import { int, rng } from './fixtures.js';
 import { sleep } from './sleep.js';
@@ -11,14 +11,26 @@ export interface DemoRuntimeOptions {
   initiallyRunning?: string[];
 }
 
+/** How long after a start or restart the demo pushes the full status (DDEV: a `ddev describe` in the background). */
+export const DEMO_STATUS_DELAY_MS = 1_000;
+
 /**
  * Fake DDEV runtime: in-memory states, start/stop jobs that stream DDEV-like output.
  * Never touches Docker, DDEV or the site folders.
+ *
+ * Behaves like core's DdevRuntime since T79: start/restart resolve with what the start itself knows (no
+ * DB port nor Mailpit URL), and the full status follows about a second later through `onStatus`; a stop
+ * pushes the stopped state; a site that already runs is left as is by `start` (`restart` applies config).
+ * A status older than a later start/stop/restart of the same site is dropped.
  */
 export class DemoRuntime implements RuntimeBackend {
   private readonly states = new Map<string, RuntimeSiteStatus>();
   private seeded = false;
   private readonly speed: number;
+  private readonly listeners = new Set<(event: RuntimeStatusEvent) => void>();
+  /** Per site id: the last start/stop/restart (a pushed status from an earlier one is dropped). */
+  private readonly generations = new Map<string, number>();
+  private generation = 0;
 
   constructor(private readonly opts: DemoRuntimeOptions) {
     this.speed = opts.speed ?? 1;
@@ -46,8 +58,45 @@ export class DemoRuntime implements RuntimeBackend {
     return new Map(sites.map((s) => [s.id, this.states.get(s.id) ?? stopped(s)]));
   }
 
+  onStatus(listener: (event: RuntimeStatusEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
   async start(site: Site, ctx: JobContext): Promise<RuntimeSiteStatus> {
     await this.seed();
+    const gen = this.nextGeneration(site.id);
+    if (this.states.get(site.id)?.state === 'running') {
+      ctx.info(`${site.slug} is already running`);
+      this.pushLater(site.id, gen);
+      return startedStatus(site);
+    }
+    await this.boot(site, ctx);
+    this.pushLater(site.id, gen);
+    return startedStatus(site);
+  }
+
+  async stop(site: Site, ctx: JobContext): Promise<void> {
+    await this.seed();
+    const gen = this.nextGeneration(site.id);
+    await this.halt(site, ctx);
+    if (this.generations.get(site.id) === gen) this.emit(site.id, stopped(site));
+  }
+
+  /** A full stop then start (applies config changes); same result as start. No stopped state is pushed in between. */
+  async restart(site: Site, ctx: JobContext): Promise<RuntimeSiteStatus> {
+    await this.seed();
+    const gen = this.nextGeneration(site.id);
+    await this.halt(site, ctx);
+    await this.boot(site, ctx);
+    this.pushLater(site.id, gen);
+    return startedStatus(site);
+  }
+
+  /** The containers up (DDEV-like output); the site's full status kept for `status()`. */
+  private async boot(site: Site, ctx: JobContext): Promise<void> {
     const project = site.slug;
     const d = (ms: number) => sleep(ms * this.speed, ctx.signal);
     await ctx.step('Check Docker and DDEV', async () => {
@@ -96,11 +145,9 @@ export class DemoRuntime implements RuntimeBackend {
       ctx.info(`Your project can be reached at ${status.url}`);
     });
     this.states.set(site.id, status);
-    return status;
   }
 
-  async stop(site: Site, ctx: JobContext): Promise<void> {
-    await this.seed();
+  private async halt(site: Site, ctx: JobContext): Promise<void> {
     const project = site.slug;
     const d = (ms: number) => sleep(ms * this.speed, ctx.signal);
     await ctx.step('Stop containers', async () => {
@@ -118,20 +165,43 @@ export class DemoRuntime implements RuntimeBackend {
     this.states.set(site.id, stopped(site));
   }
 
-  async restart(site: Site, ctx: JobContext): Promise<RuntimeSiteStatus> {
-    await this.stop(site, ctx);
-    return this.start(site, ctx);
-  }
-
-  /** Drop a project (a failed demo setup removes the one it started). */
+  /** Drop a project (a failed demo setup removes the one it started); a status still on its way is dropped. */
   forget(siteId: string): void {
     this.states.delete(siteId);
+    this.generations.delete(siteId);
   }
 
   /** Back to the launch states (screenshot mode: each theme pass starts from the same sites). */
   reset(): void {
     this.states.clear();
+    this.generations.clear();
     this.seeded = false;
+  }
+
+  private nextGeneration(siteId: string): number {
+    const gen = ++this.generation;
+    this.generations.set(siteId, gen);
+    return gen;
+  }
+
+  /** The full status (DB port, Mailpit URL) about a second after the call returned, unless a later call superseded it. */
+  private pushLater(siteId: string, gen: number): void {
+    if (this.listeners.size === 0) return;
+    const timer = setTimeout(() => {
+      const status = this.states.get(siteId);
+      if (status && this.generations.get(siteId) === gen) this.emit(siteId, status);
+    }, DEMO_STATUS_DELAY_MS * this.speed);
+    timer.unref?.();
+  }
+
+  private emit(siteId: string, status: RuntimeSiteStatus): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener({ siteId, status });
+      } catch {
+        // a listener's failure is its own
+      }
+    }
   }
 
   private async seed(): Promise<void> {
@@ -156,6 +226,12 @@ function stopped(site: Site): RuntimeSiteStatus {
     phpVersion: site.runtime.php,
     database: { type: site.runtime.database.type, version: site.runtime.database.version },
   };
+}
+
+/** What a start knows when it returns (core: from `ddev start`'s output and the config): no DB port nor Mailpit URL yet. */
+function startedStatus(site: Site): RuntimeSiteStatus {
+  const { mailpitUrl: _mailpit, dbHostPort: _port, ...known } = running(site);
+  return known;
 }
 
 function running(site: Site): RuntimeSiteStatus {

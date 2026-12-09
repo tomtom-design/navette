@@ -3,6 +3,7 @@ import { ArrowDown, Ban, Check, CircleDashed, Copy, Inbox, Loader2, MinusCircle,
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { certificateDetailsOf } from '../../../shared/ftp';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
+import { runtimeProblem } from '../../../shared/runtime-problem';
 import { syncProblem } from '../../../shared/sync-view';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
 import { api, errorMessage } from '../lib/api';
@@ -194,14 +195,15 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   const pct = job.progress?.total ? Math.min(100, (job.progress.current / job.progress.total) * 100) : undefined;
   const elapsed = job.startedAt ? (job.endedAt ?? now) - job.startedAt : 0;
   const summary = useStore((s) => jobSummary(s, job));
-  // A sync that failed over SFTP or FTP: the fix in plain words; a changed host key can be trusted from here,
-  // a certificate is shown (it is trusted from Test Connection, where main holds what it saw).
+  // A sync that failed over SFTP or FTP, or any job that met Docker down (T79): the fix in plain words; a
+  // changed host key can be trusted from here, a certificate is shown (it is trusted from Test Connection,
+  // where main holds what it saw).
   const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
   const envId = typeof job.meta?.envId === 'string' ? job.meta.envId : undefined;
   const hostType = useStore((s) => s.sites.find((x) => x.id === siteId)?.environments.find((e) => e.id === envId)?.host.type);
   const hostKey = job.kind.startsWith('sync.') && job.error?.code === 'SFTP_HOSTKEY_MISMATCH' ? hostKeyDetailsOf(job.error) : undefined;
   const certificate = job.kind.startsWith('sync.') ? certificateDetailsOf(job.error) : undefined;
-  const problem = job.status === 'failed' ? syncProblem(job.error?.code, hostType) : undefined;
+  const problem = job.status === 'failed' ? (syncProblem(job.error?.code, hostType) ?? runtimeProblem(job.error?.code)) : undefined;
 
   return (
     <>

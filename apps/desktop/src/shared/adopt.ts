@@ -6,6 +6,7 @@
  * core's runtime code); test/setup.test.ts keeps them equal.
  */
 import type { AdoptPlan, LocalDbSource, Site, SiteSetupState } from '@navette/core';
+import { runtimeProblemHint } from './runtime-problem.js';
 
 export type { AdoptCopyPlan, AdoptPlan, AdoptResult, AdoptStepId, LocalDbMethod, LocalDbSource, SiteSetupState } from '@navette/core';
 
@@ -72,6 +73,8 @@ export function setupErrorHint(code: string | undefined): { hint: string; action
       return { hint: 'The database could not be read from Local. Choose another database source, or start the site in Local and retry.', action: 'back' };
     case 'ADOPT_START_FAILED':
       return { hint: 'DDEV could not start the copy. Check that Docker Desktop is running, then retry.' };
+    case 'DOCKER_NOT_RUNNING':
+      return { hint: runtimeProblemHint(code)! };
     case 'ADOPT_ALREADY_SET_UP':
       return { hint: 'This site is already set up. Re-importing the database is a separate action.' };
     default:

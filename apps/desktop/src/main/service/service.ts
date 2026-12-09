@@ -362,6 +362,34 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     events.emit({ type: 'runtime-status', siteId, status });
   };
 
+  /**
+   * A status the runtime pushed after a call returned (T79: the DB port, Mailpit URL and versions about
+   * 1 s after a start, the stopped state after a stop), or one `detailedStatus` asked for. It becomes the
+   * site's state and reaches the window and the menu-bar item (`runtime-status`). The shared statusAll
+   * answer takes it in place, an answer already under way included, so an older `ddev list` never
+   * replaces it and no new one is asked for.
+   */
+  const pushedStatus = (siteId: string, status: RuntimeSiteStatus): void => {
+    stateAnswer.amend((map) => (siteId in map ? { ...map, [siteId]: status } : map));
+    if (sameValue(statuses.get(siteId), status)) return;
+    statuses.set(siteId, status);
+    events.emit({ type: 'runtime-status', siteId, status });
+  };
+  const unsubscribeStatus = runtime.onStatus?.((e) => pushedStatus(e.siteId, e.status));
+
+  /**
+   * The site's status with its per-start details: a running state without a DB port yet (a start just
+   * returned, its details still on their way; T79) is asked for again, and the answer kept.
+   */
+  const detailedStatus = async (site: Site): Promise<RuntimeSiteStatus | undefined> => {
+    const known = statuses.get(site.id);
+    if (known && (known.state !== 'running' || known.dbHostPort !== undefined)) return known;
+    const fresh = await runtime.status(site).catch(() => undefined);
+    if (!fresh) return known;
+    pushedStatus(site.id, fresh);
+    return fresh;
+  };
+
   const runtimeEdit = () => {
     if (!opts.backends.runtimeEdit) {
       throw new NavetteError('RUNTIME_EDIT_UNAVAILABLE', 'Changing PHP, the database or the local URL is not available here.');
@@ -445,8 +473,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       async (ctx) => {
         if (action === 'stop') {
           await runtime.stop(site, ctx);
-          const status = await runtime.status(site);
-          setStatus(site.id, status);
+          // A runtime with onStatus pushed the stopped state before its stop resolved (T79), and the
+          // refresh once this job ends checks every state again: asking DDEV here too would be a third read.
+          const pushed = statuses.get(site.id);
+          const status = unsubscribeStatus && pushed?.state === 'stopped' ? pushed : await runtime.status(site);
+          if (status !== pushed) setStatus(site.id, status);
           return { state: status.state };
         }
         const status = action === 'start' ? await runtime.start(site, ctx) : await runtime.restart(site, ctx);
@@ -754,6 +785,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     },
     onEvent: (listener) => events.on(listener),
     dispose: () => {
+      unsubscribeStatus?.();
       updater.dispose();
       return sync.dispose?.() ?? Promise.resolve();
     },
@@ -1482,7 +1514,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           });
           return;
         }
-        const status = statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined));
+        // The database client needs the DB port, which follows a start by about a second (T79).
+        const status = target.kind === 'dbClient' ? await detailedStatus(site) : (statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined)));
         await shell.open(target, { site, ...(status ? { status } : {}), editorPreference: s.editor, dataDir: opts.dataDir });
       },
       showOpenInMenu: async (target) => {

@@ -1,6 +1,7 @@
 import { deployModeOf, deployNoun } from '../../../shared/deploy';
 import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
+import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { sameValue } from '../../../shared/same-value';
 import { isSyncResult } from '../../../shared/sync-view';
 import type { MenuCommand, ShellTarget, Site, SiteUrlTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
@@ -217,7 +218,8 @@ function onJobFinished(jobId: string): void {
     return;
   }
   if (job.status === 'failed') {
-    toast({ kind: 'error', title: `${job.title} failed`, message: job.error?.message ?? 'See Activity for details.' }, 8000);
+    // Docker down (T79): what to do rather than DDEV's words.
+    toast({ kind: 'error', title: `${job.title} failed`, message: runtimeProblemHint(job.error?.code) ?? job.error?.message ?? 'See Activity for details.' }, 8000);
   } else if (job.status === 'succeeded' && job.kind.startsWith('sync.')) {
     const summary = jobSummary(getState(), job);
     // A push to an environment whose code GitHub deploys left that code out: offer its deploy.

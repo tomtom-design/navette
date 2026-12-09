@@ -266,6 +266,26 @@ describe('runtime edits (demo backend)', () => {
     await expect(t.service.runtime.revertChange('site_acme', plan.id)).rejects.toMatchObject({ code: 'RUNTIME_NO_SNAPSHOT' });
   });
 
+  it('config changes reach a running site through restart, never start (a start leaves a running site as is since T79)', async () => {
+    const t = await demo();
+    const start = vi.spyOn(t.runtime, 'start');
+    const restart = vi.spyOn(t.runtime, 'restart');
+    const php = await t.service.runtime.planChange('site_acme', { kind: 'php', php: '8.3' });
+    expect((await done(t, (await t.service.runtime.applyChange('site_acme', php.id)).id)).status).toBe('succeeded');
+    // The stopped site was started as it is for the snapshot, then restarted with the new PHP.
+    expect(start.mock.calls.map(([s]) => s.runtime.php)).toEqual(['8.2']);
+    expect(restart.mock.calls.map(([s]) => s.runtime.php)).toEqual(['8.3']);
+
+    // MySQL → MariaDB (migrate-database) on the running site: restarted with the new database (the demo
+    // then fails the import, after the restart).
+    start.mockClear();
+    restart.mockClear();
+    const maria = await t.service.runtime.planChange('site_acme', { kind: 'database', type: 'mariadb', version: '11.4' });
+    await done(t, (await t.service.runtime.applyChange('site_acme', maria.id)).id);
+    expect(start).not.toHaveBeenCalled();
+    expect(restart.mock.calls.map(([s]) => s.runtime.database)).toEqual([{ type: 'mariadb', version: '11.4' }]);
+  });
+
   it('refuses expired previews and previews of a site that changed since', async () => {
     const t = await demo();
     const a = await t.service.runtime.planChange('site_acme', { kind: 'php', php: '8.3' });

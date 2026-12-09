@@ -80,6 +80,54 @@ describe('SharedFetch (one statusAll / health request for the menu-bar item and 
     await expect(shared.get()).rejects.toThrow('docker gone');
     expect(await shared.get()).toBe('ok');
   });
+
+  it('amend() patches the kept answer in place: same age, no new request, nothing published (T79)', async () => {
+    const clock = { now: 0 };
+    const onFresh = vi.fn();
+    const fetch = vi.fn(() => Promise.resolve({ acme: 'stopped', beta: 'stopped' }));
+    const shared = new SharedFetch<Record<string, string>>({ fetch, clock: () => clock.now, onFresh });
+    await shared.get();
+    clock.now += 1_500;
+    shared.amend((v) => ({ ...v, acme: 'running' }));
+    expect(await shared.get()).toEqual({ acme: 'running', beta: 'stopped' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(onFresh).toHaveBeenCalledTimes(1); // the first answer only
+    // Its age did not change: it expires when the original answer would have.
+    clock.now += RUNTIME_ANSWER_TTL_MS - 1_500;
+    await shared.get();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('amend() during a request: its older answer takes the patch (callers, kept answer, published value)', async () => {
+    const pending = deferred<Record<string, string>>();
+    const onFresh = vi.fn();
+    const fetch = vi.fn(() => pending.promise);
+    const shared = new SharedFetch<Record<string, string>>({ fetch, clock: () => 0, onFresh });
+    const waiting = shared.get();
+    shared.amend((v) => ({ ...v, acme: 'running' })); // pushed while `ddev list` runs
+    pending.resolve({ acme: 'stopped', beta: 'stopped' }); // read before the push
+    expect(await waiting).toEqual({ acme: 'running', beta: 'stopped' });
+    expect(onFresh.mock.calls).toEqual([[{ acme: 'running', beta: 'stopped' }]]);
+    expect(await shared.get()).toEqual({ acme: 'running', beta: 'stopped' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('amend() before an invalidation mid-flight: the newer request started after the patch is not patched', async () => {
+    const answers = [deferred<string>(), deferred<string>()];
+    let call = 0;
+    const shared = new SharedFetch<string>({ fetch: () => answers[call++]!.promise, clock: () => 0 });
+    const waiting = shared.get();
+    shared.amend((v) => `${v} + patch`);
+    shared.invalidate();
+    answers[0]!.resolve('old');
+    await settle();
+    expect(call).toBe(2);
+    answers[1]!.resolve('new');
+    expect(await waiting).toBe('new');
+    // A patch after the request ended changes nothing but the kept answer.
+    shared.amend((v) => `${v} + later`);
+    expect(await shared.get()).toBe('new + later');
+  });
 });
 
 describe('RefreshThrottle (focus / menu-bar open)', () => {
