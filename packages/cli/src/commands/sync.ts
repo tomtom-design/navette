@@ -120,6 +120,7 @@ async function runSyncCommand(
     env,
     local,
     dataDir: registry.dataDir,
+    registry,
     transportOptions: cliTransportOptions(io, syncCliDeps.transportOptions),
     ...(syncCliDeps.transport ? { transport: syncCliDeps.transport(env) } : {}),
     ...(wpeApi ? { wpeApi } : {}),
@@ -175,7 +176,7 @@ async function runSyncCommand(
       (ctx) => session.execute(plan, ctx, confirmed !== undefined ? { confirmation: confirmed } : {}),
       verbose,
     );
-    printResult(result, io, opts.json);
+    printResult(result, env.name, io, opts.json);
     if (!result.verification.ok) throw new Error('verification failed: check the site');
   } finally {
     await session.close();
@@ -335,7 +336,8 @@ function printPlan(plan: SyncPlan, io: CliIO, json?: boolean): void {
   else io.out('\n' + formatPlan(plan));
 }
 
-export function formatResult(result: SyncResult): string {
+/** `envName` names the environment in the "Stored … as the URL of …" line (default: its id). */
+export function formatResult(result: SyncResult, envName: string = result.envId): string {
   const lines: string[] = ['', `${result.direction === 'pull' ? 'Pull' : 'Push'} done in ${(result.durationMs / 1000).toFixed(1)} s`];
   if (result.files) {
     const c = result.files.counts;
@@ -345,13 +347,14 @@ export function formatResult(result: SyncResult): string {
   if (result.db?.droppedTables?.length) lines.push(`  dropped local tables not on the remote: ${result.db.droppedTables.join(', ')}`);
   for (const b of result.backups) lines.push(`  backup: ${b.path ?? b.name ?? ''}  (${b.description})`);
   for (const c of result.verification.checks) lines.push(`  ${c.ok ? 'ok' : 'FAILED'}  ${c.name}: ${c.detail}`);
+  if (result.storedEnvUrl) lines.push(`  Stored ${result.storedEnvUrl} as the URL of ${envName}`);
   for (const w of result.warnings) lines.push(`  ! ${w}`);
   return lines.join('\n');
 }
 
-function printResult(result: SyncResult, io: CliIO, json?: boolean): void {
+function printResult(result: SyncResult, envName: string, io: CliIO, json?: boolean): void {
   if (json) io.out(JSON.stringify(result, null, 2));
-  else io.out(formatResult(result));
+  else io.out(formatResult(result, envName));
 }
 
 function historyRow(e: SyncHistoryEntry): string[] {

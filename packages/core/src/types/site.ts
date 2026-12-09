@@ -195,9 +195,15 @@ export const EnvironmentSchema = z.object({
   name: z.string().min(1).max(64),
   /**
    * Public URL of the environment (search-replace source/target).
-   * Optional: when unknown it is resolved at sync time (`wp option get home`) and can be stored then.
+   * Optional: when unknown it is resolved at sync time (`wp option get home`) and stored after a
+   * successful sync when a registry is given (see `SiteRegistry.setEnvironmentUrlIfUnset`).
    */
   url: HttpUrlSchema.optional(),
+  /**
+   * Where `url` came from: 'sync' = the remote home read during a successful sync. Absent = typed by
+   * the user or imported. `SiteRegistry.updateEnvironment` clears it when a patch sets `url`.
+   */
+  urlSource: z.literal('sync').optional(),
   host: HostSchema,
   codeDeploy: CodeDeploySchema.optional(),
   /** Production defaults to true: push requires typed confirmation. */

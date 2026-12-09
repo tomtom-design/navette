@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireSiteLock,
   assertConfirmed,
@@ -13,6 +13,7 @@ import {
   readSyncHistory,
   requiresConfirmation,
   siteJobKey,
+  SiteRegistry,
   SiteSchema,
   SyncSession,
   toDbPlan,
@@ -312,6 +313,149 @@ describe('executeSync', () => {
     const result = await executeSync(plan, createTestContext(), deps('env-stg', { httpStatus: () => Promise.resolve(500) }));
     expect(result.verification.ok).toBe(false);
     expect(result.warnings).toContain('Verification failed: check the site');
+  });
+});
+
+describe('storing the remote home URL on the environment (env-url-store)', () => {
+  const FILES_PULL = { siteId: 'site-acme', envId: 'env-stg', direction: 'pull' as const, files: { paths: [] } };
+
+  /** A registry (in the sync data dir) holding `s`. */
+  async function registryWith(s: Site = site): Promise<SiteRegistry> {
+    const registry = new SiteRegistry({ dataDir: path.join(dir, 'data') });
+    await registry.addSite(s);
+    return registry;
+  }
+  const stgOf = async (registry: SiteRegistry) => (await registry.requireSite(site.id)).environments.find((e) => e.id === 'env-stg')!;
+  const storeWarnings = (warnings: string[]) => warnings.filter((w) => w.startsWith('Could not store the remote home URL'));
+
+  it('url unset + registry + ok sync: stores the normalised remote home with urlSource "sync" and reports storedEnvUrl', async () => {
+    transport.info.home = 'https://acme.com/';
+    const registry = await registryWith();
+    const d = deps('env-stg', { registry });
+    const plan = await planSync(FILES_PULL, d, createTestContext());
+    const result = await executeSync(plan, createTestContext(), d);
+    expect(result.storedEnvUrl).toBe('https://acme.com');
+    expect(storeWarnings(result.warnings)).toEqual([]);
+    const raw = JSON.parse(await readFile(registry.filePath, 'utf8')) as { sites: Array<{ environments: Array<Record<string, unknown>> }> };
+    expect(raw.sites[0]!.environments.find((e) => e.id === 'env-stg')).toMatchObject({ url: 'https://acme.com', urlSource: 'sync' });
+    // other environments untouched
+    expect(raw.sites[0]!.environments.filter((e) => e.id !== 'env-stg').every((e) => e.url === undefined)).toBe(true);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'succeeded' });
+    expect(JSON.parse(JSON.stringify(result))).toEqual(result);
+  });
+
+  it('url already set (same as the home): untouched, nothing written, no storedEnvUrl', async () => {
+    const s2 = SiteSchema.parse({ ...site, environments: [PROD, { ...STG, url: 'https://acme.com' }, DEV] });
+    const registry = await registryWith(s2);
+    const before = await readFile(registry.filePath, 'utf8');
+    const d = deps('env-stg', { site: s2, env: s2.environments[1]!, registry });
+    const result = await executeSync(await planSync(FILES_PULL, d, createTestContext()), createTestContext(), d);
+    expect(result).not.toHaveProperty('storedEnvUrl');
+    expect(storeWarnings(result.warnings)).toEqual([]);
+    expect(await readFile(registry.filePath, 'utf8')).toBe(before);
+  });
+
+  it('url set and different from the home: the plan warning stays, the url is untouched', async () => {
+    const s2 = SiteSchema.parse({ ...site, environments: [PROD, { ...STG, url: 'https://staging.acme.com/' }, DEV] });
+    const registry = await registryWith(s2);
+    const d = deps('env-stg', { site: s2, env: s2.environments[1]!, registry });
+    const plan = await planSync(FILES_PULL, d, createTestContext());
+    const warning = 'Configured URL https://staging.acme.com/ differs from the remote home URL https://acme.com; using https://acme.com';
+    expect(plan.warnings).toContain(warning);
+    const result = await executeSync(plan, createTestContext(), d);
+    expect(result.warnings).toContain(warning);
+    expect(result.storedEnvUrl).toBeUndefined();
+    const stg = await stgOf(registry);
+    expect(stg.url).toBe('https://staging.acme.com/');
+    expect(stg.urlSource).toBeUndefined();
+  });
+
+  it('a registry write that throws: the sync is still ok, with one short warning and no storedEnvUrl', async () => {
+    const registry = await registryWith();
+    const err = new Error('disk full writing https://user:hunter2@acme.com/sites.json\n    at atomicWriteFile (fs.ts:1:1)');
+    vi.spyOn(registry, 'setEnvironmentUrlIfUnset').mockRejectedValue(err);
+    const d = deps('env-stg', { registry });
+    const result = await executeSync(await planSync(FILES_PULL, d, createTestContext()), createTestContext(), d);
+    expect(result.verification.ok).toBe(true);
+    expect(result.storedEnvUrl).toBeUndefined();
+    expect(storeWarnings(result.warnings)).toEqual(['Could not store the remote home URL on staging: disk full writing https://***@acme.com/sites.json']);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'succeeded' });
+    expect(storeWarnings(entry!.warnings)).toHaveLength(1);
+  });
+
+  it('a corrupt registry, a missing environment or a non-http home: one warning each, the sync is still ok', async () => {
+    const registry = await registryWith();
+    const d = deps('env-stg', { registry });
+    const plan = await planSync(FILES_PULL, d, createTestContext());
+
+    await registry.removeEnvironment(site.id, 'env-stg');
+    let result = await executeSync(plan, createTestContext(), d);
+    expect(storeWarnings(result.warnings)).toEqual(['Could not store the remote home URL on staging: Site "acme" has no environment "env-stg"']);
+    expect(result.storedEnvUrl).toBeUndefined();
+
+    await writeFile(registry.filePath, '{oops');
+    result = await executeSync(plan, createTestContext(), d);
+    expect(storeWarnings(result.warnings)).toEqual([`Could not store the remote home URL on staging: Registry file is not valid JSON: ${registry.filePath}`]);
+
+    const reg2 = new SiteRegistry({ dataDir: path.join(dir, 'data2') });
+    await reg2.addSite(site);
+    transport.info.home = 'ftp://acme.com';
+    const d2 = deps('env-stg', { registry: reg2 });
+    result = await executeSync(await planSync(FILES_PULL, d2, createTestContext()), createTestContext(), d2);
+    expect(storeWarnings(result.warnings)).toEqual(['Could not store the remote home URL on staging: the remote home is not an http(s) URL']);
+    expect((await stgOf(reg2)).url).toBeUndefined();
+  });
+
+  it('no registry in deps: nothing is stored', async () => {
+    const registry = await registryWith();
+    const d = deps('env-stg');
+    const result = await executeSync(await planSync(FILES_PULL, d, createTestContext()), createTestContext(), d);
+    expect(result.storedEnvUrl).toBeUndefined();
+    expect((await stgOf(registry)).url).toBeUndefined();
+  });
+
+  it('a failed or cancelled sync stores nothing', async () => {
+    const registry = await registryWith();
+    const d = deps('env-stg', { registry });
+    const dbPull = { ...FILES_PULL, files: undefined, db: { mode: 'full' as const } };
+
+    local.failImport = true;
+    await expect(executeSync(await planSync(dbPull, d, createTestContext()), createTestContext(), d)).rejects.toThrow(/local import failed/);
+    expect((await stgOf(registry)).url).toBeUndefined();
+
+    local.failImport = false;
+    const ctx = createTestContext();
+    local.dbImport = () => {
+      ctx.abort();
+      return Promise.reject(new Error('aborted'));
+    };
+    await expect(executeSync(await planSync(dbPull, d, createTestContext()), ctx, d)).rejects.toThrow('aborted');
+    expect((await readSyncHistory(path.join(dir, 'data'), site.id))[0]?.status).toBe('cancelled');
+    expect((await stgOf(registry)).url).toBeUndefined();
+  });
+
+  it('a url set between plan and execute (stale deps.env) is not overwritten', async () => {
+    const registry = await registryWith();
+    const session = new SyncSession(deps('env-stg', { registry }));
+    const plan = await session.plan(FILES_PULL, createTestContext());
+    await registry.updateEnvironment(site.id, 'env-stg', { url: 'https://www.acme.com' });
+    expect(session.deps.env.url).toBeUndefined();
+    const result = await session.execute(plan, createTestContext());
+    expect(result.storedEnvUrl).toBeUndefined();
+    expect(storeWarnings(result.warnings)).toEqual([]);
+    const stg = await stgOf(registry);
+    expect(stg.url).toBe('https://www.acme.com');
+    expect(stg.urlSource).toBeUndefined();
+  });
+
+  it('pushes store it too', async () => {
+    const registry = await registryWith();
+    const d = deps('env-stg', { registry });
+    const result = await executeSync(await planSync({ ...FILES_PULL, direction: 'push' }, d, createTestContext()), createTestContext(), d);
+    expect(result.storedEnvUrl).toBe('https://acme.com');
+    expect(await stgOf(registry)).toMatchObject({ url: 'https://acme.com', urlSource: 'sync' });
   });
 });
 

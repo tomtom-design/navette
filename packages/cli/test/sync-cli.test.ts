@@ -152,6 +152,25 @@ describe('navette pull/push', () => {
     expect(site.id).toBeTruthy();
   });
 
+  it('stores the remote home as the URL of an environment without one, prints it once; --json carries storedEnvUrl', async () => {
+    const registry = new SiteRegistry({ dataDir });
+    const json = memoryIO();
+    expect(await runCli(['pull', 'acme', 'production', '--files', '--yes', '--json'], json)).toBe(0);
+    const result = JSON.parse('{\n' + json.stdout().split('\n}\n{\n')[1]!) as { storedEnvUrl?: string };
+    expect(result.storedEnvUrl).toBe('https://acme.com');
+
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--yes'], io)).toBe(0);
+    expect(io.stdout()).toContain('  Stored https://acme.com as the URL of staging');
+    const stg = (await registry.requireSite('acme')).environments.find((e) => e.name === 'staging')!;
+    expect(stg).toMatchObject({ url: 'https://acme.com', urlSource: 'sync' });
+
+    // already set: not stored again, no line
+    const again = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--yes'], again)).toBe(0);
+    expect(again.stdout()).not.toContain('Stored ');
+  });
+
   it('unknown environment lists the known ones', async () => {
     const io = memoryIO();
     expect(await runCli(['pull', 'acme', 'nope', '--db', '--yes'], io)).toBe(1);

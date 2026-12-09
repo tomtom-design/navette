@@ -88,6 +88,51 @@ describe('SiteRegistry', () => {
     expect((await reg.requireSite('beta')).environments.map((e) => e.name)).toEqual(['production']);
   });
 
+  it('setEnvironmentUrlIfUnset stores the URL with urlSource "sync" only when the environment has none, and never overwrites', async () => {
+    const reg = new SiteRegistry({ dataDir: dir });
+    await reg.addSite(siteInput('kappa'));
+    expect(await reg.setEnvironmentUrlIfUnset('kappa', 'production', 'https://kappa.com')).toBe(true);
+    const raw = JSON.parse(await readFile(reg.filePath, 'utf8')) as { sites: Array<{ environments: Array<Record<string, unknown>> }> };
+    expect(raw.sites[0]!.environments[0]).toMatchObject({ url: 'https://kappa.com', urlSource: 'sync' });
+
+    // already set: false, and the file is not rewritten
+    const before = await readFile(reg.filePath, 'utf8');
+    expect(await reg.setEnvironmentUrlIfUnset('kappa', 'production', 'https://other.kappa.com')).toBe(false);
+    expect(await readFile(reg.filePath, 'utf8')).toBe(before);
+    await reg.updateEnvironment('kappa', 'production', { url: 'https://www.kappa.com' });
+    expect(await reg.setEnvironmentUrlIfUnset('kappa', 'production', 'https://other.kappa.com')).toBe(false);
+    expect((await reg.requireSite('kappa')).environments[0]!.url).toBe('https://www.kappa.com');
+
+    await expect(reg.setEnvironmentUrlIfUnset('kappa', 'nope', 'https://kappa.com')).rejects.toMatchObject({ code: 'REGISTRY_NOT_FOUND' });
+    await reg.addEnvironment('kappa', { name: 'staging', host: { type: 'wpengine', install: 'kappastg' } });
+    await expect(reg.setEnvironmentUrlIfUnset('kappa', 'staging', 'ftp://kappa.com')).rejects.toMatchObject({ code: 'REGISTRY_INVALID' });
+    expect((await reg.requireSite('kappa')).environments[1]!.url).toBeUndefined();
+  });
+
+  it('updateEnvironment clears urlSource when the patch contains url (unless it sets urlSource), keeps it otherwise', async () => {
+    const reg = new SiteRegistry({ dataDir: dir });
+    await reg.addSite(siteInput('lambda'));
+    await reg.setEnvironmentUrlIfUnset('lambda', 'production', 'https://lambda.com');
+
+    const kept = await reg.updateEnvironment('lambda', 'production', { protected: false });
+    expect(kept).toMatchObject({ url: 'https://lambda.com', urlSource: 'sync', protected: false });
+
+    const both = await reg.updateEnvironment('lambda', 'production', { url: 'https://lambda.com', urlSource: 'sync' });
+    expect(both.urlSource).toBe('sync');
+
+    const typed = await reg.updateEnvironment('lambda', 'production', { url: 'https://www.lambda.com' });
+    expect(typed.url).toBe('https://www.lambda.com');
+    expect(typed).not.toHaveProperty('urlSource');
+    const raw = JSON.parse(await readFile(reg.filePath, 'utf8')) as { sites: Array<{ environments: Array<Record<string, unknown>> }> };
+    expect(raw.sites[0]!.environments[0]).not.toHaveProperty('urlSource');
+
+    // clearing the URL clears its source too
+    await reg.updateEnvironment('lambda', 'production', { url: 'https://lambda.com', urlSource: 'sync' });
+    const cleared = await reg.updateEnvironment('lambda', 'production', { url: undefined });
+    expect(cleared.url).toBeUndefined();
+    expect(cleared).not.toHaveProperty('urlSource');
+  });
+
   it('rejects invalid data and conflicts without writing', async () => {
     const reg = new SiteRegistry({ dataDir: dir });
     await reg.addSite(siteInput('gamma'));

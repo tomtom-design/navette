@@ -13,7 +13,7 @@ import { createTransport } from '../transports/index.js';
 import { ftpHomeHostBlocker } from '../transports/ftp/ftp-transport.js';
 import { sftpHomeHostBlocker } from '../transports/sftp/sftp-transport.js';
 import type { DbTableInfo, FileChange, FileChangeSet, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
-import { environmentNeedsInstall, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
+import { environmentNeedsInstall, HttpUrlSchema, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
 import type { SyncRequest } from '../types/index.js';
 import { exec, ExecError } from '../util/exec.js';
 import { newId } from '../util/ids.js';
@@ -242,6 +242,7 @@ export class SyncSession {
     let resultFiles: SyncResult['files'];
     let resultDb: SyncResult['db'];
     let verification: SyncResult['verification'] | undefined;
+    let storedEnvUrl: string | undefined;
     let failure: unknown;
 
     const held = opts.siteLock;
@@ -414,6 +415,9 @@ export class SyncSession {
         else ctx.warn(`FAILED: ${c.name}: ${c.detail}`);
       }
       if (!verification.ok) warnings.push('Verification failed: check the site');
+
+      // 6. Remember the remote home on an environment without a URL (never fails the sync) ----------
+      storedEnvUrl = await this.storeEnvUrl(remoteInfo.home, ctx, warnings);
     } catch (err) {
       failure = err;
       throw err;
@@ -468,7 +472,28 @@ export class SyncSession {
     };
     if (resultFiles) result.files = resultFiles;
     if (resultDb) result.db = resultDb;
+    if (storedEnvUrl) result.storedEnvUrl = storedEnvUrl;
     return result;
+  }
+
+  /**
+   * After a successful sync: store the remote `home` read during it as the environment's `url` when the
+   * registry (checked under its lock, not the possibly stale `deps.env`) has none. Returns the stored URL.
+   * Never throws: a failure adds one warning.
+   */
+  private async storeEnvUrl(home: string, ctx: JobContext, warnings: string[]): Promise<string | undefined> {
+    const { registry, site, env } = this.deps;
+    if (!registry) return undefined;
+    try {
+      const url = stripTrailingSlash(home.trim());
+      if (!HttpUrlSchema.safeParse(url).success) throw new Error('the remote home is not an http(s) URL');
+      if (!(await registry.setEnvironmentUrlIfUnset(site.id, env.id, url))) return undefined;
+      ctx.info(`Stored ${url} as the URL of ${env.name}`);
+      return url;
+    } catch (err) {
+      warnings.push(`Could not store the remote home URL on ${env.name}: ${shortReason(err)}`);
+      return undefined;
+    }
   }
 
   /**
@@ -570,6 +595,13 @@ export function enqueueSync(jobs: JobManager, plan: SyncPlan, deps: SyncDeps & E
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/** First line of an error message, credentials in URLs masked, at most 200 characters (no stack). */
+function shortReason(err: unknown): string {
+  const first = (err instanceof Error ? err.message : String(err)).split('\n')[0]?.trim() ?? '';
+  const masked = first.replace(/\/\/[^/\s@]+@/g, '//***@');
+  return (masked.length > 200 ? `${masked.slice(0, 199)}…` : masked) || 'unknown error';
+}
 
 /** Same logging/steps, but a signal that never aborts: for rollbacks/cleanup after a cancel. */
 export function uncancellable(ctx: JobContext): JobContext {

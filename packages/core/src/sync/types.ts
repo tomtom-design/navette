@@ -2,6 +2,7 @@
  * Serializable shapes exchanged with the desktop app / CLI: SyncPlan (preview), SyncResult, history.
  */
 import { z } from 'zod';
+import type { SiteRegistry } from '../registry/registry.js';
 import type { LocalTarget } from '../runtime/types.js';
 import type { FileChange, FileChangeCounts, FilterRule, Transport } from '../transports/types.js';
 import type { TransportOptions } from '../transports/index.js';
@@ -144,6 +145,11 @@ export interface SyncResult {
   verification: { ok: boolean; checks: VerifyCheck[] };
   warnings: string[];
   historyId: string;
+  /**
+   * The remote home URL this sync stored as the environment's `url` (with `urlSource: 'sync'`): set only
+   * when it was actually stored (a registry was given and the environment had no URL).
+   */
+  storedEnvUrl?: string;
 }
 
 /** What executeSync / planSync need besides the request/plan. */
@@ -161,6 +167,11 @@ export interface SyncDeps {
   httpStatus?: (url: string) => Promise<number>;
   /** WP Engine API (backup point before / cache purge after a push to a WP Engine install). */
   wpeApi?: WpeApiClient;
+  /**
+   * Registry of `site`: after a successful execute, the remote home URL is stored on the environment
+   * when it has no `url` in the registry at write time (never overwritten). Absent: nothing is stored.
+   */
+  registry?: SiteRegistry;
 }
 
 // ---------------------------------------------------------------------------

@@ -177,18 +177,44 @@ export class SiteRegistry {
     });
   }
 
+  /** A patch that contains `url` clears `urlSource` (the URL is now the caller's), unless it sets `urlSource` too. */
   async updateEnvironment(siteIdOrSlug: string, envIdOrName: string, patch: EnvironmentPatch): Promise<Environment> {
     return this.mutate((data) => {
       const idx = indexOfSite(data, siteIdOrSlug);
       const site = data.sites[idx]!;
       const envIdx = indexOfEnv(site, envIdOrName);
       const current = site.environments[envIdx]!;
-      const env = validate(EnvironmentSchema, { ...current, ...patch, id: current.id }, 'Invalid environment');
+      const merged: Environment = { ...current, ...patch, id: current.id };
+      if ('url' in patch && !('urlSource' in patch)) delete merged.urlSource;
+      const env = validate(EnvironmentSchema, merged, 'Invalid environment');
       const envs = [...site.environments];
       envs[envIdx] = env;
       data.sites[idx] = this.touch(site, envs);
       return env;
     });
+  }
+
+  /**
+   * Store `url` (with `urlSource: 'sync'`) on an environment that has no `url` at write time: the check
+   * runs under the registry lock, so a URL set concurrently is never overwritten. Returns whether it
+   * was stored (nothing is written when it was not). Throws REGISTRY_NOT_FOUND / REGISTRY_INVALID.
+   */
+  async setEnvironmentUrlIfUnset(siteIdOrSlug: string, envIdOrName: string, url: string): Promise<boolean> {
+    return this.mutate(
+      (data) => {
+        const idx = indexOfSite(data, siteIdOrSlug);
+        const site = data.sites[idx]!;
+        const envIdx = indexOfEnv(site, envIdOrName);
+        const current = site.environments[envIdx]!;
+        if (current.url !== undefined) return false;
+        const env = validate(EnvironmentSchema, { ...current, url, urlSource: 'sync', id: current.id }, 'Invalid environment');
+        const envs = [...site.environments];
+        envs[envIdx] = env;
+        data.sites[idx] = this.touch(site, envs);
+        return true;
+      },
+      { write: (stored) => stored },
+    );
   }
 
   async removeEnvironment(siteIdOrSlug: string, envIdOrName: string): Promise<Environment> {
@@ -211,11 +237,12 @@ export class SiteRegistry {
     );
   }
 
-  /** Serialized read → modify → validate → atomic write. */
-  private mutate<T>(fn: (data: RegistryFile) => T): Promise<T> {
+  /** Serialized read → modify → validate → atomic write (skipped when `opts.write(out)` is false). */
+  private mutate<T>(fn: (data: RegistryFile) => T, opts: { write?: (out: T) => boolean } = {}): Promise<T> {
     const run = async (): Promise<T> => {
       const data = await this.read();
       const out = fn(data);
+      if (opts.write && !opts.write(out)) return out;
       const next = validate(RegistryFileSchema, data, 'Registry would become invalid');
       await atomicWriteFile(this.filePath, JSON.stringify(next, null, 2) + '\n');
       return out;
