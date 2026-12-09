@@ -53,14 +53,14 @@ export async function findAppPage(browser: Browser, timeoutMs = 15_000): Promise
   }
 }
 
-/** Launch the built app on scratch data with demo engines (e2e); `extraEnv` e.g. NAVETTE_EXPERIMENTAL_FTP=1. */
-export async function launchApp(s: Scratch, extraEnv: Record<string, string> = {}): Promise<{ app: ElectronApplication; page: Page }> {
+/** Launch the built app on scratch data with demo engines (e2e). */
+export async function launchApp(s: Scratch): Promise<{ app: ElectronApplication; page: Page }> {
   assertBuilt();
   const app = await _electron.launch({
     executablePath: electronBinary(),
     args: [APP_DIR],
     cwd: APP_DIR,
-    env: appEnv(s, extraEnv),
+    env: appEnv(s),
     timeout: 30_000,
   });
   const page = await app.firstWindow();

@@ -87,19 +87,6 @@ export const SCREENSHOT_SCENES = [
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];
 
-/**
- * Scenes that need FTP (T63): staged only when the app runs with NAVETTE_EXPERIMENTAL_FTP=1, skipped
- * otherwise (no FTP in the forms then). e2e/screenshots.spec.ts sets the flag so every scene is checked.
- */
-export const FTP_SCENES: ReadonlySet<ScreenshotScene> = new Set<ScreenshotScene>(['env-ftp', 'env-ftp-plain', 'env-ftp-untrusted']);
-
-/** Scenes a run stages, with their index in SCREENSHOT_SCENES (file numbers stay stable): `only` = name prefixes. */
-export function stagedScenes(opts: { experimentalFtp: boolean; only?: string[] | undefined }): Array<[number, ScreenshotScene]> {
-  return [...SCREENSHOT_SCENES.entries()].filter(
-    ([, scene]) => (opts.experimentalFtp || !FTP_SCENES.has(scene)) && (!opts.only?.length || opts.only.some((prefix) => scene.startsWith(prefix))),
-  );
-}
-
 /** Slug of each synthetic site (stable: scenes find their site by slug). */
 export const SHOT_SITES = {
   /** Set up and running; protected WP Engine production, staging and development (site view, previews). */

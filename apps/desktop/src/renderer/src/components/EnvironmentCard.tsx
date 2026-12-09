@@ -1,13 +1,13 @@
 import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, GitBranch, Lock, MoreHorizontal, Rocket, Server, ShieldOff } from 'lucide-react';
 import { useState } from 'react';
 import { deployNoun } from '../../../shared/deploy';
-import { FTP_DISABLED_MESSAGE, ftpDefaultPort, ftpHostOf, ftpLocked, ftpSecurityLabel } from '../../../shared/ftp';
+import { ftpDefaultPort, ftpHostOf, ftpSecurityLabel } from '../../../shared/ftp';
 import { isInferredSiteUrl, siteUrlOf, siteUrlSourceNote } from '../../../shared/site-url';
 import type { Environment, EnvironmentHints, Site, SyncHistoryItem } from '../../../shared/types';
 import { openDeploy, openSync, siteLinkHandlers } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { capitalize, hostOf, relativeTime } from '../lib/format';
-import { activeJobForSite, ftpOn, setState, toast, useStore } from '../lib/store';
+import { activeJobForSite, setState, toast, useStore } from '../lib/store';
 import { Badge, Button, cx, IconButton, TextField } from './ui';
 import type { Tone } from './ui';
 
@@ -80,8 +80,6 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
   const urlInferred = isInferredSiteUrl(url.source);
   const detail = hostDetail(env);
   const plainFtp = isPlainFtp(env);
-  /** FTP environment while FTP is off (T63): shown as saved, no Pull, Push nor Deploy (main refuses them too). */
-  const locked = useStore((s) => ftpLocked(env, ftpOn(s)));
 
   return (
     <div
@@ -140,14 +138,7 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
             <span className="text-fg-3">·</span>
             <span className="selectable shrink-0 font-mono text-[11.5px]">{cd.branch}</span>
             <span className="flex-1" />
-            <Button
-              size="sm"
-              icon={Rocket}
-              disabled={locked || !!deployJob || !!syncJob}
-              title={locked ? FTP_DISABLED_MESSAGE : undefined}
-              onClick={() => openDeploy(site.id, env.id)}
-              className="-mr-0.5"
-            >
+            <Button size="sm" icon={Rocket} disabled={!!deployJob || !!syncJob} onClick={() => openDeploy(site.id, env.id)} className="-mr-0.5">
               Deploy {deployNoun(cd.paths)}
             </Button>
           </div>
@@ -156,10 +147,6 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
 
       {needsInstall ? (
         <InstallField site={site} env={env} hints={hints} />
-      ) : locked ? (
-        <div className="mt-auto border-t border-sep px-3.5 py-2 text-[12px] leading-snug text-fg-2" data-ftp-locked>
-          {FTP_DISABLED_MESSAGE} This environment is kept as it was saved.
-        </div>
       ) : (
         <div className="mt-auto flex items-center gap-1.5 border-t border-sep px-3.5 py-2">
           <span className="min-w-0 flex-1 truncate text-[12px] text-fg-2" title={last ? new Date(last.at).toLocaleString() : undefined}>

@@ -160,13 +160,11 @@ NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHO
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 
-FTP ships off (T63): the FTP scenes (`env-ftp`, `env-ftp-plain`, `env-ftp-untrusted`) are staged only when the run is launched with `NAVETTE_EXPERIMENTAL_FTP=1`, and logged as skipped otherwise; without it no other scene shows FTP either (use that for docs/screenshots).
 The run ends with `[screenshots] N/M scenes ready` and exits 1 when a scene did not report ready (listed in that line and logged as "did not report ready"; it is still captured as it was). Narrow a run with `NAVETTE_SCREENSHOT_ONLY=runtime-,site` (scene-name prefixes) and `NAVETTE_SCREENSHOT_THEMES=light`.
 Guard: `e2e/screenshots.spec.ts` (in `pnpm --filter desktop e2e`) runs the light pass on an empty and on an e2e-seeded scratch dir at once (about 90 s, invisible) and fails unless every scene is ready. A new scene stages its own site and state (pick a `SHOT_SITES` role or add one) and returns true only once that state is on screen.
 
 ## Gotchas
 
-- **FTP is hidden by default** (v0.1.4 ships without it, T63): no FTP host type, FTP calls and syncs refused in main. `NAVETTE_EXPERIMENTAL_FTP=1` in the app's env turns it on; the e2e helpers strip it from your shell, the FTP e2e test and the screenshot guard set it themselves, and `NAVETTE_EXPERIMENTAL_FTP=1 pnpm --filter desktop drive launch` forwards it.
 - **Rebuild after changes.** The driver and e2e run `dist/`, not the sources: `pnpm --filter desktop build`.
 - **Native menu shortcuts don't fire from `press`:** ⌘K, ⌘J and ⌘, belong to the app menu. Click the buttons instead ("Activity (⌘J)", "Settings (⌘,)").
 - **The renderer CSP forbids eval.** In Playwright code, pass functions to `page.evaluate` and `waitForFunction`, never strings.

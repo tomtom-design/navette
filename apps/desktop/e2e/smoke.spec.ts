@@ -2,7 +2,6 @@
  * Smoke suite over the built app (demo engines, scratch data). Targets roles and accessible names
  * only; each test sets up the state it needs, so tests can run alone (`-g`).
  */
-import { readFile, writeFile } from 'node:fs/promises';
 import type { Locator, Page } from '@playwright/test';
 import { expect, resetUi, test } from './fixtures.ts';
 import type { Navette } from './fixtures.ts';
@@ -345,61 +344,84 @@ test('SFTP environment: added with a Keychain password, connection tested, a cha
   await expect(main(page).getByText('files.ateliernord.example')).toHaveCount(0);
 });
 
-// The FTP environment test (NAVETTE_EXPERIMENTAL_FTP=1, T63) has its own app: e2e/ftp.spec.ts.
-
-test('FTP off by default: no FTP host type, FTP calls refused in main, a saved FTP environment read-only and removable (demo)', async ({ page }) => {
+test('FTP environment: FTPS by default, connection tested, an untrusted certificate trusted, plain FTP opt-in only unprotected (demo)', async ({ page, navette }) => {
   await openSite(page);
-  const FTP_OFF = 'FTP support isn’t available in this version.';
-  const info = await bridge<{ experimentalFtp: boolean; registryPath: string }>(page, 'app.info', []);
-  expect(info.experimentalFtp).toBe(false);
-
-  // Add Environment: WP Engine, SSH and SFTP only.
   await main(page).getByRole('button', { name: 'Add Environment' }).first().click();
   const sheet = page.getByRole('dialog', { name: 'Add environment' });
-  await expect(sheet.getByRole('radio', { name: 'SFTP only' })).toBeVisible();
-  await expect(sheet.getByRole('radio', { name: 'FTP', exact: true })).toHaveCount(0);
-  await page.keyboard.press('Escape');
-  await expect(sheet).toBeHidden();
+  await expect(sheet.getByRole('radio', { name: 'Development' })).toBeChecked();
+  await sheet.getByRole('radio', { name: 'FTP', exact: true }).click();
+  await expect(sheet.getByRole('radio', { name: 'FTPS (TLS)' })).toBeChecked();
+  await expect(sheet.getByRole('textbox', { name: 'Port' })).toHaveAttribute('placeholder', '21');
+  await sheet.getByRole('textbox', { name: 'Host name' }).fill('ftp.ateliernord.example');
+  await sheet.getByRole('textbox', { name: 'User' }).fill('ateliernord');
+  await sheet.getByRole('textbox', { name: 'WordPress root' }).fill('/public_html');
+  await sheet.getByRole('textbox', { name: 'Public URL' }).fill('https://dev.ateliernord.example');
+  await sheet.getByRole('radio', { name: 'Keychain' }).click();
+  await sheet.getByLabel('Password', { exact: true }).fill('demo-only-password');
 
-  // Main refuses every FTP call, whatever the renderer sends.
+  // Implicit FTPS suggests 990 (the port field was left untouched).
+  await sheet.getByRole('radio', { name: 'FTPS implicit' }).click();
+  await expect(sheet.getByRole('textbox', { name: 'Port' })).toHaveAttribute('placeholder', '990');
+  await sheet.getByRole('radio', { name: 'FTPS (TLS)' }).click();
+
+  const testButton = sheet.getByRole('button', { name: 'Test Connection' });
+  await testButton.click();
+  const ok = sheet.locator('[data-ftp-test="ok"]');
+  await expect(ok.locator('[data-ftp-tls="ca"]')).toContainText('the certificate is valid for this host');
+  await expect(ok).toContainText('/public_html looks like WordPress');
+
+  // The server presents a self-signed certificate (demo switch, read by main on each connection).
+  await navette.app.evaluate(() => {
+    process.env.NAVETTE_DEMO_FTP = 'self-signed';
+  });
+  try {
+    await testButton.click();
+    const card = sheet.locator('[data-ftp-cert="untrusted"]');
+    await expect(card).toContainText('This server’s certificate isn’t trusted');
+    await expect(card).toContainText('self-signed');
+    const fingerprint = (await card.locator('[data-fingerprint="actual"]').textContent()) ?? '';
+    expect(fingerprint).toMatch(/^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+    await card.getByRole('button', { name: 'Trust This Certificate…' }).click();
+    await card.getByRole('button', { name: 'Trust Certificate', exact: true }).click();
+    await expect(ok.locator('[data-ftp-fingerprint="pinned"]')).toHaveText(fingerprint);
+  } finally {
+    await navette.app.evaluate(() => {
+      delete process.env.NAVETTE_DEMO_FTP;
+    });
+  }
+
+  // Plain FTP: an explicit opt-in with its warning; unavailable once Protection is on.
+  await sheet.getByRole('radio', { name: 'Plain FTP — not encrypted' }).click();
+  const optIn = sheet.getByRole('checkbox', { name: /Allow plain FTP for this environment/ });
+  await expect(sheet.locator('[data-ftp-plain="opt-in"]')).toContainText('The password and every file travel unencrypted');
+  await expect(sheet.getByRole('button', { name: 'Add Environment' })).toBeDisabled();
+  await optIn.click();
+  await expect(sheet.getByRole('button', { name: 'Add Environment' })).toBeEnabled();
+  await sheet.getByRole('switch').last().click(); // Protection
+  await expect(sheet.locator('[data-ftp-plain="blocked"]')).toBeVisible();
+  await expect(sheet.getByRole('radio', { name: 'Plain FTP — not encrypted' })).toBeDisabled();
+  await expect(sheet.getByRole('button', { name: 'Add Environment' })).toBeDisabled();
+  // Main refuses it too, whatever the form says.
   const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
-  const host = { type: 'ftp', host: 'ftp.ateliernord.example', user: 'ateliernord', root: '/public_html', publicUrl: 'https://dev.ateliernord.example', secretRef: 'op://Private/Atelier Nord FTP/password' };
-  const draft = { host: host.host, user: host.user, root: host.root, publicUrl: host.publicUrl, security: 'ftps-explicit', protected: false, secret: { kind: 'op', ref: host.secretRef } };
-  await expect(bridge(page, 'environments.testFtp', [siteId, draft])).rejects.toThrow(FTP_OFF);
-  await expect(bridge(page, 'environments.trustFtpCertificate', [siteId, { testId: 'ftptest_e2e' }, { confirmed: true }])).rejects.toThrow(FTP_OFF);
-  await expect(bridge(page, 'environments.saveFtpPassword', [{ user: host.user, host: host.host, port: 21, password: 'demo-only-password' }])).rejects.toThrow(FTP_OFF);
-  await expect(bridge(page, 'sites.update', [siteId, { addEnvironments: [{ name: 'development', host }] }])).rejects.toThrow(FTP_OFF);
+  const draft = { host: 'ftp.ateliernord.example', user: 'ateliernord', root: '/public_html', publicUrl: 'https://dev.ateliernord.example', security: 'plain', allowInsecureFtp: true, protected: true, secret: { kind: 'keychain' } };
+  await expect(bridge(page, 'environments.testFtp', [siteId, draft, { password: 'demo-only-password' }])).rejects.toThrow(/Plain FTP is never allowed for a protected environment/);
+  await sheet.getByRole('switch').last().click();
+  await sheet.getByRole('radio', { name: 'FTPS (TLS)' }).click();
 
-  // An FTP environment saved by a build with FTP (written straight into the scratch registry): kept, read-only.
-  const registry = JSON.parse(await readFile(info.registryPath, 'utf8')) as { sites: Array<{ id: string; environments: unknown[] }> };
-  registry.sites.find((s) => s.id === siteId)!.environments.push({ id: 'env_e2e_ftp', name: 'archive', host });
-  await writeFile(info.registryPath, JSON.stringify(registry, null, 2));
-  await bridge(page, 'sites.update', [siteId, { name: SITE }]); // reloads the sites in the window
-  const card = main(page).locator('[data-ftp-locked]');
-  await expect(card).toHaveText(`${FTP_OFF} This environment is kept as it was saved.`);
+  await sheet.getByRole('button', { name: 'Add Environment' }).click();
+  await expect(sheet).toBeHidden();
   await expect(main(page).getByText('ftp.ateliernord.example')).toBeVisible();
-  const plan = { siteId, envId: 'env_e2e_ftp', direction: 'pull', files: { paths: ['wp-content'] }, db: { mode: 'full' } };
-  await expect(bridge(page, 'sync.plan', [plan])).rejects.toThrow(FTP_OFF);
-  await expect(bridge(page, 'sync.tables', [{ siteId, envId: 'env_e2e_ftp', direction: 'pull' }])).rejects.toThrow(FTP_OFF);
+  await expect(main(page).getByText('FTPS', { exact: true })).toBeVisible();
 
-  // The Pull sheet lists it, disabled.
-  await toolbar(page, 'Pull').click();
-  const pull = page.getByRole('dialog', { name: `Pull ${SITE}` });
-  await expect(pull.getByRole('button', { name: /^Archive/ })).toBeDisabled();
-  await page.keyboard.press('Escape');
-  await expect(pull).toBeHidden();
-
-  // Edit: its settings as saved, and Remove only.
+  // Leave the shared app state as found.
   await main(page).getByRole('button', { name: 'Edit environment' }).last().click();
   const edit = page.getByRole('dialog', { name: 'Edit environment' });
-  await expect(edit.locator('[data-ftp-locked]')).toContainText(FTP_OFF);
-  await expect(edit.getByRole('button', { name: 'Save' })).toHaveCount(0);
-  await expect(edit.getByRole('textbox')).toHaveCount(0);
+  await expect(edit.getByRole('radio', { name: 'FTPS (TLS)' })).toBeChecked();
+  await expect(edit.getByLabel('Password', { exact: true })).toHaveAttribute('placeholder', 'Saved in Keychain');
   await edit.getByRole('button', { name: 'Remove Environment' }).click();
   await edit.getByRole('button', { name: 'Remove', exact: true }).click();
   await expect(edit).toBeHidden();
   await expect(main(page).getByText('ftp.ateliernord.example')).toHaveCount(0);
-  await expect(main(page).locator('[data-ftp-locked]')).toHaveCount(0);
 });
 
 test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {

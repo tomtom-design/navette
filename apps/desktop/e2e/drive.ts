@@ -300,8 +300,7 @@ async function cmdLaunch(dir: string, flags: Map<string, string | true>): Promis
   const fd = openSync(mainLog, 'a');
   const child = spawn(electronBinary(), [APP_DIR], {
     cwd: APP_DIR,
-    // NAVETTE_EXPERIMENTAL_FTP=1 in the driver's env turns FTP on in the app it launches (appEnv strips it otherwise).
-    env: appEnv(scratch, { NAVETTE_DEBUG_PORT: String(port), ...(process.env.NAVETTE_EXPERIMENTAL_FTP ? { NAVETTE_EXPERIMENTAL_FTP: process.env.NAVETTE_EXPERIMENTAL_FTP } : {}) }),
+    env: appEnv(scratch, { NAVETTE_DEBUG_PORT: String(port) }),
     detached: true,
     stdio: ['ignore', fd, fd],
   });

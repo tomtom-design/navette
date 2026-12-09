@@ -21,9 +21,8 @@ export default defineConfig({
     // screenshots.spec.ts: screenshot mode on fresh scratch data, every scene ready (about 50 s).
     // favorites.spec.ts: its own app (its last test relaunches it on the same scratch data).
     // wpe-suggest.spec.ts: its own app (it saves demo WP Engine API references).
-    // ftp.spec.ts: its own app launched with NAVETTE_EXPERIMENTAL_FTP=1 (FTP ships off, T63).
     // quit-guard.spec.ts: its own app (it ends by quitting it, T67).
-    { name: 'smoke', testMatch: ['smoke.spec.ts', 'ftp.spec.ts', 'favorites.spec.ts', 'wpe-suggest.spec.ts', 'quit-guard.spec.ts', 'screenshots.spec.ts'] },
+    { name: 'smoke', testMatch: ['smoke.spec.ts', 'favorites.spec.ts', 'wpe-suggest.spec.ts', 'quit-guard.spec.ts', 'screenshots.spec.ts'] },
     { name: 'packaged', testMatch: 'packaged.spec.ts' },
   ],
 });

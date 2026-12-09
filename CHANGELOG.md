@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- FTP environments in the app: add or edit one with host, port, user, WordPress folder and public URL. The connection is encrypted with FTPS by default, explicit or implicit (implicit usually on port 990). Files go over FTP and the database through the same temporary PHP bridge as SFTP. The password is kept as a 1Password reference or in the macOS Keychain. Test Connection checks the login, the encryption and the server's certificate, and tells you whether the folder looks like WordPress, without changing anything on the server.
+- If no certificate authority your Mac trusts vouches for an FTP server's certificate (a self-signed one, for example), Test Connection shows its fingerprint, and Navette accepts that certificate only after you check it with your host and choose Trust This Certificate. If the certificate changes later, Navette shows the one it trusted before and the new one, and connects again only after you choose Trust New Certificate.
+- Plain FTP, which sends the password and files unencrypted, is used only when you allow it explicitly for an environment that isn't protected. It is never available for a protected environment.
+
 ## [0.1.5] - 2026-12-09
 
 ### Added

@@ -2,8 +2,8 @@
 
 Navette is a macOS app that replaces [Local](https://localwp.com) for WordPress work. It runs sites locally with
 [DDEV](https://ddev.com) on Docker, and pushes and pulls files and databases between those sites and their servers:
-WP Engine, generic SSH hosts with WP-CLI, and SFTP-only hosts. It can also hand theme deploys to GitHub Actions.
-It comes as an Electron desktop app and a `navette` command line tool over the same core library.
+WP Engine, generic SSH hosts with WP-CLI, SFTP-only hosts and FTP hosts. It can also hand theme deploys to GitHub
+Actions. It comes as an Electron desktop app and a `navette` command line tool over the same core library.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/site-overview-dark.png">
@@ -68,17 +68,28 @@ Nothing runs until you confirm it.
 
 You can sync files, the database, or both, limit files to some paths, and include or skip tables.
 
-### Environments: WP Engine, SSH and SFTP
+### Environments: WP Engine, SSH, SFTP and FTP
 
 ![Edit Environment: host type (WP Engine, SSH + WP-CLI, SFTP only), install name, SSH identity, site URL, protection and code deploy](docs/screenshots/environment-edit.png)
 
-A site can have several environments (production, staging, development, or others), each on one of three host
+A site can have several environments (production, staging, development, or others), each on one of four host
 types:
 
 - **WP Engine**: rsync and WP-CLI over WP Engine's SSH gateway, using the install name.
 - **SSH + WP-CLI**: any host where you have a shell and WP-CLI (host, user, WordPress root).
 - **SFTP only**: hosts with no shell. Files go over SFTP and the database through a temporary PHP bridge that
   Navette uploads and removes. The password is kept as a 1Password reference or in the macOS Keychain.
+- **FTP**: hosts that offer only FTP. The connection is encrypted with FTPS by default (explicit, or implicit,
+  usually on port 990); plain FTP is used only when you allow it explicitly for that environment, and never for a
+  protected one. Files go over FTP and the database through the same temporary PHP bridge as SFTP. The password
+  is kept as a 1Password reference or in the macOS Keychain.
+
+![Add Environment with the FTP host type: FTPS (TLS) chosen by default over FTPS implicit and plain FTP, then user, WordPress root, public URL and a 1Password password reference](docs/screenshots/ftp-environment.png)
+
+For SFTP and FTP, Test Connection checks the login and whether the folder looks like WordPress, without changing
+anything on the server. Over FTP it also checks the encryption and the server's certificate. A certificate that no
+authority on your Mac vouches for (a self-signed one, say) can be trusted once you have checked its fingerprint with
+your host; if it changes later, Navette stops and shows the certificate it trusted and the new one before you decide.
 
 ![Add Environment with Find on WP Engine open: this site's WP Engine installs first, those already added greyed out, the best match for the development environment, then the other installs](docs/screenshots/find-on-wp-engine.png)
 
@@ -314,14 +325,14 @@ A pnpm monorepo, TypeScript (strict, ESM) throughout:
 - **`packages/core`**: the engine, plain Node with no Electron imports. Zod schemas as the source of truth for
   its types, the site registry, jobs (streamed, serializable events), the Local
   importer, the runtime (`runtime/types.ts` contract, DDEV implementation), transports (SSH with rsync and WP-CLI,
-  SFTP with the PHP database bridge), sync (plan, backup, execute, verify, search-replace), GitHub Action deploys,
-  the WP Engine API and secrets (1Password, Keychain). External commands are spawned with arguments, never
+  SFTP and FTP with the PHP database bridge), sync (plan, backup, execute, verify, search-replace), GitHub Action
+  deploys, the WP Engine API and secrets (1Password, Keychain). External commands are spawned with arguments, never
   through a shell.
 - **`packages/cli`**: the `navette` command, a thin layer over core for scripting and tests.
 - **`apps/desktop`**: Electron, electron-vite, React and Tailwind. The main process hosts the service over core;
   the renderer reaches it only through a typed preload bridge, and every IPC payload is validated.
 - **`test/remotes`**: Docker Compose fake hosts for end-to-end tests (`ssh-wp` emulates WP Engine's SSH gateway,
-  `sftp-wp` is an SFTP-only host, `local-wp` stands in for a local site). See
+  `sftp-wp` is an SFTP-only host, `ftp-wp` an FTPS host, `local-wp` stands in for a local site). See
   [test/remotes/README.md](test/remotes/README.md).
 
 Design notes: [docs/PLAN.md](docs/PLAN.md). DDEV findings: [docs/spikes/ddev.md](docs/spikes/ddev.md).

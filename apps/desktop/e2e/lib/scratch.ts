@@ -153,11 +153,8 @@ export async function seedScratch(s: Scratch): Promise<void> {
   await writeLocalFixture(s);
 }
 
-/**
- * Variables the app must not inherit from the caller's shell (they would change what it runs).
- * NAVETTE_EXPERIMENTAL_FTP too (T63): FTP is off unless a test or the driver passes it in `extra`.
- */
-const STRIPPED_ENV = ['NAVETTE_DEBUG_PORT', 'NAVETTE_SCREENSHOT_DIR', 'ELECTRON_RENDERER_URL', 'ELECTRON_RUN_AS_NODE', 'NAVETTE_BACKEND', 'NAVETTE_EXPERIMENTAL_FTP'];
+/** Variables the app must not inherit from the caller's shell (they would change what it runs). */
+const STRIPPED_ENV = ['NAVETTE_DEBUG_PORT', 'NAVETTE_SCREENSHOT_DIR', 'ELECTRON_RENDERER_URL', 'ELECTRON_RUN_AS_NODE', 'NAVETTE_BACKEND'];
 
 /**
  * Environment for an app instance on scratch data, demo engines only, launched in the background

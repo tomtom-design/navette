@@ -76,8 +76,6 @@ export interface AppInfo {
   isDev: boolean;
   /** Set when NAVETTE_SCREENSHOT_DIR drives the window (dev-only capture mode). */
   screenshotMode: boolean;
-  /** NAVETTE_EXPERIMENTAL_FTP=1 at launch (dev and packaged builds): FTP environments offered. Off by default (T63). */
-  experimentalFtp: boolean;
 }
 
 export type ThemePreference = 'system' | 'light' | 'dark';

@@ -35,19 +35,6 @@ export function ftpHostOf(host: Host | undefined): FtpHost | undefined {
   return host?.type === 'ftp' ? host : undefined;
 }
 
-/**
- * FTP ships behind a developer flag (T63): main reads NAVETTE_EXPERIMENTAL_FTP=1 once at launch and
- * passes it to the renderer as AppInfo.experimentalFtp. Off: no FTP in the forms, FTP IPC calls and
- * syncs refused with this code and message; an FTP environment already in the registry stays, read-only.
- */
-export const FTP_DISABLED_CODE = 'FTP_DISABLED';
-export const FTP_DISABLED_MESSAGE = 'FTP support isn’t available in this version.';
-
-/** An FTP environment while FTP is off: shown read-only (no sync, no deploy, no edit but Remove). */
-export function ftpLocked(env: { host: { type: string } } | undefined, experimentalFtp: boolean): boolean {
-  return !experimentalFtp && env?.host.type === 'ftp';
-}
-
 /** Why a certificate is not trusted through the system CAs (FTP_TLS_UNTRUSTED; core's FtpTlsUntrustedReason). */
 export type FtpTlsReason = FtpTlsUntrustedReason;
 

@@ -400,11 +400,6 @@ export function siteIconsOn(s: Pick<State, 'settings'>): boolean {
   return s.settings?.showSiteIcons ?? true;
 }
 
-/** FTP environments offered (main launched with NAVETTE_EXPERIMENTAL_FTP=1, T63). Off until app info says otherwise. */
-export function ftpOn(s: Pick<State, 'info'>): boolean {
-  return s.info?.experimentalFtp === true;
-}
-
 /** Queued and running jobs per site, built once per job map (log lines keep the map: no rebuild). */
 const activeBySite = new WeakMap<State['jobs'], Map<string, JobSnapshot[]>>();
 
