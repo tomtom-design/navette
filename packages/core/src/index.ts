@@ -33,6 +33,7 @@ export * from './transports/index.js';
 export * from './sync/index.js';
 export * from './sites/theme.js';
 export * from './sites/new-site.js';
+export * from './sites/admin-login.js';
 export * from './secrets/index.js';
 export * from './wpengine/index.js';
 export * from './deploy/index.js';

@@ -250,6 +250,7 @@ navette import local                            # import (reads Local's data, wr
 navette sites list
 navette status --all                            # runtime status of every Navette project known to DDEV
 navette start atelier-nord
+navette wp-admin atelier-nord                   # log into WP Admin (single-use link, 60 s; --user <login>, --print, --list-users)
 
 navette pull atelier-nord staging --db --dry-run                 # plan only
 navette pull atelier-nord staging --files wp-content/uploads     # only these paths
@@ -293,6 +294,9 @@ Commands:
   adopt [options] <slug>         Run a Local-imported site in DDEV: copy Local's
                                  database (read-only) and its app/ folder into
                                  the sites root, start, rewrite URLs, verify
+  wp-admin [options] <slug>      Log into a running local site's WP Admin with a
+                                 single-use link (valid 60 s), opened in the
+                                 default browser
   new [options] <name>           Create a site in DDEV: blank WordPress
                                  (--admin-user/--admin-email; password from
                                  NAVETTE_ADMIN_PASSWORD or a prompt), or a clone

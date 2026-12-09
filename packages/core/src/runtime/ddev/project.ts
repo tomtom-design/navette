@@ -79,13 +79,99 @@ export function generateIni(): string {
   ].join('\n');
 }
 
+/** One-click WP Admin login tokens (sites/admin-login.ts): `<root>/.ddev/<this>/<sha256 hex>.json`, never in the docroot. */
+export const ADMIN_LOGIN_DIR = 'navette-login';
+
+/** Version tag of the login hook in the generated prepend: adminLoginUrl regenerates a Navette prepend without it. */
+export const LOGIN_HOOK_MARKER = 'navette-login-hook v1';
+
+/** The token folder as the web container sees it (next to the prepend, see generateIni). */
+export const CONTAINER_ADMIN_LOGIN_DIR = `${CONTAINER_ROOT}/.ddev/${ADMIN_LOGIN_DIR}`;
+
+/**
+ * The WP Admin login hook of the prepend (PHP 5.6+). Registered before WordPress loads through the
+ * pre-initialised hooks array (`$wp_filter[hook][priority][] = [function, accepted_args]`, turned into
+ * WP_Hook objects by wp-includes/plugin.php), on `init` priority 0: users, pluggable functions and the
+ * auth cookie API exist by then. Only a web request (never WP-CLI) with `?navette_login=` registers it.
+ * One file per token, `<tokenDir>/<sha256(token) hex>.json` holding `{ hash, user?, expiresAt }`: the
+ * callback renames that file to `<name>.used`, and only the request whose rename succeeded goes on (of
+ * concurrent requests with one token exactly one wins; concurrent unlink() is not exclusive on macOS APFS).
+ * It reads and deletes the claimed copy; the host never writes that name again, so a used token cannot come
+ * back. It then checks the stored hash (hash_equals:
+ * the file is the one minted for this token) and the expiry, and gives the requested user (login, else
+ * email) or the first administrator (lowest ID) the auth cookie. Logged in or not, the visitor is
+ * redirected to /wp-admin/, where WordPress shows its normal login page to anyone without a session.
+ * Any failure (missing, corrupt, used or expired token, no such user, headers already sent) only means
+ * no login: nothing is ever thrown at the site.
+ */
+export function generateLoginHook(tokenDir: string = CONTAINER_ADMIN_LOGIN_DIR): string[] {
+  return [
+    `// ${LOGIN_HOOK_MARKER}: one-click WP Admin login (a single-use, 60 s token from Navette).`,
+    "if (getenv('IS_DDEV_PROJECT') === 'true' && PHP_SAPI !== 'cli' && isset($_GET['navette_login']) && is_string($_GET['navette_login'])) {",
+    "    $GLOBALS['wp_filter']['init'][0][] = array('accepted_args' => 0, 'function' => static function () {",
+    '        if (headers_sent()) {',
+    '            return;',
+    '        }',
+    '        try {',
+    "            $token = $_GET['navette_login'];",
+    "            $hash = ($token !== '' && strlen($token) <= 256) ? hash('sha256', $token) : '';",
+    `            $file = ${phpString(`${tokenDir}/`)} . $hash . '.json';`,
+    '            $raw = false;',
+    '            // Single use: only the request whose rename succeeds holds the token. rename() is exclusive;',
+    '            // unlink() is not (on macOS APFS, the host side of the bind mount, concurrent unlinks can all succeed).',
+    "            if ($hash !== '' && @rename($file, $file . '.used')) {",
+    "                $raw = @file_get_contents($file . '.used');",
+    "                @unlink($file . '.used');",
+    '            }',
+    '            if (is_string($raw)) {',
+    '                $entry = json_decode($raw, true);',
+    "                $valid = is_array($entry) && isset($entry['hash'], $entry['expiresAt']) && is_string($entry['hash'])",
+    "                    && is_string($entry['expiresAt']) && hash_equals($entry['hash'], $hash);",
+    "                $expires = $valid ? strtotime($entry['expiresAt']) : false;",
+    '                if ($expires !== false && $expires > time()) {',
+    "                    $login = (isset($entry['user']) && is_string($entry['user'])) ? $entry['user'] : '';",
+    "                    if ($login !== '') {",
+    "                        $user = get_user_by('login', $login);",
+    "                        if (!$user && strpos($login, '@') !== false) {",
+    "                            $user = get_user_by('email', $login);",
+    '                        }',
+    '                    } else {',
+    "                        $ids = get_users(array('role' => 'administrator', 'orderby' => 'ID', 'order' => 'ASC', 'number' => 1, 'fields' => 'ID'));",
+    '                        $user = $ids ? get_user_by(\'id\', (int) $ids[0]) : false;',
+    '                        if (!$user && is_multisite()) {',
+    '                            $supers = get_super_admins();',
+    "                            $user = $supers ? get_user_by('login', $supers[0]) : false;",
+    '                        }',
+    '                    }',
+    '                    if ($user instanceof WP_User && $user->ID) {',
+    '                        wp_set_current_user($user->ID);',
+    '                        wp_set_auth_cookie($user->ID, false, is_ssl());',
+    '                    }',
+    '                }',
+    '            }',
+    '        } catch (\\Throwable $e) {',
+    '            // no login',
+    '        } catch (\\Exception $e) {',
+    '            // no login',
+    '        }',
+    '        // Logged in or not: WP Admin (WordPress sends a visitor without a session to its login page).',
+    "        if (function_exists('wp_safe_redirect') && function_exists('admin_url') && wp_safe_redirect(admin_url()) !== false) {",
+    '            exit;',
+    '        }',
+    '    });',
+    '}',
+  ];
+}
+
 /**
  * The prepend defines the DB constants before wp-config.php runs (first define wins), so the
  * site's own wp-config.php (Local: DB_HOST=localhost, root/root) works unchanged in DDEV.
  * `NAVETTE_DB_NAME` (set per command, e.g. by `ddev exec ... env NAVETTE_DB_NAME=x wp ...`)
  * redirects WordPress to another database in the same DB container (scratch copies).
+ * It also carries the one-click WP Admin login hook (generateLoginHook). Tests only: `loginHook: false`
+ * gives the prepend of before the hook, `loginTokenDir` another token folder.
  */
-export function generatePrepend(db: WpDbSettings): string {
+export function generatePrepend(db: WpDbSettings, opts: { loginHook?: boolean; loginTokenDir?: string } = {}): string {
   return [
     '<?php',
     `// ${GENERATED_MARKER}. Do not edit; see .ddev/navette.json.`,
@@ -104,8 +190,29 @@ export function generatePrepend(db: WpDbSettings): string {
     "    define('DB_HOST', 'db');",
     '    unset($navette_db);',
     '}',
+    ...(opts.loginHook === false ? [] : generateLoginHook(opts.loginTokenDir)),
     '',
   ].join('\n');
+}
+
+/**
+ * Give an existing project the current login hook. Only `writeProjectFiles` (configure: new site, adopt,
+ * runtime edits) writes the prepend, and `start` does not call it, so a project configured before the hook
+ * existed lacks it. PHP reads the prepend on every request: once rewritten, a running site uses it.
+ * - `current`: the prepend already has this version of the hook (left as is);
+ * - `refreshed`: a Navette prepend (GENERATED_MARKER) without it, regenerated whole from the site's data
+ *   with the generator writeProjectFiles uses (generateFiles), written atomically;
+ * - `foreign`: no prepend, or one Navette did not write: left alone.
+ * Throws only when reading the site's files or the write fails.
+ */
+export async function refreshLoginHook(site: Site): Promise<'current' | 'refreshed' | 'foreign'> {
+  const file = path.join(site.root, '.ddev', 'navette-prepend.php');
+  const current = await readIfExists(file);
+  if (current === undefined || !current.includes(GENERATED_MARKER)) return 'foreign';
+  if (current.includes(`// ${LOGIN_HOOK_MARKER}:`)) return 'current';
+  const { prependPhp } = await generateFiles(site);
+  await atomicWriteFile(file, prependPhp, { mode: 0o644, dirMode: 0o755 });
+  return 'refreshed';
 }
 
 export async function generateFiles(site: Site, now: Date = new Date()): Promise<GeneratedFiles> {
