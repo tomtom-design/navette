@@ -31,13 +31,32 @@ import { git } from './helpers/git-repos.js';
 import { isolatedGitEnv, makeStarterRepo, STARTER_BINARY, STARTER_FILES, starterTemplate } from './helpers/template-repo.js';
 
 let base: string;
+/** The spawning describes' current test promise (see `slowIt` below); awaited before cleanup touches `base`. */
+let pending: Promise<unknown> | undefined;
 
 beforeEach(async () => {
   base = await realpath(await mkdtemp(path.join(tmpdir(), 'navette-tpl-')));
+  pending = undefined;
 });
 afterEach(async () => {
-  await rm(base, { recursive: true, force: true });
+  // Under load a test can exceed vitest's testTimeout (vitest.config.js) while its clone/command child
+  // process is still running; wait for it (it was tracked by `slowIt`) before `rm` can race it, and
+  // retry in case it still is.
+  if (pending) await pending.catch(() => undefined);
+  await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
+
+/**
+ * `it`, shadowed inside a describe whose tests spawn real git/node child processes (clone, commands):
+ * the whole test's promise is tracked in `pending` so `afterEach` can wait for it even if the test
+ * itself timed out (the timeout itself comes from vitest.config.js, not here).
+ */
+function slowIt(name: string, fn: () => Promise<void>): void {
+  it(name, () => {
+    pending = fn();
+    return pending;
+  });
+}
 
 describe('SiteTemplateSchema', () => {
   const valid = (): SiteTemplateInput => starterTemplate('/repos/starter.git');
@@ -216,6 +235,7 @@ async function failure(p: Promise<TemplateResult>): Promise<NavetteError & { det
 const read = (file: string): Promise<string> => readFile(file, 'utf8');
 
 describe('applyTemplate', () => {
+  const it = slowIt; // every test here spawns git/node child processes (see slowIt)
   it('runs every step: theme renamed, replacements, plugins without overwrite, fresh git, commands, activation; temp clone removed', async () => {
     const s = await setup();
     const ctx = testCtx();
@@ -449,6 +469,7 @@ describe('applyTemplate', () => {
 });
 
 describe('applyTemplate extraPath', () => {
+  const it = slowIt; // every test here spawns git/node child processes (see slowIt)
   it('runs a command found only in an extraPath dir (excluded from PATH and fallbackDirs)', async () => {
     const extraDir = path.join(base, 'extra-bin');
     await mkdir(extraDir, { recursive: true });
@@ -483,6 +504,7 @@ describe('applyTemplate extraPath', () => {
 });
 
 describe('checkTemplate', () => {
+  const it = slowIt; // every test here spawns a real git clone (see slowIt)
   it('clones into a temp dir (removed) and checks the theme path; writes nothing else', async () => {
     const repo = await makeStarterRepo(path.join(base, 'repos'));
     const tmp = path.join(base, 'tmp');

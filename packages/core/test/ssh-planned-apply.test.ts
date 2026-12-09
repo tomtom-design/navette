@@ -84,15 +84,37 @@ const allowedOf = (changes: readonly FileChange[]): PlannedFileChanges => ({
 });
 const shown = (changes: readonly FileChange[]): string[] => changes.map((c) => `${c.action} ${c.path}`).sort();
 
+/** The spawning describes' current test promise (see `slowIt` below); awaited before cleanup can race it. */
+let pending: Promise<unknown> | undefined;
+
+/**
+ * `it`, shadowed inside a describe whose tests spawn real rsync/ssh (the fake gateway) child processes:
+ * the whole test's promise is tracked in `pending` so a hook can wait for it even if the test itself
+ * timed out (the timeout itself comes from vitest.config.js, not here), before touching files it may
+ * still be writing.
+ */
+function slowIt(name: string, fn: () => Promise<void>): void {
+  it(name, () => {
+    pending = fn();
+    return pending;
+  });
+}
+
 describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, real rsync)', () => {
+  const it = slowIt; // every test here spawns rsync/ssh through the fake gateway (see slowIt)
   beforeAll(() => fakeGateway('nvpa-'));
   afterAll(async () => {
-    await rm(tmp, { recursive: true, force: true });
+    if (pending) await pending.catch(() => undefined);
+    await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   beforeEach(async () => {
+    // A previous test that timed out under load may still be running (and writing here): wait for it
+    // before these directories are wiped and recreated for the next test.
+    if (pending) await pending.catch(() => undefined);
+    pending = undefined;
     remoteRoot = path.join(tmp, 'remote', 'site');
     localRoot = path.join(tmp, 'local', 'site');
-    for (const d of [path.join(tmp, 'remote'), path.join(tmp, 'local'), path.join(tmp, 'outside')]) await rm(d, { recursive: true, force: true });
+    for (const d of [path.join(tmp, 'remote'), path.join(tmp, 'local'), path.join(tmp, 'outside')]) await rm(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     for (const d of [remoteRoot, localRoot, path.join(tmp, 'outside')]) await mkdir(d, { recursive: true });
     await clearControls();
   });
@@ -567,36 +589,45 @@ describe.skipIf(!RSYNC || !PHP)('SSH pull onto a case-insensitive APFS directory
     insensitive = (await detectLocalNameRules(localRoot)).rules.caseInsensitive;
   });
   afterAll(async () => {
-    await rm(tmp, { recursive: true, force: true });
+    if (pending) await pending.catch(() => undefined);
+    await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
-  it('remote Logo.png over local logo.png (pull with delete): one update in place, the local spelling kept, never missing', async (tc) => {
-    if (!insensitive) tc.skip();
-    await put(remoteRoot, { 'Logo.png': 'new logo!', 'Images/x.png': 'img', 'Images/new.png': 'added', 'Same.txt': 'same' });
-    await put(localRoot, { 'logo.png': 'old', 'images/x.png': 'img', 'same.txt': 'same', 'stale.txt': 's' });
-    const t = transport();
-    const ctx = createTestContext();
-    const spec: FileTransferSpec = { direction: 'pull', localRoot, filters: [], delete: true };
-    const plan = await t.planFiles(spec, ctx);
-    expect(shown(plan.changes)).toEqual(['add images/new.png', 'delete stale.txt', 'update logo.png']);
+  it('remote Logo.png over local logo.png (pull with delete): one update in place, the local spelling kept, never missing', (tc) => {
+    // Spawns rsync/ssh through the fake gateway (slow under load): tracked in `pending` so afterAll
+    // can wait for it even if this test times out.
+    const run = async (): Promise<void> => {
+      if (!insensitive) tc.skip();
+      await put(remoteRoot, { 'Logo.png': 'new logo!', 'Images/x.png': 'img', 'Images/new.png': 'added', 'Same.txt': 'same' });
+      await put(localRoot, { 'logo.png': 'old', 'images/x.png': 'img', 'same.txt': 'same', 'stale.txt': 's' });
+      const t = transport();
+      const ctx = createTestContext();
+      const spec: FileTransferSpec = { direction: 'pull', localRoot, filters: [], delete: true };
+      const plan = await t.planFiles(spec, ctx);
+      expect(shown(plan.changes)).toEqual(['add images/new.png', 'delete stale.txt', 'update logo.png']);
 
-    const res = await t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) });
-    await t.close();
-    expect(res.skipped).toEqual([]);
-    expect((await readdir(localRoot)).sort()).toEqual(['images', 'logo.png', 'same.txt']);
-    expect(await read(localRoot, 'logo.png')).toBe('new logo!');
-    expect((await readdir(path.join(localRoot, 'images'))).sort()).toEqual(['new.png', 'x.png']);
-    expect(await read(localRoot, 'same.txt')).toBe('same');
+      const res = await t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) });
+      await t.close();
+      expect(res.skipped).toEqual([]);
+      expect((await readdir(localRoot)).sort()).toEqual(['images', 'logo.png', 'same.txt']);
+      expect(await read(localRoot, 'logo.png')).toBe('new logo!');
+      expect((await readdir(path.join(localRoot, 'images'))).sort()).toEqual(['new.png', 'x.png']);
+      expect(await read(localRoot, 'same.txt')).toBe('same');
+    };
+    pending = run();
+    return pending;
   });
 });
 
 describe.skipIf(!RSYNC || !PHP)('SyncSession over SSH applies only the preview (fake gateway)', () => {
+  const it = slowIt; // every test here spawns rsync/ssh through the fake gateway (see slowIt)
   let site: Site;
   let local: FakeLocal;
   let dataDir: string;
   beforeAll(() => fakeGateway('nvpa-engine-'));
   afterAll(async () => {
-    await rm(tmp, { recursive: true, force: true });
+    if (pending) await pending.catch(() => undefined);
+    await rm(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   beforeEach(async () => {
     const dir = await mkdtemp(path.join(tmp, 'case-'));

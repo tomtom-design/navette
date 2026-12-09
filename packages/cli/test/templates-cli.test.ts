@@ -20,6 +20,13 @@ let dataDir: string;
 let sitesRoot: string;
 let tmp: string;
 let calls: Array<{ cmd: string; args: string[] }>;
+/**
+ * The in-flight `runCli` promise of a git-clone test, set before it is awaited. If the test itself
+ * times out under load, vitest moves on to `afterEach` while the clone/commands child processes
+ * applyTemplate spawned are still running; awaiting this here first keeps `rm` below from racing
+ * them (ENOTEMPTY) by letting them exit before the temp dirs are removed.
+ */
+let pending: Promise<unknown> | undefined;
 
 /** Fake ddev: `wp core download` lays out wp-content like a fresh WordPress. */
 function fakeExec(): ExecFn {
@@ -43,6 +50,7 @@ beforeEach(async () => {
   tmp = path.join(base, 'tmp');
   await mkdir(tmp, { recursive: true });
   calls = [];
+  pending = undefined;
   const home = path.join(base, 'home');
   await mkdir(path.join(home, '.ddev'), { recursive: true });
   await writeFile(path.join(home, '.ddev', 'global_config.yaml'), 'router_https_port: "8443"\n');
@@ -54,7 +62,9 @@ afterEach(async () => {
   delete newSiteCliDeps.runtime;
   delete newSiteCliDeps.create;
   delete newSiteCliDeps.template;
-  await rm(base, { recursive: true, force: true });
+  // Let any still-running clone/command child process exit before touching the temp dirs.
+  if (pending) await pending.catch(() => undefined);
+  await rm(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function memoryIO(env: NodeJS.ProcessEnv = {}): CliIO & { stdout: () => string; stderr: () => string } {
@@ -142,7 +152,8 @@ describe('navette new --template', () => {
   it('creates the site, then applies the template: each step printed, theme in place, activation through ddev', async () => {
     await storeTemplate();
     const io = memoryIO();
-    const code = await runCli([...NEW_ARGS, '--template', 'starter'], io);
+    pending = runCli([...NEW_ARGS, '--template', 'starter'], io);
+    const code = await pending;
     expect(io.stderr()).not.toContain('navette:');
     expect(code).toBe(0);
     for (const title of Object.values(TEMPLATE_STEPS)) expect(io.stderr()).toContain(`==> ${title}`);
@@ -163,7 +174,8 @@ describe('navette new --template', () => {
   it('a failed step: exit 1, the failed step named, the site kept and usable', async () => {
     await storeTemplate({ commands: [['navette-no-such-tool', 'install']] });
     const io = memoryIO();
-    expect(await runCli([...NEW_ARGS, '--template', 'starter'], io)).toBe(1);
+    pending = runCli([...NEW_ARGS, '--template', 'starter'], io);
+    expect(await pending).toBe(1);
     expect(io.stdout()).toContain('my-blog: created at https://my-blog.ddev.site:8443');
     expect(io.stdout()).toContain('Template Starter (starter): failed at "commands"');
     expect(io.stdout()).toContain(`FAILED ${TEMPLATE_STEPS.commands}: navette-no-such-tool is not installed`);
@@ -176,7 +188,8 @@ describe('navette new --template', () => {
   it('--json carries the template result', async () => {
     await storeTemplate({ commands: [] });
     const io = memoryIO();
-    expect(await runCli([...NEW_ARGS, '--template', 'starter', '--json'], io)).toBe(0);
+    pending = runCli([...NEW_ARGS, '--template', 'starter', '--json'], io);
+    expect(await pending).toBe(0);
     const out = JSON.parse(io.stdout()) as { site: { slug: string }; template: { id: string; ok: boolean; steps: Array<{ id: string; status: string }> } };
     expect(out.site.slug).toBe('my-blog');
     expect(out.template).toMatchObject({ id: 'starter', ok: true });

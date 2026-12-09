@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { forgetSftpHostKey, hostKeyFingerprint, SftpSession } from '../src/index.js';
+import { TEST_HOST_KEY_PRIVATE } from './helpers/test-host-key.js';
 
 interface ServerClient {
   on(event: 'authentication', fn: (ctx: { accept(): void; reject(): void }) => void): void;
@@ -23,32 +24,30 @@ interface Ssh2Server {
 const ssh2 = createRequire(import.meta.url)('ssh2') as {
   Server: new (cfg: { hostKeys: string[] }, onClient: (client: ServerClient) => void) => Ssh2Server;
   utils: {
-    generateKeyPairSync(type: 'ed25519'): { private: string; public: string };
     parseKey(key: string): { getPublicSSH(): Buffer } | Error;
   };
 };
 
 let dir: string;
-let server: Ssh2Server;
+let server: Ssh2Server | undefined;
 let port: number;
 let fingerprint: string;
 
 beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'navette-hostkey-'));
-  const key = ssh2.utils.generateKeyPairSync('ed25519');
-  const parsed = ssh2.utils.parseKey(key.private);
+  const parsed = ssh2.utils.parseKey(TEST_HOST_KEY_PRIVATE);
   if (parsed instanceof Error) throw parsed;
   fingerprint = hostKeyFingerprint(parsed.getPublicSSH());
-  server = new ssh2.Server({ hostKeys: [key.private] }, (client) => {
+  server = new ssh2.Server({ hostKeys: [TEST_HOST_KEY_PRIVATE] }, (client) => {
     client.on('error', () => undefined);
     client.on('authentication', (ctx) => ctx.accept());
     client.on('session', (accept) => accept().on('sftp', (acceptSftp) => void acceptSftp()));
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   port = server.address().port;
 });
 afterAll(async () => {
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   await rm(dir, { recursive: true, force: true });
 });
 

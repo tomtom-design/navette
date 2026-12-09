@@ -15,6 +15,7 @@ import { createSecretResolver, defaultSecretResolver, hostKeyFingerprint, Secret
 import type { SftpConnectionTestOptions, SftpTestHost } from '../src/index.js';
 import { createFakeSecretTools } from './helpers/fake-secret-tools.js';
 import type { FakeSecretTools } from './helpers/fake-secret-tools.js';
+import { TEST_HOST_KEY_PRIVATE } from './helpers/test-host-key.js';
 
 interface ServerSftp {
   on(event: string, fn: (reqid: number, p: string) => void): void;
@@ -41,7 +42,6 @@ interface Ssh2Server {
 const ssh2 = createRequire(import.meta.url)('ssh2') as {
   Server: new (cfg: { hostKeys: string[] }, onClient: (client: ServerClient) => void) => Ssh2Server;
   utils: {
-    generateKeyPairSync(type: 'ed25519'): { private: string; public: string };
     parseKey(key: string): { getPublicSSH(): Buffer } | Error;
     sftp: { STATUS_CODE: { NO_SUCH_FILE: number } };
   };
@@ -55,14 +55,14 @@ const READ_ONLY_REQUESTS = new Set(['STAT', 'LSTAT', 'FSTAT', 'OPENDIR', 'READDI
 
 let dir: string;
 let fsRoot: string;
-let server: Ssh2Server;
+let server: Ssh2Server | undefined;
 let port: number;
 let fingerprint: string;
 let openClients = 0;
 /** Every SFTP request the server received (`<TYPE> <path>`). */
 const requests: string[] = [];
 
-let silent: NetServer;
+let silent: NetServer | undefined;
 let silentPort: number;
 const silentSockets = new Set<Socket>();
 
@@ -92,12 +92,11 @@ beforeAll(async () => {
   await mkdir(path.join(fsRoot, 'empty'));
   await writeFile(path.join(fsRoot, 'file.txt'), 'not a directory');
 
-  const key = ssh2.utils.generateKeyPairSync('ed25519');
-  const parsed = ssh2.utils.parseKey(key.private);
+  const parsed = ssh2.utils.parseKey(TEST_HOST_KEY_PRIVATE);
   if (parsed instanceof Error) throw parsed;
   fingerprint = hostKeyFingerprint(parsed.getPublicSSH());
   const { NO_SUCH_FILE } = ssh2.utils.sftp.STATUS_CODE;
-  server = new ssh2.Server({ hostKeys: [key.private] }, (client) => {
+  server = new ssh2.Server({ hostKeys: [TEST_HOST_KEY_PRIVATE] }, (client) => {
     openClients++;
     client.on('close', () => openClients--);
     client.on('error', () => undefined);
@@ -126,7 +125,7 @@ beforeAll(async () => {
       }),
     );
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   port = server.address().port;
 
   // Accepts TCP connections and never says anything (handshake timeout).
@@ -135,7 +134,7 @@ beforeAll(async () => {
     socket.on('close', () => silentSockets.delete(socket));
     socket.on('error', () => undefined);
   });
-  await new Promise<void>((resolve) => silent.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => silent!.listen(0, '127.0.0.1', resolve));
   silentPort = (silent.address() as AddressInfo).port;
 });
 
@@ -147,8 +146,8 @@ afterEach(async () => {
 afterAll(async () => {
   expect([...new Set(requests.map((r) => r.split(' ')[0]))].filter((t) => !READ_ONLY_REQUESTS.has(t!))).toEqual([]);
   for (const s of silentSockets) s.destroy();
-  await new Promise<void>((resolve) => silent.close(() => resolve()));
-  await new Promise<void>((resolve) => server.close(() => resolve()));
+  if (silent) await new Promise<void>((resolve) => silent!.close(() => resolve()));
+  if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
   await rm(dir, { recursive: true, force: true });
 });
 
