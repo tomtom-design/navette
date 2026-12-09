@@ -171,6 +171,17 @@ describe('navette pull/push', () => {
     expect(again.stdout()).not.toContain('Stored ');
   });
 
+  it('asks what to sync; when the files-only re-plan has nothing to do, exits cleanly before the protected confirmation', async () => {
+    transport.changes = [];
+    answers = ['f'];
+    const io = memoryIO();
+    expect(await runCli(['push', 'acme', 'production'], io)).toBe(0);
+    expect(prompts).toHaveLength(1); // only the [b]oth/[f]iles/[d]atabase prompt: no confirmation prompt
+    expect(io.stdout()).toContain('Nothing to do.');
+    expect(ops()).not.toContain('transferFiles');
+    expect(ops()).not.toContain('dbImport');
+  });
+
   it('unknown environment lists the known ones', async () => {
     const io = memoryIO();
     expect(await runCli(['pull', 'acme', 'nope', '--db', '--yes'], io)).toBe(1);

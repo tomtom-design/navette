@@ -214,10 +214,33 @@ describe('planEmpty / SYNC_NOTHING_TO_DO', () => {
       message: 'Nothing to pull: the destination already matches',
     });
   });
+
+  it('a plan with only directory changes (no file or database changes) is NOT empty', async () => {
+    transport.changes = [{ path: 'wp-content/uploads/2026/12', action: 'add', kind: 'dir', bytes: 0 }];
+    const d = deps('env-stg', { wpeApi: wpe });
+    const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
+    expect(plan.files!.counts).toEqual({ add: 0, update: 0, delete: 0, dirsAdded: 1, dirsDeleted: 0 });
+    expect(plan.db).toBeUndefined();
+    expect(plan.planEmpty).toBe(false);
+    expect(plan.warnings.some((w) => w.startsWith('Nothing to'))).toBe(false);
+
+    // execute does not refuse it.
+    transport.calls.length = 0;
+    await executeSync(plan, createTestContext(), d);
+    expect(transport.calls).toContain('transferFiles:push');
+  });
+
+  it('a plan with only a directory deletion is also not empty', async () => {
+    transport.changes = [{ path: 'wp-content/uploads/old-empty-dir', action: 'delete', kind: 'dir', bytes: 0 }];
+    const d = deps('env-stg', { wpeApi: wpe });
+    const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
+    expect(plan.files!.counts).toEqual({ add: 0, update: 0, delete: 0, dirsAdded: 0, dirsDeleted: 1 });
+    expect(plan.planEmpty).toBe(false);
+  });
 });
 
 describe('WP Engine page-cache purge throttle', () => {
-  it('skips the page purge within 300 s of the last one (info line); the object purge still runs', async () => {
+  it('skips the page purge within 300 s of the last one: info line, AND a SyncResult + history warning that the page cache may be stale', async () => {
     const d = deps('env-stg', { wpeApi: wpe });
     await mkdir(path.join(dir, 'data'), { recursive: true });
     const lastPurge = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -229,7 +252,9 @@ describe('WP Engine page-cache purge throttle', () => {
 
     expect(transport.calls.filter((c) => c.startsWith('wpe:purgeCache'))).toEqual(['wpe:purgeCache:acmestg:object']);
     expect(ctx.lines.some((l) => l === '[info] page cache purged 60 s ago; WP Engine allows one purge every 5 minutes (acmestg)')).toBe(true);
-    expect(result.warnings.some((w) => w.includes('page'))).toBe(false);
+    expect(result.warnings).toContain('WP Engine page cache not purged (rate limit): page cache may be stale for up to 240 s');
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry?.warnings).toEqual(result.warnings);
   });
 
   it('purges the page cache again once 300 s have passed', async () => {
@@ -244,7 +269,7 @@ describe('WP Engine page-cache purge throttle', () => {
     expect(transport.calls.filter((c) => c.startsWith('wpe:purgeCache'))).toEqual(['wpe:purgeCache:acmestg:object', 'wpe:purgeCache:acmestg:page']);
   });
 
-  it('a 429 on the page purge is logged as info (not a warning) and is recorded as a purge', async () => {
+  it('a 429 on the page purge is logged as info, is a SyncResult + history warning (not a job [warn] line), and is recorded as a purge', async () => {
     const d = deps('env-stg', { wpeApi: wpe });
     wpe.failPurge.page = new WpeApiError('WPE_API_RATE_LIMITED', 'WP Engine API rate limit reached', { status: 429 });
     const plan = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
@@ -252,18 +277,21 @@ describe('WP Engine page-cache purge throttle', () => {
     const now = Date.UTC(2026, 0, 1, 12, 0, 0);
     const result = await executeSync(plan, ctx, { ...d, now: () => new Date(now) });
 
-    expect(result.warnings.some((w) => w.includes('page'))).toBe(false);
+    expect(result.warnings).toContain('WP Engine page cache not purged (rate limit): page cache may be stale for up to 300 s');
     expect(ctx.lines.some((l) => l.startsWith('[info]') && l.includes('page') && l.includes('429'))).toBe(true);
     expect(ctx.lines.some((l) => l.startsWith('[warn]') && l.includes('page'))).toBe(false);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry?.warnings).toEqual(result.warnings);
 
-    // Recorded: a second push right away skips the page purge (the attempt counted as a purge).
+    // Recorded: a second push right away skips the page purge (the attempt counted as a purge) and warns again.
     transport.calls.length = 0;
     wpe.failPurge.page = undefined;
     const plan2 = await planSync(push('env-stg', { db: undefined }), d, createTestContext());
     const ctx2 = createTestContext();
-    await executeSync(plan2, ctx2, { ...d, now: () => new Date(now + 1000) });
+    const result2 = await executeSync(plan2, ctx2, { ...d, now: () => new Date(now + 1000) });
     expect(transport.calls.filter((c) => c.startsWith('wpe:purgeCache'))).toEqual(['wpe:purgeCache:acmestg:object']);
     expect(ctx2.lines.some((l) => l.includes('page cache purged 1 s ago'))).toBe(true);
+    expect(result2.warnings).toContain('WP Engine page cache not purged (rate limit): page cache may be stale for up to 299 s');
   });
 
   it('a corrupt purges file is ignored: the page purge runs as if nothing was recorded', async () => {

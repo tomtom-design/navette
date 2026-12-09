@@ -194,9 +194,11 @@ export class SyncSession {
       }
     }
 
-    // No file changes (adds/updates/deletes; dirs don't count, nor does an empty `files` plan) and no
-    // database step at all: there is nothing for execute to do.
-    const filesEmpty = !files || files.counts.add + files.counts.update + files.counts.delete === 0;
+    // No file changes (adds/updates/deletes, including directory-only adds/deletes), nor does an empty
+    // `files` plan, and no database step at all: there is nothing for execute to do.
+    const filesEmpty =
+      !files ||
+      files.counts.add + files.counts.update + files.counts.delete + files.counts.dirsAdded + files.counts.dirsDeleted === 0;
     const planEmpty = filesEmpty && !db;
     if (planEmpty) warnings.push(`Nothing to ${direction === 'pull' ? 'pull' : 'push'}: ${env.name} already matches`);
 

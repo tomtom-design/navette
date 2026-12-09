@@ -4,9 +4,11 @@
  * is only a warning).
  *
  * WP Engine allows only one page-cache purge per install every 300 s. `wpengine/purge-store.ts` remembers
- * the last one (per install) across pushes; within the window the page purge is skipped with an info line
- * (the object purge still runs: nothing suggests the API limits it the same way). A 429 from either purge
- * is informational, not a warning, and still recorded as a purge so the next push also waits.
+ * the last one (per install) across pushes; within the window the page purge is skipped, with an info
+ * line plus a warning that the page cache may be stale (the object purge still runs: nothing suggests
+ * the API limits it the same way). A 429 on the object purge is a plain failure warning; a 429 on the
+ * page purge gets the same "may be stale" warning and is still recorded as a purge so the next push
+ * also waits.
  */
 import { NavetteError, serializeError } from '../errors.js';
 import type { JobContext } from '../jobs/job.js';
@@ -90,7 +92,9 @@ export async function purgeWpeCaches(steps: WpeApiSteps, ctx: JobContext, opts: 
     if (type === 'page') {
       const since = await secondsSinceWpePagePurge(opts.dataDir, steps.install, nowMs);
       if (since !== undefined && since < WPE_PAGE_PURGE_WINDOW_SECONDS) {
+        const remaining = WPE_PAGE_PURGE_WINDOW_SECONDS - since;
         ctx.info(`page cache purged ${since} s ago; WP Engine allows one purge every 5 minutes (${steps.install})`);
+        warnings.push(`WP Engine page cache not purged (rate limit): page cache may be stale for up to ${remaining} s`);
         continue;
       }
     }
@@ -102,7 +106,10 @@ export async function purgeWpeCaches(steps: WpeApiSteps, ctx: JobContext, opts: 
       if (ctx.signal.aborted) throw err;
       if (err instanceof WpeApiError && err.status === 429) {
         ctx.info(`WP Engine ${type} cache purge rate-limited (429) on ${steps.install}: will try again on a later push`);
-        if (type === 'page') await recordWpePagePurge(opts.dataDir, steps.install, nowMs);
+        if (type === 'page') {
+          warnings.push(`WP Engine page cache not purged (rate limit): page cache may be stale for up to ${WPE_PAGE_PURGE_WINDOW_SECONDS} s`);
+          await recordWpePagePurge(opts.dataDir, steps.install, nowMs);
+        }
         continue;
       }
       const msg = `WP Engine ${type} cache purge failed: ${err instanceof Error ? err.message : String(err)}`;

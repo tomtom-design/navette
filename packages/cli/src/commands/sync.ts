@@ -152,6 +152,10 @@ async function runSyncCommand(
         const sub = buildRequest(site, env, direction, choice, opts);
         plan = await runSyncJob(io, `${direction}.plan`, `Plan ${direction}`, (ctx) => session.plan(sub, ctx), verbose);
         if (plan.blockers.length > 0) throw new Error(`sync blocked: ${plan.blockers.join('; ')}`);
+        if (isEmpty(plan)) {
+          io.out('\nNothing to do.');
+          return;
+        }
       }
     }
 
