@@ -8,10 +8,11 @@
  * cannot open answers like vsftpd (an empty listing, then `226 Transfer done (but failed to open
  * directory).`). `override` answers any command in place of the server (refusals, dropped connections),
  * `dropAfter` lets the server run a command and then drops the connection instead of its final reply,
- * `listing` alters a listing (truncated, final reply replaced).
+ * `listing` alters a listing (truncated, final reply replaced). `requireSessionReuse` refuses TLS data
+ * connections that do not resume a session (proftpd/vsftpd default).
  */
 import { execFile } from 'node:child_process';
-import { X509Certificate } from 'node:crypto';
+import { randomBytes, X509Certificate } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, rmdir, unlink, utimes, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import type { AddressInfo, Socket } from 'node:net';
@@ -46,15 +47,46 @@ export async function makeSelfSignedCert(cn: string): Promise<TestCert | undefin
 
 /**
  * Clients in this process see no resumable TLS session, as with a server that issues neither session
- * tickets nor session IDs (Node's TLS server always issues one): data connections then offer no session,
- * and basic-ftp waits for their handshake before an upload. Returns the restore function.
+ * tickets nor session IDs (Node's TLS server always issues one): no `session` event, no getSession().
+ * Data connections then offer no session, and basic-ftp waits for their handshake before an upload.
+ * Returns the restore function.
  */
 export function withoutTlsResumption(): () => void {
   const proto = tls.TLSSocket.prototype;
   const original = Object.getOwnPropertyDescriptor(proto, 'getSession');
+  const emit = Object.getOwnPropertyDescriptor(proto, 'emit');
   proto.getSession = () => undefined;
+  const ownEmit = Reflect.get(proto, 'emit') as (this: tls.TLSSocket, event: string | symbol, ...args: unknown[]) => boolean;
+  proto.emit = function (this: tls.TLSSocket, event: string | symbol, ...args: unknown[]): boolean {
+    return event === 'session' ? false : ownEmit.call(this, event, ...args);
+  } as typeof proto.emit;
   return () => {
     if (original) Object.defineProperty(proto, 'getSession', original);
+    if (emit) Object.defineProperty(proto, 'emit', emit);
+    else Reflect.deleteProperty(proto, 'emit');
+  };
+}
+
+/**
+ * Data connections opened in this process offer no TLS session (their `session` option is dropped), as
+ * when the session offered cannot be resumed (BoringSSL's getSession() in TLS 1.3): a full handshake,
+ * which a server requiring session reuse refuses. Control connections are untouched. Returns the restore
+ * function.
+ */
+export function withoutDataSessionOffer(): () => void {
+  const original = Object.getOwnPropertyDescriptor(tls, 'connect')!;
+  const connect = tls.connect;
+  tls.connect = function (...args: unknown[]): tls.TLSSocket {
+    const o = args[0];
+    // basic-ftp's data connections are the ones that pass a `session` (possibly undefined).
+    if (o && typeof o === 'object' && 'session' in o) {
+      const { session: _dropped, ...rest } = o as tls.ConnectionOptions;
+      return (connect as (...a: unknown[]) => tls.TLSSocket)(rest, ...args.slice(1));
+    }
+    return (connect as (...a: unknown[]) => tls.TLSSocket)(...args);
+  };
+  return () => {
+    Object.defineProperty(tls, 'connect', original);
   };
 }
 
@@ -103,6 +135,13 @@ export interface MiniFtpOptions {
   /** Symlinks are listed without their target (MLSD `type=OS.unix=slink;`, LIST without ` -> target`). */
   hideLinkTargets?: boolean;
   /**
+   * A data connection must resume the control connection's TLS session (proftpd, vsftpd and FileZilla
+   * Server by default): otherwise it is closed and the transfer refused with this reply code (proftpd 425,
+   * vsftpd 522), before any 150. Control and data connections then share their session ticket keys (else
+   * nothing could be resumed). Not with `lateDataTls`.
+   */
+  requireSessionReuse?: 425 | 522;
+  /**
    * Name shown for `name` in the MLSD/LIST of `dir` (absolute server path): e.g. two names that differ only
    * by case, which a case-insensitive test disk cannot hold.
    */
@@ -114,8 +153,16 @@ export interface MiniFtpServer {
   commands: string[];
   /** Bytes received over STOR data connections (after TLS). */
   readonly dataBytesReceived: number;
+  /** With requireSessionReuse: whether each TLS data connection resumed a session, as the server saw it. */
+  readonly dataSessionsReused: boolean[];
   close(): Promise<void>;
 }
+
+/** Server replies refusing a data connection that did not resume the session (requireSessionReuse). */
+const REUSE_REFUSALS = {
+  425: '425 Unable to build data connection: Operation not permitted',
+  522: '522 SSL connection failed: session reuse required',
+} as const;
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const pad = (n: number, w = 2): string => String(n).padStart(w, '0');
@@ -148,6 +195,9 @@ function listTime(ms: number): string {
 export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpServer> {
   const commands: string[] = [];
   let dataBytesReceived = 0;
+  const dataSessionsReused: boolean[] = [];
+  // Session reuse needs every TLS context to accept the others' tickets: same ticket keys and session id context.
+  const resumable = opts.requireSessionReuse !== undefined ? { ticketKeys: randomBytes(48), sessionIdContext: 'navette-mini-ftp' } : {};
   const sockets = new Set<Socket>();
   const servers = new Set<net.Server>();
   const localOf = (p: string): string => {
@@ -184,6 +234,16 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
       pending = undefined;
       return p;
     };
+    /** requireSessionReuse: a TLS data connection that did not resume a session is closed and refused (true). */
+    const reuseRefused = (ds: Socket): boolean => {
+      if (opts.requireSessionReuse === undefined || !(ds instanceof tls.TLSSocket)) return false;
+      const reused = ds.isSessionReused();
+      dataSessionsReused.push(reused);
+      if (reused) return false;
+      ds.end(); // close_notify, like proftpd/vsftpd: the client sees no error on the data connection
+      reply(REUSE_REFUSALS[opts.requireSessionReuse]);
+      return true;
+    };
     /** The data connection once 150 is sent: TLS starts now in the vsftpd order. */
     const afterPreliminary = (ds: Socket): Socket => {
       if (!lateTls) return ds;
@@ -195,6 +255,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
     };
     const sendData = async (data: Buffer | string, final = '226 Transfer complete'): Promise<void> => {
       const raw = await takeData();
+      if (reuseRefused(raw)) return;
       reply('150 Opening data connection');
       const ds = afterPreliminary(raw);
       await new Promise<void>((resolve) => {
@@ -242,7 +303,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
             if (opts.security !== 'explicit' || opts.refuseAuthTls || !opts.cert) return reply('502 AUTH not supported');
             initial.removeAllListeners('data');
             reply('234 Proceed with negotiation');
-            const secure = new tls.TLSSocket(initial, { isServer: true, secureContext: tls.createSecureContext({ key: opts.cert.key, cert: opts.cert.cert }) });
+            const secure = new tls.TLSSocket(initial, { isServer: true, secureContext: tls.createSecureContext({ key: opts.cert.key, cert: opts.cert.cert, ...resumable }) });
             secure.on('error', () => undefined);
             sock = secure;
             sock.on('data', onData);
@@ -287,7 +348,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
           case 'EPSV': {
             const dataCert = opts.dataCert ?? opts.cert;
             lateTls = prot && !!dataCert && opts.lateDataTls === true;
-            const server = prot && dataCert && !lateTls ? tls.createServer({ key: dataCert.key, cert: dataCert.cert }) : net.createServer();
+            const server = prot && dataCert && !lateTls ? tls.createServer({ key: dataCert.key, cert: dataCert.cert, ...resumable }) : net.createServer();
             servers.add(server);
             const event = prot && !lateTls ? 'secureConnection' : 'connection';
             pending = new Promise<Socket>((resolve) => {
@@ -382,6 +443,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
           }
           case 'STOR': {
             const raw = await takeData();
+            if (reuseRefused(raw)) return;
             reply('150 Ok to send data');
             const ds = afterPreliminary(raw);
             const chunks: Buffer[] = [];
@@ -465,7 +527,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
 
   const control =
     opts.security === 'implicit' && opts.cert
-      ? tls.createServer({ key: opts.cert.key, cert: opts.cert.cert }, (s) => handle(s))
+      ? tls.createServer({ key: opts.cert.key, cert: opts.cert.cert, ...resumable }, (s) => handle(s))
       : net.createServer((s) => handle(s));
   control.on('tlsClientError', () => undefined);
   await new Promise<void>((resolve) => control.listen(0, '127.0.0.1', resolve));
@@ -475,6 +537,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
     get dataBytesReceived() {
       return dataBytesReceived;
     },
+    dataSessionsReused,
     async close() {
       for (const s of sockets) s.destroy();
       for (const s of servers) s.close();

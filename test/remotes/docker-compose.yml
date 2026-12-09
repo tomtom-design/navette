@@ -106,6 +106,34 @@ services:
       retries: 30
       start_period: 3s
 
+  # Strict FTPS twin of ftp-wp (same image and user): its data connections must resume the control
+  # connection's TLS session (FTP_SESSION_REUSE=required), as with stock proftpd, vsftpd or FileZilla
+  # Server. Transport tests only: WordPress core files in its own docroot, no database, no HTTP port.
+  ftp-strict:
+    <<: *wp
+    ports:
+      - "127.0.0.1:2122:2122"
+      - "127.0.0.1:2991:2991"
+      - "127.0.0.1:2140-2149:2140-2149"
+    environment:
+      ROLE: ftp
+      RUN_USER: ftpuser
+      DOCROOT: /home/ftpuser/public_html
+      FTP_PASSWORD: ${FTP_PASSWORD:?run ./up.sh first}
+      FTP_PORT: 2122
+      FTP_IMPLICIT_PORT: 2991
+      FTP_PASV_PORTS: "2140 2149"
+      FTP_SESSION_REUSE: required
+    volumes:
+      - ./.keys:/keys:ro
+      - ftp-strict-home:/home/ftpuser
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/2122 && exec 4<>/dev/tcp/127.0.0.1/2991"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 3s
+
   local-db:
     image: mariadb:11
     environment: *dbenv
@@ -145,3 +173,4 @@ volumes:
   ssh-sites:
   sftp-home:
   ftp-home:
+  ftp-strict-home:

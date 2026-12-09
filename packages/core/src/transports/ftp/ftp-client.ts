@@ -4,23 +4,27 @@
  * Security: FTPS explicit (AUTH TLS right after connecting) or implicit (TLS from the first byte), with
  * the data channel protected too (PBSZ 0 + PROT P are required, not best effort). The certificate is
  * checked by Navette (ftp-tls.ts) once the handshake completes and before USER/PASS are sent; every data
- * connection is checked against the control connection's certificate (checkFtpDataChannel). Data
- * connections always go to the control connection's address (EPSV, or PASV with the advertised address
- * ignored: no FTP bounce). Plain FTP only when the caller asked for it.
+ * connection is checked against the control connection's certificate (checkFtpDataChannel), and offers the
+ * control connection's latest TLS session ticket for resumption (ftp-tls-session.ts: servers may require
+ * it, and Electron's BoringSSL cannot resume TLS 1.3 from getSession()). Data connections always go to the
+ * control connection's address (EPSV, or PASV with the advertised address ignored: no FTP bounce). Plain
+ * FTP only when the caller asked for it.
  *
  * One command at a time: every operation takes the session lock (a download holds it until its stream is
  * consumed). Paths are absolute. Errors: FTP_CONNECT_FAILED, FTP_AUTH_FAILED, FTP_TLS_UNSUPPORTED,
  * FTP_TLS_UNTRUSTED, FTP_TLS_PIN_MISMATCH, FTP_TLS_PINS_INVALID, FTP_DISCONNECTED, FTP_LIST_UNSUPPORTED,
  * FTP_LIST_FAILED (a listing the server reported as successful but that failed or is incomplete: details
- * `{path, reply}`); a missing path is an error with code ENOENT (isMissingError); other server refusals are
- * FtpCommandError. The password is only sent by basic-ftp for the login and never appears in an error (a
- * server reply quoted in an error has it redacted).
+ * `{path, reply}`), FTP_TLS_SESSION_REUSE (a transfer refused with 425/522 after a data connection that did
+ * not resume the control session: details `{reply}`); a missing path is an error with code ENOENT
+ * (isMissingError); other server refusals are FtpCommandError. The password is only sent by basic-ftp for
+ * the login and never appears in an error (a server reply quoted in an error has it redacted).
  */
 import { randomBytes } from 'node:crypto';
 import { isIP } from 'node:net';
+import type { Socket } from 'node:net';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { TLSSocket } from 'node:tls';
+import { connect as tlsConnect, TLSSocket } from 'node:tls';
 import type { ConnectionOptions } from 'node:tls';
 import { Client, FTPError } from 'basic-ftp';
 import type { FTPContext, FTPResponse } from 'basic-ftp';
@@ -33,6 +37,7 @@ import { formatFtpTimeval, parseFtpListing, parseFtpTimeval, parseMlsdLine } fro
 import type { FtpListEntry, FtpListFormat } from './ftp-list.js';
 import { certificateInfo, checkFtpDataChannel, decideFtpTlsTrust, ftpTlsPin } from './ftp-tls.js';
 import type { FtpCertificateInfo, FtpSecurity, FtpTlsInfo, FtpTlsTrust } from './ftp-tls.js';
+import { offerLatestTlsSession, sessionReuseRefusal } from './ftp-tls-session.js';
 
 export interface FtpConnectOptions {
   host: string;
@@ -143,6 +148,25 @@ function isTlsFailure(err: unknown): boolean {
   return (typeof code === 'string' && (code.startsWith('ERR_SSL') || code === 'EPROTO' || code.startsWith('ERR_TLS'))) || /\b(SSL|TLS)\b|wrong version number/i.test(message);
 }
 
+/**
+ * basic-ftp's TLS upgrade of the control socket (netUtils.upgradeSocket), with the session tickets
+ * captured from the TLS socket's creation, before any handshake byte is read (offerLatestTlsSession).
+ */
+function upgradeCapturingTickets(socket: Socket, options: ConnectionOptions): Promise<TLSSocket> {
+  return new Promise((resolve, reject) => {
+    const secure = tlsConnect({ ...options, socket }, () => {
+      if (options.rejectUnauthorized !== false && !secure.authorized) {
+        reject(secure.authorizationError);
+        return;
+      }
+      secure.removeListener('error', reject);
+      resolve(secure);
+    });
+    offerLatestTlsSession(secure);
+    secure.once('error', reject);
+  });
+}
+
 /** A listing as received: its text and the server's final reply (a 2xx reply may still report a failure). */
 interface RawListing {
   text: string;
@@ -159,6 +183,24 @@ class RawListClient extends Client {
       this.captured = text;
       return [];
     };
+  }
+
+  /**
+   * Implicit TLS. basic-ftp creates the control TLS socket synchronously: its session tickets are captured
+   * from the start, and data connections offer the latest one (offerLatestTlsSession).
+   */
+  override connectImplicitTLS(host?: string, port?: number, tlsOptions?: ConnectionOptions): Promise<FTPResponse> {
+    const connecting = super.connectImplicitTLS(host, port, tlsOptions);
+    offerLatestTlsSession(this.ftp.socket as TLSSocket);
+    return connecting;
+  }
+
+  /** Explicit TLS: AUTH TLS, then basic-ftp's upgrade with the session tickets captured from the start. */
+  override async useTLS(options: ConnectionOptions = {}, command = 'AUTH TLS'): Promise<FTPResponse> {
+    const res = await this.send(command);
+    this.ftp.socket = await upgradeCapturingTickets(this.ftp.socket, options);
+    this.ftp.tlsOptions = options;
+    return res;
   }
 
   async rawList(command: string): Promise<RawListing> {
@@ -236,6 +278,11 @@ export class FtpSession implements RemoteSession {
   private mtimeVerified = false;
   /** Verdict on the current transfer's data connection (FTPS only; set by guardDataChannels). */
   private dataGate: DataGate | undefined;
+  /**
+   * Whether the current transfer's data connection resumed the control session (FTPS only; undefined
+   * until its handshake completes). A 425/522 refusal after `false` is FTP_TLS_SESSION_REUSE.
+   */
+  private dataResumed: boolean | undefined;
 
   private constructor(
     private readonly client: RawListClient,
@@ -408,6 +455,7 @@ export class FtpSession implements RemoteSession {
     const client = this.client;
     let inner = client.prepareTransfer;
     const guarded = async (ftp: FTPContext): Promise<FTPResponse> => {
+      this.dataResumed = undefined;
       const res = await inner(ftp);
       const ds = ftp.dataSocket;
       if (!(ds instanceof TLSSocket)) {
@@ -422,7 +470,8 @@ export class FtpSession implements RemoteSession {
         // Runs inside the socket's event: nothing may throw from here.
         try {
           const fingerprint256 = (ds.getPeerCertificate() as { fingerprint256?: string }).fingerprint256;
-          checkFtpDataChannel({ reused: ds.isSessionReused(), authorized: ds.authorized, fingerprint256 }, control);
+          this.dataResumed = ds.isSessionReused();
+          checkFtpDataChannel({ reused: this.dataResumed, authorized: ds.authorized, fingerprint256 }, control);
           gate.settle();
         } catch (err) {
           const e = err instanceof Error ? err : new Error(errMessage(err));
@@ -489,11 +538,16 @@ export class FtpSession implements RemoteSession {
     if (this.dead || this.client.closed) throw new NavetteError('FTP_DISCONNECTED', `FTP connection to ${this.endpoint} lost`);
   }
 
-  /** A basic-ftp error as a Navette one (server refusal, lost connection, TLS refusal of a data connection). */
+  /**
+   * A basic-ftp error as a Navette one (server refusal, lost connection, TLS refusal of a data connection,
+   * data connection refused because its TLS session was not resumed).
+   */
   private translate(err: unknown, what: string): unknown {
     if (this.fatal) return this.fatal;
     if (err instanceof NavetteError || err instanceof FtpPathMissingError || err instanceof FtpCommandError) return err;
-    if (err instanceof FTPError) return new FtpCommandError(`${what}: ${err.code} ${ftpText(err)}`, err.code);
+    if (err instanceof FTPError) {
+      return sessionReuseRefusal(this.endpoint, err.code, this.replyText(err.message), this.dataResumed) ?? new FtpCommandError(`${what}: ${err.code} ${ftpText(err)}`, err.code);
+    }
     if (this.client.closed) return new NavetteError('FTP_DISCONNECTED', `FTP connection to ${this.endpoint} lost (${errMessage(err)})`, { cause: err });
     return err;
   }
@@ -501,6 +555,7 @@ export class FtpSession implements RemoteSession {
   private async run<T>(what: string, fn: () => Promise<T>): Promise<T> {
     const release = await this.lock();
     try {
+      this.dataResumed = undefined;
       this.guard();
       return await fn();
     } catch (err) {
@@ -1056,6 +1111,7 @@ export class FtpSession implements RemoteSession {
     let failure: unknown;
     let done: Promise<void> | undefined;
     try {
+      this.dataResumed = undefined;
       this.guard();
       const pass = new PassThrough({ highWaterMark: 256 * 1024 });
       done = this.client.downloadTo(pass, p).then(

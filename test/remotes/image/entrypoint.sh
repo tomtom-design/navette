@@ -1,6 +1,7 @@
 #!/bin/bash
 # Roles (env ROLE): ssh = key-only shell host (WP Engine-like); sftp = chrooted SFTP-only host;
-# ftp = chrooted FTP/FTPS-only host (explicit AUTH TLS + plain on one port, implicit TLS on another).
+# ftp = chrooted FTP/FTPS-only host (explicit AUTH TLS + plain on one port, implicit TLS on another);
+# FTP_SESSION_REUSE=required makes its FTPS data connections resume the control connection's TLS session.
 set -euo pipefail
 : "${ROLE:?}" "${RUN_USER:?}" "${DOCROOT:?}"
 
@@ -37,6 +38,14 @@ elif [ "$ROLE" = ftp ]; then
   install -d -o "$RUN_USER" -g "$RUN_USER" "$DOCROOT"
   mkdir -p /var/log/proftpd
   : "${FTP_PORT:?}" "${FTP_IMPLICIT_PORT:?}" "${FTP_PASV_PORTS:?}"
+  # FTP_SESSION_REUSE=required (ftp-strict): a data connection that does not resume the control
+  # connection's TLS session is refused, proftpd's default (vsftpd and FileZilla Server do the same).
+  # Unset (ftp-wp): NoSessionReuseRequired, lenient.
+  case "${FTP_SESSION_REUSE:-}" in
+    required) REUSE_OPT="" ;;
+    "") REUSE_OPT="NoSessionReuseRequired" ;;
+    *) echo "FTP_SESSION_REUSE must be 'required' or unset" >&2; exit 1 ;;
+  esac
   cat > /etc/proftpd/navette.conf <<CONF
 ServerName "navette-ftp"
 ServerType standalone
@@ -61,7 +70,7 @@ DefaultRoot ~
 <IfModule mod_tls.c>
   TLSEngine on
   TLSRequired off
-  TLSOptions NoSessionReuseRequired
+  ${REUSE_OPT:+TLSOptions $REUSE_OPT}
   TLSRSACertificateFile /keys/ftp-wp.crt
   TLSRSACertificateKeyFile /keys/ftp-wp.key
   TLSVerifyClient off
@@ -81,7 +90,7 @@ DefaultRoot ~
   <IfModule mod_tls.c>
     TLSEngine on
     TLSRequired on
-    TLSOptions UseImplicitSSL NoSessionReuseRequired
+    TLSOptions UseImplicitSSL${REUSE_OPT:+ $REUSE_OPT}
     TLSRSACertificateFile /keys/ftp-wp.crt
     TLSRSACertificateKeyFile /keys/ftp-wp.key
     TLSVerifyClient off

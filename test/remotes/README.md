@@ -7,6 +7,7 @@ Docker-based fake hosts so Navette is never tested against real client sites.
 | `ssh-wp` (+`ssh-db`) | WP Engine / generic SSH host: WP at `/sites/testsite`, wp-cli, rsync | SSH 2222, HTTP 8081 | user `testsite`, key `.keys/id_ed25519` (password auth off) |
 | `sftp-wp` (+`sftp-db`) | cheap shared host, no shell: chrooted SFTP, WP in `/public_html` | SFTP 2223, HTTP 8082 | user `sftpuser`, password in `.env` (`SFTP_PASSWORD`) |
 | `ftp-wp` (+`ftp-db`) | cheap shared host, no shell: chrooted FTP/FTPS, WP in `/public_html` | FTP/explicit FTPS 2121, implicit FTPS 2990, passive 2130-2139, HTTP 8085 | user `ftpuser`, password in `.env` (`FTP_PASSWORD`) |
+| `ftp-strict` | `ftp-wp`'s FTPS requiring TLS session reuse on data connections (stock proftpd, vsftpd, FileZilla Server) | FTP/explicit FTPS 2122, implicit FTPS 2991, passive 2140-2149 | as `ftp-wp` |
 | `local-wp` (+`local-db`) | the local DDEV site (LocalTarget tests) | HTTP 8083 | docroot bind-mounted at `./.local-site`; wp-cli as `www-data` |
 
 `ssh-wp` emulates WP Engine's SSH gateway (`SSH_GATEWAY=wpe`, sshd `ForceCommand` = `image/wpe-gateway.sh`): the
@@ -26,6 +27,15 @@ built into proftpd-core). The TLS cert is self-signed (`.keys/ftp-wp.crt`/`.key`
 ~1 year validity, generated at `up` time) and deliberately untrusted — its CN matches neither
 127.0.0.1 nor localhost, so clients must pin or ignore it; its sha256 fingerprint
 (`tlsFingerprint256`, as Node's `X509Certificate.fingerprint256` prints it) is in `connection.json`.
+`ftp-wp` accepts data connections that do not resume the control connection's TLS session
+(`TLSOptions NoSessionReuseRequired`).
+
+`ftp-strict` is the same image, user, password and certificate with `FTP_SESSION_REUSE=required`: no
+`NoSessionReuseRequired`, so a data connection that does not resume the control connection's TLS session is
+refused (`425 Unable to build data connection: Operation not permitted`), proftpd's default. It serves
+transport tests only (`connection.json` `ftpStrict`): its own docroot `/public_html` holds WordPress core files
+(no `wp-config.php`), no database, no HTTP port, so it cannot serve a sync or the PHP bridge. `reset-ftp.sh`
+refuses to go on when the image predates `FTP_SESSION_REUSE` (rebuild it: `docker compose build ftp-wp`).
 
 `local-wp` is not a remote: it is a stand-in for the local DDEV site, used by `packages/core/test/helpers/docker-local-target.ts`
 (`DockerLocalTarget`, `resetLocalSite()`). Its docroot is the host dir `test/remotes/.local-site` (gitignored), so host-side rsync
@@ -43,7 +53,7 @@ The SFTP e2e suite (`packages/core/test/e2e/sftp.e2e.test.ts`) does not use `loc
 - `./reset.sh` fresh state (down + up)
 - `./reset-ssh.sh` fresh `ssh-wp` + `local-wp` only (containers, DBs, volumes; ssh-wp re-seeded), `sftp-wp` untouched
 - `./reset-sftp.sh` fresh `sftp-wp` + `sftp-db` only (containers, DB, volumes; re-seeded), other remotes untouched
-- `./reset-ftp.sh` fresh `ftp-wp` + `ftp-db` only (containers, DB, volumes; re-seeded), other remotes untouched
+- `./reset-ftp.sh` fresh `ftp-wp` + `ftp-db` + `ftp-strict` only (containers, DB, volumes; re-seeded), other remotes untouched
 - `./smoke.sh` self-test
 
 Generated and gitignored: `.keys/`, `.env`, `connection.json` (host/port/user/keyPath or password/root/url per remote).

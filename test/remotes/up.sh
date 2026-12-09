@@ -66,6 +66,18 @@ cat > connection.json <<JSON
     "url": "http://localhost:8085",
     "tlsFingerprint256": "$FTP_TLS_FINGERPRINT",
     "tlsSubjectCN": "ftp-wp.test"
+  },
+  "ftpStrict": {
+    "kind": "ftp",
+    "host": "127.0.0.1",
+    "port": 2122,
+    "implicitPort": 2991,
+    "user": "ftpuser",
+    "password": "$FTP_PASSWORD",
+    "root": "/public_html",
+    "sessionReuse": "required",
+    "tlsFingerprint256": "$FTP_TLS_FINGERPRINT",
+    "tlsSubjectCN": "ftp-wp.test"
   }
 }
 JSON

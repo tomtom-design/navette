@@ -2,9 +2,11 @@
  * FTP transport e2e: ftp-wp (FTP/FTPS-only host, proftpd, chrooted, DB reached through the temporary
  * PHP bridge) <-> the SFTP suite's local stand-in (test/remotes/docker-compose.sftp-local.yml, port
  * 8084; e2e files run one at a time, and each suite resets it). Gated by NAVETTE_E2E=1 and skipped when
- * connection.json has no `ftpWp` entry. Recreates only ftp-wp + ftp-db first (reset-ftp.sh, from this
- * checkout or NAVETTE_REMOTES_DIR) unless NAVETTE_E2E_NO_RESET=1; tears the stand-in down afterwards
- * unless NAVETTE_E2E_KEEP=1. From a git worktree set NAVETTE_REMOTES_DIR=<main checkout>/test/remotes.
+ * connection.json has no `ftpWp` entry. Recreates only ftp-wp + ftp-db (and ftp-strict) first (reset-ftp.sh,
+ * from this checkout or NAVETTE_REMOTES_DIR) unless NAVETTE_E2E_NO_RESET=1; tears the stand-in down
+ * afterwards unless NAVETTE_E2E_KEEP=1. From a git worktree set NAVETTE_REMOTES_DIR=<main checkout>/test/remotes.
+ * The last block runs against ftp-strict (FTPS requiring TLS session reuse on data connections,
+ * connection.json `ftpStrict`): transfers only, nothing of its own to reset.
  */
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -15,6 +17,7 @@ import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   executeSync,
+  FtpSession,
   FtpTransport,
   inspectDumpFile,
   pinFtpTlsCertificate,
@@ -25,8 +28,9 @@ import {
   SiteSchema,
   testFtpConnection,
 } from '../../src/index.js';
-import type { Environment, FtpHost, FtpTestHost, FtpTransportOptions, Site, SyncDeps, SyncRequest } from '../../src/index.js';
+import type { Environment, FtpHost, FtpSecurity, FtpTestHost, FtpTransportOptions, Site, SyncDeps, SyncRequest } from '../../src/index.js';
 import { createTestContext } from '../helpers/fake-context.js';
+import { withoutDataSessionOffer } from '../helpers/mini-ftp-server.js';
 import { composeFile, localSiteFixture, resetLocalSite } from '../helpers/docker-local-target.js';
 import type { DockerLocalTarget, LocalStandIn } from '../helpers/docker-local-target.js';
 
@@ -63,14 +67,15 @@ interface FtpConn {
   tlsSubjectCN: string;
 }
 
-function readConn(): FtpConn | undefined {
+function readConn(entry: 'ftpWp' | 'ftpStrict' = 'ftpWp'): FtpConn | undefined {
   try {
-    return (JSON.parse(readFileSync(path.join(REMOTES, 'connection.json'), 'utf8')) as { ftpWp?: FtpConn }).ftpWp;
+    return (JSON.parse(readFileSync(path.join(REMOTES, 'connection.json'), 'utf8')) as Record<string, FtpConn | undefined>)[entry];
   } catch {
     return undefined;
   }
 }
 const HAS_FTP = readConn() !== undefined;
+const HAS_STRICT = readConn('ftpStrict') !== undefined;
 
 /** Run a command in ftp-wp as the site user (independent of the code under test). */
 async function remote(cmd: string): Promise<string> {
@@ -335,5 +340,79 @@ describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)
     expect((await remoteWp('option get home')).trim()).toBe(conn.url);
     // every bridge of the suite was verified deleted, so none is left in the local record
     expect((JSON.parse(await readFile(path.join(dataDir, 'ftp_bridges.json'), 'utf8')) as { endpoints: object }).endpoints).toEqual({});
+  });
+});
+
+describe.skipIf(!E2E || !HAS_STRICT)('FTPS requiring TLS session reuse (ftp-strict)', () => {
+  let strict: FtpConn;
+  let dir: string;
+  let tlsPinsFile: string;
+  const STRICT_DOCROOT = '/home/ftpuser/public_html'; // inside the container; FTP sees it as /public_html
+
+  /** Run a command in ftp-strict as the FTP user (independent of the code under test). */
+  async function strictRemote(cmd: string): Promise<string> {
+    const { stdout } = await run('docker', ['compose', '-f', composeFile, 'exec', '-T', '-u', RUN_USER, 'ftp-strict', 'bash', '-c', cmd]);
+    return stdout;
+  }
+
+  async function drain(it: AsyncIterable<Buffer>): Promise<string> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of it) chunks.push(chunk);
+    return Buffer.concat(chunks).toString();
+  }
+
+  const open = (security: FtpSecurity, port: number): Promise<FtpSession> =>
+    FtpSession.open({ host: strict.host, port, username: strict.user, password: strict.password, security, tlsPinsFile });
+
+  beforeAll(async () => {
+    strict = readConn('ftpStrict')!;
+    dir = await mkdtemp(path.join(tmpdir(), 'navette-ftp-strict-e2e-'));
+    tlsPinsFile = path.join(dir, 'ftp_tls_pins.json');
+    await pinFtpTlsCertificate(tlsPinsFile, strict.host, strict.port, strict.tlsFingerprint256);
+    await pinFtpTlsCertificate(tlsPinsFile, strict.host, strict.implicitPort, strict.tlsFingerprint256);
+  });
+
+  afterAll(async () => {
+    if (dir) await rm(dir, { recursive: true, force: true });
+  });
+
+  it.each(['ftps-explicit', 'ftps-implicit'] as const)('%s: listings, an upload and downloads succeed (every data connection resumes the control session)', async (security) => {
+    const session = await open(security, security === 'ftps-explicit' ? strict.port : strict.implicitPort);
+    const name = `navette-strict-${security}-${process.pid}.txt`;
+    const file = `${strict.root}/${name}`;
+    try {
+      expect(session.tls.protocol).toBe('TLSv1.3');
+      expect((await session.list(strict.root)).map((e) => e.name)).toContain('wp-load.php');
+      await session.upload(file, [Buffer.from(`uploaded over ${security}\n`)]);
+      expect(await strictRemote(`cat ${STRICT_DOCROOT}/${name}`)).toBe(`uploaded over ${security}\n`);
+      expect(await drain(session.download(file))).toBe(`uploaded over ${security}\n`);
+      expect((await session.list(strict.root)).map((e) => e.name)).toContain(name);
+      expect(await drain(session.download(`${strict.root}/wp-load.php`))).toBe(await strictRemote(`cat ${STRICT_DOCROOT}/wp-load.php`));
+      expect(await session.unlinkMaybe(file)).toBe(true);
+    } finally {
+      await session.end();
+    }
+  });
+
+  it('a data connection that does not resume the session is refused by the server: FTP_TLS_SESSION_REUSE, the session stays usable', async () => {
+    const session = await open('ftps-explicit', strict.port);
+    try {
+      const restore = withoutDataSessionOffer();
+      let err: unknown;
+      try {
+        err = await session.list(strict.root).catch((e: unknown) => e);
+      } finally {
+        restore();
+      }
+      expect(err).toMatchObject({
+        code: 'FTP_TLS_SESSION_REUSE',
+        message: `${strict.user}@${strict.host}:${strict.port}: the server requires TLS session reuse on data connections, which this connection could not provide`,
+        details: { reply: '425 Unable to build data connection: Operation not permitted' },
+      });
+      expect(session.alive).toBe(true);
+      expect((await session.list(strict.root)).map((e) => e.name)).toContain('wp-load.php');
+    } finally {
+      await session.end();
+    }
   });
 });
