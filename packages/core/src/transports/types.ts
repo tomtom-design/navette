@@ -65,11 +65,13 @@ export interface SkippedFileChange {
    * other entries, another kind of entry, or a parent folder that is now a symlink. `gone`: no longer there
    * (the source of a planned add/update, the destination of a planned update/delete, a file the backup did
    * not find). `changed`: changed since the preview in another way (no longer in the comparison or with
-   * another action, a planned delete the source has again, an entry of another kind). The sync engine
-   * reports what the refreshed list left out (`unplanned`, `exists`, `changed`, `gone`); the transports
-   * what they find at apply time (SSH: all four, SFTP/FTP: `unplanned`, `exists`).
+   * another action, a planned delete the source has again, an entry of another kind). `unchanged`: a
+   * planned update the destination already matched when it was applied (rsync's quick check: same size and
+   * time), so nothing was transferred. The sync engine reports what the refreshed list left out
+   * (`unplanned`, `exists`, `changed`, `gone`); the transports what they find at apply time (SSH: all five,
+   * SFTP/FTP: `unplanned`, `exists`).
    */
-  reason: 'unplanned' | 'exists' | 'gone' | 'changed';
+  reason: 'unplanned' | 'exists' | 'gone' | 'changed' | 'unchanged';
 }
 
 /** One include/exclude rule with rsync semantics (first match wins, rsync pattern syntax). */

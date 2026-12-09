@@ -757,6 +757,7 @@ function skippedWarnings(skipped: readonly SkippedFileChange[], dest: string, ct
     exists: `${dest} has something there that the preview did not have (never backed up)`,
     gone: 'it is gone since the preview',
     changed: 'it changed since the preview',
+    unchanged: `${dest} already had the same size and time, nothing to transfer`,
   };
   skipped.slice(0, SKIPPED_LOG_LIMIT).forEach((s) =>
     ctx.warn(
@@ -786,6 +787,10 @@ function skippedWarnings(skipped: readonly SkippedFileChange[], dest: string, ct
   const unplanned = of('unplanned');
   if (unplanned.length > 0) {
     out.push(`Skipped ${unplanned.length} change(s) not in the preview (the files changed since; preview again to include them): ${list(unplanned, change)}`);
+  }
+  const unchanged = of('unchanged');
+  if (unchanged.length > 0) {
+    out.push(`Skipped ${unchanged.length} previewed update(s) that ${dest} already had (same size and time, nothing transferred): ${list(unchanged, change)}`);
   }
   return out;
 }

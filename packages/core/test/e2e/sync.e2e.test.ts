@@ -395,9 +395,19 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
     await remote(`echo other > ${REMOTE_ROOT}/${up}/LOGO.png`);
     await expect(planSync(request(envSsh, 'pull', { files: { paths: [up] } }), deps(envSsh), ctx)).rejects.toMatchObject({ code: 'SYNC_NAME_COLLISION' });
 
+    // T69 review (9): a push from the APFS docroot whose plan touches that remote pair (local logo.png is
+    // one file there) refuses before any write; a push that does not touch it goes ahead.
+    await expect(planSync(request(envSsh, 'push', { files: { paths: [up] } }), deps(envSsh), ctx)).rejects.toMatchObject({
+      code: 'SYNC_NAME_COLLISION',
+      details: { paths: [[`${up}/LOGO.png`, `${up}/Logo.png`]] },
+    });
+    await writeFile(path.join(ldir, 't69-push.txt'), 'push me\n');
+    const untouched = await planSync(request(envSsh, 'push', { files: { paths: [themeRel] } }), deps(envSsh), ctx);
+    expect(untouched.files!.entries.map((e) => `${e.action} ${e.path}`)).toContain(`add ${themeRel}/t69-push.txt`);
+
     await remote(`rm -rf ${REMOTE_ROOT}/${up} ${rdir}/t69-*`);
     await rm(path.join(localDocroot, up), { recursive: true, force: true });
-    for (const f of ['t69-update.txt', 't69-add.txt']) await rm(path.join(ldir, f), { force: true });
+    for (const f of ['t69-update.txt', 't69-add.txt', 't69-push.txt']) await rm(path.join(ldir, f), { force: true });
   });
 
   it('shares one ssh master between plan and execute in a session', async () => {

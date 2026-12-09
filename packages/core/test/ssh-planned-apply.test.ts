@@ -7,6 +7,8 @@
  *
  * Runs end to end through the local fake WP Engine gateway (helpers/wpe-gateway.ts as `ssh`, real rsync on
  * both sides: openrsync on macOS) with a stub `wp` that runs the remote file helper with the local php.
+ * Review follow-ups: writes before plain deletions (a fake rsync failure), unchanged / vanished writes
+ * reported, the helper's root check and streamed answers (controls: WP_MODE, RSYNC_HOOK, RSYNC_FAIL).
  */
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -34,6 +36,13 @@ let remoteRoot: string;
 let localRoot: string;
 let sshBin: string;
 let wpLog: string;
+/** Local rsync wrapper (see fakeGateway): runs RSYNC_HOOK once before a --files-from run, fails one on RSYNC_FAIL. */
+let rsyncBin: string;
+/** Test controls read by the fake `wp` and the rsync wrapper (removed before each test). */
+const control = (name: 'WP_MODE' | 'RSYNC_HOOK' | 'RSYNC_FAIL'): string => path.join(tmp, name);
+const clearControls = async (): Promise<void> => {
+  for (const n of ['WP_MODE', 'RSYNC_HOOK', 'RSYNC_FAIL'] as const) await rm(control(n), { force: true });
+};
 
 const sshEnv = (): Environment => EnvironmentSchema.parse({ id: 'env-ssh', name: 'staging', host: { type: 'ssh', host: 'fake.test', user: 'deploy', root: remoteRoot } });
 
@@ -52,7 +61,8 @@ class GatewaySsh extends SshTransport {
   }
 }
 
-const transport = (): GatewaySsh => new GatewaySsh(sshEnv(), { sshPath: sshBin, controlDir: path.join(tmp, 'cm'), tmpDir: path.join(tmp, 'scratch'), home: tmp });
+const transport = (opts: { rsync?: boolean } = {}): GatewaySsh =>
+  new GatewaySsh(sshEnv(), { sshPath: sshBin, controlDir: path.join(tmp, 'cm'), tmpDir: path.join(tmp, 'scratch'), home: tmp, ...(opts.rsync ? { rsyncPath: rsyncBin } : {}) });
 
 async function put(root: string, files: Record<string, string>): Promise<void> {
   for (const [rel, content] of Object.entries(files)) {
@@ -84,6 +94,7 @@ describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, re
     localRoot = path.join(tmp, 'local', 'site');
     for (const d of [path.join(tmp, 'remote'), path.join(tmp, 'local'), path.join(tmp, 'outside')]) await rm(d, { recursive: true, force: true });
     for (const d of [remoteRoot, localRoot, path.join(tmp, 'outside')]) await mkdir(d, { recursive: true });
+    await clearControls();
   });
 
   it('push with delete: transfers and deletes exactly the plan (names with spaces, accents); a remote file added since is untouched', async () => {
@@ -180,6 +191,198 @@ describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, re
       await t.close();
     }
   });
+
+  // (6) Order: writes first, plain deletions last; a failed write leaves no planned deletion applied.
+  for (const direction of ['push', 'pull'] as const) {
+    it(`${direction}: a failed write (fake rsync failure) leaves no planned deletion applied`, async () => {
+      const [source, dest] = direction === 'push' ? [localRoot, remoteRoot] : [remoteRoot, localRoot];
+      await put(source, { 'a.txt': 'new', 'b.txt': 'b two' });
+      await put(dest, { 'b.txt': 'b1', 'd.txt': 'd' });
+      const t = transport({ rsync: true });
+      const ctx = createTestContext();
+      const spec: FileTransferSpec = { direction, localRoot, filters: [], delete: true };
+      const plan = await t.planFiles(spec, ctx);
+      expect(shown(plan.changes)).toEqual(['add a.txt', 'delete d.txt', 'update b.txt']);
+      await writeFile(control('RSYNC_FAIL'), 'a.txt');
+      try {
+        await expect(t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) })).rejects.toMatchObject({ code: 'RSYNC_FAILED' });
+      } finally {
+        await t.close();
+      }
+      expect(await read(dest, 'd.txt')).toBe('d');
+      expect(await read(dest, 'b.txt')).toBe('b1');
+    });
+  }
+
+  it('push: a kind change deletes only the entry it replaces, right before its write; plain deletions run last', async () => {
+    await put(localRoot, { 'x/a.txt': 'inside', 'n.txt': 'n' });
+    await put(remoteRoot, { 'x': 'a file named x', 'old.txt': 'old' });
+    const allowed: PlannedFileChanges = { add: new Set(['x/', 'x/a.txt', 'n.txt']), update: new Set(), delete: new Set(['x', 'old.txt']) };
+    const t = transport();
+    const ctx = createTestContext();
+    const res = await t.transferFiles({ direction: 'push', localRoot, filters: [], delete: true }, ctx, { allowed });
+    await t.close();
+    expect(await read(remoteRoot, 'x/a.txt')).toBe('inside');
+    expect(await read(remoteRoot, 'n.txt')).toBe('n');
+    expect(await exists(remoteRoot, 'old.txt')).toBe(false);
+    expect(res.skipped).toEqual([]);
+    const at = (line: string): number => ctx.lines.indexOf(`[info] ${line}`);
+    expect(at('added n.txt')).toBeGreaterThan(-1);
+    expect(at('added n.txt')).toBeLessThan(at('deleted x'));
+    expect(at('deleted x')).toBeLessThan(at('added x/a.txt'));
+    expect(at('added x/a.txt')).toBeLessThan(at('deleted old.txt'));
+  });
+
+  it('push: when the write a kind change needs fails, only its own deletion was made', async () => {
+    await put(localRoot, { 'x/a.txt': 'inside', 'n.txt': 'n' });
+    await put(remoteRoot, { 'x': 'a file named x', 'old.txt': 'old' });
+    const allowed: PlannedFileChanges = { add: new Set(['x/', 'x/a.txt', 'n.txt']), update: new Set(), delete: new Set(['x', 'old.txt']) };
+    await writeFile(control('RSYNC_FAIL'), 'x/a.txt');
+    const t = transport({ rsync: true });
+    try {
+      await expect(t.transferFiles({ direction: 'push', localRoot, filters: [], delete: true }, createTestContext(), { allowed })).rejects.toMatchObject({ code: 'RSYNC_FAILED' });
+    } finally {
+      await t.close();
+    }
+    expect(await read(remoteRoot, 'n.txt')).toBe('n');
+    expect(await exists(remoteRoot, 'x')).toBe(false);
+    expect(await read(remoteRoot, 'old.txt')).toBe('old');
+  });
+
+  // (7) Every planned write rsync did not make is reported; a vanished listed source file is not a failure.
+  it('push: a planned update the destination already matches (size + time) is reported as unchanged', async () => {
+    await put(localRoot, { 'b.txt': 'b two', 'c.txt': 'c two' });
+    await put(remoteRoot, { 'b.txt': 'b1', 'c.txt': 'c1' });
+    const t = transport();
+    const ctx = createTestContext();
+    const spec: FileTransferSpec = { direction: 'push', localRoot, filters: [], delete: false };
+    const plan = await t.planFiles(spec, ctx);
+    expect(shown(plan.changes)).toEqual(['update b.txt', 'update c.txt']);
+    await put(remoteRoot, { 'b.txt': 'XXXXX' }); // same size and time as the local b.txt: rsync's quick check skips it
+    const res = await t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) });
+    await t.close();
+    expect(await read(remoteRoot, 'b.txt')).toBe('XXXXX');
+    expect(await read(remoteRoot, 'c.txt')).toBe('c two');
+    expect(res.skipped).toEqual([{ path: 'b.txt', action: 'update', kind: 'file', reason: 'unchanged' }]);
+    expect(res.counts).toMatchObject({ update: 1 });
+  });
+
+  it('push: a listed source file that vanishes before rsync reads it (openrsync exit 23) is reported gone; the rest is applied', async () => {
+    await put(localRoot, { 'c.txt': 'c', 'gone.txt': 'g', 'sub/b.txt': 'b' });
+    await put(remoteRoot, { 'old.txt': 'old' });
+    const t = transport({ rsync: true });
+    const ctx = createTestContext();
+    const spec: FileTransferSpec = { direction: 'push', localRoot, filters: [], delete: true };
+    const plan = await t.planFiles(spec, ctx);
+    expect(shown(plan.changes)).toEqual(['add c.txt', 'add gone.txt', 'add sub/', 'add sub/b.txt', 'delete old.txt']);
+    await writeFile(control('RSYNC_HOOK'), `rm -f ${shQuote(path.join(localRoot, 'gone.txt'))}\n`);
+    const res = await t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) });
+    await t.close();
+    expect(await read(remoteRoot, 'c.txt')).toBe('c');
+    // openrsync drops the entries in subfolders after a missing top-level one: they are sent again.
+    expect(await read(remoteRoot, 'sub/b.txt')).toBe('b');
+    expect(await exists(remoteRoot, 'gone.txt')).toBe(false);
+    expect(await exists(remoteRoot, 'old.txt')).toBe(false);
+    expect(res.skipped).toEqual([{ path: 'gone.txt', action: 'add', kind: 'file', reason: 'gone' }]);
+    expect(res.warnings.join('\n')).toMatch(/vanished/);
+    expect(res.counts).toMatchObject({ add: 2, delete: 1 });
+  });
+
+  it('pull: a listed remote file that vanishes before rsync reads it is reported gone; the rest is applied', async () => {
+    await put(remoteRoot, { 'keep.txt': 'k', 'gone.txt': 'g' });
+    const t = transport({ rsync: true });
+    const ctx = createTestContext();
+    const spec: FileTransferSpec = { direction: 'pull', localRoot, filters: [], delete: false };
+    const plan = await t.planFiles(spec, ctx);
+    expect(shown(plan.changes)).toEqual(['add gone.txt', 'add keep.txt']);
+    await writeFile(control('RSYNC_HOOK'), `rm -f ${shQuote(path.join(remoteRoot, 'gone.txt'))}\n`);
+    const res = await t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) });
+    await t.close();
+    expect(await read(localRoot, 'keep.txt')).toBe('k');
+    expect(res.skipped).toEqual([{ path: 'gone.txt', action: 'add', kind: 'file', reason: 'gone' }]);
+  });
+
+  it('push: any other rsync exit 23 (an unreadable source file) still fails', async () => {
+    await put(localRoot, { 'locked.txt': 'new l' });
+    await put(remoteRoot, { 'locked.txt': 'old' });
+    const t = transport();
+    const ctx = createTestContext();
+    const spec: FileTransferSpec = { direction: 'push', localRoot, filters: [], delete: false };
+    const plan = await t.planFiles(spec, ctx);
+    await chmod(path.join(localRoot, 'locked.txt'), 0o000);
+    try {
+      await expect(t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) })).rejects.toMatchObject({ code: 'RSYNC_FAILED', details: { exitCode: 23 } });
+    } finally {
+      await chmod(path.join(localRoot, 'locked.txt'), 0o644);
+      await t.close();
+    }
+  });
+
+  // (8) The remote helper checks where it runs and streams its answers.
+  it('the remote helper refuses to act outside the site root (realpath of its directory): nothing changes', async () => {
+    await put(localRoot, { 'a.txt': 'new' });
+    await put(remoteRoot, { 'd.txt': 'd' });
+    await put(path.join(tmp, 'outside'), { 'd.txt': 'not ours' });
+    const t = transport();
+    const ctx = createTestContext();
+    const spec: FileTransferSpec = { direction: 'push', localRoot, filters: [], delete: true };
+    const plan = await t.planFiles(spec, ctx);
+    await writeFile(control('WP_MODE'), `chdir ${path.join(tmp, 'outside')}`);
+    try {
+      const err = await t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) }).catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: 'REMOTE_HELPER_FAILED' });
+      expect((err as Error).message).toContain(remoteRoot);
+      expect((err as Error).message).toMatch(/nothing was changed/i);
+    } finally {
+      await t.close();
+    }
+    expect(await read(remoteRoot, 'd.txt')).toBe('d');
+    expect(await exists(remoteRoot, 'a.txt')).toBe(false);
+    expect(await read(path.join(tmp, 'outside'), 'd.txt')).toBe('not ours');
+  });
+
+  it('the root check follows symlinks: a site root reached through a symlink is accepted', async () => {
+    await put(remoteRoot, { 'd.txt': 'd' });
+    const real = remoteRoot;
+    remoteRoot = path.join(tmp, 'remote', 'link');
+    await symlink(real, remoteRoot);
+    try {
+      const t = transport();
+      const ctx = createTestContext();
+      const spec: FileTransferSpec = { direction: 'push', localRoot, filters: [], delete: true };
+      const plan = await t.planFiles(spec, ctx);
+      const res = await t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) });
+      await t.close();
+      expect(res.counts).toMatchObject({ delete: 1 });
+      expect(await exists(real, 'd.txt')).toBe(false);
+    } finally {
+      remoteRoot = real;
+    }
+  });
+
+  it('a delete helper that dies midway still reports what it already deleted, and which paths are unknown', async () => {
+    await put(remoteRoot, { 'd1.txt': '1', 'd2.txt': '2', 'd3.txt': '3', 'd4.txt': '4' });
+    const t = transport();
+    const ctx = createTestContext();
+    const spec: FileTransferSpec = { direction: 'push', localRoot, filters: [], delete: true };
+    const plan = await t.planFiles(spec, ctx);
+    expect(shown(plan.changes)).toEqual(['delete d1.txt', 'delete d2.txt', 'delete d3.txt', 'delete d4.txt']);
+    await writeFile(control('WP_MODE'), 'die-on-delete-after 3'); // a blank line, then two answers
+    let err: unknown;
+    try {
+      err = await t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) }).catch((e: unknown) => e);
+    } finally {
+      await t.close();
+    }
+    expect(err).toMatchObject({ code: 'REMOTE_HELPER_FAILED', details: { done: 2 } });
+    const { unknown, notTried } = (err as { details: { unknown: string[]; notTried: string[] } }).details;
+    expect([...unknown, ...notTried].sort()).toEqual(['d3.txt', 'd4.txt']);
+    expect(ctx.lines).toContain('[info] deleted d1.txt');
+    expect(ctx.lines).toContain('[info] deleted d2.txt');
+    expect(await exists(remoteRoot, 'd1.txt')).toBe(false);
+    expect(await exists(remoteRoot, 'd2.txt')).toBe(false);
+    // d3/d4: deleted or not, depending on how far PHP got before its output was cut (unknown state).
+  });
 });
 
 /** A fresh fake gateway in a new temp dir: the `ssh` wrapper and a `wp` stub that only runs the file helper. */
@@ -189,9 +392,42 @@ async function fakeGateway(prefix: string): Promise<void> {
   await mkdir(bin, { recursive: true });
   wpLog = path.join(tmp, 'wp-calls.log');
   // Stub WP-CLI: only the remote file helper (`eval-file - --skip-wordpress`, PHP on stdin), run in the root.
+  // WP_MODE `chdir <dir>`: runs it in another directory; `die-on-delete-after <n>`: a delete helper whose
+  // output stops after n lines (then it is killed by SIGPIPE, exit 1).
+  const php = shQuote(PHP!);
   await writeFile(
     path.join(bin, 'wp'),
-    `#!/bin/bash\nprintf '%s\\n' "$*" >> ${shQuote(wpLog)}\n[ "$*" = "eval-file - --skip-wordpress" ] && exec ${shQuote(PHP!)}\necho "wp: unexpected $*" >&2; exit 1\n`,
+    [
+      '#!/bin/bash',
+      `printf '%s\\n' "$*" >> ${shQuote(wpLog)}`,
+      '[ "$*" = "eval-file - --skip-wordpress" ] || { echo "wp: unexpected $*" >&2; exit 1; }',
+      'code=$(cat; echo x); code=${code%x}',
+      `mode=$(cat ${shQuote(control('WP_MODE'))} 2>/dev/null)`,
+      'case "$mode" in',
+      '  "chdir "*) cd "${mode#chdir }" || exit 1 ;;',
+      `  "die-on-delete-after "*) if printf '%s' "$code" | grep -q '^// Navette (SSH sync): delete'; then printf '%s' "$code" | ${php} | head -n "\${mode#die-on-delete-after }"; exit 1; fi ;;`,
+      'esac',
+      `printf '%s' "$code" | ${php}`,
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  // Local rsync wrapper: before a --files-from run, runs RSYNC_HOOK once (bash), and fails the run (exit 12)
+  // when its list has the path in RSYNC_FAIL.
+  rsyncBin = path.join(tmp, 'rsync-wrapper');
+  await writeFile(
+    rsyncBin,
+    [
+      '#!/bin/bash',
+      'list=""',
+      'for a in "$@"; do case "$a" in --files-from=*) list="${a#--files-from=}" ;; esac; done',
+      'if [ -n "$list" ]; then',
+      `  if [ -f ${shQuote(control('RSYNC_HOOK'))} ]; then bash ${shQuote(control('RSYNC_HOOK'))}; rm -f ${shQuote(control('RSYNC_HOOK'))}; fi`,
+      `  if [ -f ${shQuote(control('RSYNC_FAIL'))} ] && tr '\\0' '\\n' < "$list" | grep -qxF -- "$(cat ${shQuote(control('RSYNC_FAIL'))})"; then echo "rsync: simulated failure" >&2; exit 12; fi`,
+      'fi',
+      `exec ${shQuote(RSYNC!)} "$@"`,
+      '',
+    ].join('\n'),
     { mode: 0o755 },
   );
   const helper = fileURLToPath(new URL('./helpers/wpe-gateway.ts', import.meta.url));

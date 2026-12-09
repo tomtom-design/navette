@@ -5,21 +5,26 @@
  *   remote helper call for the remote side), and a change that no longer applies is skipped and reported
  *   (SkippedFileChange): a planned add whose destination now exists, an update whose source vanished...
  * - deletions are made from the explicit list, never by `rsync --delete`: locally with fs calls, remotely
- *   with REMOTE_PATHS_PHP (WP-CLI `eval-file -`, the paths travel on stdin as data);
- * - writes go through `rsync --files-from` with exactly the remaining paths (see ssh-transport.ts).
+ *   with the remote paths helper (remotePathsPhp: WP-CLI `eval-file -`, the paths travel on stdin as data);
+ * - writes go through `rsync --files-from` with exactly the remaining paths (see ssh-transport.ts);
+ * - order (planApply): all writes first, plain deletions last, so a failed write leaves no planned deletion
+ *   applied; only the deletions a kind change needs (a file becoming a folder...) run early, right before
+ *   the writes that replace them.
  *
  * A path is only touched when every parent directory on that side is a real directory (not a symlink, not
  * a file): nothing outside the root is reached, and rsync never replaces a symlinked folder.
  *
  * Pulls onto a case/normalization-insensitive local disk (APFS default) also get T62's name rules
  * (foldPullChanges): remote names that would merge locally refuse the sync, and a remote/local pair that is
- * one local file is an update in place (never an add plus a delete), shown with the local spelling.
+ * one local file is an update in place (never an add plus a delete), shown with the local spelling. Pushes
+ * from such a disk refuse a plan that touches remote names it would merge (assertPushNameRules).
  */
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
 import type { FileAction, FileChange, FileKind, PlannedFileChanges, SkippedFileChange } from '../types.js';
-import { assertNoNameCollisions } from '../shared/local-names.js';
+import { assertNoNameCollisions, nameCollisions } from '../shared/local-names.js';
+import type { FilterMatcher } from '../shared/filter.js';
 import type { Manifest } from '../shared/tree.js';
 
 /** What a side has at a path: `unsafe` = a parent is not a real directory (symlink or file). */
@@ -82,57 +87,77 @@ export class LocalPaths {
     return par === 'ok' ? this.kind(bare) : par;
   }
 
-  /** Delete planned paths in the given order (deepest first): files unlinked, folders only when empty. */
-  async delete(paths: readonly string[], signal: AbortSignal): Promise<DeleteOutcome[]> {
+  /**
+   * Delete planned paths in the given order (deepest first): files unlinked, folders only when empty.
+   * `onOutcome` gets each outcome as soon as it is known (a cancel keeps the ones already reported).
+   */
+  async delete(paths: readonly string[], signal: AbortSignal, onOutcome?: (p: string, o: DeleteOutcome) => void): Promise<DeleteOutcome[]> {
     const out: DeleteOutcome[] = [];
     for (const p of paths) {
       signal.throwIfAborted();
-      const wantDir = p.endsWith('/');
-      const bare = stripSlash(p);
-      if (!isPlainRelative(bare)) {
-        out.push('invalid');
-        continue;
-      }
-      const par = await this.parents(bare);
-      if (par !== 'ok') {
-        out.push(par);
-        continue;
-      }
-      const k = await this.kind(bare);
-      if (k === 'none') {
-        out.push('none');
-        continue;
-      }
-      if (wantDir !== (k === 'dir')) {
-        out.push('kind');
-        continue;
-      }
-      try {
-        await (wantDir ? rmdir : unlink)(path.join(this.root, bare));
-        out.push('deleted');
-      } catch (err) {
-        const code = (err as { code?: string }).code;
-        if (code === 'ENOTEMPTY' || code === 'EEXIST') out.push('notempty');
-        else if (code === 'ENOENT') out.push('none');
-        else out.push(`error:${err instanceof Error ? err.message : String(err)}`);
-      }
+      const o = await this.deleteOne(p);
+      out.push(o);
+      onOutcome?.(p, o);
     }
     return out;
   }
+
+  private async deleteOne(p: string): Promise<DeleteOutcome> {
+    const wantDir = p.endsWith('/');
+    const bare = stripSlash(p);
+    if (!isPlainRelative(bare)) return 'invalid';
+    const par = await this.parents(bare);
+    if (par !== 'ok') return par;
+    const k = await this.kind(bare);
+    if (k === 'none') return 'none';
+    if (wantDir !== (k === 'dir')) return 'kind';
+    try {
+      await (wantDir ? rmdir : unlink)(path.join(this.root, bare));
+      return 'deleted';
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'ENOTEMPTY' || code === 'EEXIST') return 'notempty';
+      if (code === 'ENOENT') return 'none';
+      return `error:${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
 }
 
+export type RemotePathsOp = 'stat' | 'delete' | 'list';
+
 /**
- * PHP run on the remote with `wp eval-file - --skip-wordpress` in the site root: `stat` prints the
- * PathState of each path, `delete` the DeleteOutcome of each (in order; a `dir/` path is removed only when
- * empty, anything else is unlinked). The NUL-separated paths are base64 inside the payload (stdin): data
- * only, never a shell word or PHP code. One JSON array after the NAVETTE_JSON: marker.
+ * PHP run on the remote with `wp eval-file - --skip-wordpress` in the site root. Before anything, it checks
+ * that realpath(getcwd()) is the realpath of the expected root, else it prints an `error` line and does
+ * nothing. Then one JSON line per path as it goes (`{"nv":"r","i":<index>,"r":<answer>}`, flushed), and a
+ * final `{"nv":"end"}` line: a helper that dies midway still told what it already did. Answers: `stat`
+ * the PathState, `delete` the DeleteOutcome (a `dir/` path is removed only when empty, anything else is
+ * unlinked), `list` the PathState of a folder (`''` = the root) and, for a folder, its names (`n`, folders
+ * with a trailing `/`). The op, the root and the paths are base64 JSON inside the payload (stdin): data
+ * only, never a shell word or PHP code.
  */
-export function remotePathsPhp(op: 'stat' | 'delete', paths: readonly string[]): string {
-  const data = Buffer.from(paths.join('\0'), 'utf8').toString('base64');
+export function remotePathsPhp(op: RemotePathsOp, root: string, paths: readonly string[]): string {
+  const data = Buffer.from(JSON.stringify({ op, root, paths }), 'utf8').toString('base64');
   return `<?php
-// Navette (SSH sync): ${op} exact paths under the current directory (the site root).
-$nv_op = '${op}';
-$nv_paths = explode("\\0", base64_decode('${data}'));
+// Navette (SSH sync): ${op} exact paths under the site root (the current directory, checked first).
+$nv_in = json_decode(base64_decode('${data}'), true);
+function nv_say($a) {
+  echo json_encode($a, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), "\\n";
+  flush();
+}
+while (ob_get_level() > 0 && @ob_end_flush()) {}
+echo "\\n";
+if (!is_array($nv_in) || !isset($nv_in['op'], $nv_in['root'], $nv_in['paths']) || !is_string($nv_in['root']) || !is_array($nv_in['paths'])
+    || !in_array($nv_in['op'], array('stat', 'delete', 'list'), true)) {
+  nv_say(array('nv' => 'error', 'reason' => 'input'));
+  exit(3);
+}
+$nv_op = $nv_in['op'];
+$nv_here = @getcwd() === false ? false : @realpath(getcwd());
+$nv_root = @realpath($nv_in['root']);
+if ($nv_here === false || $nv_root === false || $nv_here !== $nv_root) {
+  nv_say(array('nv' => 'error', 'reason' => 'root', 'cwd' => $nv_here === false ? '' : $nv_here, 'root' => $nv_in['root']));
+  exit(3);
+}
 function nv_kind($p) {
   clearstatcache();
   $s = @lstat($p);
@@ -160,49 +185,160 @@ function nv_plain($p) {
   foreach (explode('/', $p) as $s) if ($s === '' || $s === '.' || $s === '..') return false;
   return true;
 }
-$nv_out = array();
-foreach ($nv_paths as $nv_p) {
-  $nv_dir = substr($nv_p, -1) === '/';
-  $nv_bare = $nv_dir ? substr($nv_p, 0, -1) : $nv_p;
-  if (!nv_plain($nv_bare)) { $nv_out[] = $nv_op === 'stat' ? 'unsafe' : 'invalid'; continue; }
-  $nv_par = nv_parents($nv_bare);
-  if ($nv_par !== 'ok') { $nv_out[] = $nv_par; continue; }
-  $nv_k = nv_kind($nv_bare);
-  if ($nv_op === 'stat' || $nv_k === 'none') { $nv_out[] = $nv_k; continue; }
-  if ($nv_dir !== ($nv_k === 'dir')) { $nv_out[] = 'kind'; continue; }
-  if ($nv_dir ? @rmdir($nv_bare) : @unlink($nv_bare)) { $nv_out[] = 'deleted'; continue; }
-  $nv_left = $nv_dir ? @scandir($nv_bare) : false;
-  if (is_array($nv_left) && count($nv_left) > 2) { $nv_out[] = 'notempty'; continue; }
-  $nv_e = error_get_last();
-  $nv_out[] = 'error:' . ($nv_e ? $nv_e['message'] : 'failed');
+function nv_answer($op, $p) {
+  $dir = substr($p, -1) === '/';
+  $bare = $dir ? substr($p, 0, -1) : $p;
+  if ($op === 'list' && $bare === '') {
+    $k = 'dir';
+  } else {
+    if (!nv_plain($bare)) return array('r' => $op === 'delete' ? 'invalid' : 'unsafe');
+    $par = nv_parents($bare);
+    if ($par !== 'ok') return array('r' => $par);
+    $k = nv_kind($bare);
+  }
+  if ($op === 'stat' || $k === 'none') return array('r' => $k);
+  if ($op === 'list') {
+    if ($k !== 'dir') return array('r' => $k);
+    $names = @scandir($bare === '' ? '.' : $bare);
+    if ($names === false) { $e = error_get_last(); return array('r' => 'error:' . ($e ? $e['message'] : 'scandir failed')); }
+    $n = array();
+    foreach ($names as $name) {
+      if ($name === '.' || $name === '..') continue;
+      $n[] = nv_kind($bare === '' ? $name : $bare . '/' . $name) === 'dir' ? $name . '/' : $name;
+    }
+    return array('r' => 'dir', 'n' => $n);
+  }
+  if ($dir !== ($k === 'dir')) return array('r' => 'kind');
+  if ($dir ? @rmdir($bare) : @unlink($bare)) return array('r' => 'deleted');
+  $left = $dir ? @scandir($bare) : false;
+  if (is_array($left) && count($left) > 2) return array('r' => 'notempty');
+  $e = error_get_last();
+  return array('r' => 'error:' . ($e ? $e['message'] : 'failed'));
 }
-echo "\\nNAVETTE_JSON:" . json_encode($nv_out, JSON_INVALID_UTF8_SUBSTITUTE) . "\\n";
+foreach (array_values($nv_in['paths']) as $nv_i => $nv_p) {
+  nv_say(array('nv' => 'r', 'i' => $nv_i) + nv_answer($nv_op, (string) $nv_p));
+}
+nv_say(array('nv' => 'end', 'n' => count($nv_in['paths'])));
 `;
 }
 
 const PATH_STATES: ReadonlySet<string> = new Set(['none', 'file', 'dir', 'symlink', 'other', 'unsafe']);
 const DELETE_OUTCOMES: ReadonlySet<string> = new Set(['deleted', 'none', 'unsafe', 'kind', 'notempty', 'invalid']);
 
-/** The JSON array REMOTE_PATHS_PHP printed, checked (one valid answer per path), else REMOTE_HELPER_FAILED. */
-export function parseRemotePathsOutput(stdout: string, op: 'stat', count: number): PathState[];
-export function parseRemotePathsOutput(stdout: string, op: 'delete', count: number): DeleteOutcome[];
-export function parseRemotePathsOutput(stdout: string, op: 'stat' | 'delete', count: number): string[] {
-  const line = stdout
-    .split(/\r?\n/)
-    .reverse()
-    .find((l) => l.startsWith('NAVETTE_JSON:'));
-  let parsed: unknown;
-  try {
-    parsed = line ? JSON.parse(line.slice('NAVETTE_JSON:'.length)) : undefined;
-  } catch {
-    parsed = undefined;
+/** One answer of the remote paths helper: `r` the PathState / DeleteOutcome, `n` the names of a listed folder. */
+export interface RemotePathAnswer {
+  i: number;
+  r: string;
+  n?: string[];
+}
+
+/**
+ * Reads the remote paths helper's stdout line by line (as it arrives): valid answers are kept (and
+ * returned by `push`), anything else is ignored (PHP notices...). `complete` once every path has an answer
+ * and the end line came; `refusal` when the helper refused to run (wrong directory, bad input).
+ */
+export class RemotePathsReader {
+  private readonly answers: Array<RemotePathAnswer | undefined>;
+  private ended = false;
+  refusal: { reason: string; cwd?: string; root?: string } | undefined;
+
+  constructor(
+    private readonly op: RemotePathsOp,
+    count: number,
+  ) {
+    this.answers = new Array<RemotePathAnswer | undefined>(count).fill(undefined);
   }
-  const ok = (v: unknown): v is string =>
-    typeof v === 'string' && (op === 'stat' ? PATH_STATES.has(v) : DELETE_OUTCOMES.has(v) || v.startsWith('error:'));
-  if (!Array.isArray(parsed) || parsed.length !== count || !parsed.every(ok)) {
-    throw new NavetteError('REMOTE_HELPER_FAILED', `Unexpected answer from the remote file ${op} helper (wp eval-file)`);
+
+  push(line: string): RemotePathAnswer | undefined {
+    const t = line.trim();
+    if (!t.startsWith('{"nv":')) return undefined;
+    let v: unknown;
+    try {
+      v = JSON.parse(t);
+    } catch {
+      return undefined;
+    }
+    const o = v as { nv?: unknown; i?: unknown; r?: unknown; n?: unknown; reason?: unknown; cwd?: unknown; root?: unknown };
+    if (o.nv === 'end') this.ended = true;
+    if (o.nv === 'error') {
+      this.refusal = {
+        reason: typeof o.reason === 'string' ? o.reason : 'unknown',
+        ...(typeof o.cwd === 'string' ? { cwd: o.cwd } : {}),
+        ...(typeof o.root === 'string' ? { root: o.root } : {}),
+      };
+    }
+    if (o.nv !== 'r' || typeof o.i !== 'number' || !Number.isInteger(o.i) || o.i < 0 || o.i >= this.answers.length || this.answers[o.i]) return undefined;
+    if (typeof o.r !== 'string') return undefined;
+    const r = o.r;
+    const valid = r.startsWith('error:') ? this.op !== 'stat' : this.op === 'delete' ? DELETE_OUTCOMES.has(r) : PATH_STATES.has(r);
+    if (!valid) return undefined;
+    const a: RemotePathAnswer = { i: o.i, r };
+    if (this.op === 'list' && r === 'dir') {
+      if (!Array.isArray(o.n) || !o.n.every((x) => typeof x === 'string')) return undefined;
+      a.n = o.n;
+    }
+    this.answers[o.i] = a;
+    return a;
   }
-  return parsed;
+
+  /** Indexes of the paths without an answer. */
+  missing(): number[] {
+    return this.answers.flatMap((a, i) => (a ? [] : [i]));
+  }
+
+  get complete(): boolean {
+    return this.ended && this.missing().length === 0;
+  }
+}
+
+/**
+ * Runs `run` over `paths` in batches of `size`; `onAnswer` gets every answer as it arrives (in batch order).
+ * A batch that fails (or answers only part of its paths) stops there with REMOTE_HELPER_FAILED: the answers
+ * already given (this batch's and the earlier ones') stay given; `details.unknown` = this batch's paths
+ * without an answer (done or not: unknown), `details.notTried` = the later batches' paths, `details.done` =
+ * how many paths were answered.
+ */
+export async function runPathBatches<A>(o: {
+  paths: readonly string[];
+  size: number;
+  /** Message prefix, e.g. `Could not delete files on <host>`. */
+  what: string;
+  run: (chunk: readonly string[], answer: (j: number, a: A) => void) => Promise<void>;
+  onAnswer: (path: string, a: A) => void;
+  signal?: AbortSignal;
+}): Promise<void> {
+  let done = 0;
+  for (let i = 0; i < o.paths.length; i += o.size) {
+    const chunk = o.paths.slice(i, i + o.size);
+    const got = new Set<number>();
+    let failure: unknown;
+    try {
+      await o.run(chunk, (j, a) => {
+        if (j < 0 || j >= chunk.length || got.has(j)) return;
+        got.add(j);
+        done++;
+        o.onAnswer(chunk[j]!, a);
+      });
+    } catch (err) {
+      if (o.signal?.aborted) throw err;
+      failure = err;
+    }
+    if (failure === undefined && got.size === chunk.length) continue;
+    // A helper that refused to start (details.nothingDone: wrong directory...) did none of its paths.
+    const nothingDone = failure instanceof NavetteError && failure.details?.nothingDone === true;
+    const unanswered = chunk.filter((_, j) => !got.has(j));
+    const unknown = nothingDone ? [] : unanswered;
+    const notTried = [...(nothingDone ? unanswered : []), ...o.paths.slice(i + o.size)];
+    const reason = failure === undefined ? 'the remote helper did not answer for every path' : failure instanceof Error ? failure.message : JSON.stringify(failure);
+    const notes: string[] = [];
+    if (done > 0 || !nothingDone) notes.push(`${done} path(s) done before it stopped`);
+    if (unknown.length > 0) notes.push(`unknown state: ${unknown.slice(0, 10).join(', ')}${unknown.length > 10 ? `, ... (${unknown.length - 10} more)` : ''}`);
+    if (notTried.length > 0) notes.push(`${notTried.length} path(s) not tried`);
+    throw new NavetteError('REMOTE_HELPER_FAILED', `${o.what}: ${reason}${notes.length > 0 ? `. ${notes.join('; ')}` : ''}`, {
+      ...(failure !== undefined ? { cause: failure } : {}),
+      details: { done, unknown, notTried },
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +346,8 @@ export function parseRemotePathsOutput(stdout: string, op: 'stat' | 'delete', co
 // ---------------------------------------------------------------------------
 
 const isKind = (st: PathState, dir: boolean): boolean => (dir ? st === 'dir' : st === 'file' || st === 'symlink' || st === 'other');
-const kindOf = (p: string, ...states: PathState[]): FileKind => {
+/** FileKind of a planned path: `dir/` paths are folders, else the first non-folder kind a side has there. */
+export const plannedKind = (p: string, ...states: PathState[]): FileKind => {
   if (p.endsWith('/')) return 'dir';
   const k = states.find((s) => s === 'file' || s === 'symlink' || s === 'other');
   return (k as FileKind | undefined) ?? 'file';
@@ -222,61 +359,83 @@ export interface PlannedStates {
   dest(p: string): PathState;
 }
 
+/** Every leading part of a bare path: `a`, `a/b`, `a/b/c` for `a/b/c`. */
+function prefixes(bare: string): string[] {
+  const parts = bare.split('/');
+  return parts.map((_, i) => parts.slice(0, i + 1).join('/'));
+}
+
+/**
+ * Which writes (FileChange paths) replace one of `deletes` (FileChange paths): a write at the same name
+ * (another kind), inside it (a file becoming a folder), or a non-folder write above it (a folder becoming a
+ * file or a symlink: its contents go first).
+ */
+function replacesOneOf(deletes: readonly string[]): (write: string) => boolean {
+  const at = new Set(deletes.map(stripSlash));
+  const above = new Set(deletes.flatMap((d) => prefixes(stripSlash(d)).slice(0, -1)));
+  return (w) => {
+    const bare = stripSlash(w);
+    return prefixes(bare).some((q) => at.has(q)) || (!w.endsWith('/') && above.has(bare));
+  };
+}
+
+/** The `deletes` that one of `writes` replaces (see replacesOneOf), in their order. */
+function replacedBy(deletes: readonly string[], writes: readonly string[]): string[] {
+  const written = new Set(writes.flatMap((w) => prefixes(stripSlash(w))));
+  const nonDirs = new Set(writes.filter((w) => !w.endsWith('/')).map(stripSlash));
+  return deletes.filter((d) => {
+    const bare = stripSlash(d);
+    return written.has(bare) || prefixes(bare).slice(0, -1).some((q) => nonDirs.has(q));
+  });
+}
+
 /**
  * The planned deletions that still apply (deepest first): the destination still has that kind of entry
- * there, every parent a real directory, and the source still lacks it.
+ * there, every parent a real directory, and the source still lacks it, or has another kind of entry there
+ * that a planned write puts in its place (a kind change: a file becoming a folder or a symlink...).
  */
 export function decideDeletes(allowed: PlannedFileChanges, st: PlannedStates): { deletes: string[]; skipped: SkippedFileChange[] } {
+  const written = new Set([...allowed.add, ...allowed.update].flatMap((w) => prefixes(stripSlash(w))));
   const deletes: string[] = [];
   const skipped: SkippedFileChange[] = [];
   for (const p of allowed.delete) {
     const d = st.dest(p);
     const skip = (reason: SkippedFileChange['reason'], s: PathState = 'none'): void => {
-      skipped.push({ path: p, action: 'delete', kind: kindOf(p, d, s), reason });
+      skipped.push({ path: p, action: 'delete', kind: plannedKind(p, d, s), reason });
     };
     if (d === 'none') skip('gone');
     else if (d === 'unsafe' || !isKind(d, p.endsWith('/'))) skip('exists');
     else {
       const s = st.source(p);
-      if (s !== 'none' && s !== 'unsafe') skip('changed', s);
-      else deletes.push(p);
+      if (s === 'none' || s === 'unsafe') deletes.push(p);
+      else if (!isKind(s, p.endsWith('/')) && written.has(stripSlash(p))) deletes.push(p);
+      else skip('changed', s);
     }
   }
   return { deletes: deletes.sort(deepestFirst), skipped };
 }
 
-/** Outcomes of the deletions (DeleteOutcome by path) as skipped changes; `deleted` paths are not listed. */
-export function deleteOutcomesSkipped(paths: readonly string[], outcomes: readonly DeleteOutcome[]): { deleted: string[]; skipped: SkippedFileChange[]; errors: string[] } {
-  const deleted: string[] = [];
-  const skipped: SkippedFileChange[] = [];
-  const errors: string[] = [];
-  paths.forEach((p, i) => {
-    const o = outcomes[i] ?? 'error:no answer';
-    const kind: FileKind = p.endsWith('/') ? 'dir' : 'file';
-    if (o === 'deleted') deleted.push(p);
-    else if (o === 'none') skipped.push({ path: p, action: 'delete', kind, reason: 'gone' });
-    else if (o === 'unsafe' || o === 'kind' || o === 'notempty' || o === 'invalid') skipped.push({ path: p, action: 'delete', kind, reason: 'exists' });
-    else errors.push(`Could not delete ${p}: ${o.slice('error:'.length)}`);
-  });
-  return { deleted, skipped, errors };
+/** What a deletion's DeleteOutcome reports: deleted, a skipped change (`gone`, `exists`), or an error message. */
+export function deleteReport(p: string, o: string): { deleted: true } | { skipped: SkippedFileChange } | { error: string } {
+  const kind: FileKind = p.endsWith('/') ? 'dir' : 'file';
+  if (o === 'deleted') return { deleted: true };
+  if (o === 'none') return { skipped: { path: p, action: 'delete', kind, reason: 'gone' } };
+  if (o === 'unsafe' || o === 'kind' || o === 'notempty' || o === 'invalid') return { skipped: { path: p, action: 'delete', kind, reason: 'exists' } };
+  return { error: `Could not delete ${p}: ${o.startsWith('error:') ? o.slice('error:'.length) : o}` };
 }
 
 /**
  * The planned adds and updates that still apply. Add: the source still has that kind of entry, the
- * destination has nothing there (or only what the deletions just removed). Update: both sides still have
- * that kind of entry. `deleted`: destination paths the deletions removed.
+ * destination has nothing there (or only what `cleared`, deletions made first, removes). Update: both
+ * sides still have that kind of entry.
  */
 export function decideWrites(
   allowed: PlannedFileChanges,
   st: PlannedStates,
-  deleted: ReadonlySet<string> = new Set(),
+  cleared: ReadonlySet<string> = new Set(),
 ): { adds: string[]; updates: string[]; skipped: SkippedFileChange[] } {
-  const removed = new Set([...deleted].map(stripSlash));
-  const cleared = (p: string): boolean => {
-    const parts = stripSlash(p).split('/');
-    for (let i = parts.length; i > 0; i--) if (removed.has(parts.slice(0, i).join('/'))) return true;
-    return false;
-  };
+  const removed = new Set([...cleared].map(stripSlash));
+  const isCleared = (p: string): boolean => prefixes(stripSlash(p)).some((q) => removed.has(q));
   const adds: string[] = [];
   const updates: string[] = [];
   const skipped: SkippedFileChange[] = [];
@@ -284,9 +443,9 @@ export function decideWrites(
     const dir = p.endsWith('/');
     const s = st.source(p);
     let d = st.dest(p);
-    if (d !== 'none' && cleared(p)) d = 'none';
+    if (d !== 'none' && isCleared(p)) d = 'none';
     const skip = (reason: SkippedFileChange['reason']): false => {
-      skipped.push({ path: p, action, kind: kindOf(p, s, d), reason });
+      skipped.push({ path: p, action, kind: plannedKind(p, s, d), reason });
       return false;
     };
     if (s === 'none' || s === 'unsafe') return skip('gone');
@@ -298,6 +457,44 @@ export function decideWrites(
   for (const p of allowed.add) if (check(p, 'add')) adds.push(p);
   for (const p of allowed.update) if (check(p, 'update')) updates.push(p);
   return { adds: adds.sort(byPath), updates: updates.sort(byPath), skipped };
+}
+
+/** The apply of a re-checked plan, in order (see transferPlanned in ssh-transport.ts). */
+export interface ApplyPlan {
+  /** 1. Writes that replace nothing: adds, then updates. */
+  writes: { adds: string[]; updates: string[] };
+  /** 2. Kind changes: the deletions they need (deepest first), then the writes that replace them. */
+  kindChange: { deletes: string[]; adds: string[]; updates: string[] };
+  /** 3. Every other planned deletion (deepest first), once every write succeeded. */
+  deletes: string[];
+  skipped: SkippedFileChange[];
+}
+
+/**
+ * Orders the planned changes that still apply: writes first, plain deletions last (a failed write leaves
+ * no planned deletion applied). Only the deletions a kind change needs (the old entry where a write puts
+ * another kind, a folder's planned contents before the folder) come earlier, right before their writes.
+ */
+export function planApply(allowed: PlannedFileChanges, st: PlannedStates): ApplyPlan {
+  const del = decideDeletes(allowed, st);
+  const planned = replacedBy(del.deletes, [...allowed.add, ...allowed.update]);
+  const w = decideWrites(allowed, st, new Set(planned));
+  const early = replacedBy(del.deletes, [...w.adds, ...w.updates]);
+  const replaces = replacesOneOf(early);
+  const earlySet = new Set(early);
+  return {
+    writes: { adds: w.adds.filter((p) => !replaces(p)), updates: w.updates.filter((p) => !replaces(p)) },
+    kindChange: { deletes: early, adds: w.adds.filter(replaces), updates: w.updates.filter(replaces) },
+    deletes: del.deletes.filter((p) => !earlySet.has(p)),
+    skipped: [...del.skipped, ...w.skipped],
+  };
+}
+
+/** The kind-change writes (FileChange paths) that a failed early deletion leaves blocked. */
+export function blockedWrites(writes: readonly string[], failedDeletes: readonly string[]): Set<string> {
+  if (failedDeletes.length === 0) return new Set();
+  const replaces = replacesOneOf(failedDeletes);
+  return new Set(writes.filter(replaces));
 }
 
 // ---------------------------------------------------------------------------
@@ -374,4 +571,55 @@ export async function foldPullChanges(
     out.push({ ...c, path: c.path.endsWith('/') ? `${local}/` : local });
   }
   return { changes: out, sourceOf };
+}
+
+// ---------------------------------------------------------------------------
+// Pushes from an insensitive local disk
+// ---------------------------------------------------------------------------
+
+/** The remote folders a push plan's paths go through (`''` = the root): what assertPushNameRules needs listed. */
+export function planFolders(changes: readonly FileChange[]): string[] {
+  const dirs = new Set<string>(['']);
+  for (const c of changes) for (const q of prefixes(stripSlash(c.path)).slice(0, -1)) dirs.add(q);
+  return [...dirs].sort(byPath);
+}
+
+/**
+ * The remote entries of listed folders (folder -> names from the paths helper's `list`, folders ending with
+ * `/`) as a manifest, without what the sync's filter rules exclude.
+ */
+export function listingManifest(listing: ReadonlyMap<string, readonly string[]>, matcher?: FilterMatcher): Manifest {
+  const manifest: Manifest = new Map();
+  for (const [dir, names] of listing) {
+    for (const name of names) {
+      const isDir = name.endsWith('/');
+      const rel = (dir ? `${dir}/` : '') + stripSlash(name);
+      if (!matcher?.excluded(rel, isDir)) manifest.set(rel, { kind: isDir ? 'dir' : 'file', size: 0, mtime: 0, mode: 0 });
+    }
+  }
+  return manifest;
+}
+
+/**
+ * Push name rules (T69 review decision): remote hosts are Linux (case-sensitive), so local names never
+ * collide there; but the local APFS source cannot represent two remote names that fold together. A push
+ * whose plan touches such a remote pair (either name, anything inside it, another spelling of it) refuses
+ * with SYNC_NAME_COLLISION before any write, T62's rule for SFTP/FTP pushes; a pair the plan does not touch
+ * is left alone. `remote`: the remote entries along the plan's paths (listingManifest of planFolders).
+ */
+export function assertPushNameRules(changes: readonly FileChange[], remote: Manifest, fold: (p: string) => string, label: string): void {
+  const groups = nameCollisions(remote, fold);
+  if (groups.length === 0) return;
+  const byKey = new Map(groups.map((g) => [fold(g[0]!), g]));
+  const touched = new Set<string[]>();
+  for (const c of changes) {
+    for (const q of prefixes(stripSlash(c.path))) {
+      const g = byKey.get(fold(q));
+      if (g) touched.add(g);
+    }
+  }
+  if (touched.size === 0) return;
+  const manifest: Manifest = new Map();
+  for (const g of touched) for (const p of g) manifest.set(p, remote.get(p)!);
+  assertNoNameCollisions([{ manifest, label }], fold);
 }

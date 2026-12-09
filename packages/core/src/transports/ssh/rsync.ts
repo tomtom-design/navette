@@ -105,6 +105,8 @@ export interface RsyncFilesFromArgs {
   listFile: string;
   /** Never replace an entry that exists on the destination (`--ignore-existing`): for planned adds. */
   ignoreExisting?: boolean;
+  /** Also itemize the listed entries rsync left unchanged (`-ii`): what was not transferred is visible. */
+  itemizeUnchanged?: boolean;
   dryRun?: boolean;
   progress?: boolean;
   extra?: readonly string[];
@@ -117,6 +119,7 @@ export interface RsyncFilesFromArgs {
  */
 export function buildFilesFromArgs(a: RsyncFilesFromArgs): string[] {
   const args = ['-lptz', '--from0', `--files-from=${a.listFile}`, `--out-format=${RSYNC_OUT_FORMAT}`];
+  if (a.itemizeUnchanged) args.push('-ii');
   if (a.ignoreExisting) args.push('--ignore-existing');
   if (a.dryRun) args.push('--dry-run');
   if (a.progress && !a.dryRun) args.push('--progress');
@@ -298,6 +301,73 @@ export class TransferProgress {
   get bytes(): number {
     return this.completed + this.current;
   }
+}
+
+// ---------------------------------------------------------------------------
+// stderr of a --files-from run: vanished source files vs other errors
+// ---------------------------------------------------------------------------
+
+/**
+ * A listed source file that no longer exists, by wording (captured 2026-12-09):
+ * - openrsync, exit 23 (it never uses 24), when it builds the file list and when it opens the file:
+ *   `rsync(<pid>): error: <path>: stat: No such file or directory`,
+ *   `rsync(<pid>): error: <path>: open (2) in <dir>: No such file or directory`;
+ * - GNU rsync 3.x sender: `rsync: [sender] link_stat "<abs path>" failed: No such file or directory (2)`
+ *   (exit 23), `file has vanished: "<abs path>"` (exit 24).
+ */
+const VANISHED_RES = [
+  /^rsync(?:\(\d+\))?: error: (.+): l?stat: No such file or directory$/,
+  /^rsync(?:\(\d+\))?: error: (.+): open \(2\) in .*: No such file or directory$/,
+  /^rsync: (?:\[sender\] )?link_stat "(.+)" failed: No such file or directory \(2\)$/,
+  /^file has vanished: "(.+)"$/,
+];
+/** An rsync error or warning line (GNU rsync and openrsync). */
+const RSYNC_PROBLEM_RE = /^(?:rsync(?:\(\d+\))?:|rsync (?:error|warning):|file has vanished:)/;
+/**
+ * Lines that are no error of their own: GNU's end-of-run summaries, and warnings (they do not make the exit
+ * code), e.g. openrsync's `warning: sender has empty file list: exiting` after a missing listed entry.
+ */
+const RSYNC_NOT_AN_ERROR_RE =
+  /^(?:rsync (?:error: some files\/attrs were not transferred|warning: some files vanished before they could be transferred)|rsync(?:\(\d+\))?: warning:)/;
+
+/**
+ * Classifies one stderr line of a `--files-from` run over `listed`: `{ vanished }` = the listed source path
+ * (as listed, without a trailing `/`) that rsync reported missing; `{ error: true }` = any other rsync
+ * error line; undefined = not rsync's (ssh chatter), a warning or a GNU end-of-run summary. A message names the
+ * path as listed (openrsync) or absolute (GNU rsync): it is matched to the longest listed path it ends with.
+ */
+export function rsyncStderrClassifier(listed: readonly string[]): (line: string) => { vanished: string } | { error: true } | undefined {
+  const bare = new Set(listed.map((p) => p.replace(/\/$/, '')));
+  const toListed = (named: string): string | undefined => {
+    const name = unescapeRsyncName(named);
+    if (bare.has(name)) return name;
+    // `/abs/root/sub/f.txt`: try `abs/root/sub/f.txt`, `root/sub/f.txt`, `sub/f.txt`, `f.txt` (longest first).
+    for (let i = name.indexOf('/'); i !== -1; i = name.indexOf('/', i + 1)) {
+      const tail = name.slice(i + 1);
+      if (bare.has(tail)) return tail;
+    }
+    return undefined;
+  };
+  return (raw) => {
+    const line = raw.trimEnd();
+    if (!RSYNC_PROBLEM_RE.test(line) || RSYNC_NOT_AN_ERROR_RE.test(line)) return undefined;
+    const named = VANISHED_RES.map((re) => re.exec(line)?.[1]).find((m) => m !== undefined);
+    const p = named === undefined ? undefined : toListed(named);
+    return p === undefined ? { error: true } : { vanished: p };
+  };
+}
+
+/** rsyncStderrClassifier over whole lines: the vanished listed paths (each once) and the other problem lines. */
+export function rsyncStderrProblems(lines: readonly string[], listed: readonly string[]): { vanished: string[]; errors: string[] } {
+  const classify = rsyncStderrClassifier(listed);
+  const vanished = new Set<string>();
+  const errors: string[] = [];
+  for (const line of lines) {
+    const c = classify(line);
+    if (c && 'vanished' in c) vanished.add(c.vanished);
+    else if (c) errors.push(line);
+  }
+  return { vanished: [...vanished], errors };
 }
 
 /** rsync exit codes worth explaining. 24 (vanished source files) is treated as a warning. */
