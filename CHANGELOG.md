@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Choose the browser that opens your sites: Settings › General › Open sites in offers System Default or any browser installed on this Mac, for Open Site, WP Admin, Mailpit and environment links. Other links still open in the system default browser. Right-click or ⌥-click one of those links and choose Open in to pick a browser just once. If the chosen browser is no longer installed, Navette uses the system default and says so.
+- When you choose Firefox or another browser of its family, Settings notes that it keeps its own certificate store, so local *.ddev.site sites may show a certificate warning there unless mkcert's certificate authority is installed for it.
+
 ## [0.1.4] - 2026-12-09
 
 ### Added
