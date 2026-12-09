@@ -8,6 +8,7 @@ import type {
   ExecResult,
   FileChange,
   FileChangeSet,
+  FileTransferOptions,
   FileTransferResult,
   FileTransferSpec,
   JobContext,
@@ -55,10 +56,15 @@ export class FakeTransport implements Transport {
     this.calls.push(`planFiles:${spec.direction}:${spec.delete}`);
     return Promise.resolve(summarizeChanges(this.changes));
   }
-  transferFiles(spec: FileTransferSpec): Promise<FileTransferResult> {
+  /** Options of the last transferFiles call. */
+  transferOptions: FileTransferOptions | undefined;
+  /** Act like a transport that applies only `allowed` (returns `skipped`, empty). */
+  restrictsToPlan = false;
+  transferFiles(spec: FileTransferSpec, _ctx?: JobContext, opts?: FileTransferOptions): Promise<FileTransferResult> {
     this.calls.push(`transferFiles:${spec.direction}`);
+    this.transferOptions = opts;
     const s = summarizeChanges(this.changes);
-    return Promise.resolve({ counts: s.counts, bytes: s.bytes, warnings: [] });
+    return Promise.resolve({ counts: s.counts, bytes: s.bytes, warnings: [], ...(this.restrictsToPlan ? { skipped: [] } : {}) });
   }
   downloadFiles(paths: string[], destDir: string): Promise<{ warnings: string[] }> {
     this.calls.push(`downloadFiles:${paths.join(',')}:${path.basename(destDir)}`);

@@ -35,7 +35,11 @@ export interface FilePlan {
   bytes: number;
   /** `bytes` split by action, exact even when `entries` is truncated (optional for hand-built plans). */
   bytesByAction?: { add: number; update: number };
-  /** Capped at PLAN_MAX_ENTRIES: deletes first, then updates, then adds. */
+  /**
+   * Capped at PLAN_MAX_ENTRIES: deletes first, then updates, then adds. Execute applies only the preview's
+   * changes: the full list stays in memory with this plan object (a serialized copy of a truncated plan is
+   * refused with SYNC_PLAN_STALE).
+   */
   entries: FileChange[];
   truncated: boolean;
   /**

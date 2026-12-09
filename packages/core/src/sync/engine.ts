@@ -12,10 +12,10 @@ import { parseDbSizeJson, PROBE_PHP, parseProbeOutput, stripTrailingSlash } from
 import { createTransport } from '../transports/index.js';
 import { ftpHomeHostBlocker } from '../transports/ftp/ftp-transport.js';
 import { sftpHomeHostBlocker } from '../transports/sftp/sftp-transport.js';
-import type { DbTableInfo, FileChange, FileChangeSet, FileTransferSpec, RemoteSiteInfo, Transport } from '../transports/types.js';
+import type { DbTableInfo, FileChange, FileChangeSet, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
 import { environmentNeedsInstall, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
 import type { SyncRequest } from '../types/index.js';
-import { exec } from '../util/exec.js';
+import { exec, ExecError } from '../util/exec.js';
 import { newId } from '../util/ids.js';
 import { dumpTableNames, inspectDumpFile, sanitizeDumpFile } from '../util/sql-dump.js';
 import {
@@ -137,6 +137,14 @@ export class SyncSession {
         const set = await transport.planFiles(spec, ctx);
         const filePlan = toFilePlan(set, { paths, delete: req.delete === true, filters, ignoreFiles: ignore.map((f) => f.name) });
         if (code) filePlan.codeDeployed = code.codeDeployed;
+        // A listing glitch (a folder listed empty) shows up in the preview, before anything is confirmed.
+        for (const d of set.emptySourceDirs ?? []) {
+          warnings.push(
+            d.path
+              ? `Remote folder ${d.path} was listed empty: ${d.deletes} local file(s) under it will be DELETED`
+              : `The remote root was listed empty: ${d.deletes} local file(s) will be DELETED`,
+          );
+        }
         return filePlan;
       });
       const dest = direction === 'pull' ? 'the local site' : env.name;
@@ -219,6 +227,8 @@ export class SyncSession {
     // Recompute protection from the live env too (never trust a plan to lower it).
     const mustConfirm = plan.requiresConfirmation || requiresConfirmation(plan.direction, env);
     assertConfirmed({ ...plan, requiresConfirmation: mustConfirm, confirmationPhrase: confirmationPhrase(site, env) }, opts.confirmation);
+    // Every file change the preview found (the plan's `entries` may be capped): the apply makes no other.
+    const previewed = plan.files ? previewedChanges(plan.files) : undefined;
     const wpe = wpeApiSteps(plan, env, this.deps.wpeApi);
 
     const started = this.now();
@@ -265,17 +275,16 @@ export class SyncSession {
         return { remoteInfo, localInfo };
       });
 
-      // Fresh file list right before acting (the plan may be minutes old).
+      // Fresh file list right before acting (the plan may be minutes old). What is backed up comes from it.
       let fileSpec: FileTransferSpec | undefined;
       let current: FileChangeSet | undefined;
       if (plan.files) {
         fileSpec = { direction, localRoot: local.docroot, filters: plan.files.filters, delete: plan.files.delete };
         const spec = fileSpec;
         current = await ctx.step('Refresh file list', () => transport.planFiles(spec, ctx));
-        if (current.counts.delete > plan.files.counts.delete) {
-          warnings.push(`More deletions than planned (${current.counts.delete} vs ${plan.files.counts.delete})`);
-        }
       }
+      /** Destination files the backup could not find (not overwritten either). */
+      const notBackedUp = new Set<string>();
 
       // 2. Backup destination ----------------------------------------------
       await ctx.step('Back up destination', async () => {
@@ -311,6 +320,7 @@ export class SyncSession {
               ctx,
             );
             warnings.push(...res.warnings);
+            for (const p of res.missing ?? []) notBackedUp.add(p);
             backups.push({ kind: 'remote-files', path: dir, description: `${touched.length} remote file(s) that the push overwrites or deletes` });
           }
         }
@@ -324,11 +334,21 @@ export class SyncSession {
       }
 
       // 3. Files -----------------------------------------------------------
-      if (fileSpec && current) {
+      // Only previewed changes that the refreshed list still has (so they are in the backup), with the same
+      // action; the transport skips anything else its own fresh listing finds (SFTP / FTP).
+      if (fileSpec && current && plan.files && previewed) {
         const spec = fileSpec;
-        const total = current.bytes;
-        const res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total }));
+        const filePlan = plan.files;
+        const allowed = allowedChanges(previewed, current.changes, notBackedUp);
+        const total = current.changes.reduce((n, c) => n + (allowed[c.action].has(c.path) ? c.bytes : 0), 0);
+        const res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total, allowed }));
         warnings.push(...res.warnings);
+        if (res.skipped) {
+          warnings.push(...skippedWarnings(res.skipped, direction === 'pull' ? 'the local site' : env.name, ctx));
+        } else if (current.counts.delete > filePlan.counts.delete) {
+          // A transport that cannot restrict its apply (SSH: rsync compares on its own).
+          warnings.push(`More deletions than planned (${current.counts.delete} vs ${filePlan.counts.delete})`);
+        }
         resultFiles = { counts: res.counts, bytes: res.bytes };
       }
 
@@ -606,6 +626,13 @@ async function rsyncInfo(t: Transport): Promise<{ rsync?: { path: string; flavor
 
 const ACTION_ORDER: Record<FileChange['action'], number> = { delete: 0, update: 1, add: 2 };
 
+/**
+ * The full change list of each file plan this process built, by plan object (`entries` is capped at
+ * PLAN_MAX_ENTRIES): execute applies nothing else. In memory only, so a plan executes in the process that
+ * previewed it, as the CLI and the desktop app do (a serialized copy works when it is not truncated).
+ */
+const previewedFiles = new WeakMap<FilePlan, readonly FileChange[]>();
+
 function toFilePlan(
   set: FileChangeSet,
   meta: Pick<FilePlan, 'paths' | 'delete' | 'filters' | 'ignoreFiles'>,
@@ -613,7 +640,7 @@ function toFilePlan(
   const sorted = [...set.changes].sort((a, b) => ACTION_ORDER[a.action] - ACTION_ORDER[b.action]);
   const bytesByAction = { add: 0, update: 0 };
   for (const c of set.changes) if (c.action !== 'delete') bytesByAction[c.action] += c.bytes;
-  return {
+  const plan: FilePlan = {
     ...meta,
     counts: set.counts,
     bytes: set.bytes,
@@ -621,6 +648,67 @@ function toFilePlan(
     entries: sorted.slice(0, PLAN_MAX_ENTRIES),
     truncated: sorted.length > PLAN_MAX_ENTRIES,
   };
+  previewedFiles.set(plan, set.changes);
+  return plan;
+}
+
+/** Every change of a file plan's preview; SYNC_PLAN_STALE when only a capped list is left. */
+function previewedChanges(files: FilePlan): readonly FileChange[] {
+  const full = previewedFiles.get(files);
+  if (full) return full;
+  if (!files.truncated) return files.entries;
+  throw new NavetteError(
+    'SYNC_PLAN_STALE',
+    `This preview lists more than ${PLAN_MAX_ENTRIES} file changes and its full list is no longer available: preview again`,
+  );
+}
+
+/**
+ * The changes the apply may make: previewed AND in the list refreshed at execute time (which the backup
+ * was made from), with the same action; minus destination files the backup did not find.
+ */
+function allowedChanges(previewed: readonly FileChange[], current: readonly FileChange[], notBackedUp: ReadonlySet<string>): Record<FileChange['action'], Set<string>> {
+  const planned = new Set(previewed.map((c) => `${c.action} ${c.path}`));
+  const out = { add: new Set<string>(), update: new Set<string>(), delete: new Set<string>() };
+  for (const c of current) {
+    if (!planned.has(`${c.action} ${c.path}`)) continue;
+    if (c.action !== 'add' && notBackedUp.has(c.path)) continue;
+    out[c.action].add(c.path);
+  }
+  return out;
+}
+
+const SKIPPED_LOG_LIMIT = 200;
+const SKIPPED_LISTED = 20;
+
+/**
+ * Changes the apply skipped (outside the preview): each one in the job log (capped), and one warning per
+ * reason for the result and the history, listing the first paths.
+ */
+function skippedWarnings(skipped: readonly SkippedFileChange[], dest: string, ctx: JobContext): string[] {
+  const verb = { add: 'adding', update: 'updating', delete: 'deleting' } as const;
+  skipped.slice(0, SKIPPED_LOG_LIMIT).forEach((s) =>
+    ctx.warn(
+      s.reason === 'exists'
+        ? `Skipped ${s.path}: previewed as a new file, but ${dest} has it now and it was never backed up`
+        : `Skipped ${verb[s.action]} ${s.path}: not in the preview`,
+    ),
+  );
+  if (skipped.length > SKIPPED_LOG_LIMIT) ctx.warn(`... and ${skipped.length - SKIPPED_LOG_LIMIT} more skipped change(s)`);
+  const list = (items: readonly SkippedFileChange[], fmt: (s: SkippedFileChange) => string): string =>
+    items.slice(0, SKIPPED_LISTED).map(fmt).join(', ') + (items.length > SKIPPED_LISTED ? `, … (${items.length - SKIPPED_LISTED} more in the job log)` : '');
+  const out: string[] = [];
+  const exists = skipped.filter((s) => s.reason === 'exists');
+  const unplanned = skipped.filter((s) => s.reason === 'unplanned');
+  if (exists.length > 0) {
+    out.push(`Skipped ${list(exists, (s) => s.path)}: previewed as a new file, but ${dest} has it now and it was never backed up (preview again to replace it)`);
+  }
+  if (unplanned.length > 0) {
+    out.push(
+      `Skipped ${unplanned.length} change(s) not in the preview (the files changed since; preview again to include them): ${list(unplanned, (s) => `${verb[s.action]} ${s.path}`)}`,
+    );
+  }
+  return out;
 }
 
 export function toDbPlan(
@@ -668,11 +756,22 @@ async function tarLocalFiles(docroot: string, changes: FileChange[], dest: strin
   await mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
   const list = path.join(tmp, 'tar-list');
   await writeFile(list, changes.map((c) => c.path).join('\0') + '\0', { mode: 0o600 });
-  await exec('tar', ['-czf', dest, '-C', docroot, '--null', '-T', list], {
-    log: ctx,
-    signal: ctx.signal,
-    killProcessGroup: true,
-    stderrLevel: 'warn',
-    timeoutMs: 3600_000,
-  });
+  try {
+    await exec('tar', ['-czf', dest, '-C', docroot, '--null', '-T', list], {
+      log: ctx,
+      signal: ctx.signal,
+      killProcessGroup: true,
+      stderrLevel: 'warn',
+      timeoutMs: 3600_000,
+    });
+  } catch (err) {
+    if (ctx.signal.aborted || !(err instanceof ExecError) || err.code !== 'EXEC_NONZERO') throw err;
+    // bsdtar names the file it could not read: `tar: <path>: Cannot stat: ...`
+    const file = /^tar: (.+?): (?!Error exit)/m.exec(err.result?.stderr ?? '')?.[1];
+    throw new NavetteError(
+      'SYNC_BACKUP_FAILED',
+      `Could not back up ${file ?? 'the local files the pull replaces'} (${err.message.split('\n')[0] ?? ''}): stopped before changing anything`,
+      { cause: err, ...(file ? { details: { path: file } } : {}) },
+    );
+  }
 }

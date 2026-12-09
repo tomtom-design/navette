@@ -36,10 +36,12 @@ import type {
   DbTableInfo,
   FileChange,
   FileChangeSet,
+  FileTransferOptions,
   FileTransferResult,
   FileTransferSpec,
   RemoteDbExportOptions,
   RemoteSiteInfo,
+  SkippedFileChange,
   Transport,
 } from '../types.js';
 import { assertBridgeResponse, BRIDGE_TTL_SECONDS, BridgeClient, BridgeError, generateBridge, MAX_CLOCK_SKEW_SECONDS, readBridgeJson } from './bridge.js';
@@ -49,7 +51,9 @@ import type { BridgeJournalEntry } from './bridge-journal.js';
 import { bridgeStateFileName } from './bridge-php.js';
 import { checkBridgePublicUrl, remoteJoin } from './remote-checks.js';
 import { frameStatements, sqlChunks } from './sql-split.js';
-import { applyDiff, countChanges, diffTrees, errMessage, isMissingError, LocalTreeFs, tempNameFor, walkTree } from './tree.js';
+import { assertNoNameCollisions, localNameRules, nameFold } from './local-names.js';
+import type { LocalNameRules } from './local-names.js';
+import { applyDiff, countChanges, diffTrees, errMessage, isMissingError, LocalTreeFs, restrictDiff, tempNameFor, walkTree } from './tree.js';
 import type { Manifest, TreeFs } from './tree.js';
 
 /** File attributes of a remote path (lstat semantics for lstatMaybe). */
@@ -110,6 +114,8 @@ export interface BridgedTransportOptions {
   fetch?: typeof fetch;
   /** Test hook: called once a bridge is in place (remote path), before it is used. */
   onBridgeDeployed?: (remotePath: string) => void | Promise<void>;
+  /** How the local disk compares names (default: detected per volume with a probe file, see local-names.ts). */
+  localNameRules?: LocalNameRules;
 }
 
 /** Protocol-specific names. */
@@ -297,10 +303,20 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     return spec.direction === 'pull' ? { from: remote, to: local } : { from: local, to: remote };
   }
 
-  private async manifests(spec: FileTransferSpec, ctx: JobContext): Promise<{ src: Manifest; dst: Manifest; from: TreeFs; to: TreeFs }> {
+  /**
+   * Both manifests, ready to compare: walked with the filter rules, adjusted by the protocol, and checked
+   * against the local disk's name rules (case/normalization, detected per volume without writing in the
+   * docroot). Names the local disk would merge refuse here (SYNC_NAME_COLLISION), before any write, for
+   * plans and transfers alike.
+   */
+  private async manifests(
+    spec: FileTransferSpec,
+    ctx: JobContext,
+  ): Promise<{ src: Manifest; dst: Manifest; from: TreeFs; to: TreeFs; fold: ((p: string) => string) | undefined }> {
     await this.connect(ctx);
     const st = await stat(spec.localRoot).catch(() => undefined);
     if (!st?.isDirectory()) throw new NavetteError('SYNC_LOCAL_MISSING', `Local docroot ${spec.localRoot} does not exist`);
+    const fold = nameFold(this.opts.localNameRules ?? (await localNameRules(spec.localRoot)));
     const { from, to } = this.sides(spec);
     const [a, b] = await Promise.all([
       walkTree(from, spec.filters, { signal: ctx.signal }),
@@ -308,20 +324,40 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     ]);
     for (const w of [...a.warnings, ...b.warnings]) ctx.warn(w);
     await this.adjustManifests(spec, a.manifest, b.manifest, ctx, { from, to });
-    return { src: a.manifest, dst: b.manifest, from, to };
+    if (fold) {
+      const [remoteSide, localSide] = spec.direction === 'pull' ? [a.manifest, b.manifest] : [b.manifest, a.manifest];
+      assertNoNameCollisions(
+        [
+          { manifest: remoteSide, label: this.label },
+          { manifest: localSide, label: 'The local site' },
+        ],
+        fold,
+      );
+    }
+    return { src: a.manifest, dst: b.manifest, from, to, fold };
   }
 
   async planFiles(spec: FileTransferSpec, ctx: JobContext): Promise<FileChangeSet> {
-    const { src, dst } = await this.manifests(spec, ctx);
-    const diff = diffTrees(src, dst, { delete: spec.delete });
+    const { src, dst, fold } = await this.manifests(spec, ctx);
+    const diff = diffTrees(src, dst, { delete: spec.delete, fold });
     for (const w of diff.warnings) ctx.warn(w);
     const { counts, bytes } = countChanges(diff.changes);
-    return { changes: diff.changes, counts, bytes };
+    const set: FileChangeSet = { changes: diff.changes, counts, bytes };
+    // A pull deleting the local files of a folder the server listed empty: shown in the preview.
+    if (spec.direction === 'pull' && diff.emptySourceDirs.length > 0) set.emptySourceDirs = diff.emptySourceDirs;
+    return set;
   }
 
-  async transferFiles(spec: FileTransferSpec, ctx: JobContext, opts: { totalBytes?: number } = {}): Promise<FileTransferResult> {
-    const { src, dst, from, to } = await this.manifests(spec, ctx);
-    const diff = diffTrees(src, dst, { delete: spec.delete });
+  /**
+   * Walk, compare and apply. With `opts.allowed` (the previewed plan), only those changes are made: the
+   * rest is skipped and returned in `skipped` (this fresh listing may differ from the one that was
+   * previewed and backed up).
+   */
+  async transferFiles(spec: FileTransferSpec, ctx: JobContext, opts: FileTransferOptions = {}): Promise<FileTransferResult> {
+    const { src, dst, from, to, fold } = await this.manifests(spec, ctx);
+    let diff = diffTrees(src, dst, { delete: spec.delete, fold });
+    let skipped: SkippedFileChange[] | undefined;
+    if (opts.allowed) ({ diff, skipped } = restrictDiff(diff, opts.allowed));
     let logged = 0;
     let total = 0;
     let lastEmit = 0;
@@ -354,23 +390,26 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     if (logged < total) ctx.info(`... and ${total - logged} more file change(s)`);
     ctx.progress(opts.totalBytes ?? res.bytes, opts.totalBytes, { unit: 'bytes' });
     for (const w of res.warnings) ctx.warn(w);
-    return res;
+    return skipped ? { ...res, skipped } : res;
   }
 
-  async downloadFiles(paths: string[], destDir: string, ctx: JobContext): Promise<{ warnings: string[] }> {
+  /**
+   * The destination backup of a push: every file must be copied, or the push stops before any write
+   * (SYNC_BACKUP_FAILED, `details.path`). Files that no longer exist are listed in `missing`.
+   */
+  async downloadFiles(paths: string[], destDir: string, ctx: JobContext): Promise<{ warnings: string[]; missing: string[] }> {
     const files = paths.filter((p) => p && !p.endsWith('/'));
-    if (files.length === 0) return { warnings: [] };
+    const missing: string[] = [];
+    if (files.length === 0) return { warnings: [], missing };
     const session = await this.remote(ctx, ctx.signal);
     await mkdir(destDir, { recursive: true, mode: 0o700 });
     const remote = this.tree();
     const local = new LocalTreeFs(destDir);
-    const warnings: string[] = [];
-    let missing = 0;
     for (const rel of files) {
       ctx.throwIfCancelled();
       const st = await session.lstatMaybe(remote.abs(rel));
       if (!st) {
-        missing++;
+        missing.push(rel);
         continue;
       }
       const parts = rel.split('/');
@@ -380,11 +419,19 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
         else if (st.isFile()) await local.writeAtomic(rel, remote.read(rel, ctx.signal), { mode: st.mode & 0o7777, mtime: st.mtime }, ctx.signal, () => undefined);
       } catch (err) {
         if (ctx.signal.aborted) throw err;
-        warnings.push(`Could not back up ${rel}: ${errMessage(err)}`);
+        // Gone between the check and the copy: nothing to back up (and nothing the push may overwrite).
+        if (isMissingError(err) && (err as { side?: string }).side !== 'dest') {
+          missing.push(rel);
+          continue;
+        }
+        throw new NavetteError('SYNC_BACKUP_FAILED', `Could not back up ${rel} from ${this.label} (${errMessage(err)}): stopped before changing anything`, {
+          cause: err,
+          details: { path: rel },
+        });
       }
     }
-    if (missing > 0) ctx.info(`${missing} file(s) to back up no longer exist on ${this.label}`);
-    return { warnings };
+    if (missing.length > 0) ctx.info(`${missing.length} file(s) to back up no longer exist on ${this.label}`);
+    return { warnings: [], missing };
   }
 
   // -------------------------------------------------------------------------

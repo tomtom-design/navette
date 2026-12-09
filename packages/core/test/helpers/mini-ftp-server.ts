@@ -102,6 +102,11 @@ export interface MiniFtpOptions {
   listing?: (dir: string, info: { verb: string; viaCwd: boolean }) => { keep?: number; cut?: boolean; final?: string } | undefined;
   /** Symlinks are listed without their target (MLSD `type=OS.unix=slink;`, LIST without ` -> target`). */
   hideLinkTargets?: boolean;
+  /**
+   * Name shown for `name` in the MLSD/LIST of `dir` (absolute server path): e.g. two names that differ only
+   * by case, which a case-insensitive test disk cannot hold.
+   */
+  listName?: (dir: string, name: string) => string;
 }
 
 export interface MiniFtpServer {
@@ -199,17 +204,17 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
       await new Promise((r) => setTimeout(r, 5));
       reply(final);
     };
-    const entryLine = async (dir: string, name: string, format: 'mlsd' | 'list'): Promise<string> => {
+    const entryLine = async (dir: string, name: string, format: 'mlsd' | 'list', shown = name): Promise<string> => {
       const p = path.join(dir, name);
       const st = await lstat(p);
       const kind = st.isDirectory() ? 'dir' : st.isSymbolicLink() ? 'link' : 'file';
       const linkTarget = kind === 'link' && !opts.hideLinkTargets ? await readlink(p) : undefined;
       if (format === 'mlsd') {
         const type = kind === 'dir' ? 'dir' : kind === 'link' ? `OS.unix=slink${linkTarget !== undefined ? `:${linkTarget}` : ''}` : 'file';
-        return `type=${type};size=${st.size};modify=${timeval(st.mtimeMs)};unix.mode=0${(st.mode & 0o7777).toString(8)}; ${name}`;
+        return `type=${type};size=${st.size};modify=${timeval(st.mtimeMs)};unix.mode=0${(st.mode & 0o7777).toString(8)}; ${shown}`;
       }
       const tail = linkTarget !== undefined ? ` -> ${linkTarget}` : '';
-      return `${permString(st.mode, kind)}    1 1000     1000     ${String(st.size).padStart(8, ' ')} ${listTime(st.mtimeMs)} ${name}${tail}`;
+      return `${permString(st.mode, kind)}    1 1000     1000     ${String(st.size).padStart(8, ' ')} ${listTime(st.mtimeMs)} ${shown}${tail}`;
     };
 
     const onCommand = async (line: string): Promise<void> => {
@@ -326,7 +331,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
             const lines: string[] = [];
             if (verb === 'MLSD') head.push(`type=cdir;modify=${timeval(st.mtimeMs)}; .`, `type=pdir;modify=${timeval(st.mtimeMs)}; ..`);
             else head.push(`total ${names.length}`);
-            for (const n of names) lines.push(await entryLine(dir, n, verb === 'MLSD' ? 'mlsd' : 'list'));
+            for (const n of names) lines.push(await entryLine(dir, n, verb === 'MLSD' ? 'mlsd' : 'list', opts.listName?.(where, n)));
             const alter = opts.listing?.(where, { verb, viaCwd: target === '' });
             let text = [...head, ...lines.slice(0, alter?.keep ?? lines.length)].map((l) => `${l}\r\n`).join('');
             if (alter?.cut) text = text.slice(0, text.length - 6);
