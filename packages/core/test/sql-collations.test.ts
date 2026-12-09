@@ -9,6 +9,7 @@ import {
   collationRulesFor,
   collationSwitchNote,
   CollationTranslator,
+  dbServerFromVersion,
   dumpNeedsCollationTranslation,
   translateCollationName,
   translateDumpCollations,
@@ -164,6 +165,16 @@ describe('collation rules per target server', () => {
     expect(tr('utf8mb4_nopad_bin', { type: 'mariadb', version: '10.1' })).toBe('utf8mb4_bin');
   });
 
+  it('T89: an exact MariaDB release (a remote reports one) before 11.4.5, 11.5 / 11.6, 11.7 before 11.7.2: utf8mb4_0900_* translated', () => {
+    for (const version of ['11.4.0', '11.4.4', '11.5.2', '11.6.2', '11.7.1', '11.3.2', '10.11.6']) {
+      expect(tr('utf8mb4_0900_ai_ci', { type: 'mariadb', version })).toBe('utf8mb4_unicode_520_ci');
+    }
+    for (const version of ['11.4.5', '11.4.8', '11.7.2', '11.8.2', '12.0.1']) {
+      expect(collationRulesFor({ type: 'mariadb', version })).toEqual([]);
+    }
+    expect(tr('utf8mb4_uca1400_ai_ci', { type: 'mysql', version: '8.0.36' })).toBe('utf8mb4_0900_ai_ci');
+  });
+
   it('collationSwitchNote says what the import translates, nothing when the new server knows it all', () => {
     expect(collationSwitchNote(MYSQL_80, MARIADB_1011)).toBe(
       'MySQL 8 collations that MariaDB 10.11 does not know are translated during the import (utf8mb4_0900_bin → utf8mb4_bin, utf8mb4_0900_* → utf8mb4_unicode_520_ci)',
@@ -173,6 +184,30 @@ describe('collation rules per target server', () => {
     expect(collationSwitchNote({ type: 'mariadb', version: '11.8' }, { type: 'mysql', version: '8.4' })).toMatch(
       /^MariaDB-only collations that MySQL 8\.4 does not know are translated during the import \(utf8mb4_uca1400_\* → utf8mb4_0900_ai_ci, .*\*_nopad_bin → \*_bin\)$/,
     );
+  });
+});
+
+describe('dbServerFromVersion (T89: what a remote reports)', () => {
+  it('reads MySQL and MariaDB version strings', () => {
+    expect(dbServerFromVersion('8.0.36')).toEqual({ type: 'mysql', version: '8.0.36' });
+    expect(dbServerFromVersion('8.0.36-0ubuntu0.22.04.1')).toEqual({ type: 'mysql', version: '8.0.36' });
+    expect(dbServerFromVersion('8.4.3-log')).toEqual({ type: 'mysql', version: '8.4.3' });
+    expect(dbServerFromVersion('5.7.44')).toEqual({ type: 'mysql', version: '5.7.44' });
+    expect(dbServerFromVersion('10.11.6-MariaDB-1:10.11.6+maria~ubu2204')).toEqual({ type: 'mariadb', version: '10.11.6' });
+    expect(dbServerFromVersion('10.11.6-MariaDB-0+deb12u1-log')).toEqual({ type: 'mariadb', version: '10.11.6' });
+    expect(dbServerFromVersion('11.8.2-MariaDB-ubu2404')).toEqual({ type: 'mariadb', version: '11.8.2' });
+    expect(dbServerFromVersion('11.8.2-MariaDB')).toEqual({ type: 'mariadb', version: '11.8.2' });
+    expect(dbServerFromVersion(' 11.4.5-mariadb ')).toEqual({ type: 'mariadb', version: '11.4.5' });
+  });
+
+  it('drops the 5.5.5- prefix MariaDB sends to clients (mysqli server_info), only for MariaDB', () => {
+    expect(dbServerFromVersion('5.5.5-10.11.6-MariaDB-1:10.11.6+maria~ubu2204')).toEqual({ type: 'mariadb', version: '10.11.6' });
+    expect(dbServerFromVersion('5.5.5-10.6.18-MariaDB-log')).toEqual({ type: 'mariadb', version: '10.6.18' });
+    expect(dbServerFromVersion('5.5.5')).toEqual({ type: 'mysql', version: '5.5.5' });
+  });
+
+  it('nothing it can read: undefined', () => {
+    for (const raw of [undefined, null, '', 'MariaDB', 'unknown', '  ']) expect(dbServerFromVersion(raw)).toBeUndefined();
   });
 });
 

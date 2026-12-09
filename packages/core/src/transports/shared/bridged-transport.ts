@@ -31,6 +31,7 @@ import type { JobContext } from '../../jobs/index.js';
 import { defaultSecretResolver } from '../../secrets/resolver.js';
 import { isEnvironmentProtected } from '../../types/index.js';
 import type { Environment } from '../../types/index.js';
+import { dbServerFromVersion } from '../../util/sql-collations.js';
 import { createDumpSink } from '../../util/sql-dump.js';
 import type {
   DbTableInfo,
@@ -148,6 +149,8 @@ interface ProbeAnswer {
   prefix: string;
   multisite: boolean;
   version?: string | null;
+  /** mysqli `server_info` (see dbServerFromVersion). */
+  mysql?: string | null;
 }
 
 const CLEANUP_TIMEOUT_MS = 60_000;
@@ -713,6 +716,8 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       multisite: p.multisite === true,
       ...(typeof p.version === 'string' ? { wpVersion: p.version } : {}),
     };
+    const db = dbServerFromVersion(p.mysql);
+    if (db) this.info.db = db;
     return this.info;
   }
 

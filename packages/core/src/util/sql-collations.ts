@@ -31,10 +31,25 @@ import { pipeline } from 'node:stream/promises';
 import { createGunzip } from 'node:zlib';
 import type { JobContext } from '../jobs/index.js';
 
-/** The server a dump is imported into (a site's `runtime.database`). */
+/** The server a dump is imported into (a site's `runtime.database`, or what a remote reports). */
 export interface DbServer {
   type: 'mysql' | 'mariadb';
   version: string;
+}
+
+/**
+ * The server behind a version string as `SELECT VERSION()` or mysqli's `server_info` report it:
+ * `8.0.36`, `8.0.36-0ubuntu0.22.04.1`, `10.11.6-MariaDB-1:10.11.6+maria~ubu2204`,
+ * `5.5.5-10.11.6-MariaDB-log` (the old replication prefix MariaDB sends to clients), `11.8.2-MariaDB`.
+ * MariaDB names itself; anything else that starts with a version is MySQL. Undefined when unreadable.
+ */
+export function dbServerFromVersion(raw: string | null | undefined): DbServer | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const mariadb = /mariadb/i.test(raw);
+  const s = mariadb ? raw.trim().replace(/^5\.5\.5-(?=\d)/, '') : raw.trim();
+  const m = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(s);
+  if (!m) return undefined;
+  return { type: mariadb ? 'mariadb' : 'mysql', version: m.slice(1).filter((p) => p !== undefined).join('.') };
 }
 
 /** Where a collation name comes from: MySQL 8 (utf8mb4_0900_*) or MariaDB (uca1400, nopad). */
@@ -81,11 +96,24 @@ function atLeast(a: string, b: string): boolean {
 }
 
 /**
+ * MariaDB knows MySQL 8's utf8mb4_0900_* names from 11.4.5 and 11.7.2 (11.5 and 11.6 never got
+ * them). A bare `major.minor` (a site's runtime, a DDEV image) stands for that series' latest
+ * release; a remote reports its exact one (T89), so a release before them is translated for.
+ */
+function mariadbKnows0900(v: string): boolean {
+  if (!atLeast(v, '11.4')) return false;
+  if (v.split('.').length < 3 || atLeast(v, '11.8')) return true;
+  if (atLeast(v, '11.7')) return atLeast(v, '11.7.2');
+  return !atLeast(v, '11.5') && atLeast(v, '11.4.5');
+}
+
+/**
  * Collation names `target` does not know, with their replacement:
  * - MySQL 8+: MariaDB's utf8mb4_uca1400_* -> utf8mb4_0900_ai_ci, *_nopad_* -> the PAD SPACE one.
  * - MySQL < 8: utf8mb4_0900_bin -> utf8mb4_bin, other utf8mb4_0900_* -> utf8mb4_unicode_520_ci;
  *   uca1400 -> utf8mb4_unicode_520_ci; nopad as above.
- * - MariaDB < 11.4: the utf8mb4_0900_* ones as for MySQL < 8 (11.4.5+ has them natively).
+ * - MariaDB < 11.4: the utf8mb4_0900_* ones as for MySQL < 8 (11.4.5+ has them natively, see
+ *   mariadbKnows0900 for exact releases).
  * - MariaDB < 10.10: uca1400 -> utf8mb4_unicode_520_ci. MariaDB < 10.2: nopad as above.
  */
 export function collationRulesFor(target: DbServer): CollationRule[] {
@@ -96,7 +124,7 @@ export function collationRulesFor(target: DbServer): CollationRule[] {
       : [...MYSQL8_RULES, ...ucaRules('utf8mb4_unicode_520_ci'), ...NOPAD_RULES];
   }
   return [
-    ...(atLeast(v, '11.4') ? [] : MYSQL8_RULES),
+    ...(mariadbKnows0900(v) ? [] : MYSQL8_RULES),
     ...(atLeast(v, '10.10') ? [] : ucaRules('utf8mb4_unicode_520_ci')),
     ...(atLeast(v, '10.2') ? [] : NOPAD_RULES),
   ];

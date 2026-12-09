@@ -124,6 +124,11 @@ export interface RemoteSiteInfo {
   tablePrefix: string;
   multisite: boolean;
   wpVersion?: string;
+  /**
+   * The database server, from `SELECT VERSION()` (SSH) or the DB bridge's server info (SFTP/FTP):
+   * e.g. `{ type: 'mariadb', version: '10.11.6' }`. Absent when the remote did not say.
+   */
+  db?: { type: 'mysql' | 'mariadb'; version: string };
 }
 
 export interface DbTableInfo {

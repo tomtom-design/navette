@@ -23,6 +23,7 @@ import type { Environment, SshIdentityMode } from '../../types/index.js';
 import { exec, ExecError } from '../../util/exec.js';
 import type { ExecOptions, ExecResult } from '../../util/exec.js';
 import { isPathInside, tildify } from '../../util/paths.js';
+import { dbServerFromVersion } from '../../util/sql-collations.js';
 import { createDumpSink, sanitizeDumpFile } from '../../util/sql-dump.js';
 import { compileFilters } from '../shared/filter.js';
 import { localNameRules, nameFold } from '../shared/local-names.js';
@@ -126,13 +127,17 @@ const LOCAL_STAT_CONCURRENCY = 32;
 /** Per-file lines in the job log for one transfer. */
 const LOG_LIMIT = 200;
 
-/** PHP evaluated remotely (and locally) to learn URLs, paths and prefix in one round trip. */
+/**
+ * PHP evaluated remotely (and locally) to learn URLs, paths, prefix and the database server
+ * (`SELECT VERSION()`, read-only) in one round trip.
+ */
 export const PROBE_PHP =
   'echo "\\n' +
   MARK_JSON +
   '" . json_encode(array("home" => get_option("home"), "siteurl" => get_option("siteurl"), ' +
   '"abspath" => untrailingslashit(ABSPATH), "prefix" => $GLOBALS["wpdb"]->prefix, ' +
-  '"multisite" => is_multisite(), "version" => get_bloginfo("version"))) . "\\n";';
+  '"multisite" => is_multisite(), "version" => get_bloginfo("version"), ' +
+  '"dbserver" => $GLOBALS["wpdb"]->get_var("SELECT VERSION()"))) . "\\n";';
 
 /**
  * PROBE_PHP as a file for `wp eval-file -` (code read from stdin, so it never goes through the remote
@@ -165,6 +170,8 @@ export interface ProbeJson {
   prefix: string;
   multisite: boolean;
   version?: string;
+  /** `SELECT VERSION()` (see dbServerFromVersion). */
+  dbserver?: string;
 }
 
 export function parseProbeOutput(stdout: string): ProbeJson | undefined {
@@ -183,6 +190,7 @@ export function parseProbeOutput(stdout: string): ProbeJson | undefined {
       prefix: typeof v.prefix === 'string' ? v.prefix : 'wp_',
       multisite: v.multisite === true,
       ...(typeof v.version === 'string' ? { version: v.version } : {}),
+      ...(typeof v.dbserver === 'string' ? { dbserver: v.dbserver } : {}),
     };
   } catch {
     return undefined;
@@ -388,6 +396,7 @@ export class SshTransport implements Transport {
       const home = parseProbeHome(res.stdout);
       if (home) this.remoteHome = home;
     }
+    const db = dbServerFromVersion(probe.dbserver);
     this.info = {
       home: stripTrailingSlash(probe.home),
       siteUrl: stripTrailingSlash(probe.siteurl),
@@ -396,6 +405,7 @@ export class SshTransport implements Transport {
       tablePrefix: probe.prefix,
       multisite: probe.multisite,
       ...(probe.version ? { wpVersion: probe.version } : {}),
+      ...(db ? { db } : {}),
     };
     return this.info;
   }

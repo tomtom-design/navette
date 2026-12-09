@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,7 +19,7 @@ import {
   toDbPlan,
   enqueueSync,
 } from '../src/index.js';
-import type { JobContext, Site, SyncDeps, SyncPlan } from '../src/index.js';
+import type { JobContext, RemoteSiteInfo, Site, SyncDeps, SyncPlan } from '../src/index.js';
 import { createTestContext } from './helpers/fake-context.js';
 import { FakeLocal, FakeTransport } from './helpers/fake-sync.js';
 import { holdLockElsewhere, lockHolder } from './helpers/site-lock.js';
@@ -572,5 +572,108 @@ describe('site lock and job key', () => {
     expect(snap.status).toBe('succeeded');
     expect(job.title).toBe('Pull files from staging');
     expect(job).toBeInstanceOf(Job);
+  });
+});
+
+describe('push: collations the remote database server does not know (T89)', () => {
+  /** What a local MariaDB 11.x writes: uca1400 and nopad names in DDL, one in row data. */
+  const MARIADB_DUMP =
+    '-- MariaDB dump 10.19-11.8.2-MariaDB, for debian-linux-gnu (aarch64)\n' +
+    'CREATE TABLE `wp_options` (\n  `option_name` varchar(191) COLLATE utf8mb4_uca1400_ai_ci NOT NULL\n' +
+    ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;\n' +
+    "INSERT INTO `wp_options` VALUES ('utf8mb4_uca1400_ai_ci');\n" +
+    'CREATE TABLE `wp_posts` (id int) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_nopad_ci;\n' +
+    '-- Dump completed on 2026-12-09 12:00:00\n';
+  /** What a local MySQL 8 writes. */
+  const MYSQL8_DUMP =
+    '-- MySQL dump 10.13  Distrib 8.0.40, for Linux (aarch64)\n' +
+    'CREATE TABLE `wp_options` (\n  `option_name` varchar(191) COLLATE utf8mb4_0900_ai_ci NOT NULL\n' +
+    ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n' +
+    "INSERT INTO `wp_options` VALUES ('utf8mb4_0900_ai_ci');\n" +
+    'CREATE TABLE `wp_posts` (id int) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n' +
+    '-- Dump completed on 2026-12-09 12:00:00\n';
+
+  /** Push the DB with `dump` as the local scratch export to a remote reporting `db`. */
+  async function pushDb(dump: string, db: RemoteSiteInfo['db']) {
+    transport.info = { ...transport.info };
+    if (db) transport.info.db = db;
+    local.exportWithReplacements = async (_pairs, destFile) => {
+      local.calls.push('exportWithReplacements');
+      await writeFile(destFile, dump);
+    };
+    let scratch: string[] = [];
+    const upload = transport.dbImport.bind(transport);
+    transport.dbImport = async (src: string) => {
+      scratch = (await readdir(path.dirname(src))).sort();
+      expect(path.basename(src)).toBe(scratch.at(-1)); // what is uploaded is all that is left
+      await upload(src);
+    };
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    transport.calls = [];
+    const ctx = createTestContext();
+    const result = await executeSync(plan, ctx, deps('env-stg'));
+    const translated = ctx.lines.filter((l) => l.includes('Translated'));
+    return { ctx, result, scratch, translated };
+  }
+
+  it('MySQL 8 remote: MariaDB-only names are rewritten in the uploaded copy, after the backup; row data untouched', async () => {
+    const { ctx, result, scratch, translated } = await pushDb(MARIADB_DUMP, { type: 'mysql', version: '8.0.36' });
+    expect(transport.imported).toBe(
+      MARIADB_DUMP.replace('COLLATE utf8mb4_uca1400_ai_ci NOT NULL', 'COLLATE utf8mb4_0900_ai_ci NOT NULL')
+        .replace('COLLATE=utf8mb4_uca1400_ai_ci;', 'COLLATE=utf8mb4_0900_ai_ci;')
+        .replace('COLLATE=utf8mb4_unicode_520_nopad_ci;', 'COLLATE=utf8mb4_unicode_520_ci;'),
+    );
+    expect(transport.imported).toContain("VALUES ('utf8mb4_uca1400_ai_ci')");
+    expect(translated).toEqual([
+      '[info] Translated 3 MariaDB collations for MySQL 8.0.36 (utf8mb4_uca1400_ai_ci → utf8mb4_0900_ai_ci ×2, utf8mb4_unicode_520_nopad_ci → utf8mb4_unicode_520_ci ×1)',
+    ]);
+    expect(scratch).toEqual([expect.stringMatching(/^push\.collations-[0-9a-f]{8}\.sql$/)]);
+    // the remote backup comes first, then the translation, then the import
+    const calls = transport.calls.map((c) => c.split(':')[0]);
+    expect(calls.indexOf('dbExport')).toBeLessThan(calls.indexOf('dbImport'));
+    const backupLine = ctx.lines.findIndex((l) => l.startsWith('[info] Backup: ') && l.includes('pre-push.sql.gz'));
+    expect(backupLine).toBeGreaterThanOrEqual(0);
+    expect(backupLine).toBeLessThan(ctx.lines.indexOf(translated[0]!));
+    expect(result.backups.map((b) => b.kind)).toEqual(['remote-db']);
+    expect(ctx.lines.some((l) => l.includes('did not report'))).toBe(false);
+  });
+
+  it('MariaDB 10.11 remote: MySQL 8 names are rewritten; a MariaDB 11.x dump is left alone (10.11 knows uca1400)', async () => {
+    const mysql8 = await pushDb(MYSQL8_DUMP, { type: 'mariadb', version: '10.11.6' });
+    expect(transport.imported).toBe(MYSQL8_DUMP.replace(/COLLATE([ =])utf8mb4_0900_ai_ci/g, 'COLLATE$1utf8mb4_unicode_520_ci'));
+    expect(transport.imported).toContain("VALUES ('utf8mb4_0900_ai_ci')");
+    expect(mysql8.translated).toEqual([
+      '[info] Translated 3 MySQL 8 collations for MariaDB 10.11.6 (utf8mb4_0900_ai_ci → utf8mb4_unicode_520_ci ×3)',
+    ]);
+
+    const mariadb = await pushDb(MARIADB_DUMP, { type: 'mariadb', version: '10.11.6' });
+    expect(transport.imported).toBe(MARIADB_DUMP);
+    expect(mariadb.translated).toEqual([]);
+    expect(mariadb.scratch).toEqual(['push.sql']);
+  });
+
+  it('a remote that knows every name (MariaDB 11.8, MySQL 8 for a MySQL 8 dump): the export goes up as is, no copy, nothing logged', async () => {
+    for (const [dump, db] of [
+      [MARIADB_DUMP, { type: 'mariadb', version: '11.8.2' }],
+      [MYSQL8_DUMP, { type: 'mariadb', version: '11.8.2' }],
+      [MYSQL8_DUMP, { type: 'mysql', version: '8.0.36' }],
+    ] as const) {
+      const { scratch, translated, ctx } = await pushDb(dump, db);
+      expect(transport.imported).toBe(dump);
+      expect(translated).toEqual([]);
+      expect(scratch).toEqual(['push.sql']);
+      expect(ctx.lines.some((l) => /collation/i.test(l))).toBe(false);
+    }
+  });
+
+  it('a remote that does not report its server: MySQL 8 baseline, said in the log', async () => {
+    const { translated, ctx } = await pushDb(MARIADB_DUMP, undefined);
+    expect(ctx.lines).toContain('[info] staging did not report its database server: checking collations against MySQL 8.0');
+    expect(translated).toEqual([expect.stringMatching(/^\[info\] Translated 3 MariaDB collations for MySQL 8\.0 \(/)]);
+    expect(transport.imported).not.toContain('COLLATE utf8mb4_uca1400');
+
+    const same = await pushDb(MYSQL8_DUMP, undefined);
+    expect(transport.imported).toBe(MYSQL8_DUMP);
+    expect(same.translated).toEqual([]);
   });
 });

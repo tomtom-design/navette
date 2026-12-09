@@ -506,4 +506,73 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
     expect((await remote(`ls -A ${REMOTE_ROOT}/_wpeprivate`)).trim()).toBe('');
     expect(await processesUsing(controlDir)).toEqual([]);
   });
+
+  it('T89: the probe reports the DB server; a DB push translates only the collations the remote does not know', async () => {
+    // ssh-wp's server (mariadb:11 in docker-compose.yml), read independently of the code under test.
+    const raw = (await remoteWp('db query "SELECT VERSION()" --skip-column-names')).trim();
+    const m = /^(\d+)\.(\d+)\.\d+(?=-MariaDB)/.exec(raw);
+    expect(m, raw).not.toBeNull();
+    const server = { type: 'mariadb', version: m![0] };
+    for (const env of [envSsh, envWpe]) {
+      const t = new SshTransport(env, { controlDir, tmpDir: path.join(dataDir, 'scratch') });
+      try {
+        expect((await t.probe(createTestContext())).db).toEqual(server);
+      } finally {
+        await t.close();
+      }
+    }
+
+    // A local table with MariaDB-only (uca1400) and MySQL 8 (0900) collations; its name is in its data too.
+    const table = 'wp_navette_t89';
+    const showCreate = `SHOW CREATE TABLE ${table}`;
+    await local.wp([
+      'db', 'query',
+      `DROP TABLE IF EXISTS ${table}; CREATE TABLE ${table} (id int PRIMARY KEY, name varchar(40), ` +
+        `code varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci; ` +
+        `INSERT INTO ${table} VALUES (1, 'utf8mb4_uca1400_ai_ci', 'x')`,
+    ]);
+    const localShow = (await local.wp(['db', 'query', showCreate, '--skip-column-names'])).stdout;
+    expect(localShow).toContain('utf8mb4_uca1400_ai_ci');
+    expect(localShow).toContain('utf8mb4_0900_ai_ci');
+    const req = request(envSsh, 'push', { db: { mode: 'tables', include: [table] } });
+    try {
+      // 1. The real remote (MariaDB >= 11.4 knows both): pushed as is, nothing logged.
+      expect(Number(m![1]) * 100 + Number(m![2])).toBeGreaterThanOrEqual(1104);
+      const ctx = createTestContext();
+      const result = await timed('execute push ssh (collations, MariaDB remote)', async () => executeSync(await planSync(req, deps(envSsh), ctx), ctx, deps(envSsh)));
+      expect(result.verification.ok).toBe(true);
+      expect(result.backups.map((b) => b.kind)).toEqual(['remote-db']);
+      expect(ctx.lines.filter((l) => /collation|database server/i.test(l))).toEqual([]);
+      expect(await remoteWp(`db query "${showCreate}" --skip-column-names`)).toBe(localShow);
+
+      // 2. The same remote reported as MySQL 8.0.36: uca1400 → utf8mb4_0900_ai_ci on the uploaded copy, after
+      //    the backup; the real import accepts it (MariaDB 11.4.5+ knows the 0900 names), row data untouched.
+      const t = new SshTransport(envSsh, { controlDir, tmpDir: path.join(dataDir, 'scratch') });
+      const probe = t.probe.bind(t);
+      t.probe = async (c, o) => ({ ...(await probe(c, o)), db: { type: 'mysql', version: '8.0.36' } });
+      const ctx2 = createTestContext();
+      try {
+        const d = deps(envSsh, { transport: t });
+        const r2 = await timed('execute push ssh (collations, as MySQL 8)', async () => executeSync(await planSync(req, d, ctx2), ctx2, d));
+        expect(r2.verification.ok).toBe(true);
+        expect(r2.backups.map((b) => b.kind)).toEqual(['remote-db']);
+      } finally {
+        await t.close();
+      }
+      const translated = ctx2.lines.filter((l) => l.includes('Translated'));
+      expect(translated).toEqual([expect.stringMatching(/^\[info\] Translated (\d+) MariaDB collations? for MySQL 8\.0\.36 \(utf8mb4_uca1400_ai_ci → utf8mb4_0900_ai_ci ×\1\)$/)]);
+      const backupLine = ctx2.lines.findIndex((l) => l.startsWith('[info] Backup: ') && l.includes('pre-push.sql.gz'));
+      expect(backupLine).toBeGreaterThanOrEqual(0);
+      expect(backupLine).toBeLessThan(ctx2.lines.indexOf(translated[0]!));
+      const remoteShow = await remoteWp(`db query "${showCreate}" --skip-column-names`);
+      expect(remoteShow).not.toContain('uca1400');
+      expect(remoteShow).toContain('COLLATE=utf8mb4_0900_ai_ci');
+      expect((await remoteWp(`db query "SELECT name, code FROM ${table}" --skip-column-names`)).trim()).toBe('utf8mb4_uca1400_ai_ci\tx');
+      expect((await remote(`ls -A /home/testsite/.navette-tmp 2>/dev/null || true`)).trim()).toBe('');
+      expect(await readdir(path.join(dataDir, 'tmp'))).toEqual([]);
+    } finally {
+      await local.wp(['db', 'query', `DROP TABLE IF EXISTS ${table}`]);
+      await remoteWp(`db query "DROP TABLE IF EXISTS ${table}"`);
+    }
+  });
 });

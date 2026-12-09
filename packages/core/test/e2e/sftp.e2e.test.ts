@@ -333,7 +333,12 @@ describe.skipIf(!E2E)('SFTP transport e2e (sftp-wp <-> sftp local stand-in)', ()
     const ctx = createTestContext();
     const t = new SftpTransport(env, sftpOpts());
     const dest = path.join(dataDir, 'direct.sql.gz');
+    // T89: the bridge's probe reports the database server (sftp-db: mariadb:11), as SELECT VERSION() does.
+    const raw = (await remoteWp('db query "SELECT VERSION()" --skip-column-names')).trim();
+    const version = /^\d+\.\d+\.\d+(?=-MariaDB)/.exec(raw)?.[0];
+    expect(version, raw).toBeDefined();
     try {
+      expect((await t.probe(ctx)).db).toEqual({ type: 'mariadb', version });
       const tables = await t.dbTables(ctx);
       expect(tables.map((x) => x.name)).toContain('wp_options');
       await timed('transport db export', () => t.dbExport(dest, ctx));

@@ -160,6 +160,10 @@ describe('remote output parsing', () => {
   it('finds the probe JSON among PHP notices', () => {
     const out = 'PHP Notice: something\nDeprecated: x\n\nNAVETTE_JSON:{"home":"https:\\/\\/a.test\\/","siteurl":"https:\\/\\/a.test","abspath":"\\/sites\\/a","prefix":"wp_","multisite":false,"version":"6.8"}\n';
     expect(parseProbeOutput(out)).toEqual({ home: 'https://a.test/', siteurl: 'https://a.test', abspath: '/sites/a', prefix: 'wp_', multisite: false, version: '6.8' });
+    // T89: the database server's SELECT VERSION()
+    const withDb = out.replace('"version":"6.8"}', '"version":"6.8","dbserver":"10.11.6-MariaDB-1:10.11.6+maria~ubu2204"}');
+    expect(parseProbeOutput(withDb)).toMatchObject({ version: '6.8', dbserver: '10.11.6-MariaDB-1:10.11.6+maria~ubu2204' });
+    expect(parseProbeOutput(out.replace('"version":"6.8"}', '"version":"6.8","dbserver":null}'))).not.toHaveProperty('dbserver');
     expect(parseProbeOutput('no marker')).toBeUndefined();
     expect(parseProbeOutput('NAVETTE_JSON:{broken')).toBeUndefined();
   });

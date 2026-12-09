@@ -17,6 +17,8 @@ import { environmentNeedsInstall, HttpUrlSchema, isEnvironmentProtected, SyncReq
 import type { SyncRequest } from '../types/index.js';
 import { exec, ExecError } from '../util/exec.js';
 import { newId } from '../util/ids.js';
+import { translatedDumpFor } from '../util/sql-collations.js';
+import type { DbServer } from '../util/sql-collations.js';
 import { dumpTableNames, inspectDumpFile, sanitizeDumpFile } from '../util/sql-dump.js';
 import {
   acquireSiteLock,
@@ -59,6 +61,10 @@ export interface ExecuteOptions {
    */
   siteLock?: SiteLock;
 }
+
+/** What a push assumes when the remote does not report its database server (WP Engine runs MySQL 8). */
+const DB_BASELINE: DbServer = { type: 'mysql', version: '8.0' };
+const DB_BASELINE_LABEL = 'MySQL 8.0';
 
 export class SyncSession {
   readonly deps: SyncDeps;
@@ -411,7 +417,12 @@ export class SyncSession {
             const { complete } = await sanitizeDumpFile(raw, upload, { outputGzip: false });
             await rm(raw, { force: true });
             if (!complete) throw new NavetteError('DB_EXPORT_INCOMPLETE', 'Local database export is incomplete: push aborted');
-            await transport.dbImport(upload, ctx);
+            // T89: collation names the remote server does not know (MariaDB's uca1400 on MySQL 8, MySQL 8's
+            // 0900 on MariaDB < 11.4) are rewritten on a copy; none: the scratch export goes up as is.
+            if (!remoteInfo.db) ctx.info(`${env.name} did not report its database server: checking collations against ${DB_BASELINE_LABEL}`);
+            const translated = await translatedDumpFor(upload, remoteInfo.db ?? DB_BASELINE, ctx);
+            if (translated) await rm(upload, { force: true });
+            await transport.dbImport(translated ?? upload, ctx);
           }
           const included = dbPlan.tables.filter((t) => t.included).length;
           resultDb = { tables: included, searchReplacePairs: dbPlan.searchReplace.length, ...(dropped.length ? { droppedTables: dropped } : {}) };

@@ -75,8 +75,14 @@ describe('gateway emulation (Python shlex.split, POSIX mode)', () => {
   });
 
   it('reproduces the WP Engine failure of the old probe command (dry run log, 2026-12-07)', () => {
-    // What the old code sent (remoteWpCommand used to shell-quote the PHP) ...
-    const old = `cd /sites/acmedev && wp --skip-plugins --skip-themes eval ${shQuote(PROBE_PHP)}`;
+    // The probe PHP of that day (PROBE_PHP has gained the database server since, T89) ...
+    const probePhp =
+      'echo "\\nNAVETTE_JSON:" . json_encode(array("home" => get_option("home"), "siteurl" => get_option("siteurl"), ' +
+      '"abspath" => untrailingslashit(ABSPATH), "prefix" => $GLOBALS["wpdb"]->prefix, ' +
+      '"multisite" => is_multisite(), "version" => get_bloginfo("version"))) . "\\n";';
+    expect(PROBE_PHP.startsWith(probePhp.slice(0, probePhp.indexOf('"version"')))).toBe(true);
+    // ... what the old code sent (remoteWpCommand used to shell-quote the PHP) ...
+    const old = `cd /sites/acmedev && wp --skip-plugins --skip-themes eval ${shQuote(probePhp)}`;
     expect(bashSyntax(old).ok).toBe(true); // fine for a normal sshd
     // ... and the exact line bash -c reported on WP Engine.
     const fromLog =
@@ -201,7 +207,7 @@ SQL
 case "$1 \${2:-}" in
   'eval-file -')
     cat > "$LOGS/eval-stdin.php"
-    printf 'PHP Notice: noise\\nNAVETTE_JSON:{"home":"https://remote.test/","siteurl":"https://remote.test","abspath":"%s","prefix":"wp_","multisite":false,"version":"6.8"}\\n' "$PWD" ;;
+    printf 'PHP Notice: noise\\nNAVETTE_JSON:{"home":"https://remote.test/","siteurl":"https://remote.test","abspath":"%s","prefix":"wp_","multisite":false,"version":"6.8","dbserver":"8.0.36"}\\n' "$PWD" ;;
   'db size') echo '[{"Name":"wp_options","Size":"2048 B"},{"Name":"wp_posts","Size":"1024 B"}]' ;;
   'db export') if [ "$3" = - ]; then dump; else dump > "$3"; fi ;;
   'db import') cp "$3" "$LOGS/imported.sql" ;;
@@ -243,6 +249,7 @@ exec ${shQuote(process.execPath)} ${shQuote(helper)} "$@"
 
     const info = await t.probe(ctx);
     expect(info).toMatchObject({ home: 'https://remote.test', siteUrl: 'https://remote.test', absPath: root, tablePrefix: 'wp_', wpVersion: '6.8' });
+    expect(info.db).toEqual({ type: 'mysql', version: '8.0.36' }); // T89
     expect(await readFile(path.join(logs, 'eval-stdin.php'), 'utf8')).toBe(PROBE_PHP_FILE);
     expect(await t.privateDir(ctx)).toBe(`${remoteHome}/.navette-tmp`);
 
