@@ -87,7 +87,8 @@ const SITES: ShotSite[] = [
     localId: 'shotClubSportif01',
     runtime: ddev('8.2', mysql),
     environments: [
-      wpe('production', 'clubsportif', 'wpe-club-sportif', 'https://clubsportiflaval.example'),
+      // Its URL was read from the server at a sync (T56/T82): the Edit sheet (env-ssh-identity) shows that note.
+      { ...wpe('production', 'clubsportif', 'wpe-club-sportif', 'https://clubsportiflaval.example'), urlSource: 'sync' },
       wpe('staging', 'clubsportifstg', 'wpe-club-sportif', 'https://clubsportifstg.wpenginepowered.com'),
       wpe('development', 'clubsportifdev', 'wpe-club-sportif', 'https://clubsportifdev.wpenginepowered.com'),
     ],

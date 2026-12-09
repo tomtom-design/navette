@@ -64,6 +64,18 @@ describe('IPC argument validation', () => {
     expect(calls.map((c) => c[1])).toEqual([['plan_abc', undefined], ['plan_abc', { confirmation: 'acme' }], ['job_1', undefined]]);
   });
 
+  it('refuses urlSource from the renderer (only main and the sync engine write it; T82)', async () => {
+    const { service, calls } = recordingService();
+    const patch = { url: 'https://acme.example', urlSource: 'sync' };
+    expectInvalid(await dispatch(service, 'sites.update', ['site_a', { updateEnvironments: [{ id: 'env_a', patch }] }]));
+    expectInvalid(await dispatch(service, 'sites.update', ['site_a', { updateEnvironments: [{ id: 'env_a', patch: { urlSource: undefined } }] }]));
+    const env = { name: 'staging', url: 'https://stg.acme.example', urlSource: 'sync', host: { type: 'wpengine', install: 'acmestg' } };
+    expectInvalid(await dispatch(service, 'sites.update', ['site_a', { addEnvironments: [env] }]));
+    expect(calls).toEqual([]);
+    // The same URL without it goes through.
+    expect((await dispatch(service, 'sites.update', ['site_a', { updateEnvironments: [{ id: 'env_a', patch: { url: 'https://acme.example' } }] }])).ok).toBe(true);
+  });
+
   it('validates site updates against the environment schema', async () => {
     const { service } = recordingService();
     expectInvalid(await dispatch(service, 'sites.update', ['site_a', { addEnvironments: [{ name: 'x', host: { type: 'ftp' } }] }]));

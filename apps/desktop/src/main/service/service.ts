@@ -1220,7 +1220,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
             title: `Preview ${request.direction} ${request.direction === 'pull' ? 'from' : 'to'} ${env.name}`,
             meta: { siteId: site.id, envId: env.id, action: 'plan', direction: request.direction },
           },
-          (ctx) => sync.plan({ request, site, env, ...(remoteUrlHint ? { remoteUrlHint } : {}), ...(wpeApi ? { wpeApi } : {}), sshIdentity }, ctx),
+          // The registry: an environment without a URL gets the remote home after a successful sync (T82).
+          (ctx) => sync.plan({ request, site, env, ...(remoteUrlHint ? { remoteUrlHint } : {}), ...(wpeApi ? { wpeApi } : {}), sshIdentity, registry }, ctx),
         );
         const snap = await job.done;
         if (snap.status !== 'succeeded' || !job.result) {
@@ -1273,6 +1274,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         // The engine writes the history entry; the UI reloads it.
         void job.done.then(async (snap) => {
           events.emit({ type: 'history-changed', siteId: site.id });
+          // The engine stored the remote home as the environment's URL (T56): the card and the Edit sheet show it now.
+          if (snap.status === 'succeeded' && isSyncResult(snap.result) && snap.result.storedEnvUrl) events.emit({ type: 'sites-changed' });
           if (plan.direction === 'pull' && snap.status === 'succeeded' && isSyncResult(snap.result) && snap.result.db) {
             await refreshThemeAfterDbImport(site.id).catch(() => undefined);
           }
@@ -1288,7 +1291,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         // A job like any other engine call (it may open the SSH session): hidden in the Activity list.
         const job = hub.run(
           { kind: 'sync.tables', title: `List ${req.direction === 'pull' ? env.name : 'local'} tables`, meta: { siteId: site.id, envId: env.id, action: 'tables' } },
-          (ctx) => sync.tables({ site, env, direction: req.direction, ...(wpeApi ? { wpeApi } : {}), sshIdentity }, ctx),
+          (ctx) => sync.tables({ site, env, direction: req.direction, ...(wpeApi ? { wpeApi } : {}), sshIdentity, registry }, ctx),
         );
         const snap = await job.done;
         if (snap.status !== 'succeeded' || !job.result) {

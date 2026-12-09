@@ -250,6 +250,39 @@ describe('demo sync', () => {
     expect(t.events).toContainEqual({ type: 'history-changed', siteId: 'site_acme' });
   });
 
+  it('stores the remote home on an environment without a URL, like core (T56), and refreshes the sites', async () => {
+    const t = await setup(0, ['site_acme']);
+    const plan = await t.service.sync.plan(pull);
+    const snap = await done(t, (await t.service.sync.execute(plan.id)).id);
+    expect(snap.result).toMatchObject({ storedEnvUrl: 'https://acmestg.wpenginepowered.com' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.events).toContainEqual({ type: 'sites-changed' });
+    const stored = (await t.registry.getSite('acme'))!.environments.find((e) => e.id === 'env_stg')!;
+    expect(stored).toMatchObject({ url: 'https://acmestg.wpenginepowered.com', urlSource: 'sync' });
+
+    // A second sync stores nothing (the URL is set now), and a patch without `url` keeps its source.
+    const again = await done(t, (await t.service.sync.execute((await t.service.sync.plan(pull)).id)).id);
+    expect(again.result).not.toHaveProperty('storedEnvUrl');
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { protected: false } }] });
+    expect((await t.registry.getSite('acme'))!.environments.find((e) => e.id === 'env_stg')!.urlSource).toBe('sync');
+    // A URL the user sends is theirs: the source goes.
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { url: 'https://staging.acme.example' } }] });
+    const typed = (await t.registry.getSite('acme'))!.environments.find((e) => e.id === 'env_stg')!;
+    expect(typed.url).toBe('https://staging.acme.example');
+    expect(typed.urlSource).toBeUndefined();
+  });
+
+  it('never overwrites a URL the environment has (no store, no refresh)', async () => {
+    const t = await setup(0, ['site_acme']);
+    const plan = await t.service.sync.plan({ ...pull, envId: 'env_prod' });
+    const snap = await done(t, (await t.service.sync.execute(plan.id)).id);
+    expect(snap.status).toBe('succeeded');
+    expect(snap.result).not.toHaveProperty('storedEnvUrl');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.events).not.toContainEqual({ type: 'sites-changed' });
+    expect((await t.registry.getSite('acme'))!.environments.find((e) => e.id === 'env_prod')).toMatchObject({ url: 'https://acme.example' });
+  });
+
   it('requires the typed confirmation to push to a protected environment', async () => {
     const t = await setup(0, ['site_acme']);
     const plan: SyncPlan = await t.service.sync.plan({ ...pull, envId: 'env_prod', direction: 'push' });

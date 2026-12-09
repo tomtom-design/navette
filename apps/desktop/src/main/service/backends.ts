@@ -58,6 +58,11 @@ export interface SyncPlanInput {
   wpeApi?: WpeApiHandle;
   /** Navette's SSH identity from the settings (environments in `navette` identity mode). Absent: core's defaults. */
   sshIdentity?: SshIdentitySettings;
+  /**
+   * The service's registry (T56/T82): after a successful sync of an environment without `url`, the
+   * engine stores the remote home on it (`urlSource: 'sync'`, `SyncResult.storedEnvUrl`). Absent: nothing stored.
+   */
+  registry?: SiteRegistry;
 }
 
 /** A WP Engine API client plus a non-secret fingerprint of the settings it was built from (session pool key). */
@@ -74,6 +79,8 @@ export interface SyncTablesInput {
   wpeApi?: WpeApiHandle;
   /** Same as SyncPlanInput.sshIdentity. */
   sshIdentity?: SshIdentitySettings;
+  /** Same as SyncPlanInput.registry (the session these tables open runs the sync). */
+  registry?: SiteRegistry;
 }
 
 export interface SyncBackend {

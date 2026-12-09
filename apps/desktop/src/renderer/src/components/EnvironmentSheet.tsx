@@ -6,7 +6,7 @@ import { certificateDetailsOf, FTP_DISABLED_MESSAGE, ftpDefaultPort, ftpHostOf, 
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
 import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
 import type { SftpDraft, SftpSecretMode } from '../../../shared/sftp';
-import { siteUrlPrefill } from '../../../shared/site-url';
+import { siteUrlPatch, siteUrlPrefill } from '../../../shared/site-url';
 import { sshIdentityOf, withSshIdentity } from '../../../shared/ssh-identity';
 import type { EnvSshIdentity, SshIdentityMode } from '../../../shared/ssh-identity';
 import type { Environment, EnvironmentInput, Host, Site } from '../../../shared/types';
@@ -102,6 +102,8 @@ function EnvironmentEditor({ siteId, envId, findInstall }: { siteId: string; env
   /** `ssh.identity` as set on the environment (undefined: the host type's default). */
   const [identity, setIdentity] = useState<SshIdentityMode | undefined>(h?.type === 'wpengine' || h?.type === 'ssh' ? h.ssh?.identity : undefined);
   const [url, setUrl] = useState(prefill.url);
+  /** The field as the sheet opened (`prefill` follows the store: a URL a sync stored meanwhile; T82). */
+  const [initialUrl] = useState(prefill.url);
   /** Where an inferred URL came from (prefill, or the install picked); gone the moment the user edits the field. */
   const [urlSourceNote, setUrlSourceNote] = useState(prefill.note);
   const name = nameChoice === 'custom' ? customName.trim().toLowerCase() : nameChoice;
@@ -344,8 +346,10 @@ function EnvironmentEditor({ siteId, envId, findInstall }: { siteId: string; env
         ...(codeDeploy ? { codeDeploy } : {}),
       };
       if (existing) {
-        // `url: undefined` / `codeDeploy: undefined` clear previous values (the registry merges patches).
-        await api.sites.update(site.id, { updateEnvironments: [{ id: existing.id, patch: { ...env, url: url || undefined, codeDeploy } }] });
+        // `codeDeploy: undefined` clears a previous value (the registry merges patches). The URL is sent only
+        // when it changed (`url: undefined` clears it): resent as is, a URL a sync stored would lose its source.
+        const { url: _url, ...rest } = env;
+        await api.sites.update(site.id, { updateEnvironments: [{ id: existing.id, patch: { ...rest, ...siteUrlPatch(existing.url, url, initialUrl), codeDeploy } }] });
       } else {
         await api.sites.update(site.id, { addEnvironments: [env] });
       }

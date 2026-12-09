@@ -1,10 +1,10 @@
 /*
  * T55: the Site URL the card and the Edit Environment sheet agree on when `env.url` is empty.
- * Priority order (criterion 4): env.url > last sync (T56, not produced yet) > WP Engine API primary
- * domain > Local's import hint > the <install>.wpenginepowered.com guess.
+ * Priority order (criterion 4): env.url (labelled "last sync" when a sync stored it, T56/T82) > WP Engine
+ * API primary domain > Local's import hint > the <install>.wpenginepowered.com guess.
  */
 import { describe, expect, it } from 'vitest';
-import { isInferredSiteUrl, siteUrlOf, siteUrlPrefill, siteUrlSourceNote } from '../src/shared/site-url.js';
+import { isInferredSiteUrl, siteUrlOf, siteUrlPatch, siteUrlPrefill, siteUrlSourceNote } from '../src/shared/site-url.js';
 import type { Environment } from '../src/shared/types.js';
 
 const wpe = (install?: string, url?: string): Environment => ({
@@ -31,7 +31,7 @@ const sshEnv = (url?: string): Environment => ({
 describe('siteUrlOf: priority order', () => {
   it("explicit env.url wins over everything, even with other context given", () => {
     const env = wpe('acme', 'https://acme.example');
-    expect(siteUrlOf(env, { hints: { candidates: [], urlHint: 'https://local.example' }, wpePrimaryDomain: 'acme.com', lastSyncHome: 'https://synced.example' })).toEqual({
+    expect(siteUrlOf(env, { hints: { candidates: [], urlHint: 'https://local.example' }, wpePrimaryDomain: 'acme.com' })).toEqual({
       url: 'https://acme.example',
       source: 'explicit',
     });
@@ -41,12 +41,14 @@ describe('siteUrlOf: priority order', () => {
     expect(siteUrlOf(sftpEnv('https://sftp.example'))).toEqual({ url: 'https://sftp.example', source: 'explicit' });
   });
 
-  it('the remote home read at the last sync (T56 slot) outranks everything past env.url', () => {
-    const env = wpe('acme');
-    expect(siteUrlOf(env, { hints: { candidates: [], urlHint: 'https://local.example' }, wpePrimaryDomain: 'acme.com', lastSyncHome: 'https://synced.example' })).toEqual({
+  it("a URL a sync stored (urlSource 'sync', T56) is env.url with the last-sync source, over everything else", () => {
+    const env: Environment = { ...wpe('acme', 'https://synced.example'), urlSource: 'sync' };
+    expect(siteUrlOf(env, { hints: { candidates: [], urlHint: 'https://local.example' }, wpePrimaryDomain: 'acme.com' })).toEqual({
       url: 'https://synced.example',
       source: 'last-sync',
     });
+    expect(siteUrlSourceNote(siteUrlOf(env).source)).toBe('Read from the server at the last sync');
+    expect(isInferredSiteUrl('last-sync')).toBe(true);
   });
 
   it("the WP Engine API's primary domain outranks Local's hint and the wpenginepowered.com guess", () => {
@@ -118,5 +120,39 @@ describe('siteUrlPrefill: the Edit Environment sheet’s Site URL field', () => 
 
   it('is empty with no note when nothing is known', () => {
     expect(siteUrlPrefill(sshEnv())).toEqual({ url: '', note: undefined });
+  });
+
+  it("shows a URL a sync stored with the note 'Read from the server at the last sync'", () => {
+    const env: Environment = { ...sshEnv('https://h.example'), urlSource: 'sync' };
+    expect(siteUrlPrefill(env)).toEqual({ url: 'https://h.example', note: 'Read from the server at the last sync' });
+  });
+});
+
+describe('siteUrlPatch: Edit Environment’s Save sends the URL only when it changed (T82)', () => {
+  it('omits an unchanged URL (a URL a sync stored keeps its source)', () => {
+    expect(siteUrlPatch('https://synced.example', 'https://synced.example')).toEqual({});
+    expect('url' in siteUrlPatch('https://synced.example', 'https://synced.example')).toBe(false);
+    // Nothing stored, nothing typed: nothing to send either.
+    expect(siteUrlPatch(undefined, '')).toEqual({});
+  });
+
+  it('includes a changed URL, and a prefilled guess saved as is (nothing stored yet, T55)', () => {
+    expect(siteUrlPatch('https://synced.example', 'https://www.synced.example')).toEqual({ url: 'https://www.synced.example' });
+    expect(siteUrlPatch(undefined, 'https://acme.wpenginepowered.com')).toEqual({ url: 'https://acme.wpenginepowered.com' });
+  });
+
+  it('clears the stored URL when the field was emptied', () => {
+    const patch = siteUrlPatch('https://synced.example', '');
+    expect('url' in patch).toBe(true);
+    expect(patch.url).toBeUndefined();
+    expect('url' in siteUrlPatch('https://synced.example', '', 'https://synced.example')).toBe(true);
+  });
+
+  it('keeps a URL a sync stored while the sheet was open when the prefilled guess was left as is', () => {
+    const guess = 'https://acme.wpenginepowered.com';
+    expect(siteUrlPatch('https://acme.example', guess, guess)).toEqual({});
+    // Nothing stored meanwhile: the guess is saved (T55); typed over: the typed value goes.
+    expect(siteUrlPatch(undefined, guess, guess)).toEqual({ url: guess });
+    expect(siteUrlPatch('https://acme.example', 'https://www.acme.example', guess)).toEqual({ url: 'https://www.acme.example' });
   });
 });

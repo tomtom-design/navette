@@ -2,11 +2,11 @@
  * The URL shown for an environment when `env.url` is empty (T55): the card and the Edit Environment
  * sheet must agree on what they show and why, so this is the one place that decides it.
  *
- * Priority (criterion 4): saved `env.url` > the remote home read at the last sync (T56, engine team) >
- * the WP Engine API's primary domain of the install > Local's import hint > the
- * `<install>.wpenginepowered.com` guess. Everything past `env.url` is read-only context the caller
- * gathers once (never per render, never a network call from here) and hands in; this function stays
- * pure.
+ * Priority (criterion 4): saved `env.url` > the WP Engine API's primary domain of the install >
+ * Local's import hint > the `<install>.wpenginepowered.com` guess. A saved `env.url` that a sync stored
+ * (T56: the remote home, `urlSource: 'sync'`) keeps its source: "Read from the server at the last sync".
+ * Everything past `env.url` is read-only context the caller gathers once (never per render, never a
+ * network call from here) and hands in; this function stays pure.
  */
 import { ftpHostOf } from './ftp.js';
 import type { Environment, EnvironmentHints } from './types.js';
@@ -30,12 +30,6 @@ export interface SiteUrlContext {
    * them; a missing or failed lookup is simply `undefined` here (skip this source silently).
    */
   wpePrimaryDomain?: string;
-  /**
-   * The remote home URL read at this environment's last successful sync (T56: engine team work to store
-   * it on the environment; not landed in this worktree yet). Always `undefined` until then — kept as an
-   * explicit parameter so wiring it up later is a one-line change here, not a new priority tier.
-   */
-  lastSyncHome?: string;
 }
 
 /** The one-line note shown under a prefilled, non-explicit URL (Edit Environment sheet, card tooltip). */
@@ -47,14 +41,12 @@ export const SITE_URL_SOURCE_NOTE: Record<Exclude<SiteUrlSource, 'explicit'>, st
 };
 
 /**
- * The URL for an environment and why, in priority order: `env.url`, the remote home at the last sync
- * (T56 — see `SiteUrlContext.lastSyncHome`, not produced by any caller yet), the WP Engine API's primary
- * domain of the install, Local's import hint, the WP Engine install's default domain, else (SFTP, FTP)
- * the host's required public URL.
+ * The URL for an environment and why, in priority order: `env.url` (`last-sync` when a sync stored it,
+ * T56), the WP Engine API's primary domain of the install, Local's import hint, the WP Engine install's
+ * default domain, else (SFTP, FTP) the host's required public URL.
  */
 export function siteUrlOf(env: Environment, ctx: SiteUrlContext = {}): SiteUrlInfo {
-  if (env.url) return { url: env.url, source: 'explicit' };
-  if (ctx.lastSyncHome) return { url: ctx.lastSyncHome, source: 'last-sync' };
+  if (env.url) return { url: env.url, source: env.urlSource === 'sync' ? 'last-sync' : 'explicit' };
   if (env.host.type === 'wpengine' && ctx.wpePrimaryDomain) return { url: `https://${ctx.wpePrimaryDomain}`, source: 'wpe-primary-domain' };
   if (ctx.hints?.urlHint) return { url: ctx.hints.urlHint, source: 'local' };
   if (env.host.type === 'wpengine' && env.host.install) return { url: `https://${env.host.install}.wpenginepowered.com`, source: 'wpe-install' };
@@ -85,4 +77,19 @@ export interface SiteUrlPrefill {
 export function siteUrlPrefill(env: Environment, ctx: SiteUrlContext = {}): SiteUrlPrefill {
   const info = siteUrlOf(env, ctx);
   return { url: info.url, note: siteUrlSourceNote(info.source) };
+}
+
+/**
+ * Edit Environment's Save: the `url` part of the environment patch. Only a changed value is sent: the
+ * registry drops `urlSource` from any patch that contains `url` (T56), so resending a URL a sync stored
+ * would relabel it as typed. A field the user emptied clears the stored URL (`url: undefined`); a
+ * prefilled guess saved as is gets stored (T55), since it differs from the empty stored value.
+ * `initial`: the field's value when the sheet opened. Left as it was while a URL got stored meanwhile (a
+ * sync ended with the sheet open), the stored URL stays: a stale guess never replaces it.
+ */
+export function siteUrlPatch(stored: string | undefined, field: string, initial?: string): { url?: string | undefined } {
+  const next = field || undefined;
+  if (next === (stored || undefined)) return {};
+  if (stored && initial !== undefined && field === initial) return {};
+  return { url: next };
 }

@@ -4,9 +4,12 @@ import {
   CancelledError,
   codePathSelected,
   confirmationPhrase,
+  defaultDataDir,
   ftpEndpointLabel,
   ftpHomeHostBlocker,
+  HttpUrlSchema,
   isEnvironmentProtected,
+  isPathInside,
   NavetteError,
   newId,
   normalizeSelectedPaths,
@@ -28,6 +31,7 @@ import type {
   JobContext,
   RuntimeSiteStatus,
   Site,
+  SiteRegistry,
   SyncDirection,
   SyncEndpointInfo,
   SshIdentitySettings,
@@ -65,12 +69,20 @@ export interface DemoSyncOptions {
    * FTP_TLS_PIN_MISMATCH). Omitted: always connects.
    */
   ftpPreflight?: (env: Environment) => Promise<void>;
+  /**
+   * Home of the user whose real Navette data dir (core's default, never NAVETTE_DATA_DIR) the demo never
+   * writes: its fictional URL is stored only in a scratch registry. Default: this user's home (tests: a temp one).
+   */
+  home?: string;
 }
 
 /**
  * Fake sync engine: returns core's SyncPlan / SyncResult / SyncHistoryEntry (built with core's own
  * filter, search-replace and DB-plan helpers) and streams rsync / WP-CLI-like output.
- * Never connects anywhere and never writes a file; history is kept in memory.
+ * Never connects anywhere and writes no file of its own; history is kept in memory. Like core (T56), a
+ * successful run stores its (fictional) remote home as the URL of an environment without one, in the
+ * registry the service hands in, so the card can show "Read from the server". Never in the user's
+ * real data dir (a demo launch on it must not put a fictional URL on a real environment).
  */
 export class DemoSync implements SyncBackend {
   private readonly speed: number;
@@ -80,6 +92,10 @@ export class DemoSync implements SyncBackend {
   private readonly sftpPreflight: DemoSyncOptions['sftpPreflight'];
   private readonly ftpPreflight: DemoSyncOptions['ftpPreflight'];
   private readonly historyBySite = new Map<string, SyncHistoryEntry[]>();
+  /** The registry each preview was built with (SyncPlanInput.registry), until it runs or is discarded. */
+  private readonly registries = new Map<string, SiteRegistry>();
+  /** The user's real Navette data dir: the demo stores no URL there. */
+  private readonly realDataDir: string;
 
   constructor(opts: DemoSyncOptions = {}) {
     this.speed = opts.speed ?? 1;
@@ -88,6 +104,7 @@ export class DemoSync implements SyncBackend {
     this.sshPreflight = opts.sshPreflight;
     this.sftpPreflight = opts.sftpPreflight;
     this.ftpPreflight = opts.ftpPreflight;
+    this.realDataDir = defaultDataDir({}, opts.home);
   }
 
   async tables(input: { site: Site; env: Environment; direction: SyncDirection; sshIdentity?: SshIdentitySettings }): Promise<DbTableInfo[]> {
@@ -214,10 +231,18 @@ export class DemoSync implements SyncBackend {
     if (wpeApi) plan.wpeApi = wpeApi;
     if (files) plan.files = files;
     if (db) plan.db = db;
+    if (input.registry) this.registries.set(plan.id, input.registry);
     return plan;
   }
 
+  discard(planId: string): Promise<void> {
+    this.registries.delete(planId);
+    return Promise.resolve();
+  }
+
   async execute(plan: SyncPlan, ctx: JobContext): Promise<SyncResult & { demo: true }> {
+    const registry = this.registries.get(plan.id);
+    this.registries.delete(plan.id);
     const started = this.now();
     const historyId = newId('sync');
     const record = (status: SyncHistoryEntry['status'], extra: Partial<SyncHistoryEntry> = {}) => {
@@ -247,6 +272,10 @@ export class DemoSync implements SyncBackend {
     };
     try {
       const result = await this.run(plan, ctx, started, historyId);
+      // Same check as screenshot mode's assertScreenshotDataDir: the real registry is skipped silently.
+      const scratch = registry && !isPathInside(registry.dataDir, this.realDataDir) ? registry : undefined;
+      const stored = await storeEnvUrl(plan, scratch, ctx, result.warnings);
+      if (stored) result.storedEnvUrl = stored;
       record('succeeded', { backups: result.backups, warnings: result.warnings });
       return result;
     } catch (err) {
@@ -469,6 +498,25 @@ function bridgeBlocker(env: Environment, remoteHome: string): string | undefined
   if (env.host.type === 'sftp') return sftpHomeHostBlocker(env.host, remoteHome);
   if (env.host.type === 'ftp') return ftpHomeHostBlocker(env.host, remoteHome);
   return undefined;
+}
+
+/**
+ * Core's rule after a successful sync (T56, SyncSession.storeEnvUrl), on the demo's remote home: stored
+ * only when the environment has no `url` in the registry at write time (checked under its lock), with
+ * `urlSource: 'sync'`; a failed write adds a warning and never fails the sync.
+ */
+async function storeEnvUrl(plan: SyncPlan, registry: SiteRegistry | undefined, ctx: JobContext, warnings: string[]): Promise<string | undefined> {
+  if (!registry) return undefined;
+  try {
+    const url = plan.remote.url.trim().replace(/\/+$/, '');
+    if (!HttpUrlSchema.safeParse(url).success) throw new Error('the remote home is not an http(s) URL');
+    if (!(await registry.setEnvironmentUrlIfUnset(plan.site.id, plan.env.id, url))) return undefined;
+    ctx.info(`Stored ${url} as the URL of ${plan.env.name}`);
+    return url;
+  } catch (err) {
+    warnings.push(`Could not store the remote home URL on ${plan.env.name}: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  }
 }
 
 function remoteRoot(env: Environment): string {

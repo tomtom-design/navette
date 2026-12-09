@@ -12,6 +12,7 @@ import type {
   JobContext,
   LocalTarget,
   Site,
+  SiteRegistry,
   SshIdentitySettings,
   SyncDeps,
   SyncDirection,
@@ -91,12 +92,12 @@ export class CoreSyncBackend implements SyncBackend {
   }
 
   async tables(input: SyncTablesInput, ctx: JobContext): Promise<DbTableInfo[]> {
-    const pooled = await this.acquire(input.site, input.env, input.wpeApi, input.sshIdentity);
+    const pooled = await this.acquire(input.site, input.env, input.wpeApi, input.sshIdentity, input.registry);
     return this.using(pooled, () => pooled.session.sourceTables(input.direction, ctx));
   }
 
   async plan(input: SyncPlanInput, ctx: JobContext): Promise<SyncPlan> {
-    const pooled = await this.acquire(input.site, input.env, input.wpeApi, input.sshIdentity);
+    const pooled = await this.acquire(input.site, input.env, input.wpeApi, input.sshIdentity, input.registry);
     const plan = await this.using(pooled, () => pooled.session.plan(input.request, ctx));
     this.plans.set(plan.id, { key: pooled.key, deps: pooled.deps, core: plan });
     return plan;
@@ -139,7 +140,13 @@ export class CoreSyncBackend implements SyncBackend {
     return this.pool.size;
   }
 
-  private async acquire(site: Site, env: Environment, wpeApi?: WpeApiHandle, sshIdentity?: SshIdentitySettings): Promise<PooledSession> {
+  private async acquire(
+    site: Site,
+    env: Environment,
+    wpeApi?: WpeApiHandle,
+    sshIdentity?: SshIdentitySettings,
+    registry?: SiteRegistry,
+  ): Promise<PooledSession> {
     await this.sweep();
     // The key covers everything a session is built from: an edited environment or changed WP Engine
     // API settings (non-secret fingerprint) get a new session.
@@ -157,6 +164,9 @@ export class CoreSyncBackend implements SyncBackend {
         // Navette's own key for environments in `navette` identity mode (core preflights it: SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE);
         // SFTP hosts check their key against Navette's pins, FTPS hosts their certificate.
         ...transportOptions(sshIdentity, this.opts.sftpKnownHostsFile, this.opts.ftpTlsPinsFile),
+        // The main process's registry (T82): an environment without `url` gets the remote home after a
+        // successful sync (core checks under the registry lock; SyncResult.storedEnvUrl tells the service).
+        ...(registry ? { registry } : {}),
       };
       pooled = { key, session: this.createSession(deps), deps, lastUsed: this.now(), busy: 0 };
       this.pool.set(key, pooled);

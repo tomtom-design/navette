@@ -32,8 +32,9 @@ import { SftpDraftSchema, SftpPasswordInputSchema, SftpTestOptionsSchema, SftpTr
 // Argument schemas
 // ---------------------------------------------------------------------------
 
-const EnvironmentInputSchema = EnvironmentSchema.omit({ id: true }).extend({ id: IdSchema.optional() }).strict();
-const EnvironmentPatchSchema = EnvironmentSchema.omit({ id: true }).partial().strict();
+// `urlSource` is written by main and the sync engine only (T56/T82): a renderer payload carrying it is refused.
+const EnvironmentInputSchema = EnvironmentSchema.omit({ id: true, urlSource: true }).extend({ id: IdSchema.optional() }).strict();
+const EnvironmentPatchSchema = EnvironmentSchema.omit({ id: true, urlSource: true }).partial().strict();
 
 export const SiteUpdateSchema = z
   .object({

@@ -7,6 +7,7 @@ import { DemoSetup } from '../src/main/service/demo/setup.js';
 import { CoreSyncBackend } from '../src/main/service/real/sync.js';
 import type { SyncSessionLike } from '../src/main/service/real/sync.js';
 import { createNavetteService } from '../src/main/service/service.js';
+import type { ServiceEvent } from '../src/shared/types.js';
 import { createFixture, FakeShell, siteInput, wpeEnv } from './helpers.js';
 
 const PROD = wpeEnv('env_prod', 'production', 'acmeprod', { url: 'https://acme.example' });
@@ -76,13 +77,21 @@ function corePlan(req: SyncRequest, opts: { blockers?: string[]; truncated?: boo
   return plan;
 }
 
+type Behaviour = {
+  blockers?: string[];
+  truncated?: boolean;
+  planError?: NavetteError;
+  /** Like core (T56): after the run, store this remote home on an environment without `url` through `deps.registry`. */
+  storeHome?: string;
+};
+
 class FakeSession implements SyncSessionLike {
   closed = false;
   calls: string[] = [];
   executeOpts: Array<{ confirmation?: string } | undefined> = [];
   constructor(
     readonly deps: SyncDeps,
-    private readonly behaviour: { blockers?: string[]; truncated?: boolean; planError?: NavetteError },
+    private readonly behaviour: Behaviour,
   ) {}
   plan(request: SyncRequest, ctx: JobContext): Promise<CoreSyncPlan> {
     this.calls.push('plan');
@@ -111,7 +120,10 @@ class FakeSession implements SyncSessionLike {
       warnings: [],
     };
     await appendSyncHistory(this.deps.dataDir, entry);
+    const home = this.behaviour.storeHome;
+    const stored = home && this.deps.registry ? await this.deps.registry.setEnvironmentUrlIfUnset(plan.site.id, plan.env.id, home) : false;
     return {
+      ...(stored && home ? { storedEnvUrl: home } : {}),
       planId: plan.id,
       siteId: plan.site.id,
       envId: plan.env.id,
@@ -140,7 +152,7 @@ class FakeSession implements SyncSessionLike {
   }
 }
 
-async function setup(behaviour: { blockers?: string[]; truncated?: boolean; planError?: NavetteError } = {}) {
+async function setup(behaviour: Behaviour = {}) {
   const fx = await createFixture();
   const registry = new SiteRegistry({ dataDir: fx.dataDir });
   await registry.addSites([siteInput(fx, 'acme', [PROD, STG])]);
@@ -167,7 +179,9 @@ async function setup(behaviour: { blockers?: string[]; truncated?: boolean; plan
     now: () => clock.now,
   });
   const done = (jobId: string) => service.hub.manager.get(jobId)!.done;
-  return { fx, service, backend, sessions, clock, done };
+  const events: ServiceEvent[] = [];
+  service.onEvent((e) => events.push(e));
+  return { fx, service, backend, sessions, clock, done, events };
 }
 
 const pullReq = { siteId: 'site_acme', envId: 'env_stg', direction: 'pull' as const, files: { paths: ['wp-content'], delete: true }, db: { mode: 'full' as const } };
@@ -290,6 +304,40 @@ describe('CoreSyncBackend (real engine adapter, fake SSH session)', () => {
     await expect(t.service.sync.plan(pullReq)).rejects.toMatchObject({ code: 'SYNC_LOCAL_UNAVAILABLE', message });
     // What the renderer receives (api.ts turns it into an ApiError with this code): the sheet offers "Start site and pull".
     expect(await dispatch(t.service, 'sync.plan', [pullReq])).toEqual({ ok: false, error: { name: 'NavetteError', code: 'SYNC_LOCAL_UNAVAILABLE', message } });
+  });
+
+  it("passes the service's registry in the session deps (T82), from the table list as from the preview", async () => {
+    const t = await setup();
+    await t.service.sync.tables({ siteId: 'site_acme', envId: 'env_stg', direction: 'pull' });
+    expect(t.sessions[0]!.deps.registry).toBe(t.service.registry);
+    await t.service.sync.plan({ ...pullReq, envId: 'env_prod' });
+    expect(t.sessions).toHaveLength(2);
+    expect(t.sessions[1]!.deps.registry).toBe(t.service.registry);
+  });
+
+  it('refreshes the sites when the engine stored the remote home as the environment URL (storedEnvUrl)', async () => {
+    const t = await setup({ storeHome: 'https://acmestg.wpenginepowered.com' });
+    const plan = await t.service.sync.plan(pullReq);
+    const snap = await t.done((await t.service.sync.execute(plan.id)).id);
+    expect(snap.result).toMatchObject({ storedEnvUrl: 'https://acmestg.wpenginepowered.com' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.events).toContainEqual({ type: 'sites-changed' });
+    const env = (await t.service.registry.getSite('site_acme'))!.environments.find((e) => e.id === 'env_stg')!;
+    expect(env).toMatchObject({ url: 'https://acmestg.wpenginepowered.com', urlSource: 'sync' });
+  });
+
+  it('does not refresh the sites after a sync that stored nothing (the environment had a URL)', async () => {
+    const t = await setup({ storeHome: 'https://other.example' });
+    const plan = await t.service.sync.plan({ ...pullReq, envId: 'env_prod' });
+    const snap = await t.done((await t.service.sync.execute(plan.id)).id);
+    expect(snap.status).toBe('succeeded');
+    expect(snap.result).not.toHaveProperty('storedEnvUrl');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(t.events).toContainEqual({ type: 'history-changed', siteId: 'site_acme' });
+    expect(t.events).not.toContainEqual({ type: 'sites-changed' });
+    const env = (await t.service.registry.getSite('site_acme'))!.environments.find((e) => e.id === 'env_prod')!;
+    expect(env.url).toBe('https://acme.example');
+    expect(env.urlSource).toBeUndefined();
   });
 
   it("reads history from the engine's history file", async () => {
