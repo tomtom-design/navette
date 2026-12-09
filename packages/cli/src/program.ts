@@ -7,6 +7,7 @@ import { registerSitesCommands } from './commands/sites.js';
 import { registerSshCommands } from './commands/ssh.js';
 import { registerSyncCommands } from './commands/sync.js';
 import { registerTemplateCommands } from './commands/templates.js';
+import { registerUpdatesCommand } from './commands/updates.js';
 import { registerWpAdminCommand } from './commands/wp-admin.js';
 import { registerWpeCommands } from './commands/wpe.js';
 import { processIO } from './io.js';
@@ -27,6 +28,7 @@ export function buildProgram(io: CliIO = processIO): Command {
   registerImportCommands(program, io);
   registerRuntimeCommands(program, io);
   registerWpAdminCommand(program, io);
+  registerUpdatesCommand(program, io);
   registerNewSiteCommands(program, io);
   registerTemplateCommands(program, io);
   registerSyncCommands(program, io);

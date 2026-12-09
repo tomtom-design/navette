@@ -36,6 +36,7 @@ export * from './sites/new-site.js';
 export * from './sites/admin-login.js';
 export * from './sites/templates.js';
 export * from './sites/apply-template.js';
+export * from './sites/updates.js';
 export * from './secrets/index.js';
 export * from './wpengine/index.js';
 export * from './deploy/index.js';

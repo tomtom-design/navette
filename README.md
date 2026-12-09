@@ -251,6 +251,7 @@ navette sites list
 navette status --all                            # runtime status of every Navette project known to DDEV
 navette start atelier-nord
 navette wp-admin atelier-nord                   # log into WP Admin (single-use link, 60 s; --user <login>, --print, --list-users)
+navette updates atelier-nord                    # core/plugin/theme updates, local + each environment (read-only; --all, --json, --cached)
 navette templates add starter.json              # a site template: theme boilerplate repo, replacements, commands
 navette new "Atelier Sud" --admin-user admin --admin-email admin@example.com --template starter
 
@@ -299,6 +300,9 @@ Commands:
   wp-admin [options] <slug>      Log into a running local site's WP Admin with a
                                  single-use link (valid 60 s), opened in the
                                  default browser
+  updates [options] [slug]       Report available WordPress core, plugin and
+                                 theme updates, local and on each environment
+                                 (read-only: never updates anything)
   new [options] <name>           Create a site in DDEV: blank WordPress
                                  (--admin-user/--admin-email; password from
                                  NAVETTE_ADMIN_PASSWORD or a prompt), or a clone
