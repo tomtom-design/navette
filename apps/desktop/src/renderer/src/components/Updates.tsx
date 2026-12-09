@@ -1,12 +1,13 @@
 /*
  * Auto-update in the window (T38): a quiet pill at the bottom of the sidebar while an update
  * downloads or waits for a restart, and the status block of Settings › General. Errors are one
- * line in Settings, never a dialog. Main owns the state (src/main/service/updater.ts).
+ * line in Settings, never a dialog. Main owns the state (src/main/service/updater.ts). Once an update
+ * is ready, both offer its release notes (T88: What's New, components/ReleaseNotes.tsx).
  */
 import { AlertCircle, ArrowDownToLine, CheckCircle2, RotateCw } from 'lucide-react';
 import type { UpdateStatus } from '../../../shared/updates';
 import { versionLabel } from '../../../shared/updates';
-import { checkForUpdates, restartToUpdate } from '../lib/actions';
+import { checkForUpdates, openUpdateNotes, restartToUpdate } from '../lib/actions';
 import { relativeTime } from '../lib/format';
 import { updateStatus, useStore } from '../lib/store';
 import { Button, cx, Spinner } from './ui';
@@ -52,7 +53,11 @@ export function UpdatePill() {
         <RotateCw className="size-[13px] shrink-0" strokeWidth={2.2} />
         <span className="min-w-0 flex-1 truncate">Restart to Update to {versionLabel(s.version)}</span>
       </button>
-      {!allowed && reason && <div className="mt-1 px-1 text-[11px] leading-snug text-fg-3">{reason}</div>}
+      {/* T88: what the update brings, before restarting. */}
+      <button type="button" onClick={openUpdateNotes} className="mt-1 rounded-[3px] px-1 text-[11.5px] font-medium text-accent hover:underline" data-update-notes-link>
+        What’s New in {versionLabel(s.version)}
+      </button>
+      {!allowed && reason && <div className="mt-0.5 px-1 text-[11px] leading-snug text-fg-3">{reason}</div>}
     </div>
   );
 }
@@ -107,9 +112,12 @@ export function UpdatesPanel() {
           )}
         </div>
         {s.kind === 'ready' && status.enabled ? (
-          <Button variant="primary" onClick={() => void restartToUpdate()} disabled={!status.restart?.allowed} title={status.restart?.reason}>
-            Restart to Update
-          </Button>
+          <>
+            <Button onClick={openUpdateNotes}>What’s New</Button>
+            <Button variant="primary" onClick={() => void restartToUpdate()} disabled={!status.restart?.allowed} title={status.restart?.reason}>
+              Restart to Update
+            </Button>
+          </>
         ) : (
           <Button onClick={() => void checkForUpdates()} disabled={!status.enabled || busy} title={status.disabled?.message}>
             Check Now

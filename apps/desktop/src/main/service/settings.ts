@@ -4,6 +4,7 @@ import { atomicWriteFile, DEFAULT_SITES_ROOT, IdSchema, isNotFound, NavetteError
 import { z } from 'zod';
 import { BROWSER_BUNDLE_IDS } from '../../shared/browsers.js';
 import { MAX_FAVORITES, pruneFavorites, withFavorite } from '../../shared/favorites.js';
+import { cleanVersion, isVersion } from '../../shared/release-notes.js';
 import type { Settings, SettingsPatch, SshIdentitySettings } from '../../shared/types.js';
 import { claudeCommandProblem, DEFAULT_CLAUDE_COMMAND, normalizeClaudeCommand } from './theme.js';
 
@@ -62,6 +63,13 @@ export const SiteBrowserSchema = z.enum(['system', ...BROWSER_BUNDLE_IDS]);
 /** Sites whose "Found on WP Engine" card was dismissed: read like the favorites (bad entries dropped, the rest kept). */
 const StoredDismissedSchema = StoredFavoriteSitesSchema;
 
+/** An app version as Navette records it (`1.2.3`, a `v` dropped). */
+export const AppVersionSchema = z
+  .string()
+  .max(64)
+  .refine(isVersion, 'must be a version (1.2.3)')
+  .transform((v) => cleanVersion(v)!);
+
 export const SettingsSchema = z.object({
   theme: z.enum(['system', 'light', 'dark']),
   editor: z.enum(['auto', 'vscode', 'cursor']),
@@ -77,14 +85,16 @@ export const SettingsSchema = z.object({
   showSiteIcons: z.boolean(),
   siteBrowser: SiteBrowserSchema,
   notifyBackgroundJobs: z.boolean(),
+  lastSeenVersion: AppVersionSchema.nullable(),
 });
 
 /**
  * What the renderer may patch: everything but sitesRoot and sshIdentity (paths never come from the
  * renderer), favoriteSites (settings.setFavorite) and dismissedWpeSuggestions
- * (settings.setWpeSuggestionsDismissed), both checked against the registry in main.
+ * (settings.setWpeSuggestionsDismissed), both checked against the registry in main, and lastSeenVersion
+ * (main records the running version itself: app.dismissWhatsNew).
  */
-export const SettingsPatchSchema = SettingsSchema.omit({ sitesRoot: true, sshIdentity: true, favoriteSites: true, dismissedWpeSuggestions: true })
+export const SettingsPatchSchema = SettingsSchema.omit({ sitesRoot: true, sshIdentity: true, favoriteSites: true, dismissedWpeSuggestions: true, lastSeenVersion: true })
   .partial()
   .strict();
 
@@ -109,6 +119,9 @@ export const DEFAULT_SETTINGS: Settings = {
   siteBrowser: 'system',
   // Absent from files written before T71: job notifications on.
   notifyBackgroundJobs: true,
+  // Absent from files written before T88 (or not a version): never recorded. The launch decision
+  // (src/main/service/whats-new.ts) tells an earlier version's data from a fresh install.
+  lastSeenVersion: null,
 };
 
 /** Desktop preferences, `<dataDir>/desktop-settings.json` (no secrets ever go here). */
@@ -153,6 +166,12 @@ export class SettingsStore {
   /** Main only (Settings > Connections): `~/…` or absolute paths; an absent field means core's default. */
   setSshIdentity(sshIdentity: SshIdentitySettings): Promise<Settings> {
     return this.write((current) => ({ ...current, sshIdentity: SshIdentityInputSchema.parse(sshIdentity) }));
+  }
+
+  /** Main only (What's New, T88): the app version last launched and acknowledged. No change, no write. */
+  async setLastSeenVersion(version: string): Promise<Settings> {
+    const next = AppVersionSchema.parse(version);
+    return this.write((current) => (current.lastSeenVersion === next ? undefined : { ...current, lastSeenVersion: next }));
   }
 
   /** Main only, once it checked the site is in the registry: add (last) or remove a favorite. No change, no write. */

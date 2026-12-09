@@ -8,6 +8,7 @@ import { ImportSheet } from './components/ImportSheet';
 import { LogViewerSheet } from './components/LogViewerSheet';
 import { NewSiteSheet } from './components/NewSiteSheet';
 import { QuickOpen } from './components/QuickOpen';
+import { ReleaseNotesSheet, UpdateNotesSheet, WhatsNewSheet } from './components/ReleaseNotes';
 import { RuntimeSheet } from './components/RuntimeSheet';
 import { SettingsSheet } from './components/SettingsSheet';
 import { SetupSheet } from './components/SetupSheet';
@@ -124,6 +125,9 @@ export function App() {
       {sheet?.kind === 'new-site' && <NewSiteSheet mode={sheet.mode} />}
       {sheet?.kind === 'deploy' && <DeploySheet key={`${sheet.siteId}:${sheet.envId}`} siteId={sheet.siteId} envId={sheet.envId} />}
       {sheet?.kind === 'job-log' && <LogViewerSheet key={sheet.jobId} jobId={sheet.jobId} />}
+      {sheet?.kind === 'release-notes' && <ReleaseNotesSheet back={sheet.back} />}
+      {sheet?.kind === 'whats-new' && <WhatsNewSheet {...(sheet.from ? { from: sheet.from } : {})} />}
+      {sheet?.kind === 'update-notes' && <UpdateNotesSheet back={sheet.back} />}
       {quickOpen && !sheet && <QuickOpen />}
       <Toasts />
     </div>

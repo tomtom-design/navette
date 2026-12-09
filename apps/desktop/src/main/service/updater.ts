@@ -15,6 +15,7 @@
 import { NavetteError, TERMINAL_JOB_STATUSES } from '@navette/core';
 import type { JobSnapshot } from '@navette/core';
 import type { BackendKind } from '../../shared/types.js';
+import { normalizeReleaseNotes } from '../../shared/release-notes.js';
 import { blocksUpdateRestart, UPDATE_DISABLED_MESSAGES, UPDATE_DISABLED_ORDER, versionLabel } from '../../shared/updates.js';
 import type { UpdateDisabledReason, UpdateErrorCode, UpdateLastCheck, UpdateState, UpdateStatus } from '../../shared/updates.js';
 
@@ -24,7 +25,8 @@ export type UpdaterEvent =
   | { type: 'available'; version: string }
   | { type: 'not-available' }
   | { type: 'progress'; percent: number }
-  | { type: 'downloaded'; version: string }
+  /** `releaseNotes` / `releaseDate`: electron-updater's, as given (T88: normalized here into plain-text notes). */
+  | { type: 'downloaded'; version: string; releaseNotes?: unknown; releaseDate?: unknown }
   | { type: 'error'; error: unknown };
 
 /** The updater itself: electron-updater's autoUpdater in the app, a fake in tests. */
@@ -276,10 +278,14 @@ export class UpdateController {
         this.set({ kind: 'downloading', version, percent });
         return;
       }
-      case 'downloaded':
-        this.set({ kind: 'ready', version: e.version });
+      case 'downloaded': {
+        // Its release notes (T88): the GitHub release body(ies), parsed into plain text; none → the sheet links to GitHub.
+        const notes = normalizeReleaseNotes(e.releaseNotes, { version: e.version, date: e.releaseDate });
+        this.set({ kind: 'ready', version: e.version, ...(notes.length ? { notes } : {}) });
         this.log(`update ${versionLabel(e.version)} downloaded: installs on quit`);
+        if (!notes.length) this.log(`update ${versionLabel(e.version)}: no release notes (What’s New links to its GitHub release)`);
         return;
+      }
       case 'error':
         this.fail(e.error);
         return;

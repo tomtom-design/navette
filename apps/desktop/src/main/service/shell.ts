@@ -43,6 +43,19 @@ const DB_CLIENTS = [
 /** The only page the `vendorSite` target opens (About Navette's "Made by" link): fixed here, never sent by the renderer. */
 export const VENDOR_SITE_URL = 'https://tomtom.design';
 
+/** Navette's releases (T88: the `releasePage` target): the repository is fixed here, never sent by the renderer. */
+export const RELEASES_URL = 'https://github.com/tomtom-design/navette/releases';
+
+/** A version the `releasePage` target accepts (`1.2.3`, `1.2.3-beta.1`): the tag is `v<version>`. */
+export const RELEASE_TAG_VERSION_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+){0,4})?$/;
+
+/** The page of `version`'s release, or the list of releases. Throws for anything but a plain version. */
+export function releasePageUrl(version?: string): string {
+  if (version === undefined) return RELEASES_URL;
+  if (!RELEASE_TAG_VERSION_RE.test(version)) throw new ShellError('SHELL_BAD_VERSION', `Not a Navette version: ${version.slice(0, 64)}`);
+  return `${RELEASES_URL}/tag/v${version}`;
+}
+
 export class ShellError extends NavetteError {
   constructor(code: string, message: string) {
     super(code, message);
@@ -129,6 +142,10 @@ export class ShellService {
     }
     if (target.kind === 'vendorSite') {
       await this.adapter.openExternal(VENDOR_SITE_URL);
+      return;
+    }
+    if (target.kind === 'releasePage') {
+      await this.adapter.openExternal(releasePageUrl(target.version));
       return;
     }
     const site = ctx.site;

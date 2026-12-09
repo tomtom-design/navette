@@ -2,6 +2,7 @@
  * Auto-update (T38): what main's update controller (src/main/service/updater.ts) reports to the
  * renderer and the app menu. Dependency-free: shared by main, preload types and the renderer.
  */
+import type { ReleaseVersion } from './release-notes.js';
 
 /** Why the updater is off for this launch (several may hold; the first one is shown). */
 export type UpdateDisabledReason = 'screenshot' | 'demo' | 'background' | 'unpackaged' | 'no-feed';
@@ -25,8 +26,12 @@ export type UpdateState =
   | { kind: 'checking' }
   | { kind: 'available'; version: string }
   | { kind: 'downloading'; version: string; percent: number }
-  /** Downloaded: installs on quit, or now with "Restart to Update". */
-  | { kind: 'ready'; version: string }
+  /**
+   * Downloaded: installs on quit, or now with "Restart to Update". `notes` (T88): its release notes from
+   * electron-updater (every release after the running one, newest first), as plain text; absent when the
+   * feed gave none (the What's New sheet then links to the GitHub release page).
+   */
+  | { kind: 'ready'; version: string; notes?: ReleaseVersion[] }
   | { kind: 'up-to-date' }
   | { kind: 'error'; code: UpdateErrorCode; message: string };
 

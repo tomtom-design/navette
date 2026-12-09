@@ -154,7 +154,7 @@ export async function seedScratch(s: Scratch): Promise<void> {
 }
 
 /** Variables the app must not inherit from the caller's shell (they would change what it runs). */
-const STRIPPED_ENV = ['NAVETTE_DEBUG_PORT', 'NAVETTE_SCREENSHOT_DIR', 'ELECTRON_RENDERER_URL', 'ELECTRON_RUN_AS_NODE', 'NAVETTE_BACKEND'];
+const STRIPPED_ENV = ['NAVETTE_DEBUG_PORT', 'NAVETTE_SCREENSHOT_DIR', 'ELECTRON_RENDERER_URL', 'ELECTRON_RUN_AS_NODE', 'NAVETTE_BACKEND', 'NAVETTE_BACKGROUND_WHATS_NEW'];
 
 /**
  * Environment for an app instance on scratch data, demo engines only, launched in the background

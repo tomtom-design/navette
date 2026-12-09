@@ -16,8 +16,10 @@ import type { SiteBrowserSetting } from '../../../shared/browsers';
 import type { JobLogHeader } from '../../../shared/job-logs';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import type { UpdateState, UpdateStatus } from '../../../shared/updates';
+import { compareVersions, normalizeReleaseNotes } from '../../../shared/release-notes';
 import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadSiteIcon, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
 import { api } from './api';
+import { bundledReleaseNotes } from './changelog';
 import { setPathAliases } from './format';
 import { getState, setState, waitForJob } from './store';
 
@@ -237,6 +239,29 @@ function stageUpdate(state: (next: string) => UpdateState, extra: Partial<Update
     updateOverride: { currentVersion: current, enabled: true, autoCheck: true, state: state(nextVersion(current)), ...extra },
   });
 }
+
+/** The whats-new scene's "updated from": two released versions before this build's (two versions listed). */
+function shotWhatsNewFrom(): string | undefined {
+  const current = getState().info?.version ?? '0.1.0';
+  const upTo = bundledReleaseNotes().filter((v) => compareVersions(v.version, current) <= 0);
+  return (upTo[2] ?? upTo.at(-1))?.version;
+}
+
+/** The update-ready-notes scene's release body (as GitHub gives it, checksums included): fictional, fixed. */
+const SHOT_RELEASE_BODY = [
+  '### Added',
+  '- What’s New: the first launch after an update lists every version since the one you had, and **Help › Release Notes** keeps them all.',
+  '- Before you restart to update, What’s New shows what the downloaded version brings.',
+  '',
+  '### Fixed',
+  '- `navette status --all` lists sites whose runtime is stopped again.',
+  '',
+  '### SHA-256',
+  '',
+  '```',
+  '0000000000000000000000000000000000000000000000000000000000000000  Navette-mac-apple-silicon.dmg',
+  '```',
+].join('\n');
 
 const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
   async site() {
@@ -644,6 +669,31 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await show(shotSite('showcase'));
     stageUpdate((version) => ({ kind: 'ready', version }), { restart: { allowed: true } });
     return waitFor(() => !!document.querySelector('[data-update-pill="ready"]'));
+  },
+  async 'release-notes'() {
+    reset();
+    // Help › Release Notes over the showcase site: the bundled CHANGELOG.md, newest first, the installed one marked.
+    await show(shotSite('showcase'));
+    await openFresh({ kind: 'release-notes' });
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-release-notes="ready"] [data-release-version]'));
+  },
+  async 'whats-new'() {
+    reset();
+    // The first launch after an update from two versions back. reset() closes it without recording anything.
+    await show(shotSite('showcase'));
+    const from = shotWhatsNewFrom();
+    if (!from) return false;
+    await openFresh({ kind: 'whats-new', from });
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-whats-new] ~ div [data-release-version]'));
+  },
+  async 'update-ready-notes'() {
+    reset();
+    // Downloaded, with its release notes (parsed like electron-updater's), opened from the sidebar's What's New.
+    await show(shotSite('showcase'));
+    stageUpdate((version) => ({ kind: 'ready', version, notes: normalizeReleaseNotes(SHOT_RELEASE_BODY, { version, date: '2026-12-15' }) }), { restart: { allowed: true } });
+    if (!(await waitFor(() => !!document.querySelector('[data-update-notes-link]')))) return false;
+    await openFresh({ kind: 'update-notes' });
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-update-notes="ready"] [data-release-version]'));
   },
   async 'update-error'() {
     reset();

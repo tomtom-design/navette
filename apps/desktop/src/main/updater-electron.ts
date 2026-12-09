@@ -25,6 +25,9 @@ export async function createElectronUpdater(log: (line: string) => void): Promis
   autoUpdater.autoInstallOnAppQuit = true;
   autoUpdater.allowPrerelease = false;
   autoUpdater.allowDowngrade = false;
+  // Release notes of every release after the running one (T88: What's New before Restart to Update), read
+  // from the same releases feed the check already fetches: an array of { version, note } instead of one body.
+  autoUpdater.fullChangelog = true;
   // Its own lines (feed URLs, versions) go to the console only; the controller logs the outcome.
   autoUpdater.logger = {
     info: (m?: unknown) => log(`electron-updater: ${String(m)}`),
@@ -40,7 +43,8 @@ export async function createElectronUpdater(log: (line: string) => void): Promis
         'update-available': (info: { version: string }) => listener({ type: 'available', version: info.version }),
         'update-not-available': () => listener({ type: 'not-available' }),
         'download-progress': (p: { percent: number }) => listener({ type: 'progress', percent: p.percent }),
-        'update-downloaded': (info: { version: string }) => listener({ type: 'downloaded', version: info.version }),
+        'update-downloaded': (info: { version: string; releaseNotes?: unknown; releaseDate?: unknown }) =>
+          listener({ type: 'downloaded', version: info.version, releaseNotes: info.releaseNotes, releaseDate: info.releaseDate }),
         error: (error: Error) => listener({ type: 'error', error }),
       };
       for (const [name, fn] of Object.entries(handlers)) autoUpdater.on(name as 'error', fn as () => void);

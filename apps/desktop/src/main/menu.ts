@@ -82,6 +82,12 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
       ],
     },
     { role: 'windowMenu' },
+    {
+      // macOS adds its menu search field to the Help menu.
+      role: 'help',
+      label: 'Help',
+      submenu: [{ id: 'release-notes', ...cmd('Release Notes', 'release-notes.open') }],
+    },
   ];
   return Menu.buildFromTemplate(template);
 }

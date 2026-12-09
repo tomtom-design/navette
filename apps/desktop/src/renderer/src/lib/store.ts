@@ -41,7 +41,13 @@ export type Sheet =
   /** About Navette; `back`: the Settings sheet it was opened over (closing returns there). */
   | { kind: 'about'; back?: Extract<Sheet, { kind: 'settings' }> }
   /** A finished job's saved log (T70): search, copy, Reveal in Finder. */
-  | { kind: 'job-log'; jobId: string };
+  | { kind: 'job-log'; jobId: string }
+  /** Help › Release Notes (T88): the bundled CHANGELOG.md; `back`: the About or Settings sheet it was opened over. */
+  | { kind: 'release-notes'; back?: Extract<Sheet, { kind: 'about' | 'settings' }> }
+  /** What's New after an update (T88): the versions after `from` up to the running one (no `from`: the running one's). */
+  | { kind: 'whats-new'; from?: string }
+  /** The downloaded update's release notes, before Restart to Update (T88); `back`: Settings when opened from there. */
+  | { kind: 'update-notes'; back?: Extract<Sheet, { kind: 'settings' }> };
 
 /**
  * The About sheet to open over `current`: over the window, or over Settings (closing goes back there,
@@ -52,6 +58,23 @@ export function aboutSheet(current: Sheet | undefined, settingsTab?: Extract<She
   if (current && current.kind !== 'settings') return undefined;
   const tab = settingsTab ?? current?.tab;
   return { kind: 'about', ...(current ? { back: { kind: 'settings', ...(tab ? { tab } : {}) } } : {}) };
+}
+
+/**
+ * Release Notes over `current` (T88): over the window, About or Settings (closing goes back there).
+ * Undefined while any other sheet is open: it never discards a form or a running job.
+ */
+export function releaseNotesSheet(current: Sheet | undefined): Sheet | undefined {
+  if (!current) return { kind: 'release-notes' };
+  if (current.kind === 'about' || current.kind === 'settings') return { kind: 'release-notes', back: current };
+  return current.kind === 'release-notes' ? current : undefined;
+}
+
+/** The downloaded update's notes over `current` (T88): over the window or Settings (closing goes back there), never another sheet. */
+export function updateNotesSheet(current: Sheet | undefined): Sheet | undefined {
+  if (!current) return { kind: 'update-notes' };
+  if (current.kind === 'settings') return { kind: 'update-notes', back: current };
+  return current.kind === 'update-notes' ? current : undefined;
 }
 
 export interface Toast {

@@ -26,6 +26,7 @@ import type { MethodArgs, ServiceMethod } from '../shared/ipc.js';
 import type { IpcResult, NavetteService } from '../shared/types.js';
 import { SettingsPatchSchema } from './service/settings.js';
 import { NotificationEmailSchema, WpeKeychainInputSchema, WpeRefsInputSchema } from './service/wpe.js';
+import { RELEASE_TAG_VERSION_RE } from './service/shell.js';
 import { FtpDraftSchema, FtpPasswordInputSchema, FtpTestOptionsSchema, FtpTrustOptionsSchema, FtpTrustTargetSchema } from './service/ftp.js';
 import { SftpDraftSchema, SftpPasswordInputSchema, SftpTestOptionsSchema, SftpTrustOptionsSchema, SftpTrustTargetSchema } from './service/sftp.js';
 
@@ -65,6 +66,8 @@ export const ShellTargetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('dataDir') }).strict(),
   // About Navette's "Made by" link: no URL from here, main opens its fixed constant.
   z.object({ kind: z.literal('vendorSite') }).strict(),
+  // T88: a release page of Navette's fixed GitHub repository (main builds the URL); a version, never a URL.
+  z.object({ kind: z.literal('releasePage'), version: z.string().max(64).regex(RELEASE_TAG_VERSION_RE, 'must be a version (1.2.3)').optional() }).strict(),
 ]);
 
 /** Setup choices: a folder name (not a path), a DB source, the reimport flag. sitesRoot comes from settings in main. */
@@ -186,6 +189,8 @@ const id = z.tuple([IdSchema]);
 /** Argument schema per method; the mapped type ties each schema to the service signature. */
 export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'app.info': none,
+  // T88: no argument (main records the running version itself).
+  'app.dismissWhatsNew': none,
   'settings.get': none,
   'settings.update': z.tuple([SettingsPatchSchema]),
   'settings.editors': none,

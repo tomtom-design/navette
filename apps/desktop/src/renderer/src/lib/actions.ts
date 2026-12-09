@@ -4,10 +4,12 @@ import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { sameValue } from '../../../shared/same-value';
 import { isSyncResult } from '../../../shared/sync-view';
-import type { MenuCommand, ShellTarget, Site, SiteUrlTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
+import { whatsNewVersions } from '../../../shared/release-notes';
+import type { AppInfo, MenuCommand, ShellTarget, Site, SiteUrlTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
 import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
 import { api, errorMessage, onEvent } from './api';
+import { bundledReleaseNotes } from './changelog';
 import {
   aboutSheet,
   activeJobForSite,
@@ -18,10 +20,12 @@ import {
   isSetUp,
   jobSummary,
   patchStatuses,
+  releaseNotesSheet,
   replaceStatuses,
   setState,
   siteIconsOn,
   toast,
+  updateNotesSheet,
   upsertJob,
 } from './store';
 import type { Sheet } from './store';
@@ -106,6 +110,7 @@ export async function bootstrap(): Promise<void> {
   // A status pushed while this loaded is newer than the one fetched.
   setState({ info, settings, sites, setup, sitesLoaded: true, jobs, ...(update && !getState().update ? { update } : {}) });
   addJobEvents(replay.events);
+  offerWhatsNew(info);
   void loadJobLogs();
   if (sites[0] && !getState().selectedSiteId) selectSite(firstSite(sites).id);
   // Shared with the menu-bar item's request in main; kept fresh afterwards by runtime-statuses / runtime-health events.
@@ -288,6 +293,54 @@ export async function restartToUpdate(): Promise<void> {
 export function openAbout(settingsTab?: Extract<Sheet, { kind: 'settings' }>['tab']): void {
   const sheet = aboutSheet(getState().sheet, settingsTab);
   if (sheet) setState({ sheet, quickOpen: false });
+}
+
+/** Help › Release Notes, About's link (T88): over the window, About or Settings (closing goes back there). */
+export function openReleaseNotes(): void {
+  const sheet = releaseNotesSheet(getState().sheet);
+  if (sheet) setState({ sheet, quickOpen: false });
+}
+
+/** "What's New" of a downloaded update (T88: sidebar pill, Settings › General, the app menu). */
+export function openUpdateNotes(): void {
+  const sheet = updateNotesSheet(getState().sheet);
+  if (sheet) setState({ sheet, quickOpen: false });
+}
+
+/**
+ * What main offers at launch (T88): after an update, "What's New in Navette <v>" with every version since the
+ * one last seen (dismissing it records this one); after a fresh install, one welcome line (main already
+ * recorded the version). Nothing to list (the bundled changelog has no entry in range): recorded silently.
+ */
+function offerWhatsNew(info: AppInfo): void {
+  const offer = info.whatsNew;
+  if (!offer || info.screenshotMode) return;
+  if (offer.kind === 'welcome') {
+    toast(
+      {
+        kind: 'info',
+        title: `Welcome to Navette ${info.version}`,
+        message: 'What’s new in each version is in Help › Release Notes.',
+        action: { label: 'Release Notes', run: openReleaseNotes },
+      },
+      12_000,
+    );
+    void api.app.dismissWhatsNew().catch(() => undefined);
+    return;
+  }
+  if (whatsNewVersions(bundledReleaseNotes(), info.version, offer.from).length === 0) {
+    void api.app.dismissWhatsNew().catch(() => undefined);
+    return;
+  }
+  // A sheet already open (a menu command won the race): offered again at the next launch.
+  if (getState().sheet) return;
+  setState({ sheet: { kind: 'whats-new', ...(offer.from ? { from: offer.from } : {}) }, quickOpen: false });
+}
+
+/** What's New dismissed (T88): the sheet closes, and main records the running version as seen (once). */
+export function dismissWhatsNew(): void {
+  if (getState().sheet?.kind === 'whats-new') setState({ sheet: undefined });
+  void api.app.dismissWhatsNew().catch((err: unknown) => console.warn('[navette] could not record the version seen', err));
 }
 
 /** Open "Change PHP / Database / Local URL" on the given part. */
@@ -520,7 +573,9 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
   }
   const s = getState();
   const siteId = s.selectedSiteId;
-  if (s.sheet && command !== 'settings.open' && command !== 'import.local' && command !== 'about.open' && command !== 'updates.show') return;
+  // Commands that open over Settings or About (or replace Settings) get through; their own openers refuse other sheets.
+  const overSheets: MenuCommand[] = ['settings.open', 'import.local', 'about.open', 'updates.show', 'release-notes.open', 'update-notes.open'];
+  if (s.sheet && !overSheets.includes(command)) return;
   switch (command) {
     case 'quick-open':
       setState({ quickOpen: !s.quickOpen });
@@ -546,6 +601,12 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
     case 'updates.show':
       // Check for Updates… (main runs the check): its progress and result show in Settings › General.
       setState({ sheet: { kind: 'settings', tab: 'general' }, quickOpen: false });
+      return;
+    case 'release-notes.open':
+      openReleaseNotes();
+      return;
+    case 'update-notes.open':
+      openUpdateNotes();
       return;
   }
   if (!siteId) return;

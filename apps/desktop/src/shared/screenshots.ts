@@ -87,6 +87,12 @@ export const SCREENSHOT_SCENES = [
   // scene's failed change as its saved log shows it (error box, the end of the log).
   'job-log',
   'job-log-failed',
+  // Release notes (T88): Help › Release Notes (the bundled CHANGELOG.md), What's New after an update from two
+  // versions back (staged: main offers it only to launches a person made), and a downloaded update's notes
+  // before Restart to Update (a staged release body, its checksums left out).
+  'release-notes',
+  'whats-new',
+  'update-ready-notes',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

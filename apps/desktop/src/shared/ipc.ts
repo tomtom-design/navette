@@ -27,6 +27,7 @@ export type MethodResult<P extends ServiceMethod> = MethodOf<P> extends (...args
 /** Every invokable method. The `satisfies` clause keeps this list in sync with NavetteService. */
 const METHOD_TABLE = {
   'app.info': true,
+  'app.dismissWhatsNew': true,
   'settings.get': true,
   'settings.update': true,
   'settings.editors': true,

@@ -13,7 +13,7 @@ import { Broadcaster } from './broadcast.js';
 import { debugSwitches, packagedDebugGuard } from './debug.js';
 import { withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
-import { launchMode } from './launch-mode.js';
+import { launchMode, offersWhatsNew } from './launch-mode.js';
 import { buildAppMenu, contextMenuTemplate } from './menu.js';
 import { electronNotificationPort } from './notification-electron.js';
 import { FocusTracker, JobNotifier, notificationPort, NOTIFICATIONS_GLOBAL } from './notifier.js';
@@ -431,6 +431,8 @@ async function main(): Promise<void> {
     browsers: browserCatalog(),
     // Saved job logs' Copy (T70): main writes the log (or the selection the renderer sent).
     clipboard: { writeText: effects.writeClipboard },
+    // What's New after an update, a welcome line after a fresh install (T88): launches a person made only.
+    whatsNew: offersWhatsNew(launch, process.env),
     onSettings: (s) => {
       applyTheme(s);
       applyLoginItem(s);
@@ -531,6 +533,8 @@ async function main(): Promise<void> {
       sendCommand('updates.show');
       void svc.updater.check().catch((err: unknown) => console.warn('[navette] update check refused', err));
     },
+    // What's New in vX.Y.Z…: the downloaded update's release notes, in the window (T88).
+    notes: () => sendCommand('update-notes.open'),
     restart: () => {
       try {
         svc.updater.restart();

@@ -23,6 +23,7 @@ import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
 import type { BrowserChoices, SiteBrowserSetting } from './browsers.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
+import type { WhatsNewOffer } from './release-notes.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
 import type { JobLogCopyResult, JobLogHeader, JobLogView } from './job-logs.js';
 import type { FtpDraft, FtpPasswordInput, FtpPasswordSaved, FtpTestOptions, FtpTestView, FtpTrustResult, FtpTrustTarget } from './ftp.js';
@@ -77,6 +78,11 @@ export interface AppInfo {
   isDev: boolean;
   /** Set when NAVETTE_SCREENSHOT_DIR drives the window (dev-only capture mode). */
   screenshotMode: boolean;
+  /**
+   * What's New (T88): what this launch offers, until dismissed (app.dismissWhatsNew). Absent: nothing
+   * (same version, a downgrade, background and screenshot launches). Main decides, the renderer shows it.
+   */
+  whatsNew?: WhatsNewOffer;
 }
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -135,13 +141,20 @@ export interface Settings {
    * Absent from older files: on.
    */
   notifyBackgroundJobs: boolean;
+  /**
+   * What's New (T88): the app version last launched and acknowledged (`1.2.3`), null when never recorded
+   * (a fresh install, or data from a version before T88). Set by main only (app.dismissWhatsNew, and at
+   * a fresh install's first launch); never part of a renderer patch.
+   */
+  lastSeenVersion: string | null;
 }
 
 /**
  * What the renderer may change directly (sitesRoot goes through settings.chooseSitesRoot / resetSitesRoot,
- * favorites through settings.setFavorite, dismissed suggestions through settings.setWpeSuggestionsDismissed).
+ * favorites through settings.setFavorite, dismissed suggestions through settings.setWpeSuggestionsDismissed,
+ * the last seen version through app.dismissWhatsNew).
  */
-export type SettingsPatch = Partial<Omit<Settings, 'sitesRoot' | 'sshIdentity' | 'favoriteSites' | 'dismissedWpeSuggestions'>>;
+export type SettingsPatch = Partial<Omit<Settings, 'sitesRoot' | 'sshIdentity' | 'favoriteSites' | 'dismissedWpeSuggestions' | 'lastSeenVersion'>>;
 
 export interface EditorInfo {
   id: EditorId;
@@ -344,7 +357,12 @@ export type ShellTarget =
   | { kind: 'actionsRun'; siteId: string; envId: string; runId: number }
   | { kind: 'dataDir' }
   /** The vendor's website (About Navette): main opens its fixed URL, the renderer sends none. */
-  | { kind: 'vendorSite' };
+  | { kind: 'vendorSite' }
+  /**
+   * Navette's GitHub releases (T88): a version's release page, or the list. Main builds the URL from its fixed
+   * repository and the checked version: the renderer never sends a URL.
+   */
+  | { kind: 'releasePage'; version?: string };
 
 /** A site link: Open Site, WP Admin, Mailpit, an environment URL (checked against the site's hosts in main). */
 export type SiteUrlTarget = Extract<ShellTarget, { kind: 'url' }>;
@@ -374,7 +392,11 @@ export type MenuCommand =
   /** Navette › Check for Updates… (main runs the check): Settings › General shows its progress. */
   | 'updates.show'
   /** A job notification was clicked (T71): select the event's `siteId`, open the saved log of its `logJobId`. */
-  | 'job.show';
+  | 'job.show'
+  /** Help › Release Notes (T88): the bundled CHANGELOG.md. */
+  | 'release-notes.open'
+  /** Navette › What's New in vX.Y.Z… (T88): the downloaded update's release notes. */
+  | 'update-notes.open';
 
 export type ServiceEvent =
   | { type: 'job-added'; job: JobSnapshot }
@@ -412,6 +434,8 @@ export type RendererEvent = ServiceEvent | { type: 'menu'; command: MenuCommand;
 export interface NavetteService {
   app: {
     info(): Promise<AppInfo>;
+    /** What's New (or the welcome line) dismissed: main records the running version as seen (no argument, T88). */
+    dismissWhatsNew(): Promise<void>;
   };
   settings: {
     get(): Promise<Settings>;

@@ -1,6 +1,6 @@
 /*
- * The app menu's auto-update items (Navette › Check for Updates…, Restart to Update to vX.Y.Z).
- * No Electron runtime import: unit-tested in test/updater.test.ts.
+ * The app menu's auto-update items (Navette › Check for Updates…, Restart to Update to vX.Y.Z, What's New
+ * in vX.Y.Z…). No Electron runtime import: unit-tested in test/updater.test.ts and test/release-notes.test.ts.
  */
 import type { MenuItemConstructorOptions } from 'electron';
 import { versionLabel } from '../shared/updates.js';
@@ -11,10 +11,12 @@ export interface UpdateMenu {
   status: UpdateStatus;
   check(): void;
   restart(): void;
+  /** T88: show the downloaded update's release notes (a menu command to the renderer). Absent: no item. */
+  notes?(): void;
 }
 
 /** Ids of the update items (e2e reads them through Menu.getApplicationMenu()). */
-export const UPDATE_MENU_IDS = { check: 'check-for-updates', restart: 'restart-to-update' } as const;
+export const UPDATE_MENU_IDS = { check: 'check-for-updates', restart: 'restart-to-update', notes: 'update-notes' } as const;
 
 export function updateMenuItems(updates: UpdateMenu): MenuItemConstructorOptions[] {
   const { status } = updates;
@@ -37,6 +39,8 @@ export function updateMenuItems(updates: UpdateMenu): MenuItemConstructorOptions
       ...(status.restart?.reason ? { toolTip: status.restart.reason } : {}),
       click: () => updates.restart(),
     });
+    // Readable while a job blocks the restart too: what the update brings.
+    if (updates.notes) items.push({ id: UPDATE_MENU_IDS.notes, label: `What’s New in ${versionLabel(s.version)}…`, click: () => updates.notes?.() });
   }
   return items;
 }

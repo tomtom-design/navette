@@ -55,6 +55,7 @@ describe('sites and settings', () => {
       showSiteIcons: true,
       siteBrowser: 'system',
       notifyBackgroundJobs: true,
+      lastSeenVersion: null,
     });
     await t.service.settings.update({ theme: 'dark' });
     const file = JSON.parse(await readFile(path.join(t.fx.dataDir, 'desktop-settings.json'), 'utf8')) as { theme: string };

@@ -101,6 +101,7 @@ import { assertNoEnvironments, selectedImportItems, suggestedEnvironments } from
 import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
 import { assertFtpEnvironment, FtpEnvironments, navetteFtpAccounts } from './ftp.js';
 import { jobLogsService, JobLogStore } from './job-logs.js';
+import { hasPriorUse, WhatsNew } from './whats-new.js';
 
 export interface CreateServiceOptions {
   dataDir: string;
@@ -150,6 +151,11 @@ export interface CreateServiceOptions {
    */
   jobLogs?: false | { dir?: string; log?: (line: string) => void };
   clipboard?: { writeText(text: string): void | Promise<void> };
+  /**
+   * What's New at launch (T88, src/main/service/whats-new.ts): true for a launch a person made (main: never
+   * background or screenshot launches unless the e2e suite asks). Absent or false: nothing offered or recorded.
+   */
+  whatsNew?: boolean;
 }
 
 /** What made main ask for runtime states and health again (T68): throttled to every 30 s. */
@@ -239,6 +245,8 @@ function computedRunUrl(repo: string, runId: number): string | undefined {
 
 export function createNavetteService(opts: CreateServiceOptions): NavetteServiceHost {
   const now = opts.now ?? Date.now;
+  // Before anything below writes into the data dir: an earlier launch's files tell an update from a fresh install.
+  const priorUse = opts.whatsNew ? hasPriorUse(opts.dataDir) : false;
   const events = new Emitter<ServiceEvent>();
   const registry = new SiteRegistry({ dataDir: opts.dataDir });
   const hub = new JobHub(events);
@@ -256,6 +264,13 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     void jobLogs.prune();
   }
   const settings = new SettingsStore(opts.dataDir);
+  const whatsNew = new WhatsNew({
+    settings,
+    current: opts.app.version,
+    enabled: !!opts.whatsNew,
+    priorUse,
+    log: (line) => console.log(`[navette] ${line}`),
+  });
   const shell = new ShellService(opts.shell, ...(opts.home ? [opts.home] : []));
   const browsers = opts.browsers ?? new BrowserCatalog({ detect: () => Promise.resolve([]) });
   const local = new LocalData({ localDir: opts.local.dataDir, logsDir: opts.local.logsDir });
@@ -870,14 +885,20 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     },
 
     app: {
-      info: () =>
-        Promise.resolve({
+      info: async () => {
+        const offer = await whatsNew.current();
+        return {
           ...opts.app,
           backend: opts.backends.kind,
           dataDir: opts.dataDir,
           registryPath: registry.filePath,
           localDataDir: opts.local.dataDir,
-        }),
+          ...(offer ? { whatsNew: offer } : {}),
+        };
+      },
+      dismissWhatsNew: async () => {
+        applySettings(await whatsNew.dismiss());
+      },
     },
 
     settings: {
@@ -1562,7 +1583,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     shell: {
       open: async (target) => {
         const s = await settings.get();
-        if (target.kind === 'dataDir' || target.kind === 'vendorSite') {
+        if (target.kind === 'dataDir' || target.kind === 'vendorSite' || target.kind === 'releasePage') {
           await shell.open(target, { editorPreference: s.editor, dataDir: opts.dataDir });
           return;
         }
