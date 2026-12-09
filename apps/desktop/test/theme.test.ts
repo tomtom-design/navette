@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { ExecResult, LocalTarget } from '@navette/core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { WP_SITE_INFO_ARGS } from '../src/main/service/wp-site-info.js';
 import { dispatch } from '../src/main/ipc.js';
 import { DEFAULT_SETTINGS, SettingsStore } from '../src/main/service/settings.js';
 import {
@@ -16,7 +17,7 @@ import {
 } from '../src/main/service/theme.js';
 import { SERVICE_METHODS } from '../src/shared/ipc.js';
 import type { IpcResult, NavetteService } from '../src/shared/types.js';
-import { createTestService, siteInput } from './helpers.js';
+import { createTestService, siteInput, wpInfoStdout } from './helpers.js';
 import type { ServiceFixture } from './helpers.js';
 
 let tmp: string;
@@ -261,12 +262,12 @@ describe('active theme service', () => {
     expect(t.shell.calls).toEqual([]);
   });
 
-  it('asks WordPress for a running site and caches the answer on the site', async () => {
+  it('asks WordPress for a running site (one read-only wp eval, T80) and caches the answer on the site', async () => {
     const calls: string[][] = [];
-    const wp = (args: string[]): Promise<ExecResult> => {
-      calls.push(args);
-      const out = args[2] === 'stylesheet' ? 'child' : 'parent';
-      return Promise.resolve({ command: 'wp', exitCode: 0, signal: null, stdout: `${out}\n`, stderr: '', durationMs: 1 });
+    const wp = (args: string[], _ctx?: unknown, o?: { readOnly?: boolean }): Promise<ExecResult> => {
+      calls.push(o?.readOnly ? args : ['not read-only', ...args]);
+      const stdout = args[0] === 'eval' ? wpInfoStdout({ stylesheet: 'child', template: 'parent' }) : '';
+      return Promise.resolve({ command: 'wp', exitCode: 0, signal: null, stdout, stderr: '', durationMs: 1 });
     };
     t = await createTestService({ sites: (fx) => [siteInput(fx, 'acme')], localTarget: () => ({ wp }) as unknown as LocalTarget });
     await addTheme('acme', 'parent');
@@ -281,16 +282,16 @@ describe('active theme service', () => {
     await t.service.hub.manager.get(start.id)!.done;
     const live = await t.service.sites.theme('site_acme');
     expect(live.theme).toMatchObject({ slug: 'child', path: child, source: 'wp-cli', parent: { slug: 'parent' }, launch: { kind: 'claude' } });
-    // The site icon lookup after the start (T58) asks for `site_icon` on its own.
-    const themeCalls = () => calls.filter((c) => c[2] !== 'site_icon');
-    expect(themeCalls().map((c) => c[2])).toEqual(['stylesheet', 'template']);
+    // The site icon lookup after the start (T58) shares the same read.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls).toEqual([WP_SITE_INFO_ARGS]);
     expect((await t.registry.getSite('site_acme'))?.theme).toEqual({ stylesheet: 'child', template: 'parent', detectedAt: live.theme?.detectedAt });
 
     // Stopped again: the cached WordPress answer wins over the heuristic.
     const stop = await t.service.runtime.stop('site_acme');
     await t.service.hub.manager.get(stop.id)!.done;
     expect((await t.service.sites.theme('site_acme')).theme).toMatchObject({ slug: 'child', source: 'wp-cli' });
-    expect(themeCalls()).toHaveLength(2);
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -304,10 +305,11 @@ describe('active theme after a pull', () => {
   async function runningSite(): Promise<{ wp: { stylesheet: string | Error } }> {
     const wp = { stylesheet: 'old-theme' as string | Error };
     const target = {
-      wp: (): Promise<ExecResult> => {
+      wp: (args: string[]): Promise<ExecResult> => {
         if (wp.stylesheet instanceof Error) return Promise.reject(wp.stylesheet);
-        // stylesheet and template alike: a theme without a parent.
-        return Promise.resolve({ command: 'wp', exitCode: 0, signal: null, stdout: `${wp.stylesheet}\n`, stderr: '', durationMs: 1 });
+        // The T80 read; stylesheet and template alike: a theme without a parent.
+        const stdout = args[0] === 'eval' ? wpInfoStdout({ stylesheet: wp.stylesheet }) : '';
+        return Promise.resolve({ command: 'wp', exitCode: 0, signal: null, stdout, stderr: '', durationMs: 1 });
       },
     };
     t = await createTestService({

@@ -33,7 +33,8 @@ import {
 import type { FoundIcon, IconFs, IconImageAdapter } from '../src/main/service/site-icon.js';
 import { SHOT_SITES } from '../src/shared/screenshots.js';
 import type { ServiceEvent } from '../src/shared/types.js';
-import { createTestService, siteInput } from './helpers.js';
+import { WP_SITE_INFO_ARGS } from '../src/main/service/wp-site-info.js';
+import { createTestService, siteInput, wpInfoStdout } from './helpers.js';
 
 let tmp: string;
 beforeEach(async () => {
@@ -337,6 +338,7 @@ async function iconService(opts: { running?: string[]; wpIcon?: () => string | n
             ({
               wp: (args: string[]) => {
                 wpCalls.push(args);
+                if (args[0] === 'eval') return Promise.resolve(wpResult(wpInfoStdout({ siteIcon: opts.wpIcon!() === null ? 0 : 7, siteIconFile: opts.wpIcon!() })));
                 if (args[0] === 'option' && args[2] === 'site_icon') return Promise.resolve(wpResult(opts.wpIcon!() === null ? '0' : '7'));
                 if (args[0] === 'post') return Promise.resolve(wpResult(opts.wpIcon!() ?? ''));
                 return Promise.reject(new Error(`unexpected wp ${args.join(' ')}`));
@@ -441,11 +443,8 @@ describe('site icon cache (service)', () => {
     await t.service.hub.manager.get(job.id)!.done;
     await vi.waitFor(() => expect(t.iconEvents()).toEqual([{ type: 'site-icon-changed', siteId: 'site_acme', found: true, manual: false }]));
     expect((await t.service.sites.icon('site_acme'))?.source).toBe('wp-site-icon');
-    // Only the two read-only lookups (the active theme is asked through its own path, not by the icon).
-    expect(t.wpCalls.filter((a) => a.includes('site_icon') || a[0] === 'post')).toEqual([
-      ['option', 'get', 'site_icon', '--skip-plugins', '--skip-themes'],
-      ['post', 'meta', 'get', '7', '_wp_attached_file', '--skip-plugins', '--skip-themes'],
-    ]);
+    // One read-only read (T80: theme and Site Icon in one `wp eval`).
+    expect(t.wpCalls).toEqual([WP_SITE_INFO_ARGS]);
 
     // Stopped: Refresh Site Icon cannot ask WordPress, so its last answer stands.
     const stop = await t.service.runtime.stop('site_acme');

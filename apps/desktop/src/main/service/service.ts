@@ -35,6 +35,7 @@ import type {
   JobContext,
   JobSnapshot,
   LocalImportPlan,
+  LocalTarget,
   NewSiteInput,
   NewSitePlan,
   RuntimeChangePlan,
@@ -85,7 +86,8 @@ import { BrowserCatalog } from './browsers.js';
 import { knownBrowser } from '../../shared/browsers.js';
 import type { SiteBrowserSetting } from '../../shared/browsers.js';
 import { themeLaunch } from './theme.js';
-import { normaliseIcon, resolveSiteIcon, SiteIconCache, wpSiteIconFile } from './site-icon.js';
+import { nodeIconFs, normaliseIcon, resolveSiteIcon, SiteIconCache, wpSiteIconFile } from './site-icon.js';
+import { WpSiteInfoCache, wpThemeOf } from './wp-site-info.js';
 import type { IconFs, IconImageAdapter } from './site-icon.js';
 import type { SiteIconView } from '../../shared/site-icon.js';
 import { UpdateController } from './updater.js';
@@ -268,6 +270,21 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const iconsLookedUp = new Set<string>();
   /** One icon lookup per site at a time (a start and a menu refresh may overlap). */
   const iconQueue = new Map<string, Promise<unknown>>();
+  /**
+   * What a running WordPress says about its theme and Site Icon (T80): one read-only `wp eval` per site,
+   * kept until the site starts again or its theme / uploads folders change.
+   */
+  const wpInfo = new WpSiteInfoCache({ now, fs: opts.siteIconFs ?? nodeIconFs });
+  /** Sites in a Navette start / restart job (that job counts as the start, not the running state it reports). */
+  const startingSites = new Set<string>();
+  /**
+   * A site seen turning running from a state main knew, outside Navette's start jobs (`ddev start` in a
+   * terminal), started: WordPress may say something new. The first state seen (at launch) is no start.
+   */
+  const noteRunning = (siteId: string, next: RuntimeSiteStatus): void => {
+    const prev = statuses.get(siteId)?.state;
+    if (next.state === 'running' && prev !== undefined && prev !== 'running' && !startingSites.has(siteId)) wpInfo.markStart(siteId);
+  };
 
   const requireSite = async (id: string): Promise<Site> => {
     const site = await registry.getSite(id);
@@ -326,6 +343,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       const changed: RuntimeStatusMap = {};
       for (const [id, status] of Object.entries(out)) {
         if (!sameValue(statuses.get(id), status)) changed[id] = status;
+        noteRunning(id, status);
         statuses.set(id, status);
       }
       if (Object.keys(changed).length > 0) events.emit({ type: 'runtime-statuses', statuses: changed });
@@ -357,6 +375,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   });
 
   const setStatus = (siteId: string, status: RuntimeSiteStatus) => {
+    noteRunning(siteId, status);
     statuses.set(siteId, status);
     stateAnswer.invalidate();
     events.emit({ type: 'runtime-status', siteId, status });
@@ -372,6 +391,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const pushedStatus = (siteId: string, status: RuntimeSiteStatus): void => {
     stateAnswer.amend((map) => (siteId in map ? { ...map, [siteId]: status } : map));
     if (sameValue(statuses.get(siteId), status)) return;
+    noteRunning(siteId, status);
     statuses.set(siteId, status);
     events.emit({ type: 'runtime-status', siteId, status });
   };
@@ -453,6 +473,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
 
   /** After a runtime edit or its revert: the registry may have changed (core), and the runtime did. */
   const afterRuntimeEdit = async (siteId: string): Promise<void> => {
+    wpInfo.forget(siteId); // its home URL may have changed
     events.emit({ type: 'sites-changed' });
     const fresh = await registry.getSite(siteId);
     if (fresh) setStatus(siteId, await runtime.status(await shown(fresh)).catch(() => ({ state: 'unknown' as const })));
@@ -480,9 +501,16 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           if (status !== pushed) setStatus(site.id, status);
           return { state: status.state };
         }
-        const status = action === 'start' ? await runtime.start(site, ctx) : await runtime.restart(site, ctx);
-        setStatus(site.id, status);
-        return { state: status.state, url: status.url };
+        // This start makes what WordPress said before stale (T80); the running state it reports is not another start.
+        wpInfo.markStart(site.id);
+        startingSites.add(site.id);
+        try {
+          const status = action === 'start' ? await runtime.start(site, ctx) : await runtime.restart(site, ctx);
+          setStatus(site.id, status);
+          return { state: status.state, url: status.url };
+        } finally {
+          startingSites.delete(site.id);
+        }
       },
     );
     // A failed start leaves the runtime in an unknown state: refresh it.
@@ -517,11 +545,35 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     if (last && maxAgeMs > 0 && now() - last.at <= maxAgeMs) return last.theme;
     const status = statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined));
     const target = status?.state === 'running' ? runtime.localTarget?.(site) : undefined;
-    const theme = await detectActiveTheme(site, target);
+    const theme = target ? await themeFromWordPress(site, target) : await detectActiveTheme(site);
     const cache = themeCacheEntry(theme);
     if (cache && !sameThemeCache(cache, site.theme)) await registry.updateSite(site.id, { theme: cache }).catch(() => undefined);
     themes.set(site.id, { theme, at: now() });
     return theme;
+  };
+
+  /**
+   * The running site's active theme from WordPress's shared answer (T80): core resolves the folders from
+   * the names it gave, like a cached answer. A theme folder that is missing falls back to the site's own
+   * cache, then the guess; an unusable answer to the per-option commands (before T80).
+   */
+  const themeFromWordPress = async (site: Site, target: LocalTarget): Promise<ActiveTheme | undefined> => {
+    const read = await wpInfo.get(site, target);
+    if (read.kind === 'fallback') return detectActiveTheme(site, target);
+    const named = read.kind === 'ok' ? wpThemeOf(read.info) : undefined;
+    if (read.kind === 'ok' && named) {
+      const theme = await detectActiveTheme({ ...site, theme: { ...named, detectedAt: new Date(read.at).toISOString() } });
+      if (theme?.source === 'wp-cli' && theme.slug === named.stylesheet) return theme;
+    }
+    return detectActiveTheme(site);
+  };
+
+  /** The running site's Site Icon file (relative to uploads) from the same answer; throws when WordPress could not be asked. */
+  const wpSiteIconOf = async (site: Site, target: LocalTarget): Promise<string | null> => {
+    const read = await wpInfo.get(site, target);
+    if (read.kind === 'ok') return read.info.siteIconFile;
+    if (read.kind === 'fallback') return wpSiteIconFile(target);
+    throw read.error instanceof Error ? read.error : new Error('WordPress could not be asked');
   };
 
   const themeInfo = async (site: Site, maxAgeMs = 0): Promise<SiteThemeInfo> => {
@@ -549,6 +601,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
    */
   const refreshThemeAfterDbImport = async (siteId: string): Promise<void> => {
     themes.delete(siteId);
+    wpInfo.forget(siteId);
     const site = await registry.getSite(siteId);
     if (!site) return;
     const { theme: _stale, ...uncached } = site;
@@ -579,6 +632,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     queueIcon(siteId, async () => {
       const site = await registry.getSite(siteId);
       if (!site || !(await loadSettings()).showSiteIcons) return;
+      // Refresh Site Icon asks WordPress again (T80), whatever it said since the last start.
+      if (how.manual) wpInfo.forget(site.id);
       const status = how.live ? (statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined))) : statuses.get(site.id);
       const target = status?.state === 'running' ? runtime.localTarget?.(site) : undefined;
       // The active theme: asked again only for Refresh Site Icon; otherwise the last detection (the theme
@@ -590,7 +645,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       const result = await resolveSiteIcon({
         site,
         themeDirs,
-        ...(target ? { wpSiteIcon: () => wpSiteIconFile(target) } : {}),
+        ...(target ? { wpSiteIcon: () => wpSiteIconOf(site, target) } : {}),
         jpeg: !!opts.siteIconImage,
         ...(opts.siteIconFs ? { fs: opts.siteIconFs } : {}),
       });
@@ -721,7 +776,10 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     // Icons of removed sites go too (T58).
     void registry
       .listSites()
-      .then((sites) => icons.prune(sites.map((s) => s.id)))
+      .then((sites) => {
+        wpInfo.prune(sites.map((s) => s.id));
+        return icons.prune(sites.map((s) => s.id));
+      })
       .catch(() => undefined);
   });
 

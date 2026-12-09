@@ -3,9 +3,10 @@
  * and kept as a normalised copy in Navette's data dir, so a stopped site keeps it.
  *
  * Resolution, first match wins. Read-only on the site and never over the network:
- *  1. WordPress Site Icon, running sites only: WP-CLI says which attachment it is (`wp option get
- *     site_icon`, then `wp post meta get <id> _wp_attached_file`, both read-only) and the file is read
- *     from <docroot>/wp-content/uploads (PNG, or JPEG when an image adapter can convert it).
+ *  1. WordPress Site Icon, running sites only: WP-CLI says which attachment it is (the shared read-only
+ *     `wp eval` of wp-site-info.ts, T80; `wp option get site_icon` then `wp post meta get <id>
+ *     _wp_attached_file` when that answer is unusable) and the file is read from
+ *     <docroot>/wp-content/uploads (PNG, or JPEG when an image adapter can convert it).
  *  2. apple-touch-icon*.png in the docroot, then in the active theme folder (and its parent theme).
  *  3. favicon*.png, then favicon*.svg: docroot, then theme.
  *  4. favicon.ico: docroot, then theme, only for its largest embedded PNG.
@@ -299,7 +300,8 @@ export function uploadsFile(docroot: string, relative: string): string | undefin
 
 /**
  * Ask WordPress for its Site Icon through WP-CLI on the running site (read-only commands; plugins and
- * themes skipped like the active-theme lookup). Resolves with the attachment path relative to the
+ * themes skipped like the active-theme lookup). Since T80 only when the shared `wp eval` answer
+ * (wp-site-info.ts) is unusable. Resolves with the attachment path relative to the
  * uploads folder, or null when the site has none; throws when WP-CLI fails.
  */
 export async function wpSiteIconFile(target: Pick<LocalTarget, 'wp'>, opts: { timeoutMs?: number } = {}): Promise<string | null> {

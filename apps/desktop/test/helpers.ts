@@ -19,8 +19,25 @@ import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/se
 import type { ShellAdapter } from '../src/main/service/shell.js';
 import type { BrowserCatalog } from '../src/main/service/browsers.js';
 import type { IconFs, IconImageAdapter } from '../src/main/service/site-icon.js';
+import type { WpSiteInfo } from '../src/main/service/wp-site-info.js';
 
 export const T_LOCAL_PULL = Date.UTC(2026, 10, 20, 20, 37, 9);
+
+/** What the T80 `wp eval` read (wp-site-info.ts) prints, for fake WP-CLI targets: `template` defaults to `stylesheet`. */
+export function wpInfoStdout(info: Partial<WpSiteInfo> = {}): string {
+  const stylesheet = info.stylesheet ?? '';
+  const template = info.template ?? stylesheet;
+  const line = {
+    v: 1,
+    stylesheet,
+    template,
+    parent: template && template !== stylesheet ? template : null,
+    siteIcon: info.siteIcon ?? 0,
+    siteIconFile: info.siteIconFile ?? null,
+    home: info.home ?? 'https://example.ddev.site',
+  };
+  return `${JSON.stringify(line)}\n`;
+}
 
 export interface Fixture {
   base: string;
