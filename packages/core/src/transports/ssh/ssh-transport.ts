@@ -657,8 +657,20 @@ export class SshTransport implements Transport {
       await write(kc.adds.filter((p) => !blocked.has(p)), 'add');
       await write(kc.updates.filter((p) => !blocked.has(p)), 'update');
     }
-    // 4. Every other planned deletion, now that every write succeeded.
-    if (plan.deletes.length > 0) await remove(plan.deletes);
+    // 4. Every other planned deletion, now that every write succeeded; withheld (reported `blocked`, not
+    // applied) when a planned write (add/update, steps 2-3) was skipped as `gone` or `changed` in this
+    // apply: the source changed during the sync, and a plain deletion then could lose the old side of a
+    // rename whose add never happened. Kind-change deletions (3) already ran before their write and are
+    // unaffected.
+    if (plan.deletes.length > 0) {
+      const unsettled = skipped.some((s) => s.action !== 'delete' && (s.reason === 'gone' || s.reason === 'changed'));
+      if (unsettled) {
+        for (const p of plan.deletes) skipped.push({ path: p, action: 'delete', kind: plannedKind(p, states.dest(p)), reason: 'blocked' });
+        warnings.push(`Skipped ${plan.deletes.length} deletion(s): source changed during the sync: run it again`);
+      } else {
+        await remove(plan.deletes);
+      }
+    }
 
     if (logged > LOG_LIMIT) ctx.info(`... and ${logged - LOG_LIMIT} more file change(s)`);
     ctx.progress(totalBytes ?? progress.bytes, totalBytes, { unit: 'bytes' });
@@ -703,6 +715,14 @@ export class SshTransport implements Transport {
         r.exitCodes.push(...r2.exitCodes);
       }
     }
+    if (r.vanished.size > 0) {
+      // A false report (exit 23, a transient error whose wording matches "vanished") must not be silently
+      // accepted as gone: re-check every such path on the source before it is reported that way.
+      const stillThere = await this.vanishedStillOnSource(spec, [...r.vanished], ctx);
+      if (stillThere !== undefined) {
+        throw new NavetteError('RSYNC_FAILED', `File transfer failed: ${stillThere} is still on the source (rsync reported it vanished)`, { details: { exitCode: 23, path: stillThere } });
+      }
+    }
     if (r.vanished.size > 0 || r.exitCodes.includes(24)) {
       o.warnings.push(`Some source files vanished during the transfer (rsync exit ${r.exitCodes.find((c) => c !== 0) ?? 24}): ${r.vanished.size} reported as skipped`);
     }
@@ -715,6 +735,30 @@ export class SshTransport implements Transport {
       // --ignore-existing left it alone: the destination got an entry there after the check.
       else if (!p.endsWith('/')) o.skipped.push({ path: p, action, kind, reason: 'exists' });
     }
+  }
+
+  /**
+   * Re-checks paths rsync reported vanished (exit 23) on the source, right before they are accepted as
+   * `gone`: local `lstat` for a push, the remote helper's `stat` (one batched call) for a pull. Returns the
+   * first one still there, if any.
+   */
+  private async vanishedStillOnSource(spec: FileTransferSpec, paths: readonly string[], ctx: JobContext): Promise<string | undefined> {
+    if (spec.direction === 'pull') {
+      const states = await this.remoteStates(paths, ctx);
+      return paths.find((p) => {
+        const s = states.get(p);
+        return s !== undefined && s !== 'none' && s !== 'unsafe';
+      });
+    }
+    for (const p of paths) {
+      try {
+        await lstat(path.join(spec.localRoot, p));
+        return p;
+      } catch (err) {
+        if ((err as { code?: string }).code !== 'ENOENT' && (err as { code?: string }).code !== 'ENOTDIR') throw err;
+      }
+    }
+    return undefined;
   }
 
   /**

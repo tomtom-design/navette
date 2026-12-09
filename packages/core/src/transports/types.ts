@@ -67,11 +67,13 @@ export interface SkippedFileChange {
    * not find). `changed`: changed since the preview in another way (no longer in the comparison or with
    * another action, a planned delete the source has again, an entry of another kind). `unchanged`: a
    * planned update the destination already matched when it was applied (rsync's quick check: same size and
-   * time), so nothing was transferred. The sync engine reports what the refreshed list left out
-   * (`unplanned`, `exists`, `changed`, `gone`); the transports what they find at apply time (SSH: all five,
-   * SFTP/FTP: `unplanned`, `exists`).
+   * time), so nothing was transferred. `blocked` (SSH): a plain deletion withheld because a planned write
+   * (add/update) in the same apply was skipped as `gone` or `changed`: applying it could lose the old side
+   * of a rename whose add never happened; run the sync again once the source has settled. The sync engine
+   * reports what the refreshed list left out (`unplanned`, `exists`, `changed`, `gone`); the transports what
+   * they find at apply time (SSH: all six, SFTP/FTP: `unplanned`, `exists`).
    */
-  reason: 'unplanned' | 'exists' | 'gone' | 'changed' | 'unchanged';
+  reason: 'unplanned' | 'exists' | 'gone' | 'changed' | 'unchanged' | 'blocked';
 }
 
 /** One include/exclude rule with rsync semantics (first match wins, rsync pattern syntax). */

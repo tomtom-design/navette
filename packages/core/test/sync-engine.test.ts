@@ -234,6 +234,35 @@ describe('executeSync', () => {
     expect(result.files!.counts.delete).toBe(1);
   });
 
+  it('T87-2 push: a rename whose add is skipped (its source vanished since the preview) withholds the plain delete too', async () => {
+    transport.changes = [
+      { path: 'wp-content/themes/acme/new.php', action: 'add', kind: 'file', bytes: 20 },
+      { path: 'wp-content/themes/acme/old.php', action: 'delete', kind: 'file', bytes: 0 },
+    ];
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', files: { paths: [], delete: true } }, deps('env-stg'), createTestContext());
+    expect(plan.files!.entries.map((e) => `${e.action} ${e.path}`).sort()).toEqual(['add wp-content/themes/acme/new.php', 'delete wp-content/themes/acme/old.php']);
+    // Between plan and execute: the add's source vanished (a half-finished rename); only the delete remains
+    // in the refreshed list (comparePreview drops the add as 'changed').
+    transport.changes = [{ path: 'wp-content/themes/acme/old.php', action: 'delete', kind: 'file', bytes: 0 }];
+    const result = await executeSync(plan, createTestContext(), deps('env-stg'));
+    // Withheld before it ever reaches the transport: the old file is not lost to a half-finished rename.
+    expect([...(transport.transferOptions?.allowed?.delete ?? [])]).toEqual([]);
+    expect(result.warnings.join('\n')).toMatch(/source changed during the sync: run it again/);
+  });
+
+  it('T87-2 pull: a rename whose add is skipped (its source vanished since the preview) withholds the plain delete too', async () => {
+    transport.changes = [
+      { path: 'wp-content/themes/acme/new.php', action: 'add', kind: 'file', bytes: 20 },
+      { path: 'wp-content/themes/acme/old.php', action: 'delete', kind: 'file', bytes: 0 },
+    ];
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', files: { paths: [], delete: true } }, deps('env-stg'), createTestContext());
+    expect(plan.files!.entries.map((e) => `${e.action} ${e.path}`).sort()).toEqual(['add wp-content/themes/acme/new.php', 'delete wp-content/themes/acme/old.php']);
+    transport.changes = [{ path: 'wp-content/themes/acme/old.php', action: 'delete', kind: 'file', bytes: 0 }];
+    const result = await executeSync(plan, createTestContext(), deps('env-stg'));
+    expect([...(transport.transferOptions?.allowed?.delete ?? [])]).toEqual([]);
+    expect(result.warnings.join('\n')).toMatch(/source changed during the sync: run it again/);
+  });
+
   it('full pull: plans and drops local tables with the site prefix that the remote lacks, keeps other prefixes', async () => {
     local.tables = ['wp_options', 'wp_posts', 'wp_stale_plugin', 'legacy_posts'];
     transport.tables = [

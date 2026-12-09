@@ -282,6 +282,8 @@ export class SyncSession {
       let candidates: FileChange[] = [];
       /** Changes left out before the transfer: previewed ones that changed, unplanned ones, not backed up. */
       const leftOut: SkippedFileChange[] = [];
+      /** T87-2: a previewed add/update left out as changed/gone (here or below): plain deletes are withheld. */
+      let writeChanged = false;
       if (plan.files && previewed) {
         fileSpec = { direction, localRoot: local.docroot, filters: plan.files.filters, delete: plan.files.delete };
         const spec = fileSpec;
@@ -289,6 +291,7 @@ export class SyncSession {
         const cmp = comparePreview(previewed, current.changes);
         candidates = cmp.candidates;
         leftOut.push(...cmp.skipped);
+        writeChanged = cmp.writeChanged;
       }
       /** Destination files the backup could not find (not overwritten either). */
       const notBackedUp = new Set<string>();
@@ -346,8 +349,23 @@ export class SyncSession {
       // there is no after-the-fact count check: whatever was left out is listed, change by change.
       if (fileSpec) {
         const spec = fileSpec;
-        for (const c of candidates) if (c.action !== 'add' && notBackedUp.has(c.path)) leftOut.push({ path: c.path, action: c.action, kind: c.kind, reason: 'gone' });
+        for (const c of candidates) {
+          if (c.action !== 'add' && notBackedUp.has(c.path)) {
+            leftOut.push({ path: c.path, action: c.action, kind: c.kind, reason: 'gone' });
+            if (c.action === 'update') writeChanged = true; // an update's destination vanished before the backup
+          }
+        }
         const allowed = allowedChanges(candidates, notBackedUp);
+        // T87-2: a previewed add/update was left out as changed/gone (above, or the backup's own miss just
+        // above): plain deletes are withheld, not applied (a rename's old side must not survive its add
+        // alone). Kind changes have no plain-delete counterpart here; the transport's own re-check still
+        // applies this rule too, for changes detected during the transfer itself.
+        if (writeChanged && allowed.delete.size > 0) {
+          const deleteKind = new Map(candidates.filter((c) => c.action === 'delete').map((c) => [c.path, c.kind]));
+          for (const p of allowed.delete) leftOut.push({ path: p, action: 'delete', kind: deleteKind.get(p) ?? 'file', reason: 'blocked' });
+          allowed.delete.clear();
+          warnings.push('Skipped deletion(s): source changed during the sync: run it again');
+        }
         const total = candidates.reduce((n, c) => n + (allowed[c.action].has(c.path) ? c.bytes : 0), 0);
         const res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total, allowed }));
         warnings.push(...res.warnings);
@@ -702,14 +720,18 @@ function previewedChanges(files: FilePlan): readonly FileChange[] {
  * The refreshed list (execute time) against the preview: `candidates` are the previewed changes it still
  * has with the same action (backed up, then applied); every other change on either list is left out:
  * a previewed add that is now an update `exists`, any other previewed change no longer there (or with
- * another action) `changed`, a change only the refreshed list has `unplanned`.
+ * another action) `changed`, a change only the refreshed list has `unplanned`. `writeChanged`: a previewed
+ * add/update left out for any reason but `exists` (T87-2: its source changed during the sync), so the
+ * caller knows to withhold the previewed plain deletions too (a rename's old side must not survive its
+ * add alone).
  */
-function comparePreview(previewed: readonly FileChange[], current: readonly FileChange[]): { candidates: FileChange[]; skipped: SkippedFileChange[] } {
+function comparePreview(previewed: readonly FileChange[], current: readonly FileChange[]): { candidates: FileChange[]; skipped: SkippedFileChange[]; writeChanged: boolean } {
   const now = new Map(current.map((c) => [`${c.action} ${c.path}`, c]));
   const nowByPath = new Map(current.map((c) => [c.path, c]));
   const previewedPaths = new Set(previewed.map((c) => c.path));
   const candidates: FileChange[] = [];
   const skipped: SkippedFileChange[] = [];
+  let writeChanged = false;
   for (const c of previewed) {
     const same = now.get(`${c.action} ${c.path}`);
     if (same) {
@@ -717,11 +739,13 @@ function comparePreview(previewed: readonly FileChange[], current: readonly File
       continue;
     }
     const other = nowByPath.get(c.path);
-    if (other) skipped.push({ path: c.path, action: other.action, kind: other.kind, reason: c.action === 'add' && other.action === 'update' ? 'exists' : 'changed' });
+    const exists = other !== undefined && c.action === 'add' && other.action === 'update';
+    if (!exists && c.action !== 'delete') writeChanged = true;
+    if (other) skipped.push({ path: c.path, action: other.action, kind: other.kind, reason: exists ? 'exists' : 'changed' });
     else skipped.push({ path: c.path, action: c.action, kind: c.kind, reason: 'changed' });
   }
   for (const c of current) if (!previewedPaths.has(c.path)) skipped.push({ path: c.path, action: c.action, kind: c.kind, reason: 'unplanned' });
-  return { candidates, skipped };
+  return { candidates, skipped, writeChanged };
 }
 
 /** What the apply may change: the candidates, minus destination files the backup did not find. */
@@ -758,6 +782,7 @@ function skippedWarnings(skipped: readonly SkippedFileChange[], dest: string, ct
     gone: 'it is gone since the preview',
     changed: 'it changed since the preview',
     unchanged: `${dest} already had the same size and time, nothing to transfer`,
+    blocked: 'source changed during the sync: run it again',
   };
   skipped.slice(0, SKIPPED_LOG_LIMIT).forEach((s) =>
     ctx.warn(

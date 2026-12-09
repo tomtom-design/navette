@@ -142,19 +142,26 @@ describe('execute applies only the previewed plan', () => {
     expect(result.warnings.join('\n')).toMatch(/new\.php.*previewed as a new file.*never backed up/);
   });
 
-  it('passes the previewed changes still present at execute time; a deletion that appears only at refresh is not among them', async () => {
+  it('passes the previewed changes still present at execute time; a deletion that appears only at refresh is not among them, and a dropped write withholds the rest (T87-2)', async () => {
     const transport = new FakeTransport();
     transport.restrictsToPlan = true;
     const session = new SyncSession(deps(transport));
     const plan = await session.plan({ siteId: site.id, envId: SFTP_ENV.id, direction: 'push', files: { paths: [], delete: true } }, createTestContext());
     transport.changes = [...transport.changes.filter((c) => c.action !== 'add'), { path: 'extra.php', action: 'delete', kind: 'file', bytes: 0 }];
     const result = await session.execute(plan, createTestContext());
+    // extra.php (unplanned) never becomes a candidate; old.php's otherwise-still-valid delete is withheld
+    // too, because new.php's add was dropped as changed in this same apply (T87-2: a previewed write left
+    // out as changed/gone withholds the plain deletes, so a rename's old side is never lost to its add alone).
     expect(transport.transferOptions?.allowed).toEqual({
       add: new Set(),
       update: new Set(['wp-content/themes/acme/style.css']),
-      delete: new Set(['wp-content/themes/acme/old.php']),
+      delete: new Set(),
     });
-    expect(result.warnings.join('\n')).not.toMatch(/More deletions than planned/);
+    const text = result.warnings.join('\n');
+    expect(text).not.toMatch(/More deletions than planned/);
+    expect(text).toMatch(/changed since the preview.*adding wp-content\/themes\/acme\/new\.php/);
+    expect(text).toMatch(/not in the preview.*deleting extra\.php/);
+    expect(text).toMatch(/source changed during the sync: run it again/);
   });
 
   it('a plan whose full change list is not known any more (truncated, then serialized) is refused before any write', async () => {

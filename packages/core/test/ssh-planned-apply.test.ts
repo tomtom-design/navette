@@ -39,9 +39,9 @@ let wpLog: string;
 /** Local rsync wrapper (see fakeGateway): runs RSYNC_HOOK once before a --files-from run, fails one on RSYNC_FAIL. */
 let rsyncBin: string;
 /** Test controls read by the fake `wp` and the rsync wrapper (removed before each test). */
-const control = (name: 'WP_MODE' | 'RSYNC_HOOK' | 'RSYNC_FAIL'): string => path.join(tmp, name);
+const control = (name: 'WP_MODE' | 'RSYNC_HOOK' | 'RSYNC_FAIL' | 'RSYNC_FAKE_VANISH'): string => path.join(tmp, name);
 const clearControls = async (): Promise<void> => {
-  for (const n of ['WP_MODE', 'RSYNC_HOOK', 'RSYNC_FAIL'] as const) await rm(control(n), { force: true });
+  for (const n of ['WP_MODE', 'RSYNC_HOOK', 'RSYNC_FAIL', 'RSYNC_FAKE_VANISH'] as const) await rm(control(n), { force: true });
 };
 
 const sshEnv = (): Environment => EnvironmentSchema.parse({ id: 'env-ssh', name: 'staging', host: { type: 'ssh', host: 'fake.test', user: 'deploy', root: remoteRoot } });
@@ -122,7 +122,7 @@ describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, re
     expect((await readFile(wpLog, 'utf8')).trim().split('\n')).toContain('eval-file - --skip-wordpress');
   });
 
-  it('push: what changed since the preview is skipped and reported, the rest is applied', async () => {
+  it('push: what changed since the preview is skipped and reported; a skipped write withholds the plain deletions too (T87-2)', async () => {
     await put(localRoot, { 'a.txt': 'ours', 'b.txt': 'b two', 'c.txt': 'c two' });
     await put(remoteRoot, { 'b.txt': 'b1', 'c.txt': 'c1', 'd.txt': 'd', 'e.txt': 'e', 'f.txt': 'f' });
     const t = transport();
@@ -140,15 +140,18 @@ describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, re
     expect(await read(remoteRoot, 'a.txt')).toBe('theirs');
     expect(await read(remoteRoot, 'b.txt')).toBe('b1');
     expect(await read(remoteRoot, 'c.txt')).toBe('c two');
-    expect(await exists(remoteRoot, 'd.txt')).toBe(false);
+    // b.txt's update was skipped as gone: d.txt's plain deletion is withheld, not applied.
+    expect(await read(remoteRoot, 'd.txt')).toBe('d');
     expect(await read(remoteRoot, 'f.txt')).toBe('f');
     expect(res.skipped?.map((s) => `${s.action} ${s.path} ${s.reason}`).sort()).toEqual([
       'add a.txt exists',
+      'delete d.txt blocked',
       'delete e.txt gone',
       'delete f.txt changed',
       'update b.txt gone',
     ]);
-    expect(res.counts).toMatchObject({ add: 0, update: 1, delete: 1 });
+    expect(res.warnings.join('\n')).toMatch(/source changed during the sync: run it again/);
+    expect(res.counts).toMatchObject({ add: 0, update: 1, delete: 0 });
   });
 
   it('pull with delete: a planned folder that gained a file is kept (with the file); a symlinked folder is never written through', async () => {
@@ -267,7 +270,7 @@ describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, re
     expect(res.counts).toMatchObject({ update: 1 });
   });
 
-  it('push: a listed source file that vanishes before rsync reads it (openrsync exit 23) is reported gone; the rest is applied', async () => {
+  it('push: a listed source file that vanishes before rsync reads it (openrsync exit 23) is reported gone; the plain deletion is withheld (T87-2)', async () => {
     await put(localRoot, { 'c.txt': 'c', 'gone.txt': 'g', 'sub/b.txt': 'b' });
     await put(remoteRoot, { 'old.txt': 'old' });
     const t = transport({ rsync: true });
@@ -282,10 +285,12 @@ describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, re
     // openrsync drops the entries in subfolders after a missing top-level one: they are sent again.
     expect(await read(remoteRoot, 'sub/b.txt')).toBe('b');
     expect(await exists(remoteRoot, 'gone.txt')).toBe(false);
-    expect(await exists(remoteRoot, 'old.txt')).toBe(false);
-    expect(res.skipped).toEqual([{ path: 'gone.txt', action: 'add', kind: 'file', reason: 'gone' }]);
+    // gone.txt's add was skipped as gone: old.txt's plain deletion is withheld, not applied.
+    expect(await read(remoteRoot, 'old.txt')).toBe('old');
+    expect(res.skipped?.map((s) => `${s.action} ${s.path} ${s.reason}`).sort()).toEqual(['add gone.txt gone', 'delete old.txt blocked']);
     expect(res.warnings.join('\n')).toMatch(/vanished/);
-    expect(res.counts).toMatchObject({ add: 2, delete: 1 });
+    expect(res.warnings.join('\n')).toMatch(/source changed during the sync: run it again/);
+    expect(res.counts).toMatchObject({ add: 2, delete: 0 });
   });
 
   it('pull: a listed remote file that vanishes before rsync reads it is reported gone; the rest is applied', async () => {
@@ -316,6 +321,72 @@ describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, re
       await chmod(path.join(localRoot, 'locked.txt'), 0o644);
       await t.close();
     }
+  });
+
+  // (T87-1) A path rsync reports vanished (exit 23) is re-checked on the source before it is accepted as
+  // gone: a false report (the path is still there) fails instead of silently skipping it.
+  it('push: a listed source file rsync claims vanished but is still there fails, with the path in the details', async () => {
+    await put(localRoot, { 'a.txt': 'still here' });
+    const t = transport({ rsync: true });
+    const ctx = createTestContext();
+    const spec: FileTransferSpec = { direction: 'push', localRoot, filters: [], delete: false };
+    const plan = await t.planFiles(spec, ctx);
+    expect(shown(plan.changes)).toEqual(['add a.txt']);
+    await writeFile(control('RSYNC_FAKE_VANISH'), 'a.txt');
+    try {
+      await expect(t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) })).rejects.toMatchObject({ code: 'RSYNC_FAILED', details: { path: 'a.txt' } });
+    } finally {
+      await t.close();
+    }
+    expect(await read(localRoot, 'a.txt')).toBe('still here');
+    expect(await exists(remoteRoot, 'a.txt')).toBe(false);
+  });
+
+  it('pull: a listed remote file rsync claims vanished but is still there fails, with the path in the details', async () => {
+    await put(remoteRoot, { 'a.txt': 'still here' });
+    const t = transport({ rsync: true });
+    const ctx = createTestContext();
+    const spec: FileTransferSpec = { direction: 'pull', localRoot, filters: [], delete: false };
+    const plan = await t.planFiles(spec, ctx);
+    expect(shown(plan.changes)).toEqual(['add a.txt']);
+    await writeFile(control('RSYNC_FAKE_VANISH'), 'a.txt');
+    try {
+      await expect(t.transferFiles(spec, ctx, { allowed: allowedOf(plan.changes) })).rejects.toMatchObject({ code: 'RSYNC_FAILED', details: { path: 'a.txt' } });
+    } finally {
+      await t.close();
+    }
+    expect(await read(remoteRoot, 'a.txt')).toBe('still here');
+    expect(await exists(localRoot, 'a.txt')).toBe(false);
+  });
+
+  // (T87-2) A skipped write ('gone'/'changed') withholds the plain deletions of this apply: a rename whose
+  // add was skipped never loses its old file to the matching delete.
+  it('push: a rename whose add was skipped (source gone) withholds the delete of its old file, reported, not applied', async () => {
+    await put(localRoot, { 'new.txt': 'moved' });
+    await put(remoteRoot, { 'old.txt': 'moved' });
+    const allowed: PlannedFileChanges = { add: new Set(['new.txt']), update: new Set(), delete: new Set(['old.txt']) };
+    await rm(path.join(localRoot, 'new.txt')); // the add's source is gone by the time the apply re-checks it
+    const t = transport();
+    const ctx = createTestContext();
+    const res = await t.transferFiles({ direction: 'push', localRoot, filters: [], delete: true }, ctx, { allowed });
+    await t.close();
+    expect(await read(remoteRoot, 'old.txt')).toBe('moved'); // withheld: the rename's old side is not lost
+    expect(res.skipped?.map((s) => `${s.action} ${s.path} ${s.reason}`).sort()).toEqual(['add new.txt gone', 'delete old.txt blocked']);
+    expect(res.warnings.join('\n')).toMatch(/source changed during the sync: run it again/);
+  });
+
+  it('pull: a rename whose add was skipped (source gone) withholds the delete of its old file, reported, not applied', async () => {
+    await put(remoteRoot, { 'new.txt': 'moved' });
+    await put(localRoot, { 'old.txt': 'moved' });
+    const allowed: PlannedFileChanges = { add: new Set(['new.txt']), update: new Set(), delete: new Set(['old.txt']) };
+    await rm(path.join(remoteRoot, 'new.txt')); // the add's source is gone by the time the apply re-checks it
+    const t = transport();
+    const ctx = createTestContext();
+    const res = await t.transferFiles({ direction: 'pull', localRoot, filters: [], delete: true }, ctx, { allowed });
+    await t.close();
+    expect(await read(localRoot, 'old.txt')).toBe('moved'); // withheld: the rename's old side is not lost
+    expect(res.skipped?.map((s) => `${s.action} ${s.path} ${s.reason}`).sort()).toEqual(['add new.txt gone', 'delete old.txt blocked']);
+    expect(res.warnings.join('\n')).toMatch(/source changed during the sync: run it again/);
   });
 
   // (8) The remote helper checks where it runs and streams its answers.
@@ -412,8 +483,9 @@ async function fakeGateway(prefix: string): Promise<void> {
     ].join('\n'),
     { mode: 0o755 },
   );
-  // Local rsync wrapper: before a --files-from run, runs RSYNC_HOOK once (bash), and fails the run (exit 12)
-  // when its list has the path in RSYNC_FAIL.
+  // Local rsync wrapper: before a --files-from run, runs RSYNC_HOOK once (bash), fails the run (exit 12) when
+  // its list has the path in RSYNC_FAIL, and (RSYNC_FAKE_VANISH) claims a listed path vanished (openrsync's
+  // own wording, exit 23) without touching it: the path stays exactly as it was on both sides.
   rsyncBin = path.join(tmp, 'rsync-wrapper');
   await writeFile(
     rsyncBin,
@@ -424,6 +496,11 @@ async function fakeGateway(prefix: string): Promise<void> {
       'if [ -n "$list" ]; then',
       `  if [ -f ${shQuote(control('RSYNC_HOOK'))} ]; then bash ${shQuote(control('RSYNC_HOOK'))}; rm -f ${shQuote(control('RSYNC_HOOK'))}; fi`,
       `  if [ -f ${shQuote(control('RSYNC_FAIL'))} ] && tr '\\0' '\\n' < "$list" | grep -qxF -- "$(cat ${shQuote(control('RSYNC_FAIL'))})"; then echo "rsync: simulated failure" >&2; exit 12; fi`,
+      `  if [ -f ${shQuote(control('RSYNC_FAKE_VANISH'))} ] && tr '\\0' '\\n' < "$list" | grep -qxF -- "$(cat ${shQuote(control('RSYNC_FAKE_VANISH'))})"; then`,
+      `    p="$(cat ${shQuote(control('RSYNC_FAKE_VANISH'))})"; rm -f ${shQuote(control('RSYNC_FAKE_VANISH'))}`,
+      '    echo "rsync(12345): error: $p: stat: No such file or directory" >&2',
+      '    exit 23',
+      '  fi',
       'fi',
       `exec ${shQuote(RSYNC!)} "$@"`,
       '',
@@ -543,7 +620,7 @@ describe.skipIf(!RSYNC || !PHP)('SyncSession over SSH applies only the preview (
 
   const session = (t: GatewaySsh): SyncSession => new SyncSession({ site, env: sshEnv(), local, dataDir, transport: t, httpStatus: () => Promise.resolve(200) });
 
-  it('pull with delete: changes made after the preview are left alone and reported (job, result, history)', async () => {
+  it('pull with delete: changes made after the preview are left alone and reported (job, result, history); a skipped write withholds the plain deletion (T87-2)', async () => {
     await put(remoteRoot, { 'index.php': 'version two', 'b.txt': 'b two', 'new.php': 'n', 'wp-content/uploads/1.jpg': 'one' });
     await put(localRoot, { 'index.php': 'v1', 'b.txt': 'b1', 'wp-content/uploads/1.jpg': 'one', 'stale.txt': 'x' });
     const t = transport();
@@ -561,19 +638,23 @@ describe.skipIf(!RSYNC || !PHP)('SyncSession over SSH applies only the preview (
     await s.close();
 
     expect(await read(localRoot, 'index.php')).toBe('version two');
-    expect(await exists(localRoot, 'stale.txt')).toBe(false);
+    // b.txt's update is skipped as gone (its remote source vanished right before the apply): stale.txt's
+    // plain deletion is withheld, not applied (T87-2).
+    expect(await read(localRoot, 'stale.txt')).toBe('x');
     expect(await read(localRoot, 'wp-content/uploads/mine.jpg')).toBe('mine');
     expect(await read(localRoot, 'b.txt')).toBe('b1');
     expect(await exists(localRoot, 'late.php')).toBe(false);
     expect(await exists(localRoot, 'new.php')).toBe(false);
-    expect(result.files!.counts).toMatchObject({ add: 0, update: 1, delete: 1 });
+    expect(result.files!.counts).toMatchObject({ add: 0, update: 1, delete: 0 });
     const text = result.warnings.join('\n');
     expect(text).toMatch(/not in the preview.*deleting wp-content\/uploads\/mine\.jpg/);
     expect(text).toMatch(/not in the preview.*adding late\.php/);
     expect(text).toMatch(/changed since the preview.*adding new\.php/);
     expect(text).toMatch(/gone since the preview.*updating b\.txt/);
+    expect(text).toMatch(/source changed during the sync: run it again/);
     expect(text).not.toMatch(/More deletions than planned/);
     expect(ctx.lines.filter((l) => l.startsWith('[warn]')).join('\n')).toMatch(/Skipped deleting wp-content\/uploads\/mine\.jpg: not in the preview/);
+    expect(ctx.lines.filter((l) => l.startsWith('[warn]')).join('\n')).toMatch(/Skipped deleting stale\.txt: source changed during the sync: run it again/);
     const [entry] = await readSyncHistory(dataDir, site.id);
     expect(entry!.warnings.join('\n')).toMatch(/mine\.jpg/);
     // The backup holds exactly the planned local files the pull overwrites or deletes.

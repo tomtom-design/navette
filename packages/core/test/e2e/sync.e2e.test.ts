@@ -410,6 +410,24 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
     for (const f of ['t69-update.txt', 't69-add.txt', 't69-push.txt']) await rm(path.join(ldir, f), { force: true });
   });
 
+  it('T87-2: a rename whose add is skipped (source removed between plan and execute) keeps the old file, reported', async () => {
+    const ctx = createTestContext();
+    const dir = 'wp-content/uploads/navette-t87';
+    const ldir = path.join(localDocroot, dir);
+    const rdir = `${REMOTE_ROOT}/${dir}`;
+    await mkdir(ldir, { recursive: true });
+    await writeFile(path.join(ldir, 'new.txt'), 'moved\n');
+    await remote(`mkdir -p ${rdir} && echo moved > ${rdir}/old.txt`);
+    const plan = await planSync(request(envSsh, 'push', { files: { paths: [dir], delete: true } }), deps(envSsh), ctx);
+    expect(plan.files!.entries.map((e) => `${e.action} ${e.path}`).sort()).toEqual([`add ${dir}/new.txt`, `delete ${dir}/old.txt`]);
+    await rm(path.join(ldir, 'new.txt')); // the add's source is removed before execute: a half-finished rename
+    const result = await executeSync(plan, ctx, deps(envSsh));
+    expect((await remote(`cat ${rdir}/old.txt`)).trim()).toBe('moved'); // withheld: the rename's old side is not lost
+    expect(result.warnings.join('\n')).toMatch(/source changed during the sync: run it again/);
+    await remote(`rm -rf ${rdir}`);
+    await rm(ldir, { recursive: true, force: true });
+  });
+
   it('shares one ssh master between plan and execute in a session', async () => {
     const ctx = createTestContext();
     const session = new SyncSession(deps(envSsh));
