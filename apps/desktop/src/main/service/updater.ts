@@ -8,7 +8,8 @@
  * - Automatic checks ~30 s after launch, then every 6 h (Settings › "Check for updates automatically");
  *   "Check for Updates…" / Check Now work either way. An available update downloads in the background.
  * - "Restart to Update" is refused while a sync, deploy, setup, runtime, new-site or import job runs;
- *   otherwise the update installs when the app quits (autoInstallOnAppQuit).
+ *   otherwise the update installs when the app quits (autoInstallOnAppQuit). Both wait for the quit
+ *   guard (src/main/quit-guard.ts, T67): main hands this controller a guarded quitAndInstall.
  * - Errors become one quiet line (`mapUpdateError`), never a dialog.
  */
 import { NavetteError, TERMINAL_JOB_STATUSES } from '@navette/core';

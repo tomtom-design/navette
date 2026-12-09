@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { atomicWriteFile, defaultDataDir, defaultLocalDataDir, defaultLocalLogsDir, exec } from '@navette/core';
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell } from 'electron';
-import type { NativeImage, OpenDialogOptions } from 'electron';
+import type { MessageBoxOptions, NativeImage, OpenDialogOptions } from 'electron';
 import { EVENT_CHANNEL } from '../shared/ipc.js';
 import type { MenuCommand, RendererEvent, Settings } from '../shared/types.js';
 import { Broadcaster } from './broadcast.js';
@@ -15,6 +15,8 @@ import { experimentalFtpFromEnv, withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
 import { launchMode } from './launch-mode.js';
 import { buildAppMenu, contextMenuTemplate } from './menu.js';
+import { backgroundQuitAnswer, guardedUpdater, QUIT_DIALOG_GLOBAL, QuitGuard, siteLabels } from './quit-guard.js';
+import type { QuitDialogScript, QuitPrompt } from './quit-guard.js';
 import { updateMenuKey } from './update-menu.js';
 import type { UpdateMenu } from './update-menu.js';
 import { createElectronUpdater, hasUpdateFeed } from './updater-electron.js';
@@ -113,6 +115,11 @@ let mainWindow: BrowserWindow | undefined;
 let service: NavetteServiceHost | undefined;
 let tray: NavetteTray | undefined;
 let broadcaster: Broadcaster | undefined;
+/** T67: asks before a quit (or an update install) would interrupt a job; see quit-guard.ts. */
+let quitGuard: QuitGuard | undefined;
+/** Background launches: the quit dialog's scripted stub (globalThis.__navetteQuitDialog, e2e). */
+const quitScript: QuitDialogScript = { answers: [], asked: [] };
+if (background) (globalThis as Record<string, unknown>)[QUIT_DIALOG_GLOBAL] = quitScript;
 /** Screenshot mode: back to the demo launch states before each theme pass. */
 let resetDemo: (() => Promise<void>) | undefined;
 
@@ -240,6 +247,36 @@ function noDialog(title: string): Promise<undefined> {
   return Promise.resolve(undefined);
 }
 
+/**
+ * The quit guard's question (T67): a sheet on the main window, shown (and the app brought forward) first
+ * when the quit came from the menu-bar item or a logout. A sheet keeps the main process running while it
+ * is open (a parentless macOS message box would block it, and the jobs with it). Background launches get
+ * the scripted stub, never a dialog.
+ */
+async function askQuit(prompt: QuitPrompt): Promise<number> {
+  if (background) return backgroundQuitAnswer(quitScript, prompt, (line) => console.warn(`[navette] ${line}`));
+  const win = showWindow();
+  app.focus({ steal: true });
+  if (!win.isVisible()) {
+    await new Promise<void>((resolve) => {
+      const done = () => resolve();
+      win.once('show', done);
+      setTimeout(done, 3000);
+    });
+  }
+  const options: MessageBoxOptions = {
+    type: 'warning',
+    message: prompt.message,
+    detail: prompt.detail,
+    buttons: [...prompt.buttons],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+  const res = win.isDestroyed() ? await dialog.showMessageBox(options) : await dialog.showMessageBox(win, options);
+  return res.response;
+}
+
 async function captureAndQuit(win: BrowserWindow, dir: string): Promise<void> {
   const log = (m: string) => console.log(`[screenshots] ${m}`);
   let code = 0;
@@ -317,9 +354,12 @@ async function main(): Promise<void> {
     hasFeed: app.isPackaged && hasUpdateFeed(),
   });
   let updateAdapter: UpdaterAdapter | undefined;
+  /** electron-updater itself; the service gets it behind the quit guard (Restart to Update asks it first). */
+  let realUpdater: UpdaterAdapter | undefined;
   if (updateReasons.length === 0) {
     try {
-      updateAdapter = await createElectronUpdater(updateLog);
+      realUpdater = await createElectronUpdater(updateLog);
+      updateAdapter = guardedUpdater(realUpdater, () => quitGuard?.request('update') ?? true);
     } catch (err) {
       console.warn('[navette] updater unavailable', err);
       updateReasons.push('no-feed');
@@ -432,6 +472,15 @@ async function main(): Promise<void> {
   svc.onEvent((e) => broadcaster?.send(e));
   registerIpc(ipcMain, svc, { isTrustedSender: (u) => isTrusted(u) });
 
+  quitGuard = new QuitGuard({
+    jobs: () => svc.hub.list(),
+    cancel: (id) => void svc.hub.cancel(id),
+    sites: async () => siteLabels(await svc.sites.list()),
+    ask: askQuit,
+    quit: (reason) => (reason === 'update' && realUpdater ? realUpdater.quitAndInstall() : app.quit()),
+    log: (line) => console.log(`[navette] ${line}`),
+  });
+
   // Navette › Check for Updates… shows Settings › General (its progress and result), then checks.
   const updateMenu = (): UpdateMenu => ({
     status: svc.updater.status(),
@@ -482,10 +531,16 @@ app.on('window-all-closed', () => {
   if (process.platform !== 'darwin' || background) app.quit();
 });
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  // ⌘Q, Quit Navette (app menu, menu-bar item), app.quit(), logout / shut down: a running job is asked
+  // about first (T67); the guard quits again itself once the user chose to and the jobs settled.
+  if (quitGuard && !quitGuard.request('quit')) {
+    event.preventDefault();
+    return;
+  }
   broadcaster?.dispose();
   tray?.destroy();
-  // Running demo jobs end with the process; real jobs will need a "jobs still running" prompt.
+  // Still running here: jobs the user let go (Quit Now), or safe ones that outlived their wait. They end with the process.
   for (const job of service?.hub.list() ?? []) if (job.status === 'running' || job.status === 'queued') service?.hub.cancel(job.id);
   void service?.dispose(); // close SSH sessions kept for previews
 });
