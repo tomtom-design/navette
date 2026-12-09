@@ -32,7 +32,19 @@ export function printJobEvent(e: JobEvent, io: CliIO, verbose = false): void {
   }
 }
 
-/** Run `task` as a Job, streaming its log to the terminal. Rejects with the job's error on failure. */
+/** The error `runJob` rejects with: the job's serialized error (`code`, `details` kept when present). */
+export class JobFailedError extends Error {
+  readonly code: string | undefined;
+  readonly details: Record<string, unknown> | undefined;
+  constructor(message: string, name: string, code?: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = name;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/** Run `task` as a Job, streaming its log to the terminal. Rejects with the job's error (a JobFailedError) on failure. */
 export async function runJob<R>(io: CliIO, kind: string, title: string, task: (ctx: JobContext) => Promise<R>, verbose = false): Promise<R> {
   const job = new Job<R>({ kind, title });
   job.subscribe((e) => printJobEvent(e, io, verbose));
@@ -41,9 +53,7 @@ export async function runJob<R>(io: CliIO, kind: string, title: string, task: (c
   try {
     const snap = await job.run(task);
     if (snap.status === 'succeeded') return job.result as R;
-    const err = new Error(snap.error?.message ?? `job ${snap.status}`);
-    err.name = snap.error?.name ?? 'Error';
-    throw err;
+    throw new JobFailedError(snap.error?.message ?? `job ${snap.status}`, snap.error?.name ?? 'Error', snap.error?.code, snap.error?.details);
   } finally {
     process.off('SIGINT', onSigint);
   }

@@ -251,6 +251,8 @@ navette sites list
 navette status --all                            # runtime status of every Navette project known to DDEV
 navette start atelier-nord
 navette wp-admin atelier-nord                   # log into WP Admin (single-use link, 60 s; --user <login>, --print, --list-users)
+navette templates add starter.json              # a site template: theme boilerplate repo, replacements, commands
+navette new "Atelier Sud" --admin-user admin --admin-email admin@example.com --template starter
 
 navette pull atelier-nord staging --db --dry-run                 # plan only
 navette pull atelier-nord staging --files wp-content/uploads     # only these paths
@@ -302,6 +304,9 @@ Commands:
                                  NAVETTE_ADMIN_PASSWORD or a prompt), or a clone
                                  of an environment (--from-env / --from-wpe /
                                  --from-ssh: full pull of files + database)
+  templates                      Site templates: a theme boilerplate git
+                                 repository applied by "navette new <name>
+                                 --template <id>"
   pull [options] <slug> <env>    Pull files and/or database from an environment
                                  into the local site
   push [options] <slug> <env>    Push files and/or database from the local site

@@ -46,6 +46,20 @@ describe('Job', () => {
     expect(await job.done).toEqual(snap);
   });
 
+  it('uses a given step id (unique per job), step<n> otherwise', async () => {
+    const job = new Job({ kind: 'test' });
+    const events = collect(job);
+    await job.run(async (ctx) => {
+      await ctx.step('Clone', () => ctx.info('in clone'), { id: 'clone' });
+      await ctx.step('Plain', () => undefined);
+      await ctx.step('Clone again', () => undefined, { id: 'clone' });
+    });
+    const starts = events.flatMap((e) => (e.type === 'step-start' ? [e.stepId] : []));
+    expect(starts).toEqual(['clone', 'step2', 'clone-3']);
+    expect(events.find((e) => e.type === 'log' && e.message === 'in clone')).toMatchObject({ stepId: 'clone' });
+    expect(events.filter((e) => e.type === 'step-end').map((e) => (e.type === 'step-end' ? e.stepId : ''))).toEqual(['clone', 'step2', 'clone-3']);
+  });
+
   it('marks failures with a serialized error and failed steps', async () => {
     const job = new Job({ kind: 'test' });
     const events = collect(job);

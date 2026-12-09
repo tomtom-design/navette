@@ -1,10 +1,31 @@
 import { readFile } from 'node:fs/promises';
 import type { Command } from 'commander';
-import { createSite, DdevRuntime, DEFAULT_SITES_ROOT, planNewSite } from '@navette/core';
-import type { CreateSiteOptions, EnvironmentInput, NewSiteInput, NewSitePlan, TransportOptions } from '@navette/core';
+import {
+  applyTemplate,
+  createSite,
+  DdevRuntime,
+  DEFAULT_SITES_ROOT,
+  displayRepoUrl,
+  planNewSite,
+  TEMPLATE_JOB_KIND,
+  TEMPLATE_STEP_IDS,
+  TEMPLATE_STEPS,
+  TemplateStore,
+} from '@navette/core';
+import type {
+  ApplyTemplateOptions,
+  CreateSiteOptions,
+  EnvironmentInput,
+  NewSiteInput,
+  NewSitePlan,
+  SiteTemplate,
+  TemplateResult,
+  TemplateStepResult,
+  TransportOptions,
+} from '@navette/core';
 import { registryFrom, verboseFrom } from '../context.js';
 import type { CliIO } from '../io.js';
-import { runJob } from '../job-runner.js';
+import { JobFailedError, runJob } from '../job-runner.js';
 import { cliTransportOptions } from './ssh.js';
 
 /** Overridable dependencies (tests inject a mocked DDEV runtime, a password prompt and clone fakes). */
@@ -14,6 +35,8 @@ export const newSiteCliDeps: {
   promptSecret?: (question: string) => Promise<string>;
   transportOptions?: TransportOptions;
   create?: Pick<CreateSiteOptions, 'transport' | 'localTarget' | 'httpStatus' | 'verifyTimeoutMs'>;
+  /** Extra applyTemplate options (tests isolate git config and the temp dir). */
+  template?: Omit<Partial<ApplyTemplateOptions>, 'runtime' | 'dataDir'>;
 } = {};
 
 interface NewSiteCliOptions {
@@ -32,6 +55,7 @@ interface NewSiteCliOptions {
   fromSsh?: string;
   envName?: string;
   envUrl?: string;
+  template?: string;
   dryRun?: boolean;
   json?: boolean;
 }
@@ -61,6 +85,7 @@ export function registerNewSiteCommands(program: Command, io: CliIO): void {
     .option('--from-ssh <user@host[:port]:/root>', 'clone: a generic SSH host (WordPress root path)')
     .option('--env-name <name>', 'clone: name of the attached environment (default production)')
     .option('--env-url <url>', 'clone: public URL of the environment')
+    .option('--template <id>', 'blank site: then apply this site template (theme from a boilerplate repo; see navette templates list)')
     .option('--dry-run', 'print the plan (read-only: writes nothing, starts nothing, no connection to the environment)')
     .option('--json', 'print JSON')
     .action(async (name: string, opts: NewSiteCliOptions, cmd: Command) => {
@@ -68,6 +93,13 @@ export function registerNewSiteCommands(program: Command, io: CliIO): void {
       const runtime = newSiteCliDeps.runtime?.() ?? new DdevRuntime({ listSites: () => registry.listSites() });
       const sitesRoot = opts.sitesRoot ?? io.env.NAVETTE_SITES_ROOT ?? DEFAULT_SITES_ROOT;
       const environment = await environmentFromOptions(opts);
+
+      let template: SiteTemplate | undefined;
+      if (opts.template !== undefined) {
+        if (environment) throw new Error('--template only applies to a blank site (a clone keeps the theme of its environment)');
+        template = await new TemplateStore(registry.dataDir).get(opts.template);
+        if (!template) throw new Error(`no template "${opts.template}" (see navette templates list)`);
+      }
 
       let password: string | undefined;
       if (!environment) {
@@ -96,15 +128,18 @@ export function registerNewSiteCommands(program: Command, io: CliIO): void {
       };
 
       const plan = await planNewSite(input, { runtime, registry, sitesRoot });
+      const templatePlan = template ? templatePlanOf(template, plan) : undefined;
+      const planText = (dryRun: boolean): string =>
+        formatNewSitePlan(plan, { dryRun }) + (templatePlan ? '\n\n' + formatTemplatePlan(templatePlan) : '');
       if (opts.dryRun) {
-        io.out(opts.json ? JSON.stringify(plan, null, 2) : formatNewSitePlan(plan, { dryRun: true }));
+        io.out(opts.json ? JSON.stringify(templatePlan ? { ...plan, template: templatePlan } : plan, null, 2) : planText(true));
         return;
       }
       if (plan.blockers.length > 0) {
-        if (!opts.json) io.err(formatNewSitePlan(plan, { dryRun: false }));
+        if (!opts.json) io.err(planText(false));
         throw new Error(`cannot create ${plan.slug}: ${plan.blockers.join('; ')}`);
       }
-      if (!opts.json) io.err(formatNewSitePlan(plan, { dryRun: false }));
+      if (!opts.json) io.err(planText(false));
 
       const res = await runJob(io, 'site.create', `new site ${plan.slug}`, (ctx) =>
         createSite(plan, input, ctx, {
@@ -116,11 +151,49 @@ export function registerNewSiteCommands(program: Command, io: CliIO): void {
         }),
         verboseFrom(cmd),
       );
-      if (opts.json) io.out(JSON.stringify(res, null, 2));
-      else {
+      const created = (): void => {
         const env = res.site.environments[0];
         io.out(`${res.site.slug}: created at ${res.url} in ${res.site.root}${env ? ` (cloned from ${env.name})` : ''}`);
         for (const w of res.warnings) io.out(`  ! ${w}`);
+      };
+      if (!template) {
+        if (opts.json) io.out(JSON.stringify(res, null, 2));
+        else created();
+        return;
+      }
+
+      // The site exists and works from here on: a template failure leaves it usable (nothing activated).
+      const tpl = template;
+      let applied: TemplateResult;
+      try {
+        applied = await runJob(
+          io,
+          TEMPLATE_JOB_KIND,
+          `template ${tpl.id} on ${res.site.slug}`,
+          (ctx) =>
+            applyTemplate(res.site, tpl, { slug: res.site.slug, name: res.site.name }, ctx, {
+              runtime,
+              dataDir: registry.dataDir,
+              ...newSiteCliDeps.template,
+            }),
+          verboseFrom(cmd),
+        );
+      } catch (err) {
+        const details = err instanceof JobFailedError && err.code === 'TEMPLATE_STEP_FAILED' ? stepFailure(err.details) : undefined;
+        if (opts.json) {
+          const e = err instanceof JobFailedError ? { code: err.code, message: err.message, details: err.details } : { message: String(err) };
+          io.out(JSON.stringify({ ...res, template: { id: tpl.id, ok: false, error: e } }, null, 2));
+        } else {
+          created();
+          if (details) io.out(formatTemplateSteps(tpl, details.steps));
+        }
+        const what = details ? `step "${details.step}" (${TEMPLATE_STEPS[details.step]}) failed: ${details.reason}` : err instanceof Error ? err.message : String(err);
+        throw new Error(`template ${tpl.id}: ${what}\nThe site was created and is usable: ${res.url}`, { cause: err });
+      }
+      if (opts.json) io.out(JSON.stringify({ ...res, template: { id: tpl.id, ok: true, ...applied } }, null, 2));
+      else {
+        created();
+        io.out(formatTemplateSteps(tpl, applied.steps));
       }
     });
 
@@ -207,6 +280,54 @@ export function formatNewSitePlan(p: NewSitePlan, o: { dryRun: boolean }): strin
   out.push('', p.blockers.length ? 'Blocked:' : 'Ready: nothing blocks this site.');
   for (const b of p.blockers) out.push(`  x ${b}`);
   return out.join('\n');
+}
+
+/** What `--template` will do (`--dry-run`, and before a create). Read-only: no clone. */
+export interface TemplatePlan {
+  id: string;
+  name: string;
+  repo: string;
+  themePath: string;
+  /** `<docroot>/wp-content/themes/<slug>`. */
+  themeDir: string;
+  steps: { id: string; title: string }[];
+}
+
+function templatePlanOf(t: SiteTemplate, plan: NewSitePlan): TemplatePlan {
+  return {
+    id: t.id,
+    name: t.name,
+    repo: `${displayRepoUrl(t.repo.url)}${t.repo.branch ? ` (${t.repo.branch})` : ''}`,
+    themePath: t.themePath,
+    themeDir: `${plan.docroot}/wp-content/themes/${plan.slug}`,
+    steps: TEMPLATE_STEP_IDS.map((id) => ({ id, title: TEMPLATE_STEPS[id] })),
+  };
+}
+
+function formatTemplatePlan(p: TemplatePlan): string {
+  const out = [`Template:  ${p.name} (${p.id}) from ${p.repo}`, `Theme:     ${p.themePath} -> ${p.themeDir}`, '', 'Then the template steps:'];
+  p.steps.forEach((s, i) => out.push(`  ${i + 1}. ${s.title}`));
+  return out.join('\n');
+}
+
+const STEP_MARK: Record<TemplateStepResult['status'], string> = { ok: 'ok', skipped: '--', failed: 'FAILED' };
+
+/** One line per template step: status, title, detail. */
+export function formatTemplateSteps(t: SiteTemplate, steps: TemplateStepResult[]): string {
+  const failed = steps.find((s) => s.status === 'failed');
+  const out = [`Template ${t.name} (${t.id}): ${failed ? `failed at "${failed.id}"` : 'applied'}`];
+  for (const s of steps) out.push(`  ${STEP_MARK[s.status].padEnd(6)} ${TEMPLATE_STEPS[s.id]}${s.detail ? `: ${s.detail.split('\n')[0] ?? ''}` : ''}`);
+  return out.join('\n');
+}
+
+function stepFailure(details: Record<string, unknown> | undefined): { step: TemplateStepResult['id']; reason: string; steps: TemplateStepResult[] } | undefined {
+  const step = details?.step;
+  if (typeof step !== 'string' || !(TEMPLATE_STEP_IDS as readonly string[]).includes(step)) return undefined;
+  return {
+    step: step as TemplateStepResult['id'],
+    reason: typeof details?.reason === 'string' ? details.reason : 'unknown error',
+    steps: Array.isArray(details?.steps) ? (details.steps as TemplateStepResult[]) : [],
+  };
 }
 
 /** Read a line from the terminal without echoing it. */

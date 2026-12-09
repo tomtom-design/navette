@@ -28,8 +28,12 @@ export interface JobContext extends LogSink {
   warn(message: string): void;
   error(message: string): void;
   progress(current: number, total?: number, opts?: { unit?: string; message?: string }): void;
-  /** Run `fn` as a named step (step-start / step-end events; logs inside are tagged with the step id). */
-  step<T>(title: string, fn: () => Promise<T> | T): Promise<T>;
+  /**
+   * Run `fn` as a named step (step-start / step-end events; logs inside are tagged with the step id).
+   * `opts.id` is the step id to use (e.g. `clone`, so a UI can match a result's step ids); default
+   * `step<n>`. An id already used in this job gets a `-<n>` suffix: step ids stay unique.
+   */
+  step<T>(title: string, fn: () => Promise<T> | T, opts?: { id?: string }): Promise<T>;
   /** Register a secret that must never appear in this job's logs. */
   addSecret(secret: string | undefined | null): void;
   /** Throws a CancelledError if the job was cancelled. */
@@ -78,6 +82,7 @@ export class Job<R = unknown> {
   private _error: SerializedError | undefined;
   private seq = 0;
   private stepCounter = 0;
+  private readonly stepIds = new Set<string>();
   private readonly history: JobEvent[] = [];
   private readonly maxHistory: number;
   private readonly listeners = new Set<JobListener>();
@@ -231,9 +236,12 @@ export class Job<R = unknown> {
         const stepId = this.currentStep.getStore();
         this.emit({ type: 'progress', ...p, ...(stepId ? { stepId } : {}) });
       },
-      step: async <T>(title: string, fn: () => Promise<T> | T): Promise<T> => {
+      step: async <T>(title: string, fn: () => Promise<T> | T, opts?: { id?: string }): Promise<T> => {
         ctx.throwIfCancelled();
-        const stepId = `step${++this.stepCounter}`;
+        ++this.stepCounter;
+        let stepId = opts?.id || `step${this.stepCounter}`;
+        if (this.stepIds.has(stepId)) stepId = `${stepId}-${this.stepCounter}`;
+        this.stepIds.add(stepId);
         const parentStepId = this.currentStep.getStore();
         this.emit({ type: 'step-start', stepId, title, ...(parentStepId ? { parentStepId } : {}) });
         try {
