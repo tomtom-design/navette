@@ -19,7 +19,7 @@
     "release:build:unsigned": "node scripts/release-build.js --unsigned",
     "fuses:check": "node scripts/fuses-check.js",
     "test": "vitest run",
-    "e2e": "pnpm --filter @navette/core build && electron-vite build && playwright test -c e2e/playwright.config.ts --project smoke",
+    "e2e": "pnpm --filter @navette/core build && electron-vite build && playwright test -c e2e/playwright.config.ts --project smoke --project delete",
     "e2e:packaged": "pnpm --filter @navette/core build && pnpm run release:build:unsigned && playwright test -c e2e/playwright.config.ts --project packaged",
     "drive": "node e2e/drive.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p src/renderer/tsconfig.json --noEmit",

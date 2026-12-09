@@ -55,9 +55,12 @@ import type { SetupOptions, SetupStateMap, SiteSetupState } from '../../shared/a
 import { hostnameOf, restorableSnapshot } from '../../shared/runtime-edit.js';
 import type { RuntimeChangePlanView } from '../../shared/runtime-edit.js';
 import type { NewSiteDraft, NewSitePlanView } from '../../shared/new-site.js';
+import { DELETE_SITE_JOB_KIND, deleteNameConfirmed, deleteSteps } from '../../shared/delete-site.js';
+import type { DeleteSiteMode, DeleteSitePlanView, RemoveReason } from '../../shared/delete-site.js';
 import type {
   AppInfo,
   ImportApplyResult,
+  MenuCommand,
   NavetteService,
   RuntimeStatusMap,
   ServiceEvent,
@@ -67,8 +70,11 @@ import type {
   SiteUpdate,
   SyncHistoryItem,
 } from '../../shared/types.js';
-import type { Backends } from './backends.js';
+import type { Backends, DeleteSiteBackend } from './backends.js';
 import { createConnections } from './connections.js';
+import { checkTrashFolder } from './delete-guard.js';
+import { deleteSiteFlow, folderGuardInput, removeFromNavetteFlow } from './delete-site.js';
+import type { FolderContext } from './delete-site.js';
 import type { ChooseFile } from './connections.js';
 import { isSyncResult } from '../../shared/sync-view.js';
 import { activeSiteJobs, runtimeToggle } from '../../shared/site-jobs.js';
@@ -152,6 +158,16 @@ export interface CreateServiceOptions {
   jobLogs?: false | { dir?: string; log?: (line: string) => void };
   clipboard?: { writeText(text: string): void | Promise<void> };
   /**
+   * Delete Site (T72): move a checked site folder to the Trash (main: shell.trashItem, or a background launch's
+   * scratch trash). Absent: Delete Site is unavailable with the real engines (Remove from Navette still works).
+   */
+  trashItem?: (folder: string) => Promise<void>;
+  /**
+   * A site's context menu item that opens a sheet in the window (T72: Delete Site… / Remove from Navette…): main
+   * sends the command with the site id. Absent: the menu has no such item.
+   */
+  siteCommand?: (command: MenuCommand, siteId: string) => void;
+  /**
    * What's New at launch (T88, src/main/service/whats-new.ts): true for a launch a person made (main: never
    * background or screenshot launches unless the e2e suite asks). Absent or false: nothing offered or recorded.
    */
@@ -167,7 +183,17 @@ export type RuntimeRefreshTrigger = 'focus' | 'tray';
  */
 export type ContextMenuItem =
   | {
-      id: 'runtime-start' | 'runtime-stop' | 'runtime-busy' | 'favorite-add' | 'favorite-remove' | 'site-icon-refresh' | 'open-in-system' | `open-in:${string}`;
+      id:
+        | 'runtime-start'
+        | 'runtime-stop'
+        | 'runtime-busy'
+        | 'favorite-add'
+        | 'favorite-remove'
+        | 'site-icon-refresh'
+        | 'site-delete'
+        | 'site-remove'
+        | 'open-in-system'
+        | `open-in:${string}`;
       label: string;
       /** False: shown greyed out (e.g. Start while another job holds the site). Default true. */
       enabled?: boolean;
@@ -322,9 +348,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     if (next.state === 'running' && prev !== undefined && prev !== 'running' && !startingSites.has(siteId)) wpInfo.markStart(siteId);
   };
 
+  /** Demo (T72): a site its simulated Delete Site or Remove from Navette hid (still in the registry, never shown again until the next launch). */
+  const hiddenByDemo = (id: string): boolean => opts.backends.deleteSite?.simulated?.isHidden(id) ?? false;
+
   const requireSite = async (id: string): Promise<Site> => {
     const site = await registry.getSite(id);
-    if (!site) throw new NavetteError('SITE_NOT_FOUND', `No site "${id}"`);
+    if (!site || hiddenByDemo(site.id)) throw new NavetteError('SITE_NOT_FOUND', `No site "${id}"`);
     return site;
   };
 
@@ -456,6 +485,49 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const deployBackend = () => {
     if (!opts.backends.deploy) throw new NavetteError('DEPLOY_UNAVAILABLE', 'Git deploys are not available here.');
     return opts.backends.deploy;
+  };
+
+  /*
+   * Delete Site / Remove from Navette (T72). A site set up in Navette (its own folder, Navette's DDEV project) is
+   * deleted; anything else (a Local import not set up yet, a DDEV project Navette did not write) is only removed
+   * from the registry. Main decides the mode and computes every path: the renderer sends the site id and the
+   * name typed.
+   */
+  const deleteMode = async (site: Site): Promise<{ mode: DeleteSiteMode; removeReason?: RemoveReason }> => {
+    const state = await setup.state(site).catch(() => undefined);
+    if (state === 'set-up') return { mode: 'delete' };
+    return { mode: 'remove', removeReason: state === 'foreign-ddev' ? 'foreign-ddev' : site.importedFrom?.localDomain ? 'local' : 'not-set-up' };
+  };
+  /** The delete backend, when a delete can run here (the real engines need main's Trash). */
+  const deleteBackend = (): DeleteSiteBackend | undefined => {
+    const b = opts.backends.deleteSite;
+    return b && (b.simulated || opts.trashItem) ? b : undefined;
+  };
+  const deleteFolderContext = async (): Promise<FolderContext> => ({
+    home,
+    dataDir: opts.dataDir,
+    sitesRoot: await sitesRoot(),
+    localDataDir: opts.local.dataDir,
+    sites: await registry.listSites(),
+  });
+  /** Out of Navette: the registry entry goes (the demo only hides the site). */
+  const forgetSite = async (siteId: string): Promise<void> => {
+    const sim = opts.backends.deleteSite?.simulated;
+    if (sim) sim.forget(siteId);
+    else await registry.removeSite(siteId);
+  };
+  const deleteSiteItems = async (site: Site): Promise<ContextMenuItem[]> => {
+    const command = opts.siteCommand;
+    if (!command) return [];
+    const { mode } = await deleteMode(site);
+    return [
+      { id: 'separator', type: 'separator' },
+      {
+        id: mode === 'delete' ? 'site-delete' : 'site-remove',
+        label: mode === 'delete' ? 'Delete Site…' : 'Remove from Navette…',
+        click: () => command('site.delete', site.id),
+      },
+    ];
   };
 
   /** Navette's own history of a site: syncs and git deploys (core writes both; the demo keeps its deploys apart). */
@@ -998,7 +1070,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
 
     sites: {
       list: async () =>
-        (await Promise.all((await registry.listSites()).map(shown))).sort((a, b) => a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' })),
+        (await Promise.all((await registry.listSites()).filter((s) => !hiddenByDemo(s.id)).map(shown))).sort((a, b) =>
+          a.name.localeCompare(b.name, 'fr', { sensitivity: 'base' }),
+        ),
       get: async (id) => shown(await requireSite(id)),
       update: async (id, patch: SiteUpdate) => {
         const site = await requireSite(id);
@@ -1052,6 +1126,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
               { id: 'site-icon-refresh', label: 'Refresh Site Icon', click: () => void refreshSiteIcon(site.id, { live: true, manual: true }).catch(() => undefined) },
             ]
           : [];
+        // Delete Site… / Remove from Navette… (T72): opens its sheet in the window (main sends the command with the site id).
+        const deleteItems = await deleteSiteItems(site);
         opts.popupMenu([
           ...runtimeItems,
           {
@@ -1060,6 +1136,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
             click: () => void setFavorite(site.id, !favorite).catch(() => undefined),
           },
           ...iconItems,
+          ...deleteItems,
         ]);
       },
 
@@ -1135,6 +1212,94 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         for (const env of envs) await registry.addEnvironment(site.id, env);
         events.emit({ type: 'sites-changed' });
         return requireSite(site.id);
+      },
+
+      deletePlan: async (id): Promise<DeleteSitePlanView> => {
+        // As shown: the folder a set-up site runs from, and the Local copy it came from.
+        const site = await shown(await requireSite(id));
+        const { mode, removeReason } = await deleteMode(site);
+        const backend = deleteBackend();
+        const busy = activeSiteJobs(hub.list(), site.id)[0]?.title;
+        let root = site.root;
+        let refusal: DeleteSitePlanView['refusal'];
+        if (mode === 'delete') {
+          if (!backend) refusal = { rule: 'unavailable', message: 'Deleting a site is not available here.' };
+          else if (!backend.simulated) {
+            // The folder rules now (read-only); the job checks them again, and DDEV's project, before any change.
+            try {
+              const input = await folderGuardInput(site, await deleteFolderContext(), backend);
+              root = input.realRoot;
+              refusal = checkTrashFolder(input);
+            } catch (err) {
+              refusal = { rule: err instanceof NavetteError ? err.code : 'unreadable', message: err instanceof Error ? err.message : String(err) };
+            }
+          }
+        }
+        return {
+          siteId: site.id,
+          siteName: site.name,
+          mode,
+          steps: deleteSteps(mode),
+          root,
+          ...(removeReason ? { removeReason } : {}),
+          ...(site.importedFrom?.localRoot ? { copiedFrom: site.importedFrom.localRoot } : {}),
+          ...(refusal ? { refusal } : {}),
+          ...(busy ? { busy } : {}),
+          ...(opts.backends.deleteSite?.simulated ? { demo: true } : {}),
+        };
+      },
+
+      delete: async (id, { confirmName }) => {
+        const site = await requireSite(id);
+        if (!deleteNameConfirmed(site.name, confirmName)) {
+          throw new NavetteError('CONFIRMATION_REQUIRED', `Type the site’s name, “${site.name}”, to confirm.`);
+        }
+        const busy = activeSiteJobs(hub.list(), site.id)[0];
+        if (busy) throw new NavetteError('SITE_BUSY', `Wait for “${busy.title}” to finish.`);
+        const { mode } = await deleteMode(site);
+        const backend = deleteBackend();
+        if (mode === 'delete' && !backend) throw new NavetteError('DELETE_UNAVAILABLE', 'Deleting a site is not available here.');
+        const job = hub.run(
+          {
+            kind: DELETE_SITE_JOB_KIND,
+            title: mode === 'delete' ? `Delete ${site.name}` : `Remove ${site.name} from Navette`,
+            // The name and slug outlive the registry entry (saved log, Activity).
+            meta: { siteId: site.id, action: mode, siteName: site.name, siteSlug: site.slug },
+            exclusiveKey: siteJobKey(site.id),
+          },
+          async (ctx) => {
+            // The site as it is now: nothing else changed it since the sheet asked (the lock keeps others out from here).
+            const fresh = await shown(await requireSite(site.id));
+            if ((await deleteMode(fresh)).mode !== mode) {
+              throw new NavetteError('DELETE_REFUSED', `${fresh.name} changed since the sheet opened (set up or not). Nothing was deleted.`);
+            }
+            if (mode === 'remove') return removeFromNavetteFlow(fresh, ctx, { forget: forgetSite, simulated: !!opts.backends.deleteSite?.simulated });
+            const b = backend!;
+            return deleteSiteFlow(fresh, ctx, {
+              backend: b,
+              runtime,
+              // Simulated (demo): no folder is checked nor moved.
+              guardInput: async (s) => (b.simulated ? undefined : folderGuardInput(s, await deleteFolderContext(), b)),
+              trash: (folder) => (opts.trashItem ? opts.trashItem(folder) : Promise.reject(new Error('no Trash here'))),
+              forget: forgetSite,
+              now: () => new Date(now()),
+            });
+          },
+        );
+        void job.done.then(async (snap) => {
+          // Gone (or hidden), or still there after a failure: the list, states and statuses again.
+          events.emit({ type: 'sites-changed' });
+          stateAnswer.invalidate();
+          if (snap.status === 'succeeded') {
+            statuses.delete(site.id);
+            themes.delete(site.id);
+            wpInfo.forget(site.id);
+            return;
+          }
+          const fresh = await registry.getSite(site.id);
+          if (fresh) setStatus(site.id, await runtime.status(await shown(fresh)).catch(() => ({ state: 'unknown' as const })));
+        });
+        return job.snapshot();
       },
     },
 

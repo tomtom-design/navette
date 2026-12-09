@@ -358,7 +358,18 @@ export function Sheet({
   );
 }
 
-export function SheetFooter({ children, left }: { children: ReactNode; left?: ReactNode }) {
+export function SheetFooter({ children, left, top }: { children: ReactNode; left?: ReactNode; /** A full-width row above the buttons (a typed confirmation). */ top?: ReactNode }) {
+  if (top) {
+    return (
+      <div className="shrink-0 space-y-2.5 border-t border-sep bg-group/60 px-5 py-3">
+        <div className="text-[12px] text-fg-2">{top}</div>
+        <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1 text-[12px] text-fg-2">{left}</div>
+          {children}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="flex shrink-0 items-center gap-2 border-t border-sep bg-group/60 px-5 py-3">
       <div className="min-w-0 flex-1 text-[12px] text-fg-2">{left}</div>

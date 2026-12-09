@@ -15,6 +15,8 @@ export const LOGGED_JOB_KINDS: Readonly<Record<string, { word: string; label: st
   'runtime.start': { word: 'start', label: 'Start' },
   'runtime.stop': { word: 'stop', label: 'Stop' },
   'runtime.restart': { word: 'restart', label: 'Restart' },
+  // T72: Delete Site and Remove from Navette (meta.siteName / siteSlug name the site once it is gone).
+  'site.delete': { word: 'delete', label: 'Delete Site' },
 };
 
 export function isLoggedJobKind(kind: string): boolean {

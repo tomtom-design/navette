@@ -93,6 +93,10 @@ export const SCREENSHOT_SCENES = [
   'release-notes',
   'whats-new',
   'update-ready-notes',
+  // Delete Site (T72): a set-up site's sheet (the steps, the name typed, Delete Site enabled), and a Local site
+  // not set up yet, which gets Remove from Navette (nothing deleted on disk). Neither runs: demo, nothing deleted.
+  'delete-site',
+  'remove-from-navette',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

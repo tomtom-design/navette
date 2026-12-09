@@ -24,7 +24,9 @@ export interface JobMeta {
     | 'runtime-change'
     | 'runtime-revert'
     | 'deploy-plan'
-    | 'deploy';
+    | 'deploy'
+    | 'delete'
+    | 'remove';
   [key: string]: unknown;
 }
 

@@ -733,15 +733,15 @@ test('sidebar: Start/Stop on a row acts on that site and never selects it; keybo
     }, label);
   try {
     await row(SITE).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Stop', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
+    await expect.poll(lastMenu).toEqual(['Stop', '—', 'Add to Favorites', '—', 'Refresh Site Icon', '—', 'Delete Site…']);
     expect(await clickLastMenu('Stop')).toBe(true);
     await expect(toggle('Start')).toBeEnabled({ timeout: 20_000 });
     await row(SITE).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Start', '—', 'Add to Favorites', '—', 'Refresh Site Icon']);
+    await expect.poll(lastMenu).toEqual(['Start', '—', 'Add to Favorites', '—', 'Refresh Site Icon', '—', 'Delete Site…']);
     expect(await clickLastMenu('Start')).toBe(true);
     await expect(toggle('Stop')).toBeEnabled({ timeout: 20_000 });
     await row(OTHER).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Add to Favorites', '—', 'Refresh Site Icon']);
+    await expect.poll(lastMenu).toEqual(['Add to Favorites', '—', 'Refresh Site Icon', '—', 'Remove from Navette…']);
   } finally {
     await navette.app.evaluate(({ Menu }) => {
       const g = globalThis as { __e2eBuild?: typeof Menu.buildFromTemplate };
@@ -820,8 +820,8 @@ test('site icons: the header shows the site’s own icon, initials without one; 
   try {
     await sidebar(page).getByRole('button', { name: SITE, exact: true }).click({ button: 'right' });
     await expect
-      .poll(() => navette.app.evaluate(() => ((globalThis as { __e2eMenus?: Array<Array<{ label?: string }>> }).__e2eMenus ?? []).at(-1)?.map((i) => i.label).at(-1)))
-      .toBe('Refresh Site Icon');
+      .poll(() => navette.app.evaluate(() => ((globalThis as { __e2eMenus?: Array<Array<{ label?: string }>> }).__e2eMenus ?? []).at(-1)?.map((i) => i.label)))
+      .toContain('Refresh Site Icon');
     const clicked = await navette.app.evaluate(() => {
       const item = ((globalThis as { __e2eMenus?: Array<Array<{ label?: string; click?: () => void }>> }).__e2eMenus ?? []).at(-1)?.find((i) => i.label === 'Refresh Site Icon');
       item?.click?.();

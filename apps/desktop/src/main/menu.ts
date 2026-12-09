@@ -63,6 +63,9 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
         { type: 'separator' },
         // ⌘D: Safari's "Add Bookmark"; free here (no Edit or Window menu item uses it).
         { id: 'site-favorite', ...cmd('Toggle Favorite', 'site.favorite', 'CmdOrCtrl+D') },
+        { type: 'separator' },
+        // T72: no shortcut (a destructive command); a site not set up gets its Remove from Navette sheet instead.
+        { id: 'site-delete', ...cmd('Delete Site…', 'site.delete') },
       ],
     },
     {

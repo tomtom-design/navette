@@ -181,7 +181,7 @@ test('favorites: the row context menu (main) and Site › Toggle Favorite (⌘D)
   try {
     // Right click on a row: main builds the menu from the site id alone; its item acts in main.
     await row(page, OTHER).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Add to Favorites', '—', 'Refresh Site Icon']);
+    await expect.poll(lastMenu).toEqual(['Add to Favorites', '—', 'Refresh Site Icon', '—', 'Remove from Navette…']);
     expect(await clickLastMenu('Add to Favorites')).toBe(true);
     await expect(section(page, 'Favorites').getByRole('button', { name: OTHER, exact: true })).toBeVisible();
     await expect(section(page, 'Not Set Up').getByRole('button')).toHaveCount(1);
@@ -197,7 +197,7 @@ test('favorites: the row context menu (main) and Site › Toggle Favorite (⌘D)
     await expect(input).toBeHidden();
 
     await row(page, OTHER).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Remove from Favorites', '—', 'Refresh Site Icon']);
+    await expect.poll(lastMenu).toEqual(['Remove from Favorites', '—', 'Refresh Site Icon', '—', 'Remove from Navette…']);
     expect(await clickLastMenu('Remove from Favorites')).toBe(true);
     await expect(section(page, 'Favorites')).toHaveCount(0);
   } finally {

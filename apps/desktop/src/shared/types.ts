@@ -22,6 +22,7 @@ import type {
 import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
 import type { BrowserChoices, SiteBrowserSetting } from './browsers.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
+import type { DeleteSiteOptions, DeleteSitePlanView } from './delete-site.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { WhatsNewOffer } from './release-notes.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
@@ -376,6 +377,8 @@ export type MenuCommand =
   | 'site.new'
   | 'site.toggle'
   | 'site.restart'
+  /** Site › Delete Site… (T72): the selected site, or the event's `siteId` (a site's context menu); Remove from Navette… when not set up. */
+  | 'site.delete'
   | 'site.pull'
   | 'site.push'
   | 'site.open'
@@ -527,7 +530,8 @@ export interface NavetteService {
     icon(id: string): Promise<SiteIconView | null>;
     /**
      * Sidebar row context menu: main builds it from a fixed item list (Start / Stop, Add to / Remove from
-     * Favorites, Refresh Site Icon) and shows it natively at the pointer; resolves once shown. A click acts in main.
+     * Favorites, Refresh Site Icon, Delete Site… or Remove from Navette…) and shows it natively at the pointer;
+     * resolves once shown. A click acts in main (Delete Site… sends the `site.delete` command back).
      */
     showMenu(id: string): Promise<void>;
     /** New site: PHP / web server / database choices of the installed DDEV, and the defaults. */
@@ -542,6 +546,16 @@ export interface NavetteService {
      * no environment.
      */
     addSuggestedEnvironments(siteId: string, choice: WpeSuggestionChoice): Promise<Site>;
+    /**
+     * Delete Site / Remove from Navette (T72), read-only: the mode (delete a site set up in Navette, else remove
+     * it from the list only), the steps, the folder, and a safety rule that refuses the delete, computed in main.
+     */
+    deletePlan(id: string): Promise<DeleteSitePlanView>;
+    /**
+     * Queue the delete or the removal (job kind `site.delete`, the site's lock). `confirmName` must be the site's
+     * name; main decides the mode and computes every path again.
+     */
+    delete(id: string, opts: DeleteSiteOptions): Promise<JobSnapshot>;
   };
   import: {
     planLocal(): Promise<LocalImportPlan>;

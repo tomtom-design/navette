@@ -40,6 +40,7 @@ import type {
   WpeApiSettings,
 } from '@navette/core';
 import type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from './ftp-core.js';
+import type { DdevProjectRef } from './delete-guard.js';
 import type { BackendKind } from '../../shared/types.js';
 
 /**
@@ -273,6 +274,37 @@ export interface FtpBackend {
   reset?(): void;
 }
 
+/**
+ * Delete Site (T72): what the delete job needs besides the runtime's start/stop and main's Trash. Real:
+ * node:fs and core's DdevRuntime (`ddev list` / `ddev describe`, a full mysqldump, `ddev delete`). Demo
+ * (`simulated`): never touches the disk, DDEV or the registry: the site is only hidden until the next launch.
+ */
+export interface DeleteSiteBackend {
+  /** Demo: no folder is checked or moved, and the registry is never written (`forget` hides the site). */
+  readonly simulated?: {
+    trash(folder: string, ctx: JobContext): Promise<void>;
+    forget(siteId: string): void;
+    isHidden(siteId: string): boolean;
+  };
+  realpath(p: string): Promise<string>;
+  /** The path itself (not its parents) is a symbolic link. */
+  isSymlink(p: string): Promise<boolean>;
+  /** Size of a regular file; undefined when there is none. */
+  fileSize(p: string): Promise<number | undefined>;
+  /** `<root>/.ddev/navette.json` exists (Navette wrote the DDEV project). */
+  isNavetteProject(root: string): Promise<boolean>;
+  /** Every project DDEV knows (`ddev list`), approots as DDEV reports them. Throws when DDEV does not answer. */
+  projects(): Promise<DdevProjectRef[]>;
+  /** The project `ddev` commands run in the site folder act on (`ddev describe`); undefined when none. */
+  describe(site: Site): Promise<DdevProjectRef | undefined>;
+  /** Full dump of the site's database (every table, routines, triggers) to `file` (.sql.gz). The site must run. */
+  exportDatabase(site: Site, file: string, ctx: JobContext): Promise<void>;
+  /** Remove the DDEV project: containers and database volume (no snapshot: the export is the copy). Files stay. */
+  remove(site: Site, ctx: JobContext): Promise<void>;
+  /** Demo only: forget the hidden sites and simulated exports (screenshot passes). */
+  reset?(): void;
+}
+
 export interface Backends {
   kind: BackendKind;
   runtime: RuntimeBackend;
@@ -292,4 +324,6 @@ export interface Backends {
   sftp?: SftpBackend;
   /** Absent (tests): FTP tests, certificate trust and Keychain writes report FTP_UNAVAILABLE; nothing is called. */
   ftp?: FtpBackend;
+  /** Absent (tests): Delete Site reports DELETE_UNAVAILABLE (Remove from Navette still works); nothing is called. */
+  deleteSite?: DeleteSiteBackend;
 }

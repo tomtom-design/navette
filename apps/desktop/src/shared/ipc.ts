@@ -67,6 +67,8 @@ const METHOD_TABLE = {
   'sites.planNew': true,
   'sites.create': true,
   'sites.addSuggestedEnvironments': true,
+  'sites.deletePlan': true,
+  'sites.delete': true,
   'import.planLocal': true,
   'import.wpeSuggestions': true,
   'import.applyLocal': true,

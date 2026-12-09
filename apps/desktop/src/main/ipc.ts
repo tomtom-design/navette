@@ -245,6 +245,9 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sites.create': z.tuple([IdSchema, NewSiteCreateOptionsSchema.optional()]),
   // "Found on WP Engine › Add": install names of the suggestion; main computes it again and builds the environments.
   'sites.addSuggestedEnvironments': z.tuple([IdSchema, WpeSuggestionChoiceSchema]),
+  // Delete Site / Remove from Navette (T72): the site id and the name as typed; main decides the mode and every path.
+  'sites.deletePlan': id,
+  'sites.delete': z.tuple([IdSchema, z.object({ confirmName: z.string().max(500) }).strict()]),
   'import.planLocal': none,
   'import.wpeSuggestions': none,
   // Choices: install names per Local site, checked against the suggestions of the plan main keeps.

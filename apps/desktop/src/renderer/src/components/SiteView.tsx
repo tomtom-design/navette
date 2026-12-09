@@ -9,6 +9,7 @@ import {
   Gauge,
   Globe,
   Mail,
+  MoreHorizontal,
   Palette,
   Play,
   Plus,
@@ -32,6 +33,7 @@ import {
   openSync,
   openTheme,
   restartRuntime,
+  showSiteMenu,
   siteLinkHandlers,
   siteUrl,
   toggleFavorite,
@@ -51,6 +53,7 @@ export function SiteHeaderToolbar({ site }: { site: Site }) {
   const syncJob = useStore((s) => activeJobForSite(s, site.id, 'sync.'));
   const adoptJob = useStore((s) => activeJobForSite(s, site.id, 'site.adopt'));
   const editJob = useStore((s) => activeJobForSite(s, site.id, 'site.runtime'));
+  const deleteJob = useStore((s) => activeJobForSite(s, site.id, 'site.delete'));
   const setupState = useStore((s) => s.setup[site.id]);
   const notSetUp = setupState !== undefined && setupState !== 'set-up';
   const running = status?.state === 'running';
@@ -83,7 +86,11 @@ export function SiteHeaderToolbar({ site }: { site: Site }) {
         Push
       </Button>
       <div className="mx-1 h-4 w-px bg-sep" />
-      {adoptJob ? (
+      {deleteJob ? (
+        <Button loading className="min-w-[84px]">
+          {deleteJob.meta?.action === 'remove' ? 'Removing…' : 'Deleting…'}
+        </Button>
+      ) : adoptJob ? (
         <Button loading className="min-w-[84px]">
           {adoptJob.meta?.reimport ? 'Re-importing…' : 'Setting Up…'}
         </Button>
@@ -111,6 +118,8 @@ export function SiteHeaderToolbar({ site }: { site: Site }) {
           </Button>
         </>
       )}
+      {/* The site's menu, as on its sidebar row (Start / Stop, Favorites, Delete Site… or Remove from Navette…; T72). */}
+      <IconButton icon={MoreHorizontal} label="Site menu" onClick={() => showSiteMenu(site.id)} data-site-menu />
     </div>
   );
 }

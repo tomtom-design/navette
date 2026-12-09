@@ -38,6 +38,9 @@ export default defineConfig({
         'screenshots.spec.ts',
       ],
     },
+    // delete-site.spec.ts: its own app (it deletes and removes demo sites, T72). delete-ddev.spec.ts: real DDEV,
+    // skipped unless NAVETTE_E2E_DDEV=1 (a throwaway project, its own app on the real engines).
+    { name: 'delete', testMatch: ['delete-site.spec.ts', 'delete-ddev.spec.ts'] },
     { name: 'packaged', testMatch: 'packaged.spec.ts' },
   ],
 });

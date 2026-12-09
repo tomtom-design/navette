@@ -34,6 +34,7 @@ import { nodeExists } from './service/shell.js';
 import { BrowserCatalog, detectBrowsers, fixtureBrowserCatalog, nodeBrowserProbe } from './service/browsers.js';
 import { RECORDED_OPENS_GLOBAL, urlOpeners } from './url-opener.js';
 import { desktopEffects, RECORDED_EFFECTS_GLOBAL } from './desktop-effects.js';
+import { RECORDED_TRASH_GLOBAL, trashAdapter } from './trash.js';
 import { nativeIconImage } from './site-icon-image.js';
 import { NavetteTray } from './tray.js';
 import { restoreWindowState, trackWindowState, WindowStateStore } from './window-state.js';
@@ -397,6 +398,10 @@ async function main(): Promise<void> {
     log: (line) => console.warn(`[navette] ${line}`),
   });
   if (background) (globalThis as Record<string, unknown>)[RECORDED_EFFECTS_GLOBAL] = effects.recorded;
+  // Delete Site (T72): the macOS Trash; a background launch records the call (globalThis.__navetteTrash) and moves
+  // the (already checked) folder into <dataDir>/trash instead.
+  const trash = trashAdapter({ background, real: (folder) => shell.trashItem(folder), dataDir, log: (line) => console.warn(`[navette] ${line}`) });
+  if (background) (globalThis as Record<string, unknown>)[RECORDED_TRASH_GLOBAL] = trash.recorded;
 
   const svc: NavetteServiceHost = createNavetteService({
     dataDir,
@@ -431,6 +436,9 @@ async function main(): Promise<void> {
     browsers: browserCatalog(),
     // Saved job logs' Copy (T70): main writes the log (or the selection the renderer sent).
     clipboard: { writeText: effects.writeClipboard },
+    // Delete Site (T72): the checked site folder to the Trash; its context menu item opens the sheet in the window.
+    trashItem: trash.trashItem,
+    siteCommand: (command, siteId) => sendCommand(command, { siteId }),
     // What's New after an update, a welcome line after a fresh install (T88): launches a person made only.
     whatsNew: offersWhatsNew(launch, process.env),
     onSettings: (s) => {

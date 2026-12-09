@@ -480,6 +480,12 @@ export function openSync(siteId: string, direction: SyncDirection, envId?: strin
   setState({ sheet: { kind: 'sync', siteId, direction, ...(envId ? { envId } : {}) }, quickOpen: false });
 }
 
+/** Delete Site… / Remove from Navette… (T72; main picks which): its sheet, unless another sheet is open. */
+export function openDeleteSite(siteId: string): void {
+  if (getState().sheet) return;
+  setState({ sheet: { kind: 'delete', siteId }, quickOpen: false });
+}
+
 /** Open the Deploy sheet of an environment with code deploy settings (a sheet already open stays). */
 export function openDeploy(siteId: string, envId: string): void {
   if (getState().sheet) return;
@@ -602,6 +608,12 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
       // Check for Updates… (main runs the check): its progress and result show in Settings › General.
       setState({ sheet: { kind: 'settings', tab: 'general' }, quickOpen: false });
       return;
+    case 'site.delete': {
+      // T72: a site's context menu names its site (the selection may be another one); Site › Delete Site… the selected one.
+      const id = target.siteId ?? siteId;
+      if (id && s.sites.some((x) => x.id === id)) openDeleteSite(id);
+      return;
+    }
     case 'release-notes.open':
       openReleaseNotes();
       return;

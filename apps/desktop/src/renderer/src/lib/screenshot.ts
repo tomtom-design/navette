@@ -837,6 +837,26 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(300);
     return found;
   },
+  async 'delete-site'() {
+    reset();
+    // The showcase site (set up, running): the steps listed, its name typed, Delete Site enabled. Never clicked.
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    await openFresh({ kind: 'delete', siteId: site.id });
+    if (!(await waitFor(() => !!document.querySelector('[data-delete-sheet="delete"] ~ [data-delete-plan="ready"] [data-delete-steps]')))) return false;
+    if (!typeInto('Confirmation phrase', site.name)) return false;
+    return waitFor(() => !!document.querySelector<HTMLButtonElement>('[role="dialog"] [data-delete-confirm]:not(:disabled)'));
+  },
+  async 'remove-from-navette'() {
+    reset();
+    // A Local site never set up: Remove from Navette only (its folder is Local's and stays).
+    const site = shotSite('notSetUp');
+    if (!notSetUp(site)) return false;
+    await show(site);
+    await openFresh({ kind: 'delete', siteId: site.id });
+    return waitFor(() => !!document.querySelector('[data-delete-sheet="remove"] ~ [data-delete-plan="ready"] [data-delete-remove="local"]'));
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');

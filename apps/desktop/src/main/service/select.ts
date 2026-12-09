@@ -2,6 +2,7 @@ import { DdevRuntime } from '@navette/core';
 import type { Site } from '@navette/core';
 import type { BackendKind } from '../../shared/types.js';
 import type { Backends } from './backends.js';
+import { DemoDeleteSite } from './demo/delete-site.js';
 import { DemoDeploy } from './demo/deploy.js';
 import { DemoNewSite } from './demo/new-site.js';
 import { DemoRuntimeEdit } from './demo/runtime-edit.js';
@@ -14,6 +15,7 @@ import { DemoSshIdentity } from './demo/ssh-identity.js';
 import { DemoSync } from './demo/sync.js';
 import { DemoWpe } from './demo/wpe.js';
 import { CoreSetupBackend } from './real/adopt.js';
+import { CoreDeleteSiteBackend } from './real/delete-site.js';
 import { CoreDeployBackend } from './real/deploy.js';
 import { CoreNewSiteBackend } from './real/new-site.js';
 import { CoreRuntimeEditBackend } from './real/runtime-edit.js';
@@ -97,6 +99,8 @@ export function createBackends(
         sftp: createRealSftpBackend(),
         // FTP environments: core's read-only connection test, certificate pins (explicit only), Keychain writes (only when the user acts).
         ftp: createRealFtpBackend(),
+        // Delete Site (T72): folder checks, `ddev list` / `describe`, core's full export and `ddev delete`, only when the user deletes.
+        deleteSite: new CoreDeleteSiteBackend(runtime),
       },
     };
   }
@@ -113,6 +117,8 @@ export function createBackends(
   const sftp = new DemoSftp(speed);
   // Simulated FTP servers, certificates and pins (NAVETTE_DEMO_FTP=self-signed | cert-changed); never connects nor runs `security`.
   const ftp = new DemoFtp(speed);
+  // Simulated export and removal; a deleted site is only hidden (never the disk, DDEV or the registry).
+  const deleteSite = new DemoDeleteSite({ listSites: deps.listSites, ...speed });
   return {
     backends: {
       kind: 'demo',
@@ -137,6 +143,7 @@ export function createBackends(
       deploy,
       sftp,
       ftp,
+      deleteSite,
     },
     resetDemo: () => {
       runtime.reset();
@@ -144,6 +151,7 @@ export function createBackends(
       deploy.reset();
       sftp.reset();
       ftp.reset();
+      deleteSite.reset();
       return newSite.reset();
     },
   };

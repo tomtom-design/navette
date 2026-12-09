@@ -13,7 +13,8 @@ import { DemoFtp } from '../src/main/service/demo/ftp.js';
 import { DemoSftp } from '../src/main/service/demo/sftp.js';
 import { DemoSync } from '../src/main/service/demo/sync.js';
 import { DemoWpe } from '../src/main/service/demo/wpe.js';
-import type { DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
+import type { DeleteSiteBackend, DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
+import type { MenuCommand } from '../src/shared/types.js';
 import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
 import type { ShellAdapter } from '../src/main/service/shell.js';
@@ -197,6 +198,10 @@ export async function createTestService(
      * their fixture right after a job never race a log being written into it.
      */
     jobLogs?: { dir?: string; log?: (line: string) => void };
+    /** Delete Site (T72): its backend (default none: Delete Site unavailable, Remove from Navette works), main's Trash and menu command. */
+    deleteSite?: (registry: SiteRegistry) => DeleteSiteBackend;
+    trashItem?: (folder: string) => Promise<void>;
+    siteCommand?: (command: MenuCommand, siteId: string) => void;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -226,6 +231,7 @@ export async function createTestService(
       deploy: opts.deploy ? opts.deploy() : new DemoDeploy({ speed }),
       sftp: opts.sftp ? opts.sftp(sftp) : sftp,
       ftp: opts.ftp ? opts.ftp(ftp) : ftp,
+      ...(opts.deleteSite ? { deleteSite: opts.deleteSite(registry) } : {}),
     },
     shell,
     local: { dataDir: fx.localDir, logsDir: false },
@@ -239,6 +245,8 @@ export async function createTestService(
     ...(opts.browsers ? { browsers: opts.browsers } : {}),
     ...(opts.runtimeClock ? { runtimeClock: opts.runtimeClock } : {}),
     ...(opts.clipboard ? { clipboard: opts.clipboard } : {}),
+    ...(opts.trashItem ? { trashItem: opts.trashItem } : {}),
+    ...(opts.siteCommand ? { siteCommand: opts.siteCommand } : {}),
     jobLogs: opts.jobLogs ?? false,
   });
   return { fx, service, registry, shell, clock, sftp, ftp, runtime };
