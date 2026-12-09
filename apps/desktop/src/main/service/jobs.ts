@@ -1,5 +1,6 @@
 import { JobManager, TERMINAL_JOB_STATUSES } from '@navette/core';
 import type { Job, JobEvent, JobSnapshot, JobTask } from '@navette/core';
+import { RETAINED_FINISHED_JOBS } from '../../shared/site-jobs.js';
 import type { JobsReplay, ServiceEvent } from '../../shared/types.js';
 import type { Emitter } from './emitter.js';
 
@@ -50,7 +51,7 @@ export class JobHub {
     private readonly emitter: Emitter<ServiceEvent>,
     opts: { maxConcurrent?: number; retainFinished?: number } = {},
   ) {
-    this.manager = new JobManager({ maxConcurrent: opts.maxConcurrent ?? 6, retainFinished: opts.retainFinished ?? 100 });
+    this.manager = new JobManager({ maxConcurrent: opts.maxConcurrent ?? 6, retainFinished: opts.retainFinished ?? RETAINED_FINISHED_JOBS });
     this.manager.subscribe((event) => {
       this.emitter.emit({ type: 'job-events', events: [event] });
       if (event.type === 'status') {

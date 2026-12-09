@@ -39,6 +39,7 @@ import type {
   NewSitePlan,
   RuntimeChangePlan,
   RuntimeEndpoint,
+  RuntimeHealth,
   RuntimeSiteStatus,
   Site,
   SyncHistoryEntry,
@@ -73,6 +74,8 @@ import { activeSiteJobs, runtimeToggle } from '../../shared/site-jobs.js';
 import type { RuntimeToggle } from '../../shared/site-jobs.js';
 import { Emitter } from './emitter.js';
 import { JobHub } from './jobs.js';
+import { RefreshThrottle, SharedFetch } from './runtime-refresh.js';
+import { sameValue } from '../../shared/same-value.js';
 import type { JobMeta } from './jobs.js';
 import { LocalData } from './local-data.js';
 import { DEFAULT_SETTINGS, SettingsStore } from './settings.js';
@@ -137,7 +140,12 @@ export interface CreateServiceOptions {
    * list in screenshot mode and background launches. Absent: none detected (site links open in the default browser).
    */
   browsers?: BrowserCatalog;
+  /** Monotonic milliseconds of the runtime states' shared answer and refresh throttle (T68; tests). Default: performance.now. */
+  runtimeClock?: () => number;
 }
+
+/** What made main ask for runtime states and health again (T68): throttled to every 30 s. */
+export type RuntimeRefreshTrigger = 'focus' | 'tray';
 
 /**
  * One item of a native context menu (sidebar rows, site links' "Open in ▸"): an action that runs in main, a
@@ -165,9 +173,24 @@ export interface NavetteServiceHost extends NavetteService {
   readonly hub: JobHub;
   /** Auto-update state machine (main starts it and drives the app menu from its status events). */
   readonly updater: UpdateController;
+  /**
+   * Runtime states and health (T68): `refresh` on window focus or menu-bar open asks again at most every
+   * 30 s (changes reach the renderer and the menu-bar item as events); `invalidate` after the engines
+   * changed behind the service (screenshot mode's demo reset). True when a refresh started.
+   */
+  readonly runtimeStates: { refresh(trigger: RuntimeRefreshTrigger): boolean; invalidate(): void };
 }
 
 const HISTORY_LIMIT = 50;
+
+/**
+ * A fresh state says nothing `known` does not already say: same state, and every detail it has (URL,
+ * PHP…) the same. `raw` (the engine's own record, never shown) is left out.
+ */
+function agreesWith(known: RuntimeSiteStatus, fresh: RuntimeSiteStatus): boolean {
+  const k = known as unknown as Record<string, unknown>;
+  return Object.entries(fresh).every(([key, value]) => key === 'raw' || value === undefined || sameValue(k[key], value));
+}
 
 /** Stands in for the admin password while planning (core requires one; a plan never contains it). */
 const PLAN_PASSWORD_PLACEHOLDER = 'navette-plan-placeholder';
@@ -296,8 +319,63 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     return env;
   };
 
+  /*
+   * Runtime states and health (T68): one request shared by the menu-bar item and the window, reused for
+   * ~2 s; dropped when a site's state is known to change (start/stop/restart, setup, edits, sites-changed).
+   * A fresh answer publishes what changed (`runtime-statuses`, `runtime-health`), so every window and the
+   * menu-bar item follow a Docker started or a site stopped in a terminal.
+   */
+  const runtimeClock = opts.runtimeClock ?? (() => performance.now());
+  const stateAnswer = new SharedFetch<RuntimeStatusMap>({
+    clock: runtimeClock,
+    fetch: async () => {
+      const map = await runtime.statusAll();
+      const out: RuntimeStatusMap = {};
+      for (const site of await registry.listSites()) {
+        const fresh = map.get(site.id) ?? { state: 'missing' };
+        const known = statuses.get(site.id);
+        // `ddev list` knows less than `ddev describe` (DB port…): a known state it agrees with stays as it is.
+        out[site.id] = known && agreesWith(known, fresh) ? known : fresh;
+      }
+      return out;
+    },
+    onFresh: (out) => {
+      const changed: RuntimeStatusMap = {};
+      for (const [id, status] of Object.entries(out)) {
+        if (!sameValue(statuses.get(id), status)) changed[id] = status;
+        statuses.set(id, status);
+      }
+      if (Object.keys(changed).length > 0) events.emit({ type: 'runtime-statuses', statuses: changed });
+    },
+  });
+  let lastHealth: RuntimeHealth | undefined;
+  const healthAnswer = new SharedFetch<RuntimeHealth>({
+    clock: runtimeClock,
+    fetch: () => runtime.health(),
+    onFresh: (health) => {
+      if (sameValue(lastHealth, health)) return;
+      lastHealth = health;
+      events.emit({ type: 'runtime-health', health });
+    },
+  });
+  const refreshThrottle = new RefreshThrottle(runtimeClock);
+  const refreshRuntime = (): void => {
+    void Promise.all([stateAnswer.get(), healthAnswer.get()]).catch(() => undefined);
+  };
+  events.on((e) => {
+    if (e.type === 'sites-changed') stateAnswer.invalidate();
+    // A start, stop or restart ended (whatever its outcome): states and health again, now.
+    else if (e.type === 'job-updated' && e.job.kind.startsWith('runtime.') && !hub.isActive(e.job)) {
+      stateAnswer.invalidate();
+      healthAnswer.invalidate();
+      refreshThrottle.mark();
+      refreshRuntime();
+    }
+  });
+
   const setStatus = (siteId: string, status: RuntimeSiteStatus) => {
     statuses.set(siteId, status);
+    stateAnswer.invalidate();
     events.emit({ type: 'runtime-status', siteId, status });
   };
 
@@ -680,6 +758,17 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     registry,
     hub,
     updater,
+    runtimeStates: {
+      refresh: () => {
+        if (!refreshThrottle.take()) return false;
+        refreshRuntime();
+        return true;
+      },
+      invalidate: () => {
+        stateAnswer.invalidate();
+        healthAnswer.invalidate();
+      },
+    },
     onEvent: (listener) => events.on(listener),
     dispose: () => {
       updater.dispose();
@@ -1026,17 +1115,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     },
 
     runtime: {
-      health: () => runtime.health(),
-      statusAll: async () => {
-        const map = await runtime.statusAll();
-        const out: RuntimeStatusMap = {};
-        for (const site of await registry.listSites()) {
-          const status = map.get(site.id) ?? { state: 'missing' };
-          statuses.set(site.id, status);
-          out[site.id] = status;
-        }
-        return out;
-      },
+      health: () => healthAnswer.get(),
+      // A copy: callers (the menu-bar item) keep and update theirs.
+      statusAll: async () => ({ ...(await stateAnswer.get()) }),
       start: (siteId) => runtimeJob(siteId, 'start'),
       stop: (siteId) => runtimeJob(siteId, 'stop'),
       restart: (siteId) => runtimeJob(siteId, 'restart'),

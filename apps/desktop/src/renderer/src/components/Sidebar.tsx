@@ -1,13 +1,12 @@
 import { Activity, Download, Play, Plus, Search, Settings, Square, X } from 'lucide-react';
-import { useId, useMemo, useRef } from 'react';
+import { memo, useId, useMemo, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
 import { sidebarSections } from '../../../shared/favorites';
-import { activeSiteJobs, runtimeToggle, runtimeToggleName, runtimeToggleTitle } from '../../../shared/site-jobs';
+import { runtimeToggleName, runtimeToggleTitle } from '../../../shared/site-jobs';
 import type { RuntimeToggle } from '../../../shared/site-jobs';
 import type { Site } from '../../../shared/types';
 import { openNewSite, selectSite, showSiteMenu, toggleRuntime } from '../lib/actions';
-import { activeJobForSite, isActive, isBackgroundJob, setState, useStore } from '../lib/store';
-import type { State } from '../lib/store';
+import { activeJobForSite, foregroundJobCount, sameToggle, setState, siteRowState, siteRowToggle, useStore } from '../lib/store';
 import { cx, IconButton, Kbd, Spinner, StatusDot } from './ui';
 import { UpdatePill } from './Updates';
 
@@ -17,12 +16,12 @@ export function Sidebar() {
   const sites = useStore((s) => s.sites);
   const statuses = useStore((s) => s.statuses);
   const setup = useStore((s) => s.setup);
-  const jobs = useStore((s) => s.jobs);
   const search = useStore((s) => s.search);
   const selected = useStore((s) => s.selectedSiteId);
   const activityOpen = useStore((s) => s.activity.open);
   const favoriteIds = useStore((s) => s.settings?.favoriteSites ?? NO_FAVORITES);
-  const runningJobs = useMemo(() => Object.values(jobs).filter((j) => isActive(j) && !isBackgroundJob(j)).length, [jobs]);
+  // A number: log lines and progress never re-render the sidebar (T68).
+  const runningJobs = useStore(foregroundJobCount);
   const listRef = useRef<HTMLDivElement>(null);
 
   // Favorites first (alphabetical), then Running, Sites and Not Set Up (Local sites not copied yet: they cannot start before the setup).
@@ -129,14 +128,6 @@ function Section({ label, sites, selected, notSetUp }: { label: string; sites: S
   );
 }
 
-function rowState(s: State, site: Site): 'running' | 'stopped' | 'busy' | 'error' {
-  if (activeJobForSite(s, site.id, 'runtime.') || activeJobForSite(s, site.id, 'site.adopt') || activeJobForSite(s, site.id, 'site.runtime')) return 'busy';
-  const st = s.statuses[site.id]?.state;
-  if (st === 'running') return 'running';
-  if (st === 'unhealthy') return 'error';
-  return 'stopped';
-}
-
 /**
  * Revealed on hover and on keyboard focus within the row (T57): the row's Start/Stop button, and
  * screenshot mode's staged hover (`data-hover`, a hidden window has no pointer).
@@ -145,17 +136,15 @@ const REVEAL = 'group-hover/row:opacity-100 group-has-focus-visible/row:opacity-
 /** The badge it covers meanwhile. */
 const COVER = 'group-hover/row:opacity-0 group-has-focus-visible/row:opacity-0 group-data-hover/row:opacity-0';
 
-function SiteRow({ site, selected, notSetUp }: { site: Site; selected: boolean; notSetUp?: boolean }) {
-  const state = useStore((s) => rowState(s, site));
+/**
+ * One site row. Its selections are primitives or compared by value, and it is memoized on its props:
+ * it re-renders when its dot, badge or button change, never for log lines or another site's job (T68).
+ */
+const SiteRow = memo(function SiteRow({ site, selected, notSetUp }: { site: Site; selected: boolean; notSetUp?: boolean }) {
+  const state = useStore((s) => siteRowState(s, site.id));
   const syncing = useStore((s) => !!activeJobForSite(s, site.id, 'sync.'));
-  const jobs = useStore((s) => s.jobs);
-  const runtime = useStore((s) => s.statuses[site.id]?.state);
-  const setupState = useStore((s) => s.setup[site.id]);
   const shotHover = useStore((s) => s.shotHoverSiteId === site.id);
-  const toggle = useMemo(
-    () => runtimeToggle({ setup: setupState, state: runtime, jobs: activeSiteJobs(Object.values(jobs), site.id) }),
-    [jobs, runtime, setupState, site.id],
-  );
+  const toggle = useStore((s) => siteRowToggle(s, site.id), sameToggle);
   const needsAttention = site.environments.some((e) => e.host.type === 'wpengine' && !e.host.install);
   return (
     // A row is the site button plus its own Start/Stop button (siblings: a button never nests in another).
@@ -200,7 +189,7 @@ function SiteRow({ site, selected, notSetUp }: { site: Site; selected: boolean; 
       {toggle.kind !== 'none' && <RowRuntimeButton site={site} toggle={toggle} selected={selected} />}
     </div>
   );
-}
+});
 
 /**
  * Start (stopped) or Stop (running) at the row's right edge: the header button's action and job

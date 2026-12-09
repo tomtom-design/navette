@@ -30,7 +30,12 @@ async function staged() {
     home,
   });
   const id = async (role: ShotSiteRole) => (await service.registry.getSite(SHOT_SITES[role]))!.id;
-  return { base, home, dataDir, fixture, service, id, resetDemo: created.resetDemo! };
+  // Like main: the demo reset changes states behind the service, whose shared runtime answer goes too (T68).
+  const resetDemo = async () => {
+    await created.resetDemo!();
+    service.runtimeStates.invalidate();
+  };
+  return { base, home, dataDir, fixture, service, id, resetDemo };
 }
 
 describe('screenshot mode data (synthetic sites)', () => {

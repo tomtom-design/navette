@@ -6,6 +6,12 @@
 import type { SiteSetupState } from './adopt.js';
 import type { JobSnapshot, RuntimeState } from './types.js';
 
+/**
+ * Finished jobs kept (succeeded, failed, cancelled; queued and running ones always stay): main's job
+ * manager drops the oldest beyond this many, and the renderer's store does the same with their logs (T68).
+ */
+export const RETAINED_FINISHED_JOBS = 100;
+
 /** Preview / table-list / WP Engine API lookup / connection-test jobs: shown inline where they were asked for, not as activity (unless they fail). */
 export function isBackgroundJob(job: Pick<JobSnapshot, 'kind'>): boolean {
   return (

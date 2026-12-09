@@ -374,6 +374,10 @@ export type ServiceEvent =
   | { type: 'job-updated'; job: JobSnapshot }
   | { type: 'job-events'; events: JobEvent[] }
   | { type: 'runtime-status'; siteId: string; status: RuntimeSiteStatus }
+  /** States that changed since main last knew them (a fresh `statusAll`: refresh on focus, after a start/stop…; T68). */
+  | { type: 'runtime-statuses'; statuses: RuntimeStatusMap }
+  /** Docker / DDEV health changed (a fresh `health`; T68). */
+  | { type: 'runtime-health'; health: RuntimeHealth }
   | { type: 'sites-changed' }
   | { type: 'history-changed'; siteId: string }
   /** The active theme was detected again (e.g. after a pull replaced the local database). */

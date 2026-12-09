@@ -33,6 +33,9 @@ export class NavetteTray {
       if (e.type === 'runtime-status') {
         this.statuses[e.siteId] = e.status;
         this.render();
+      } else if (e.type === 'runtime-statuses') {
+        Object.assign(this.statuses, e.statuses);
+        this.render();
       } else if (e.type === 'sites-changed') {
         void this.refresh();
       } else if (e.type === 'settings-changed') {
@@ -47,7 +50,13 @@ export class NavetteTray {
         this.render();
       }
     });
+    // About to be opened (pointer over the item, menu shown): states and health again, at most every 30 s (T68).
+    this.tray.on('mouse-enter', () => this.opening());
     void this.refresh();
+  }
+
+  private opening(): void {
+    this.service.runtimeStates.refresh('tray');
   }
 
   async refresh(): Promise<void> {
@@ -135,6 +144,8 @@ export class NavetteTray {
       { type: 'separator' },
       { role: 'quit', label: 'Quit Navette', accelerator: 'CmdOrCtrl+Q' },
     ];
-    this.tray.setContextMenu(Menu.buildFromTemplate(template));
+    const menu = Menu.buildFromTemplate(template);
+    menu.on('menu-will-show', () => this.opening());
+    this.tray.setContextMenu(menu);
   }
 }

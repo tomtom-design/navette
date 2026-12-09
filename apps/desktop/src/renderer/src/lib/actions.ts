@@ -1,12 +1,28 @@
 import { deployModeOf, deployNoun } from '../../../shared/deploy';
 import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
+import { sameValue } from '../../../shared/same-value';
 import { isSyncResult } from '../../../shared/sync-view';
 import type { MenuCommand, ShellTarget, Site, SiteUrlTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
 import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
 import { api, errorMessage, onEvent } from './api';
-import { aboutSheet, activeJobForSite, addJobEvents, getState, isBackgroundJob, isFavorite, isSetUp, jobSummary, setState, siteIconsOn, toast, upsertJob } from './store';
+import {
+  aboutSheet,
+  activeJobForSite,
+  addJobEvents,
+  getState,
+  isBackgroundJob,
+  isFavorite,
+  isSetUp,
+  jobSummary,
+  patchStatuses,
+  replaceStatuses,
+  setState,
+  siteIconsOn,
+  toast,
+  upsertJob,
+} from './store';
 import type { Sheet } from './store';
 
 let booted = false;
@@ -26,7 +42,14 @@ export async function bootstrap(): Promise<void> {
         addJobEvents(e.events);
         break;
       case 'runtime-status':
-        setState((s) => ({ statuses: { ...s.statuses, [e.siteId]: e.status } }));
+        setState((s) => ({ statuses: patchStatuses(s.statuses, { [e.siteId]: e.status }) }));
+        break;
+      // Main asked again (window focus, menu-bar open, a start/stop ended…) and these changed (T68).
+      case 'runtime-statuses':
+        setState((s) => ({ statuses: patchStatuses(s.statuses, e.statuses) }));
+        break;
+      case 'runtime-health':
+        setState({ health: e.health });
         break;
       case 'sites-changed':
         void refreshSites();
@@ -79,8 +102,9 @@ export async function bootstrap(): Promise<void> {
   setState({ info, settings, sites, setup, sitesLoaded: true, jobs, ...(update && !getState().update ? { update } : {}) });
   addJobEvents(replay.events);
   if (sites[0] && !getState().selectedSiteId) selectSite(firstSite(sites).id);
+  // Shared with the menu-bar item's request in main; kept fresh afterwards by runtime-statuses / runtime-health events.
   const [statuses, health] = await Promise.all([api.runtime.statusAll(), api.runtime.health()]);
-  setState({ statuses, health });
+  setState((s) => ({ statuses: replaceStatuses(s.statuses, statuses), health: sameValue(s.health, health) ? s.health : health }));
 }
 
 function firstSite(sites: Site[]): Site {
@@ -94,8 +118,9 @@ export async function refreshSites(): Promise<void> {
     setup,
     selectedSiteId: s.selectedSiteId && sites.some((x) => x.id === s.selectedSiteId) ? s.selectedSiteId : sites[0]?.id,
   }));
+  // Main answers the menu-bar item and every window with one request (T68).
   const statuses = await api.runtime.statusAll();
-  setState({ statuses });
+  setState((s) => ({ statuses: replaceStatuses(s.statuses, statuses) }));
 }
 
 export function selectSite(id: string): void {

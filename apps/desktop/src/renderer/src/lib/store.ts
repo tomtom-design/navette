@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useRef, useSyncExternalStore } from 'react';
 import type {
   AppInfo,
   JobEvent,
@@ -18,8 +18,10 @@ import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { SiteIconView } from '../../../shared/site-icon';
 import type { UpdateStatus } from '../../../shared/updates';
 import type { WpeSiteSuggestionsView } from '../../../shared/wpe-suggest';
+import { sameValue } from '../../../shared/same-value';
 import { describeSyncResult, isSyncResult } from '../../../shared/sync-view';
-import { isBackgroundJob } from '../../../shared/site-jobs';
+import { activeSiteJobs, isBackgroundJob, RETAINED_FINISHED_JOBS, runtimeToggle } from '../../../shared/site-jobs';
+import type { RuntimeToggle } from '../../../shared/site-jobs';
 
 export type Sheet =
   | { kind: 'sync'; siteId: string; direction: SyncDirection; envId?: string; autoPreview?: boolean }
@@ -67,8 +69,12 @@ export interface State {
   statuses: Record<string, RuntimeSiteStatus>;
   /** Setup state per site ("Not set up" until copied from Local). Missing while unknown. */
   setup: SetupStateMap;
+  /**
+   * Jobs main still keeps (at most RETAINED_FINISHED_JOBS finished ones). Log lines never replace this
+   * map nor a job in it: only status and progress events do (T68).
+   */
   jobs: Record<string, JobSnapshot>;
-  /** Events per job, ordered by seq. */
+  /** Events per job, ordered by seq: a batch replaces the lists of the jobs it touched, never the others. */
   jobEvents: Record<string, JobEvent[]>;
   history: Record<string, SyncHistoryItem[]>;
   /** GitHub Actions runs of the site's git-deployed environments (Recent Syncs), loaded on demand. */
@@ -153,68 +159,162 @@ function subscribe(l: () => void): () => void {
   return () => listeners.delete(l);
 }
 
-/** Select a slice; the selector must return state references or primitives (no new objects). */
-export function useStore<T>(selector: (s: State) => T): T {
-  return useSyncExternalStore(
-    subscribe,
-    () => selector(state),
-    () => selector(state),
-  );
+/**
+ * Select a slice. The selector returns state references or primitives; one that derives a new object
+ * each time passes `isEqual`, and the component re-renders only when that says the value changed.
+ */
+export function useStore<T>(selector: (s: State) => T, isEqual?: (a: T, b: T) => boolean): T {
+  const last = useRef<Snapshot<T> | undefined>(undefined);
+  const get = () => (last.current = keepIfEqual(last.current, selector(state), isEqual)).value;
+  return useSyncExternalStore(subscribe, get, get);
+}
+
+export interface Snapshot<T> {
+  readonly value: T;
+}
+
+/** What useStore hands React: `prev` itself while `isEqual` finds nothing changed (React re-renders on a new snapshot only). */
+export function keepIfEqual<T>(prev: Snapshot<T> | undefined, next: T, isEqual?: (a: T, b: T) => boolean): Snapshot<T> {
+  if (prev && (Object.is(prev.value, next) || (isEqual?.(prev.value, next) ?? false))) return prev;
+  return { value: next };
 }
 
 // ---------------------------------------------------------------------------
 // Reducers for pushed events
 // ---------------------------------------------------------------------------
 
+/**
+ * Finished jobs evicted (main dropped them too): a late event or snapshot of one is ignored, so its log
+ * never comes back. Bounded: the oldest ids are forgotten first.
+ */
+const evicted = new Set<string>();
+const MAX_EVICTED_IDS = 4 * RETAINED_FINISHED_JOBS;
+
+function rememberEvicted(id: string): void {
+  evicted.add(id);
+  for (const old of evicted) {
+    if (evicted.size <= MAX_EVICTED_IDS) break;
+    evicted.delete(old);
+  }
+}
+
+/**
+ * Keep at most `max` finished jobs (like main's job manager), with their events: the ones that ended
+ * first go (a job that just ended always stays). Returns the same maps when nothing goes.
+ */
+export function pruneFinishedJobs(
+  maps: Pick<State, 'jobs' | 'jobEvents'>,
+  max = RETAINED_FINISHED_JOBS,
+): Pick<State, 'jobs' | 'jobEvents'> {
+  const finished = Object.values(maps.jobs).filter((j) => !isActive(j));
+  const excess = finished.length - max;
+  if (excess <= 0) return maps;
+  const endedAt = (j: JobSnapshot) => j.endedAt ?? j.createdAt;
+  finished.sort((a, b) => endedAt(a) - endedAt(b) || a.createdAt - b.createdAt);
+  const jobs = { ...maps.jobs };
+  const jobEvents = { ...maps.jobEvents };
+  for (const job of finished.slice(0, excess)) {
+    delete jobs[job.id];
+    delete jobEvents[job.id];
+    rememberEvicted(job.id);
+  }
+  return { jobs, jobEvents };
+}
+
 export function upsertJob(job: JobSnapshot): void {
+  if (evicted.has(job.id)) return;
   setState((s) => {
     const prev = s.jobs[job.id];
     // Never let an older snapshot overwrite a newer one.
     if (prev && prev.lastSeq > job.lastSeq) return {};
-    return { jobs: { ...s.jobs, [job.id]: job } };
+    const next = { jobs: { ...s.jobs, [job.id]: job }, jobEvents: s.jobEvents };
+    return isActive(job) ? next : pruneFinishedJobs(next);
   });
 }
 
+const NO_EVENTS: JobEvent[] = [];
+
+/**
+ * Append a batch of pushed (or replayed) events. Only the lists of the jobs in the batch are replaced;
+ * the job map and its snapshots change only for status and progress events, so a burst of log lines
+ * re-renders the log being shown and nothing else (T68).
+ */
 export function addJobEvents(events: JobEvent[]): void {
   if (events.length === 0) return;
   setState((s) => {
     const jobEvents = { ...s.jobEvents };
-    const jobs = { ...s.jobs };
-    for (const e of events) {
-      const list = jobEvents[e.jobId] ?? [];
-      const last = list[list.length - 1];
-      if (last && e.seq <= last.seq) {
-        if (list.some((x) => x.seq === e.seq)) continue; // duplicate from replay
-        const merged = [...list, e].sort((a, b) => a.seq - b.seq);
-        jobEvents[e.jobId] = merged;
-      } else {
-        const next = list.length >= MAX_EVENTS_PER_JOB ? list.slice(-MAX_EVENTS_PER_JOB + 1) : list.slice();
-        next.push(e);
-        jobEvents[e.jobId] = next;
+    let jobs = s.jobs;
+    let ended = false;
+    /** Lists copied in this batch (appended to in place afterwards). */
+    const owned = new Set<string>();
+    const own = (jobId: string): JobEvent[] => {
+      if (!owned.has(jobId)) {
+        jobEvents[jobId] = (jobEvents[jobId] ?? NO_EVENTS).slice();
+        owned.add(jobId);
       }
+      return jobEvents[jobId]!;
+    };
+    for (const e of events) {
+      if (evicted.has(e.jobId)) continue;
+      const current = jobEvents[e.jobId] ?? NO_EVENTS;
+      const last = current[current.length - 1];
+      if (last && e.seq <= last.seq) {
+        if (current.some((x) => x.seq === e.seq)) continue; // duplicate from replay
+        const list = own(e.jobId);
+        list.push(e);
+        list.sort((a, b) => a.seq - b.seq);
+      } else {
+        own(e.jobId).push(e);
+      }
+      if (e.type !== 'status' && e.type !== 'progress') continue;
       const job = jobs[e.jobId];
-      if (job) {
-        if (e.type === 'status') {
-          jobs[e.jobId] = {
-            ...job,
-            status: e.status,
-            lastSeq: Math.max(job.lastSeq, e.seq),
-            ...(e.status === 'running' && !job.startedAt ? { startedAt: e.ts } : {}),
-            ...(e.status !== 'running' && e.status !== 'queued' ? { endedAt: e.ts } : {}),
-            ...(e.error ? { error: e.error } : {}),
-            ...(e.result !== undefined ? { result: e.result } : {}),
-          };
-        } else if (e.type === 'progress') {
-          const progress: JobSnapshot['progress'] = { current: e.current };
-          if (e.total !== undefined) progress.total = e.total;
-          if (e.unit) progress.unit = e.unit;
-          if (e.message) progress.message = e.message;
-          jobs[e.jobId] = { ...job, progress, lastSeq: Math.max(job.lastSeq, e.seq) };
-        }
+      if (!job) continue;
+      if (jobs === s.jobs) jobs = { ...s.jobs };
+      if (e.type === 'status') {
+        jobs[e.jobId] = {
+          ...job,
+          status: e.status,
+          lastSeq: Math.max(job.lastSeq, e.seq),
+          ...(e.status === 'running' && !job.startedAt ? { startedAt: e.ts } : {}),
+          ...(e.status !== 'running' && e.status !== 'queued' ? { endedAt: e.ts } : {}),
+          ...(e.error ? { error: e.error } : {}),
+          ...(e.result !== undefined ? { result: e.result } : {}),
+        };
+        if (e.status !== 'running' && e.status !== 'queued') ended = true;
+      } else {
+        const progress: JobSnapshot['progress'] = { current: e.current };
+        if (e.total !== undefined) progress.total = e.total;
+        if (e.unit) progress.unit = e.unit;
+        if (e.message) progress.message = e.message;
+        jobs[e.jobId] = { ...job, progress, lastSeq: Math.max(job.lastSeq, e.seq) };
       }
     }
-    return { jobEvents, jobs };
+    for (const id of owned) {
+      const list = jobEvents[id]!;
+      if (list.length > MAX_EVENTS_PER_JOB) jobEvents[id] = list.slice(-MAX_EVENTS_PER_JOB);
+    }
+    return ended ? pruneFinishedJobs({ jobs, jobEvents }) : { jobs, jobEvents };
   });
+}
+
+/** `prev` with `patch` applied; `prev` itself when every state in `patch` is already there (nothing re-renders). */
+export function patchStatuses(prev: State['statuses'], patch: State['statuses']): State['statuses'] {
+  let next: State['statuses'] | undefined;
+  for (const [id, status] of Object.entries(patch)) {
+    if (sameValue(prev[id], status)) continue;
+    next ??= { ...prev };
+    next[id] = status;
+  }
+  return next ?? prev;
+}
+
+/** A full `statusAll` answer, keeping the objects of states that did not change (and `prev` itself when none did). */
+export function replaceStatuses(prev: State['statuses'], all: State['statuses']): State['statuses'] {
+  const ids = Object.keys(all);
+  if (ids.length === Object.keys(prev).length && ids.every((id) => id in prev && sameValue(prev[id], all[id]))) return prev;
+  const next: State['statuses'] = {};
+  for (const id of ids) next[id] = prev[id] && sameValue(prev[id], all[id]) ? prev[id] : all[id]!;
+  return next;
 }
 
 let toastId = 0;
@@ -305,14 +405,64 @@ export function ftpOn(s: Pick<State, 'info'>): boolean {
   return s.info?.experimentalFtp === true;
 }
 
+/** Queued and running jobs per site, built once per job map (log lines keep the map: no rebuild). */
+const activeBySite = new WeakMap<State['jobs'], Map<string, JobSnapshot[]>>();
+
+function activeJobsOf(jobs: State['jobs'], siteId: string): readonly JobSnapshot[] {
+  let index = activeBySite.get(jobs);
+  if (!index) {
+    index = new Map();
+    for (const job of Object.values(jobs)) {
+      const id = job.meta?.siteId;
+      if (typeof id !== 'string' || !isActive(job)) continue;
+      const list = index.get(id);
+      if (list) list.push(job);
+      else index.set(id, [job]);
+    }
+    activeBySite.set(jobs, index);
+  }
+  return index.get(siteId) ?? NO_JOBS;
+}
+
+const NO_JOBS: JobSnapshot[] = [];
+
 /** The running/queued job touching a site, if any (runtime jobs first). */
 export function activeJobForSite(s: State, siteId: string, kindPrefix?: string): JobSnapshot | undefined {
   let found: JobSnapshot | undefined;
-  for (const job of Object.values(s.jobs)) {
-    if (!isActive(job) || job.meta?.siteId !== siteId) continue;
+  for (const job of activeJobsOf(s.jobs, siteId)) {
     if (kindPrefix && !job.kind.startsWith(kindPrefix)) continue;
     if (isBackgroundJob(job)) continue;
     if (!found || job.createdAt > found.createdAt) found = job;
   }
   return found;
+}
+
+/** Queued and running foreground jobs (the Activity button's badge). */
+export function foregroundJobCount(s: Pick<State, 'jobs'>): number {
+  let n = 0;
+  for (const job of Object.values(s.jobs)) if (isActive(job) && !isBackgroundJob(job)) n++;
+  return n;
+}
+
+export type SiteRowState = 'running' | 'stopped' | 'busy' | 'error';
+
+/** A sidebar row's dot: busy while the site starts, stops, is set up or edited; else its runtime state. */
+export function siteRowState(s: State, siteId: string): SiteRowState {
+  if (activeJobForSite(s, siteId, 'runtime.') || activeJobForSite(s, siteId, 'site.adopt') || activeJobForSite(s, siteId, 'site.runtime')) return 'busy';
+  const st = s.statuses[siteId]?.state;
+  if (st === 'running') return 'running';
+  if (st === 'unhealthy') return 'error';
+  return 'stopped';
+}
+
+/** A sidebar row's Start/Stop button (a new object each time: compare with `sameToggle`). */
+export function siteRowToggle(s: State, siteId: string): RuntimeToggle {
+  return runtimeToggle({ setup: s.setup[siteId], state: s.statuses[siteId]?.state, jobs: activeSiteJobs(activeJobsOf(s.jobs, siteId), siteId) });
+}
+
+/** Same button: kind, verb and blocking job title (what the row shows). */
+export function sameToggle(a: RuntimeToggle, b: RuntimeToggle): boolean {
+  if (a.kind === 'none' || b.kind === 'none') return a.kind === b.kind;
+  if (a.kind === 'busy' || b.kind === 'busy') return a.kind === 'busy' && b.kind === 'busy' && a.verb === b.verb;
+  return a.kind === b.kind && a.blockedBy === b.blockedBy;
 }

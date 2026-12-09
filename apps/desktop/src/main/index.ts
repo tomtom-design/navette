@@ -341,7 +341,14 @@ async function main(): Promise<void> {
   });
   const { backends, warning } = created;
   if (warning) console.warn(`[navette] ${warning}`);
-  if (screenshotDir) resetDemo = created.resetDemo;
+  const demoReset = created.resetDemo;
+  if (screenshotDir && demoReset) {
+    resetDemo = async () => {
+      await demoReset();
+      // The demo engines changed behind the service: its shared runtime answer goes too (T68).
+      svc.runtimeStates.invalidate();
+    };
+  }
 
   // Auto-update: only a release build a person launched (never unpackaged, demo, screenshot or
   // background launches). A disabled launch never loads electron-updater, so it never reaches the network.
@@ -523,6 +530,11 @@ async function main(): Promise<void> {
   });
   app.on('second-instance', () => {
     showWindow();
+  });
+  // Back in the window: runtime states and health again, at most every 30 s (a Docker started or a site
+  // stopped in a terminal meanwhile); changes reach the renderer as events (T68).
+  app.on('browser-window-focus', () => {
+    svc.runtimeStates.refresh('focus');
   });
 }
 

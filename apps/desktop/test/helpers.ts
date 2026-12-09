@@ -133,6 +133,8 @@ export interface ServiceFixture {
   sftp: DemoSftp;
   /** The demo FTP backend (default): its certificates, pins and Keychain items. */
   ftp: DemoFtp;
+  /** The demo runtime: spy on it, or change a state behind the service (a `ddev stop` in a terminal). */
+  runtime: DemoRuntime;
 }
 
 /** Service wired to the demo backend at speed 0 (instant) over a temp registry. */
@@ -171,6 +173,8 @@ export async function createTestService(
     siteIconFs?: IconFs;
     /** NAVETTE_EXPERIMENTAL_FTP (T63): default off, as shipped; the FTP tests turn it on. */
     experimentalFtp?: boolean;
+    /** Monotonic clock of the runtime states' shared answer and refresh throttle (T68). Default: performance.now. */
+    runtimeClock?: () => number;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -211,8 +215,9 @@ export async function createTestService(
     ...(opts.siteIconImage ? { siteIconImage: opts.siteIconImage } : {}),
     ...(opts.siteIconFs ? { siteIconFs: opts.siteIconFs } : {}),
     ...(opts.browsers ? { browsers: opts.browsers } : {}),
+    ...(opts.runtimeClock ? { runtimeClock: opts.runtimeClock } : {}),
   });
-  return { fx, service, registry, shell, clock, sftp, ftp };
+  return { fx, service, registry, shell, clock, sftp, ftp, runtime };
 }
 
 export function wpeEnv(id: string, name: string, install?: string, extra: Partial<Site['environments'][number]> = {}): Site['environments'][number] {
