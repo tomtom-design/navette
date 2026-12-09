@@ -429,6 +429,7 @@ describe('error mapping', () => {
     'FTP_UNSAFE_ROOT',
     'FTP_DISCONNECTED',
     'FTP_LIST_UNSUPPORTED',
+    'FTP_LIST_FAILED',
   ];
 
   it('every FTP code has a plain title and fix (never the raw code); bridge and secret codes name FTP', () => {

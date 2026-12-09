@@ -285,6 +285,11 @@ export function ftpProblem(code: string | undefined, source?: SftpSecretMode): S
         title: 'Navette can’t read this server’s file lists',
         fix: 'The FTP server answers neither MLSD nor a listing format Navette understands. Ask your host whether MLSD can be turned on.',
       };
+    case 'FTP_LIST_FAILED':
+      return {
+        title: 'The server couldn’t list a folder completely',
+        fix: 'Navette stopped before changing anything. Try again; if it keeps happening, ask your host whether the FTP server limits long listings.',
+      };
     default:
       return remoteCommonProblem(code, source, 'FTP');
   }
