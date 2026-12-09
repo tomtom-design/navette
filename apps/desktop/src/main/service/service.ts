@@ -92,13 +92,15 @@ import type { WpeSuggestStatus } from '../../shared/wpe-suggest.js';
 import { assertNoEnvironments, selectedImportItems, suggestedEnvironments } from './wpe-suggest.js';
 import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
 import { assertFtpEnvironment, FtpEnvironments, navetteFtpAccounts } from './ftp.js';
+import { FTP_DISABLED_CODE, FTP_DISABLED_MESSAGE } from '../../shared/ftp.js';
 
 export interface CreateServiceOptions {
   dataDir: string;
   backends: Backends;
   shell: ShellAdapter;
   local: { dataDir: string; logsDir: string | false };
-  app: Omit<AppInfo, 'backend' | 'dataDir' | 'registryPath' | 'localDataDir'>;
+  /** `experimentalFtp` absent: off (FTP hidden and refused, as shipped; T63). */
+  app: Omit<AppInfo, 'backend' | 'dataDir' | 'registryPath' | 'localDataDir' | 'experimentalFtp'> & { experimentalFtp?: boolean };
   /** Called after settings change (main applies the theme). */
   onSettings?: (s: Awaited<ReturnType<SettingsStore['get']>>) => void;
   now?: () => number;
@@ -221,6 +223,19 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const sftp = new SftpEnvironments({ dataDir: opts.dataDir, kind: opts.backends.kind, hub, backend: opts.backends.sftp, now });
   /** FTP environments: connection test, certificate trust (explicit pins only), Keychain passwords (values only ever in main). */
   const ftp = new FtpEnvironments({ dataDir: opts.dataDir, kind: opts.backends.kind, hub, backend: opts.backends.ftp, now });
+  /**
+   * v0.1.4 ships without FTP (T63): unless main was launched with NAVETTE_EXPERIMENTAL_FTP=1, every FTP call
+   * (test, trust, Keychain write), sync, deploy, new site, or edit of an FTP environment is refused here,
+   * whatever the renderer shows. Removing an FTP environment stays allowed: nothing already saved is lost.
+   */
+  const experimentalFtp = opts.app.experimentalFtp === true;
+  const refuseFtp = (host: { type: string } | undefined): void => {
+    if (!experimentalFtp && host?.type === 'ftp') throw new NavetteError(FTP_DISABLED_CODE, FTP_DISABLED_MESSAGE);
+  };
+  const ftpCall = <T>(run: () => Promise<T>): Promise<T> => {
+    if (!experimentalFtp) return Promise.reject(new NavetteError(FTP_DISABLED_CODE, FTP_DISABLED_MESSAGE));
+    return run();
+  };
   /** Last active-theme detection per site (the buttons reuse it for a while instead of asking WordPress again). */
   const themes = new Map<string, { theme: ActiveTheme | undefined; at: number }>();
   const THEME_REUSE_MS = 2 * 60_000;
@@ -258,9 +273,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     }
   };
 
+  /** The environment a sync or deploy runs against (previews, tables, runs); an FTP one only with the FTP flag. */
   const requireEnv = (site: Site, envId: string): Environment => {
     const env = site.environments.find((e) => e.id === envId);
     if (!env) throw new NavetteError('ENV_NOT_FOUND', `${site.name} has no environment "${envId}"`);
+    refuseFtp(env.host);
     return env;
   };
 
@@ -640,6 +657,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       info: () =>
         Promise.resolve({
           ...opts.app,
+          experimentalFtp,
           backend: opts.backends.kind,
           dataDir: opts.dataDir,
           registryPath: registry.filePath,
@@ -731,13 +749,14 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         return sftp.trust(await requireSite(siteId), target);
       },
       saveSftpPassword: (input) => sftp.savePassword(input),
-      testFtp: async (siteId, draft, testOpts = {}) => ftp.test(await requireSite(siteId), draft, testOpts),
-      trustFtpCertificate: async (siteId, target, trustOpts) => {
-        // IPC requires the flag; the service checks it too (other callers: CLI-like tests).
-        if (trustOpts?.confirmed !== true) throw new NavetteError('CONFIRMATION_REQUIRED', 'Confirm that you trust this certificate first.');
-        return ftp.trust(await requireSite(siteId), target);
-      },
-      saveFtpPassword: (input) => ftp.savePassword(input),
+      testFtp: (siteId, draft, testOpts = {}) => ftpCall(async () => ftp.test(await requireSite(siteId), draft, testOpts)),
+      trustFtpCertificate: (siteId, target, trustOpts) =>
+        ftpCall(async () => {
+          // IPC requires the flag; the service checks it too (other callers: CLI-like tests).
+          if (trustOpts?.confirmed !== true) throw new NavetteError('CONFIRMATION_REQUIRED', 'Confirm that you trust this certificate first.');
+          return ftp.trust(await requireSite(siteId), target);
+        }),
+      saveFtpPassword: (input) => ftpCall(() => ftp.savePassword(input)),
     },
 
     sites: {
@@ -749,6 +768,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         // SFTP and FTP hosts: https public URL, safe root, plain FTP only opted in and unprotected, a password
         // reference main can vouch for (before anything is written).
         for (const { env, before } of storedEnvironments(site, patch)) {
+          // FTP off: no FTP environment added, edited or made from another one (removing one stays allowed).
+          refuseFtp(env.host);
+          refuseFtp(before?.host);
           assertSftpEnvironment(env, before);
           assertFtpEnvironment(env, before);
         }
@@ -813,6 +835,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       },
 
       planNew: async (draft) => {
+        if (draft.source.kind === 'environment') refuseFtp(draft.source.environment.host);
         const backend = newSiteBackend();
         const root = await sitesRoot();
         const plan = await backend.plan(newSiteInput(draft, PLAN_PASSWORD_PLACEHOLDER), { sitesRoot: root, registry });

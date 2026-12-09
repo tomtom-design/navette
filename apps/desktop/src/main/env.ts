@@ -13,3 +13,11 @@ export function withToolPaths(current: string | undefined): string {
   for (const dir of TOOL_PATHS) if (!parts.includes(dir)) parts.push(dir);
   return parts.join(path.delimiter);
 }
+
+/** Developer flag: FTP environments in the app (v0.1.4 ships without them, T63). Read once at launch. */
+export const NAVETTE_EXPERIMENTAL_FTP_ENV = 'NAVETTE_EXPERIMENTAL_FTP';
+
+/** True only for NAVETTE_EXPERIMENTAL_FTP=1 (or true / yes / on); unset or anything else: FTP stays hidden. */
+export function experimentalFtpFromEnv(env: NodeJS.ProcessEnv): boolean {
+  return ['1', 'true', 'yes', 'on'].includes(env[NAVETTE_EXPERIMENTAL_FTP_ENV]?.trim().toLowerCase() ?? '');
+}

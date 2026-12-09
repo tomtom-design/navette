@@ -2,19 +2,19 @@ import { ChevronDown, ChevronRight, GitBranch, Lock, Plus, Trash2 } from 'lucide
 import { useEffect, useMemo, useState } from 'react';
 import { candidatesFor, codeDeployOf, codeDeployProblem, codeLabel, draftOf, sameCodeDeploy } from '../../../shared/deploy';
 import type { CodeDeployCandidate, CodeDeployDetection, CodeDeployDraft } from '../../../shared/deploy';
-import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem } from '../../../shared/ftp';
+import { certificateDetailsOf, FTP_DISABLED_MESSAGE, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpLocked, ftpPort, ftpProblem, ftpSecurityLabel } from '../../../shared/ftp';
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
 import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
 import type { SftpDraft, SftpSecretMode } from '../../../shared/sftp';
 import { siteUrlPrefill } from '../../../shared/site-url';
 import { sshIdentityOf, withSshIdentity } from '../../../shared/ssh-identity';
 import type { EnvSshIdentity, SshIdentityMode } from '../../../shared/ssh-identity';
-import type { EnvironmentInput, Host } from '../../../shared/types';
+import type { Environment, EnvironmentInput, Host, Site } from '../../../shared/types';
 import { installFill } from '../../../shared/wpe-install-list';
 import type { InstallListContext } from '../../../shared/wpe-install-list';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { capitalize } from '../lib/format';
-import { setState, toast, useStore } from '../lib/store';
+import { ftpOn, setState, toast, useStore } from '../lib/store';
 import { CertificateTrust, FtpTestResult } from './FtpParts';
 import type { FtpTestOutcome } from './FtpParts';
 import { HostKeyChanged, PasswordField, SftpTestResult } from './SftpParts';
@@ -37,9 +37,22 @@ function isUrl(v: string): boolean {
   }
 }
 
-/** `findInstall`: open with the WP Engine install list shown (the card's "Find on WP Engine…"). */
-export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: string; envId?: string; findInstall?: boolean }) {
+/**
+ * `findInstall`: open with the WP Engine install list shown (the card's "Find on WP Engine…"). An FTP
+ * environment while FTP is off (T63) opens read-only: its settings as saved, and Remove.
+ */
+export function EnvironmentSheet(props: { siteId: string; envId?: string; findInstall?: boolean }) {
+  const site = useStore((s) => s.sites.find((x) => x.id === props.siteId));
+  const existing = site?.environments.find((e) => e.id === props.envId);
+  const locked = useStore((s) => ftpLocked(existing, ftpOn(s)));
+  if (site && existing && locked) return <FtpUnavailableSheet site={site} env={existing} />;
+  return <EnvironmentEditor {...props} />;
+}
+
+function EnvironmentEditor({ siteId, envId, findInstall }: { siteId: string; envId?: string; findInstall?: boolean }) {
   const site = useStore((s) => s.sites.find((x) => x.id === siteId));
+  /** FTP is offered only when main was launched with NAVETTE_EXPERIMENTAL_FTP=1 (T63). */
+  const ftpEnabled = useStore(ftpOn);
   const existing = site?.environments.find((e) => e.id === envId);
   const hints = useStore((s) => s.hints[siteId]);
   const wpePrimaryDomains = useStore((s) => s.wpePrimaryDomains[siteId]);
@@ -404,7 +417,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
               { value: 'wpengine', label: 'WP Engine' },
               { value: 'ssh', label: 'SSH + WP-CLI' },
               { value: 'sftp', label: 'SFTP only' },
-              { value: 'ftp', label: 'FTP' },
+              ...(ftpEnabled ? [{ value: 'ftp' as const, label: 'FTP' }] : []),
             ]}
           />
         </FormRow>
@@ -753,6 +766,80 @@ function CodeDeploySection({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * An FTP environment saved by a build with FTP, opened while FTP is off (T63): its settings as saved,
+ * read-only, and Remove Environment (main refuses any other change to it).
+ */
+function FtpUnavailableSheet({ site, env }: { site: Site; env: Environment }) {
+  const close = () => setState({ sheet: undefined });
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [error, setError] = useState<string>();
+  const host = ftpHostOf(env.host);
+  const remove = async () => {
+    try {
+      await api.sites.update(site.id, { removeEnvironments: [env.id] });
+      toast({ kind: 'success', title: `${capitalize(env.name)} removed` }, 2200);
+      close();
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+  const rows: Array<[string, string | undefined]> = host
+    ? [
+        ['Host', `${ftpSecurityLabel(host.security)} · ${host.host}:${ftpPort(host)}`],
+        ['User', host.user],
+        ['WordPress root', host.root],
+        ['Public URL', host.publicUrl],
+        ['Site URL', env.url],
+      ]
+    : [];
+  return (
+    <Sheet onClose={close} width={560} label="Edit environment">
+      <div className="flex shrink-0 items-center gap-3 border-b border-sep px-5 py-3.5">
+        <div className="min-w-0 flex-1">
+          <div className="text-[15px] font-semibold">Edit {capitalize(env.name)}</div>
+          <div className="text-[12px] text-fg-2">{site.name}</div>
+        </div>
+        <CloseButton onClick={close} />
+      </div>
+      <div className="scroll-thin min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4" data-ftp-locked>
+        <Banner level="info" message={`${FTP_DISABLED_MESSAGE} This environment is kept as it was saved: you can only remove it here.`} />
+        {rows.map(([label, value]) =>
+          value ? (
+            <FormRow key={label} label={label}>
+              <div className="selectable pt-[5px] font-mono text-[12px] break-all text-fg">{value}</div>
+            </FormRow>
+          ) : null,
+        )}
+        {error && <Banner level="danger" message={error} />}
+      </div>
+      <SheetFooter
+        left={
+          confirmDelete ? (
+            <span className="inline-flex items-center gap-2">
+              Remove {env.name}?
+              <Button size="sm" variant="danger" onClick={() => void remove()}>
+                Remove
+              </Button>
+              <Button size="sm" onClick={() => setConfirmDelete(false)}>
+                Keep
+              </Button>
+            </span>
+          ) : (
+            <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setConfirmDelete(true)} className="text-red">
+              Remove Environment
+            </Button>
+          )
+        }
+      >
+        <Button size="lg" onClick={close}>
+          Close
+        </Button>
+      </SheetFooter>
+    </Sheet>
   );
 }
 

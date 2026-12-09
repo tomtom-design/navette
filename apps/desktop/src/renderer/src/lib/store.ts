@@ -300,6 +300,11 @@ export function siteIconsOn(s: Pick<State, 'settings'>): boolean {
   return s.settings?.showSiteIcons ?? true;
 }
 
+/** FTP environments offered (main launched with NAVETTE_EXPERIMENTAL_FTP=1, T63). Off until app info says otherwise. */
+export function ftpOn(s: Pick<State, 'info'>): boolean {
+  return s.info?.experimentalFtp === true;
+}
+
 /** The running/queued job touching a site, if any (runtime jobs first). */
 export function activeJobForSite(s: State, siteId: string, kindPrefix?: string): JobSnapshot | undefined {
   let found: JobSnapshot | undefined;

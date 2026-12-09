@@ -13,13 +13,16 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { nativeTheme } from 'electron';
 import type { BrowserWindow } from 'electron';
-import { SCREENSHOT_SCENES } from '../shared/screenshots.js';
+import { FTP_SCENES, stagedScenes } from '../shared/screenshots.js';
 import type { ScreenshotScene } from '../shared/screenshots.js';
 
-/** `NAVETTE_SCREENSHOT_ONLY=runtime-,site` stages only the scenes whose name starts with one of these (iteration). */
-function selectedScenes(): Array<[number, ScreenshotScene]> {
+/**
+ * `NAVETTE_SCREENSHOT_ONLY=runtime-,site` stages only the scenes whose name starts with one of these (iteration).
+ * FTP scenes only with NAVETTE_EXPERIMENTAL_FTP=1 (T63).
+ */
+function selectedScenes(experimentalFtp: boolean): Array<[number, ScreenshotScene]> {
   const only = process.env.NAVETTE_SCREENSHOT_ONLY?.split(',').map((x) => x.trim()).filter(Boolean);
-  return [...SCREENSHOT_SCENES.entries()].filter(([, scene]) => !only?.length || only.some((prefix) => scene.startsWith(prefix)));
+  return stagedScenes({ experimentalFtp, only });
 }
 
 const THEMES = ['light', 'dark'] as const;
@@ -85,9 +88,10 @@ export async function runScreenshots(
   win: BrowserWindow,
   dir: string,
   log: (m: string) => void,
-  opts: { beforePass?: (() => void | Promise<void>) | undefined } = {},
+  opts: { beforePass?: (() => void | Promise<void>) | undefined; experimentalFtp?: boolean } = {},
 ): Promise<ScreenshotRun> {
   await mkdir(dir, { recursive: true });
+  if (!opts.experimentalFtp) log(`FTP scenes skipped (${[...FTP_SCENES].join(', ')}): launch with NAVETTE_EXPERIMENTAL_FTP=1 to stage them`);
   const files: string[] = [];
   const notReady: string[] = [];
   let total = 0;
@@ -95,7 +99,7 @@ export async function runScreenshots(
     await opts.beforePass?.();
     nativeTheme.themeSource = theme;
     await delay(300);
-    for (const [i, scene] of selectedScenes()) {
+    for (const [i, scene] of selectedScenes(opts.experimentalFtp === true)) {
       total++;
       const restoreEnv = withSceneEnv(SCENE_ENV[scene]);
       // Bounded: a renderer reload (e.g. Vite re-optimizing deps on a first dev run) must not hang the run.

@@ -78,13 +78,13 @@ types:
 - **WP Engine**: rsync and WP-CLI over WP Engine's SSH gateway, using the install name.
 - **SSH + WP-CLI**: any host where you have a shell and WP-CLI (host, user, WordPress root).
 - **SFTP only**: hosts with no shell. Files go over SFTP and the database through a temporary PHP bridge that
-  Navette uploads and removes. The password is read from a 1Password or Keychain reference; the app's
-  environment form cannot store it yet.
+  Navette uploads and removes. The password is kept as a 1Password reference or in the macOS Keychain.
 
-![Find on WP Engine: pick the production install among the installs of a WP Engine site](docs/screenshots/wpe-install-picker.png)
+![Add Environment with Find on WP Engine open: this site's WP Engine installs first, those already added greyed out, the best match for the development environment, then the other installs](docs/screenshots/find-on-wp-engine.png)
 
-When a site came from Local without an install name, "Find on WP Engine" lists the installs of its WP Engine
-site through the WP Engine API and suggests the best match.
+With the WP Engine API set up, "Find on WP Engine" in Add Environment and Edit Environment searches your
+installs by name or domain, lists the installs of this site's WP Engine site first and suggests the best match.
+Picking one fills in the install name, and the environment name and site URL when they are still empty.
 
 ### Theme deploys with GitHub Actions
 

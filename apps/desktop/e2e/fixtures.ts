@@ -20,13 +20,17 @@ export interface Navette {
   visibility: VisibilityWatch;
 }
 
-export const test = base.extend<{ page: Page }, { navette: Navette }>({
+export const test = base.extend<{ page: Page }, { navette: Navette; navetteEnv: Record<string, string> }>({
+  /**
+   * Extra launch env of the worker's app, e.g. `test.use({ navetteEnv: { NAVETTE_EXPERIMENTAL_FTP: '1' } })`
+   * in a describe block: its tests get their own app (worker option), the others keep the default one.
+   */
+  navetteEnv: [{}, { scope: 'worker', option: true }],
   navette: [
-    // eslint-disable-next-line no-empty-pattern -- Playwright requires the destructuring pattern
-    async ({}, use) => {
+    async ({ navetteEnv }, use) => {
       const scratch = scratchLayout(await createScratchRoot());
       await seedScratch(scratch);
-      const { app, page } = await launchApp(scratch);
+      const { app, page } = await launchApp(scratch, navetteEnv);
       const pid = app.process().pid;
       const visibility = new VisibilityWatch(() => (pid ? [pid] : []), 500).start();
       try {

@@ -47,9 +47,9 @@ import { api, errorMessage } from '../lib/api';
 import { bytes, capitalize, count, hostOf, plural } from '../lib/format';
 import { localReadiness, StartThenPlan } from '../lib/start-then-plan';
 import type { StartThenPlanState } from '../lib/start-then-plan';
-import { activeJobForSite, getState, setState, useStore, waitForJob } from '../lib/store';
+import { activeJobForSite, ftpOn, getState, setState, useStore, waitForJob } from '../lib/store';
 import type { State } from '../lib/store';
-import { certificateDetailsOf } from '../../../shared/ftp';
+import { certificateDetailsOf, FTP_DISABLED_MESSAGE, ftpLocked } from '../../../shared/ftp';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { siteUrlOf } from '../../../shared/site-url';
 import { sshIdentityProblem } from '../../../shared/ssh-identity';
@@ -71,7 +71,8 @@ const SCOPES: Array<{ value: Scope; label: string; paths: string[]; hint: string
   { value: 'custom', label: 'Custom paths…', paths: [], hint: 'One path per line, relative to the docroot' },
 ];
 
-const syncable = (e: Environment) => !(e.host.type === 'wpengine' && !e.host.install);
+/** Not syncable: a WP Engine environment without its install name, or an FTP one while FTP is off (T63). */
+const syncable = (e: Environment, experimentalFtp: boolean) => !(e.host.type === 'wpengine' && !e.host.install) && !ftpLocked(e, experimentalFtp);
 
 /** A start or restart of the site in progress (a stop is not: a start would queue behind it). */
 function activeStartJob(s: State, siteId: string): JobSnapshot | undefined {
@@ -91,8 +92,8 @@ function lastJobLine(s: State, jobId: string | undefined): string | undefined {
   return undefined;
 }
 
-function defaultEnv(site: Site, direction: SyncDirection): Environment | undefined {
-  const envs = site.environments.filter(syncable);
+function defaultEnv(site: Site, direction: SyncDirection, experimentalFtp: boolean): Environment | undefined {
+  const envs = site.environments.filter((e) => syncable(e, experimentalFtp));
   // Pull usually comes from production; push defaults to the least risky target.
   const prefs = direction === 'pull' ? ['production', 'staging', 'development'] : ['staging', 'development', 'production'];
   for (const p of prefs) {
@@ -120,12 +121,13 @@ export function SyncSheet({
   const runtimeState = useStore((s) => s.statuses[siteId]?.state);
   const setupState = useStore((s) => s.setup[siteId]);
   const startJob = useStore((s) => activeStartJob(s, siteId));
+  const ftpEnabled = useStore(ftpOn);
   const close = () => setState({ sheet: undefined });
 
   const [direction, setDirection] = useState<SyncDirection>(initialDirection);
   const [envId, setEnvId] = useState<string | undefined>(() => {
-    const preset = site?.environments.find((e) => e.id === initialEnvId && syncable(e));
-    return (preset ?? (site ? defaultEnv(site, initialDirection) : undefined))?.id;
+    const preset = site?.environments.find((e) => e.id === initialEnvId && syncable(e, ftpEnabled));
+    return (preset ?? (site ? defaultEnv(site, initialDirection, ftpEnabled) : undefined))?.id;
   });
   const [withFiles, setWithFiles] = useState(true);
   const [scope, setScope] = useState<Scope>('wp-content');
@@ -281,7 +283,7 @@ export function SyncSheet({
               setPlan(undefined);
               setTables(undefined);
               setPicked(new Set());
-              if (!initialEnvId && site) setEnvId(defaultEnv(site, d)?.id);
+              if (!initialEnvId && site) setEnvId(defaultEnv(site, d, ftpEnabled)?.id);
             }}
             options={[
               { value: 'pull', label: 'Pull', icon: ArrowDownToLine },
@@ -328,7 +330,7 @@ export function SyncSheet({
           <Label>Environment</Label>
           <div className="mb-5 flex flex-wrap gap-2">
             {envs.map((e) => {
-              const ok = syncable(e);
+              const ok = syncable(e, ftpEnabled);
               const active = e.id === envId;
               return (
                 <button
@@ -339,7 +341,7 @@ export function SyncSheet({
                     setTables(undefined);
                     setPicked(new Set());
                   }}
-                  title={ok ? undefined : 'Set the WP Engine install name first'}
+                  title={ok ? undefined : ftpLocked(e, ftpEnabled) ? FTP_DISABLED_MESSAGE : 'Set the WP Engine install name first'}
                   className={cx(
                     'flex min-w-[150px] items-center gap-2.5 rounded-[8px] border px-3 py-2 text-left transition-colors disabled:opacity-45',
                     active ? 'border-accent bg-accent-soft shadow-[0_0_0_1px_var(--accent)]' : 'border-card-border bg-card enabled:hover:bg-fill',

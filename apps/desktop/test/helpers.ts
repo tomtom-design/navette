@@ -159,6 +159,8 @@ export async function createTestService(
     /** Site icons (T58): image codec stand-in (main: nativeImage) and file access. */
     siteIconImage?: IconImageAdapter;
     siteIconFs?: IconFs;
+    /** NAVETTE_EXPERIMENTAL_FTP (T63): default off, as shipped; the FTP tests turn it on. */
+    experimentalFtp?: boolean;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -191,7 +193,7 @@ export async function createTestService(
     },
     shell,
     local: { dataDir: fx.localDir, logsDir: false },
-    app: { name: 'Navette', version: '0.0.0-test', electron: '', isDev: true, screenshotMode: false },
+    app: { name: 'Navette', version: '0.0.0-test', electron: '', isDev: true, screenshotMode: false, ...(opts.experimentalFtp ? { experimentalFtp: true } : {}) },
     now: () => clock.now,
     home: path.join(fx.base, 'home'),
     ...(opts.chooseFolder ? { chooseFolder: opts.chooseFolder } : {}),

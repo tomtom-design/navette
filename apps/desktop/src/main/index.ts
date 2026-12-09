@@ -10,7 +10,7 @@ import { EVENT_CHANNEL } from '../shared/ipc.js';
 import type { MenuCommand, RendererEvent, Settings } from '../shared/types.js';
 import { Broadcaster } from './broadcast.js';
 import { debugSwitches, packagedDebugGuard } from './debug.js';
-import { withToolPaths } from './env.js';
+import { experimentalFtpFromEnv, withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
 import { launchMode } from './launch-mode.js';
 import { buildAppMenu, contextMenuTemplate } from './menu.js';
@@ -49,6 +49,8 @@ const screenshotDir = launch.screenshotDir;
  */
 const background = launch.background;
 if (launch.warning) console.warn(`[navette] ${launch.warning}`);
+/** NAVETTE_EXPERIMENTAL_FTP=1: FTP environments in the app (hidden and refused otherwise, T63). Read once. */
+const experimentalFtp = experimentalFtpFromEnv(process.env);
 if (screenshotDir) {
   // Before anything touches the data dir (Chromium profile included): scratch data only.
   try {
@@ -213,7 +215,7 @@ async function captureAndQuit(win: BrowserWindow, dir: string): Promise<void> {
   try {
     // Let the renderer load sites and statuses first.
     await new Promise((r) => setTimeout(r, 1500));
-    const run = await runScreenshots(win, dir, log, { beforePass: resetDemo });
+    const run = await runScreenshots(win, dir, log, { beforePass: resetDemo, experimentalFtp });
     log(`done: ${run.files.length} PNG(s) in ${dir}`);
     // The line e2e/screenshots.spec.ts checks; a scene that did not report ready fails the run.
     log(screenshotSummary(run));
@@ -304,6 +306,7 @@ async function main(): Promise<void> {
       electron: process.versions.electron ?? '',
       isDev,
       screenshotMode: !!screenshotDir,
+      experimentalFtp,
     },
     shell: {
       openExternal: (url) => shell.openExternal(url, { activate: !background }),

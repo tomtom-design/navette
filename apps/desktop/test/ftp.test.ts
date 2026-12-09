@@ -37,7 +37,10 @@ import type { FtpDraft, FtpHost } from '../src/shared/ftp.js';
 import { isKeychainName } from '../src/shared/sftp.js';
 import { siteUrlOf, siteUrlPrefill } from '../src/shared/site-url.js';
 import { blockerText, bridgeLine, plainFtpLine, planWarnings, syncProblem } from '../src/shared/sync-view.js';
-import { createTestService, siteInput } from './helpers.js';
+import { createTestService as createService, siteInput } from './helpers.js';
+
+/** Today's FTP behaviour: the service as launched with NAVETTE_EXPERIMENTAL_FTP=1 (T63; off: test/ftp-flag.test.ts). */
+const createTestService: typeof createService = (opts = {}) => createService({ experimentalFtp: true, ...opts });
 
 const PASSWORD = 'C0rrect-horse-lighthouse-9';
 const HOST = 'ftp.lighthouse.example';

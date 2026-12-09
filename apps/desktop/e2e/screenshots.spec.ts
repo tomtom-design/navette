@@ -25,7 +25,8 @@ interface Run {
 /** One light-pass screenshot run; `seeded`: the e2e seed, else an empty data dir and no Local install. */
 async function screenshotRun(name: string, s: Scratch, seeded: boolean, pids: Set<number>): Promise<Run> {
   const shots = path.join(s.root, 'shots');
-  const env = appEnv(s, { NAVETTE_SCREENSHOT_DIR: shots, NAVETTE_SCREENSHOT_THEMES: 'light' });
+  // NAVETTE_EXPERIMENTAL_FTP: the FTP scenes are staged too (T63; without it they are skipped), so every scene is checked.
+  const env = appEnv(s, { NAVETTE_SCREENSHOT_DIR: shots, NAVETTE_SCREENSHOT_THEMES: 'light', NAVETTE_EXPERIMENTAL_FTP: '1' });
   if (!seeded) {
     delete env.NAVETTE_LOCAL_DIR;
     delete env.NAVETTE_LOCAL_LOGS_DIR;

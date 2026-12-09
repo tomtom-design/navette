@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- A Start or Stop button on each site in the sidebar, shown when you point at the row, so you can run or stop a site without opening it. The site's right-click menu has Start and Stop too.
+- Site icons: each site shows its own icon in its header and in Quick Open, taken from its WordPress Site Icon, its apple-touch-icon or its favicon. Choose Refresh Site Icon in the site's right-click menu to look for it again, or turn icons off in Settings › General › Show site icons.
+- Find on WP Engine in Add Environment and Edit Environment: search your WP Engine installs by name or domain, with this site's own WP Engine installs listed first. Picking one fills in the install name, and the environment name and Site URL when they're still empty. Without the WP Engine API set up, a short hint points to Settings › Hosting.
+
+### Fixed
+- Edit Environment's Site URL now shows the same URL as the environment's card, taken from the install's primary domain in the WP Engine API when it's known.
+- Set Up in Navette now shows the real size of the site (sizes were undercounted before) and checks the free disk space against it.
+
 ## [0.1.3] - 2026-12-08
 
 ### Changed
