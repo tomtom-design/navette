@@ -4,7 +4,7 @@ import { deployNoun } from '../../../shared/deploy';
 import { FTP_DISABLED_MESSAGE, ftpDefaultPort, ftpHostOf, ftpLocked, ftpSecurityLabel } from '../../../shared/ftp';
 import { isInferredSiteUrl, siteUrlOf, siteUrlSourceNote } from '../../../shared/site-url';
 import type { Environment, EnvironmentHints, Site, SyncHistoryItem } from '../../../shared/types';
-import { openDeploy, openShell, openSync } from '../lib/actions';
+import { openDeploy, openSync, siteLinkHandlers } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { capitalize, hostOf, relativeTime } from '../lib/format';
 import { activeJobForSite, ftpOn, setState, toast, useStore } from '../lib/store';
@@ -123,7 +123,7 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
         </div>
         {url.url && !needsInstall && (
           <button
-            onClick={() => void openShell({ kind: 'url', siteId: site.id, url: url.url })}
+            {...siteLinkHandlers(() => (url.url ? { kind: 'url', siteId: site.id, url: url.url } : undefined))}
             className={cx('mt-1 flex max-w-full items-center gap-1 text-[13px] hover:underline', urlInferred ? 'text-fg-2' : 'text-accent')}
             title={urlInferred ? `${siteUrlSourceNote(url.source)} (set it in the environment settings)` : url.url}
           >

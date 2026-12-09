@@ -307,7 +307,7 @@ describe('normaliseIcon', () => {
 // Service: cache, refresh, menu, setting, IPC
 // ---------------------------------------------------------------------------
 
-type ActionItem = Extract<ContextMenuItem, { label: string }>;
+type ActionItem = Extract<ContextMenuItem, { click: () => void }>;
 const wpResult = (stdout: string): ExecResult => ({ command: 'wp', exitCode: 0, signal: null, stdout, stderr: '', durationMs: 1 });
 
 /** Acme (stopped) and Beta, with a codec stand-in counting its calls, and the menu and events recorded. */

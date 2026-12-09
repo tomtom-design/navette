@@ -20,6 +20,7 @@ import type {
   SyncRequest,
 } from '@navette/core';
 import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
+import type { BrowserChoices, SiteBrowserSetting } from './browsers.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
@@ -124,6 +125,11 @@ export interface Settings {
    * Quick Open instead of its initials (T58). Absent from older files: on.
    */
   showSiteIcons: boolean;
+  /**
+   * Settings › Open sites in (T64): the browser site links open in (Open Site, WP Admin, Mailpit, environment
+   * URLs): `system` (the default browser) or a KNOWN_BROWSERS bundle id. Absent from older files: `system`.
+   */
+  siteBrowser: SiteBrowserSetting;
 }
 
 /**
@@ -335,6 +341,9 @@ export type ShellTarget =
   /** The vendor's website (About Navette): main opens its fixed URL, the renderer sends none. */
   | { kind: 'vendorSite' };
 
+/** A site link: Open Site, WP Admin, Mailpit, an environment URL (checked against the site's hosts in main). */
+export type SiteUrlTarget = Extract<ShellTarget, { kind: 'url' }>;
+
 // ---------------------------------------------------------------------------
 // Events pushed main → renderer
 // ---------------------------------------------------------------------------
@@ -375,6 +384,8 @@ export type ServiceEvent =
    */
   | { type: 'site-icon-changed'; siteId: string; found: boolean; manual: boolean }
   | { type: 'settings-changed'; settings: Settings }
+  /** A site link opened in the system default because the chosen browser (`browser`, its name) is not installed (T64). */
+  | { type: 'browser-fallback'; browser: string }
   /** Auto-update state (checks, download progress, ready / restart allowed, errors). */
   | { type: 'update-status'; status: UpdateStatus };
 
@@ -394,6 +405,8 @@ export interface NavetteService {
     update(patch: SettingsPatch): Promise<Settings>;
     editors(): Promise<EditorInfo[]>;
     terminals(): Promise<TerminalInfo[]>;
+    /** Settings › Open sites in (T64): the installed browsers, detected again (read-only), with their icons; no paths. */
+    browsers(): Promise<BrowserChoices>;
     /** Folder picker shown by main; resolves with the settings (unchanged when cancelled). */
     chooseSitesRoot(): Promise<Settings>;
     resetSitesRoot(): Promise<Settings>;
@@ -569,6 +582,12 @@ export interface NavetteService {
   };
   shell: {
     open(target: ShellTarget): Promise<void>;
+    /**
+     * Right-click or ⌥-click on Open Site / WP Admin / an environment URL (T64): main checks the URL against the
+     * site, then shows a native "Open in ▸" menu (System Default and the installed browsers); a click opens it
+     * there once (the setting is unchanged). Resolves once shown.
+     */
+    showOpenInMenu(target: SiteUrlTarget): Promise<void>;
     /** Open the active theme folder in Finder, or in the terminal app running Teams/Claude. Paths and commands are computed in main. */
     openTheme(siteId: string, opts: { target: ThemeOpenTarget }): Promise<void>;
   };

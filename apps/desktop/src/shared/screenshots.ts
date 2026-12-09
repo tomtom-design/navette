@@ -81,6 +81,8 @@ export const SCREENSHOT_SCENES = [
   // Find on WP Engine in Add Environment (T60): this site's WP Engine site first, its environments' installs
   // shown as already added, the best match for the preselected name, then every other install.
   'env-add-find-install',
+  // Open sites in (T64): Settings › General set to a Gecko browser (fixture list, generic icons), with its certificate hint.
+  'settings-browser',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

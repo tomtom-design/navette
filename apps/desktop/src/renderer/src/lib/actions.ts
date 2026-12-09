@@ -2,7 +2,7 @@ import { deployModeOf, deployNoun } from '../../../shared/deploy';
 import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { isSyncResult } from '../../../shared/sync-view';
-import type { MenuCommand, ShellTarget, Site, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
+import type { MenuCommand, ShellTarget, Site, SiteUrlTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
 import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
 import { api, errorMessage, onEvent } from './api';
@@ -55,6 +55,10 @@ export async function bootstrap(): Promise<void> {
         break;
       case 'update-status':
         setState({ update: e.status });
+        break;
+      case 'browser-fallback':
+        // Settings › Open sites in names a browser that is not installed (any more): one quiet line.
+        toast({ kind: 'info', title: `${e.browser} isn’t installed`, message: 'Opened in the default browser instead.' }, 3600);
         break;
       case 'menu':
         runCommand(e.command);
@@ -333,6 +337,35 @@ export async function openShell(target: ShellTarget): Promise<void> {
   } catch (err) {
     toast({ kind: 'error', title: 'Could not open', message: errorMessage(err) });
   }
+}
+
+/** Right-click or ⌥-click on a site link (T64): main checks it and shows the native "Open in ▸" menu. */
+export function showOpenInMenu(target: SiteUrlTarget): void {
+  void api.shell.showOpenInMenu(target).catch((err: unknown) => toast({ kind: 'error', title: 'Could not open', message: errorMessage(err) }));
+}
+
+/**
+ * Handlers of a site link (Open Site, WP Admin, the header URL, environment URLs): a click opens it in the
+ * browser of Settings › Open sites in; ⌥-click or right-click shows "Open in ▸" for a one-off choice.
+ * `target` is read at click time (undefined: nothing to open).
+ */
+export function siteLinkHandlers(target: () => SiteUrlTarget | undefined): {
+  onClick: (e: { altKey: boolean }) => void;
+  onContextMenu: (e: { preventDefault: () => void }) => void;
+} {
+  return {
+    onClick: (e) => {
+      const t = target();
+      if (!t) return;
+      if (e.altKey) showOpenInMenu(t);
+      else void openShell(t);
+    },
+    onContextMenu: (e) => {
+      e.preventDefault();
+      const t = target();
+      if (t) showOpenInMenu(t);
+    },
+  };
 }
 
 export function siteUrl(siteId: string, path = '/'): string | undefined {

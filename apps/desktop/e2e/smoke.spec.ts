@@ -816,6 +816,110 @@ test('site icons: the header shows the site’s own icon, initials without one; 
   }
 });
 
+test('browsers: Open sites in sends site links to the chosen browser, “Open in ▸” picks one once, other links keep the default (T64)', async ({ page, navette }) => {
+  test.setTimeout(60_000);
+  // A background launch never opens a URL: main records each call (url-opener.ts) and lists the fixture browsers.
+  type Open = { via: string; url: string; bundleId?: string };
+  const takeOpens = () =>
+    navette.app.evaluate(() => {
+      const opens = (globalThis as { __navetteOpens?: Open[] }).__navetteOpens;
+      return opens ? opens.splice(0) : 'no recorder';
+    });
+  const opens: Open[] = [];
+  /** Every open recorded since the last check, accumulated (polled). */
+  const seen = async () => {
+    const taken = await takeOpens();
+    if (taken === 'no recorder') return taken;
+    opens.push(...taken);
+    return [...opens];
+  };
+  const SITE_URL = expect.stringMatching(/^https?:\/\/[^/]+\/$/);
+  const ADMIN_URL = expect.stringMatching(/^https?:\/\/[^/]+\/wp-admin\/$/);
+  await openSite(page);
+  await ensureRuntime(page, 'running');
+  expect(await takeOpens()).not.toBe('no recorder');
+
+  // Settings › General › Open sites in: System Default and the (fixture) installed browsers; Firefox shows the Gecko hint.
+  await sidebar(page).getByRole('button', { name: 'Settings (⌘,)' }).click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  const picker = settings.getByRole('combobox', { name: 'Open sites in' });
+  await expect(picker.locator('option')).toHaveText(['System Default (Safari)', 'Arc', 'Firefox', 'Google Chrome', 'Safari']);
+  await expect(picker).toHaveValue('system');
+  await picker.selectOption({ label: 'Firefox' });
+  await expect(picker).toHaveValue('org.mozilla.firefox');
+  await expect(settings.locator('[data-browser-hint="gecko"]')).toContainText('keeps its own certificate store');
+  await settings.getByRole('button', { name: 'Done' }).click();
+  await expect(settings).toBeHidden();
+
+  await navette.app.evaluate(({ Menu }) => {
+    const g = globalThis as { __e2eMenus?: unknown[]; __e2eBuild?: typeof Menu.buildFromTemplate };
+    g.__e2eMenus = [];
+    g.__e2eBuild ??= Menu.buildFromTemplate.bind(Menu);
+    Menu.buildFromTemplate = (template) => {
+      g.__e2eMenus!.push(template);
+      return g.__e2eBuild!(template);
+    };
+  });
+  type Item = { label?: string; type?: string; click?: () => void; submenu?: Item[] };
+  const openInMenu = () =>
+    navette.app.evaluate(() => {
+      const menu = ((globalThis as { __e2eMenus?: Item[][] }).__e2eMenus ?? []).at(-1);
+      return menu?.map((i) => [i.label, (i.submenu ?? []).map((s) => (s.type === 'separator' ? '—' : s.label))]);
+    });
+  const clickOpenIn = (label: string) =>
+    navette.app.evaluate((_electron, l) => {
+      const menu = ((globalThis as { __e2eMenus?: Item[][] }).__e2eMenus ?? []).at(-1);
+      const item = menu?.find((i) => i.label === 'Open in')?.submenu?.find((s) => s.label === l);
+      item?.click?.();
+      return !!item;
+    }, label);
+  const MENU = [['Open in', ['System Default', '—', 'Arc', 'Firefox', 'Google Chrome', 'Safari']]];
+  try {
+    // A click: the chosen browser (open -b org.mozilla.firefox <url>), recorded, never launched.
+    await main(page).getByRole('button', { name: 'Open Site', exact: true }).click();
+    await expect.poll(seen).toEqual([{ via: 'browser', bundleId: 'org.mozilla.firefox', url: SITE_URL }]);
+
+    // Right-click WP Admin: main's native "Open in ▸" menu; Safari once, the setting unchanged.
+    await main(page).getByRole('button', { name: 'WP Admin', exact: true }).click({ button: 'right' });
+    await expect.poll(openInMenu).toEqual(MENU);
+    expect(await clickOpenIn('Safari')).toBe(true);
+    await expect.poll(seen).toEqual([
+      { via: 'browser', bundleId: 'org.mozilla.firefox', url: SITE_URL },
+      { via: 'browser', bundleId: 'com.apple.Safari', url: ADMIN_URL },
+    ]);
+
+    // ⌥-click Open Site: the same menu, nothing opened until a choice; System Default.
+    opens.length = 0;
+    await navette.app.evaluate(() => {
+      (globalThis as { __e2eMenus?: unknown[] }).__e2eMenus!.length = 0;
+    });
+    await main(page).getByRole('button', { name: 'Open Site', exact: true }).click({ modifiers: ['Alt'] });
+    await expect.poll(openInMenu).toEqual(MENU);
+    expect(await seen()).toEqual([]);
+    expect(await clickOpenIn('System Default')).toBe(true);
+    await expect.poll(seen).toEqual([{ via: 'default', url: SITE_URL }]);
+    expect((await bridge<{ siteBrowser: string }>(page, 'settings.get', [])).siteBrowser).toBe('org.mozilla.firefox');
+
+    // Not a site link: About Navette's tom & tom link keeps the system default.
+    opens.length = 0;
+    await navette.app.evaluate(({ Menu }) => {
+      Menu.getApplicationMenu()?.getMenuItemById('about')?.click();
+    });
+    const about = page.getByRole('dialog', { name: 'About Navette' });
+    await expect(about).toBeVisible();
+    await about.getByRole('link', { name: /^tom & tom/ }).click();
+    await expect.poll(seen).toEqual([{ via: 'default', url: 'https://tomtom.design' }]);
+    await page.keyboard.press('Escape');
+    await expect(about).toBeHidden();
+  } finally {
+    await navette.app.evaluate(({ Menu }) => {
+      const g = globalThis as { __e2eBuild?: typeof Menu.buildFromTemplate };
+      if (g.__e2eBuild) Menu.buildFromTemplate = g.__e2eBuild;
+    });
+    await bridge(page, 'settings.update', [{ siteBrowser: 'system' }]);
+  }
+});
+
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {
   // Sampled every 500 ms since launch (fixtures.ts), so across every test above when the file runs whole.
   await navette.visibility.tick();

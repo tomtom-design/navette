@@ -1,5 +1,5 @@
 import { app, Menu } from 'electron';
-import type { MenuItemConstructorOptions } from 'electron';
+import type { MenuItemConstructorOptions, NativeImage } from 'electron';
 import type { MenuCommand } from '../shared/types.js';
 import type { ContextMenuItem } from './service/service.js';
 import { updateMenuItems } from './update-menu.js';
@@ -86,9 +86,18 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
   return Menu.buildFromTemplate(template);
 }
 
-/** Template of a sidebar row's native context menu (the service's fixed items; their clicks run in main). */
-export function contextMenuTemplate(items: readonly ContextMenuItem[]): MenuItemConstructorOptions[] {
-  return items.map((item) =>
-    'type' in item ? { type: 'separator' } : { id: item.id, label: item.label, enabled: item.enabled ?? true, click: item.click },
-  );
+/**
+ * Template of a native context menu (sidebar rows, site links' "Open in ▸"): the service's fixed items, their
+ * clicks run in main. `icon` turns an item's data: URL into the image shown before its label (main: nativeImage).
+ */
+export function contextMenuTemplate(
+  items: readonly ContextMenuItem[],
+  opts: { icon?: (dataUrl: string) => NativeImage | undefined } = {},
+): MenuItemConstructorOptions[] {
+  return items.map((item): MenuItemConstructorOptions => {
+    if ('type' in item) return { type: 'separator' };
+    if ('submenu' in item) return { id: item.id, label: item.label, submenu: contextMenuTemplate(item.submenu, opts) };
+    const icon = item.icon ? opts.icon?.(item.icon) : undefined;
+    return { id: item.id, label: item.label, enabled: item.enabled ?? true, ...(icon ? { icon } : {}), click: item.click };
+  });
 }

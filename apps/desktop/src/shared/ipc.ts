@@ -31,6 +31,7 @@ const METHOD_TABLE = {
   'settings.update': true,
   'settings.editors': true,
   'settings.terminals': true,
+  'settings.browsers': true,
   'settings.chooseSitesRoot': true,
   'settings.resetSitesRoot': true,
   'settings.setFavorite': true,
@@ -97,6 +98,7 @@ const METHOD_TABLE = {
   'update.check': true,
   'update.restart': true,
   'shell.open': true,
+  'shell.showOpenInMenu': true,
   'shell.openTheme': true,
 } as const satisfies Record<ServiceMethod, true>;
 

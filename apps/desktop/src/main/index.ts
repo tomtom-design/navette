@@ -1,11 +1,12 @@
 import { execFile } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { atomicWriteFile, defaultDataDir, defaultLocalDataDir, defaultLocalLogsDir } from '@navette/core';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme, screen, session, shell } from 'electron';
-import type { OpenDialogOptions } from 'electron';
+import { atomicWriteFile, defaultDataDir, defaultLocalDataDir, defaultLocalLogsDir, exec } from '@navette/core';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell } from 'electron';
+import type { NativeImage, OpenDialogOptions } from 'electron';
 import { EVENT_CHANNEL } from '../shared/ipc.js';
 import type { MenuCommand, RendererEvent, Settings } from '../shared/types.js';
 import { Broadcaster } from './broadcast.js';
@@ -26,6 +27,8 @@ import { backendFromEnv, createBackends } from './service/select.js';
 import { createNavetteService } from './service/service.js';
 import type { NavetteServiceHost } from './service/service.js';
 import { nodeExists } from './service/shell.js';
+import { BrowserCatalog, detectBrowsers, fixtureBrowserCatalog, nodeBrowserProbe } from './service/browsers.js';
+import { RECORDED_OPENS_GLOBAL, urlOpeners } from './url-opener.js';
 import { nativeIconImage } from './site-icon-image.js';
 import { NavetteTray } from './tray.js';
 import { restoreWindowState, trackWindowState, WindowStateStore } from './window-state.js';
@@ -112,6 +115,34 @@ let tray: NavetteTray | undefined;
 let broadcaster: Broadcaster | undefined;
 /** Screenshot mode: back to the demo launch states before each theme pass. */
 let resetDemo: (() => Promise<void>) | undefined;
+
+/**
+ * Installed browsers (T64). Screenshot mode and background launches get a fixture list with generic icons (no
+ * real detection, no real app icon); other launches detect them read-only, with icons from LaunchServices.
+ */
+function browserCatalog(): BrowserCatalog {
+  if (background) return fixtureBrowserCatalog();
+  const icon = async (appPath: string): Promise<string | undefined> => {
+    const img = await app.getFileIcon(appPath, { size: 'normal' });
+    return img.isEmpty() ? undefined : img.toDataURL();
+  };
+  return new BrowserCatalog({
+    detect: () => detectBrowsers(nodeBrowserProbe(homedir(), icon)),
+    systemDefault: async () => {
+      const info = await app.getApplicationInfoForProtocol('https://');
+      const name = info.name.replace(/\.app$/, '');
+      if (!name) return undefined;
+      return info.icon.isEmpty() ? { name } : { name, icon: info.icon.resize({ width: 32, height: 32, quality: 'best' }).toDataURL() };
+    },
+  });
+}
+
+/** A menu item's icon (a data: URL from the service): 16 pt, sharp on Retina. */
+function menuIcon(dataUrl: string): NativeImage | undefined {
+  const img = nativeImage.createFromDataURL(dataUrl);
+  if (img.isEmpty()) return undefined;
+  return nativeImage.createFromBuffer(img.resize({ width: 32, height: 32, quality: 'best' }).toPNG(), { scaleFactor: 2 });
+}
 
 function applyTheme(settings: Settings): void {
   if (!screenshotDir) nativeTheme.themeSource = settings.theme;
@@ -295,6 +326,23 @@ async function main(): Promise<void> {
     }
   }
 
+  // URLs: a background launch records them (globalThis.__navetteOpens, read by the e2e suite) and never opens one.
+  const opens = urlOpeners({
+    background,
+    real: {
+      openExternal: (url) => shell.openExternal(url),
+      // T64: a site link in the chosen browser, through core's exec (spawn, never a shell); main checked the URL.
+      openInBrowser: async (bundleId, url) => {
+        await exec('/usr/bin/open', ['-b', bundleId, url], { timeoutMs: 15_000 });
+      },
+      openUri: async (uri) => {
+        await execFileAsync('/usr/bin/open', [uri]);
+      },
+    },
+    log: (line) => console.warn(`[navette] ${line}`),
+  });
+  if (background) (globalThis as Record<string, unknown>)[RECORDED_OPENS_GLOBAL] = opens.recorded;
+
   const svc: NavetteServiceHost = createNavetteService({
     dataDir,
     backends,
@@ -309,7 +357,8 @@ async function main(): Promise<void> {
       experimentalFtp,
     },
     shell: {
-      openExternal: (url) => shell.openExternal(url, { activate: !background }),
+      openExternal: opens.openExternal,
+      openInBrowser: opens.openInBrowser,
       openFolder: async (dir) => {
         const err = await shell.openPath(dir);
         if (err) throw new Error(err);
@@ -323,10 +372,9 @@ async function main(): Promise<void> {
         await mkdir(path.dirname(file), { recursive: true });
         await atomicWriteFile(file, content);
       },
-      openUri: async (uri) => {
-        await execFileAsync('/usr/bin/open', [uri]);
-      },
+      openUri: opens.openUri,
     },
+    browsers: browserCatalog(),
     onSettings: (s) => {
       applyTheme(s);
       applyLoginItem(s);
@@ -366,7 +414,7 @@ async function main(): Promise<void> {
     },
     // Sidebar row context menu: the service's fixed items, shown at the pointer.
     popupMenu: (items) => {
-      const menu = Menu.buildFromTemplate(contextMenuTemplate(items));
+      const menu = Menu.buildFromTemplate(contextMenuTemplate(items, { icon: menuIcon }));
       // A native menu would pop up on screen: a background launch skips it (as if dismissed).
       if (background) {
         console.warn(`[navette] background launch: context menu skipped (${items.map((i) => ('label' in i ? i.label : '—')).join(', ')})`);

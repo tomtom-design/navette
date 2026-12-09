@@ -12,6 +12,7 @@ import { adoptedFrom } from '../../../shared/adopt';
 import type { AdoptPlan } from '../../../shared/adopt';
 import { SHOT_NEW_SITES, SHOT_QUICK_QUERY, SHOT_SITES, shotPathAliases } from '../../../shared/screenshots';
 import type { ScreenshotScene, ShotSiteRole } from '../../../shared/screenshots';
+import type { SiteBrowserSetting } from '../../../shared/browsers';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import type { UpdateState, UpdateStatus } from '../../../shared/updates';
 import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadSiteIcon, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
@@ -751,7 +752,24 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     if (!(await waitFor(() => clickIn('[data-find-on-wpe]')))) return false;
     return installListShown();
   },
+  async 'settings-browser'() {
+    reset();
+    // Screenshot mode lists fixture browsers (generic drawn icons, never a real detection): Firefox, a Gecko browser.
+    await setSiteBrowser('org.mozilla.firefox');
+    await show(shotSite('showcase'));
+    await openFresh({ kind: 'settings', tab: 'general' });
+    const field = () => document.querySelector<HTMLElement>('[role="dialog"] [data-site-browser="org.mozilla.firefox"]');
+    if (!(await waitFor(() => !!field() && iconsDrawn('[role="dialog"] [data-browser-icon]', 1) && !!document.querySelector('[role="dialog"] [data-browser-hint="gecko"]')))) return false;
+    // The field's row in the middle of the sheet (General scrolls).
+    field()?.scrollIntoView({ block: 'center' });
+    return true;
+  },
 };
+
+/** Settings › Open sites in (T64): only its own scene sets a browser. */
+async function setSiteBrowser(siteBrowser: SiteBrowserSetting): Promise<void> {
+  if (getState().settings?.siteBrowser !== siteBrowser) setState({ settings: await api.settings.update({ siteBrowser }) });
+}
 
 /**
  * Ferme Lavoie (no environment) with the WP Engine API connected (its "Found on WP Engine" card) or not
@@ -846,6 +864,7 @@ export function installScreenshotDriver(): void {
       await refreshSites();
       // Favorites persist in the scratch settings: only their own scene shows some.
       if (scene !== 'sidebar-favorites') await setFavorites([]);
+      if (scene !== 'settings-browser') await setSiteBrowser('system');
       ok = await run();
     } catch (err) {
       console.error(`[screenshots] scene ${scene} failed`, err);

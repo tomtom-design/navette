@@ -3,13 +3,17 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { isPathInside, NavetteError } from '@navette/core';
 import type { RuntimeSiteStatus, Site } from '@navette/core';
+import { isKnownBrowser } from '../../shared/browsers.js';
 import { githubRunUrl } from '../../shared/deploy.js';
 import type { EditorId, EditorInfo, ShellTarget, TerminalId, TerminalInfo, ThemeLaunch, ThemeOpenTarget } from '../../shared/types.js';
 import { warpTabConfig, warpTabConfigPath, warpTabUri } from './theme.js';
 
 /** OS side effects, injected so the allowlist logic is testable without Electron. */
 export interface ShellAdapter {
+  /** The system default browser. */
   openExternal(url: string): Promise<void>;
+  /** `open -b <bundleId> <url>` (T64): a site link in the chosen browser. Rejects when the app cannot be found. */
+  openInBrowser(bundleId: string, url: string): Promise<void>;
   /** Open a folder in Finder. */
   openFolder(dir: string): Promise<void>;
   revealInFinder(p: string): void;
@@ -46,6 +50,12 @@ export class ShellError extends NavetteError {
   }
 }
 
+/**
+ * Where a site link opens (T64): the system default, or a browser by bundle id (Settings › Open sites in,
+ * or a one-off "Open in ▸" choice). `installed`: the detection found it.
+ */
+export type BrowserRoute = { kind: 'system' } | { kind: 'browser'; bundleId: string; name: string; installed: boolean };
+
 export interface ShellContext {
   site?: Site;
   status?: RuntimeSiteStatus;
@@ -57,6 +67,10 @@ export interface ShellContext {
   localRoot?: string;
   /** `deployRun` / `actionsRun`: the run URL read in main (deploy job, history entry or listed run), and its repository. */
   deployRun?: { url: string; repo: string };
+  /** `url`: the browser site links open in (default: the system default). */
+  browser?: BrowserRoute;
+  /** `url`: the chosen browser was missing, so the link opened in the system default (main shows a notice). */
+  onBrowserFallback?: (name: string) => void;
 }
 
 export class ShellService {
@@ -121,8 +135,9 @@ export class ShellService {
     if (!site) throw new ShellError('SHELL_NO_SITE', 'Unknown site');
     switch (target.kind) {
       case 'url': {
+        // A site link (Open Site, WP Admin, Mailpit, environment URLs): the chosen browser. Every other link keeps the default.
         const url = this.checkUrl(target.url, site, ctx);
-        await this.adapter.openExternal(url);
+        await this.openWebUrl(url, ctx.browser, ctx.onBrowserFallback);
         return;
       }
       case 'folder':
@@ -163,18 +178,32 @@ export class ShellService {
     }
   }
 
+  /**
+   * A checked site link in `route`'s browser (`open -b`), else in the system default. A browser that is not
+   * installed (or that `open` cannot find any more) falls back to the system default and `onFallback` says so.
+   */
+  async openWebUrl(raw: string, route: BrowserRoute = { kind: 'system' }, onFallback?: (name: string) => void): Promise<void> {
+    const url = webUrl(raw);
+    if (route.kind === 'system') {
+      await this.adapter.openExternal(url);
+      return;
+    }
+    if (!isKnownBrowser(route.bundleId)) throw new ShellError('SHELL_BROWSER_DENIED', 'Not a browser Navette knows');
+    if (route.installed) {
+      try {
+        await this.adapter.openInBrowser(route.bundleId, url);
+        return;
+      } catch {
+        // Removed since it was detected: the system default instead.
+      }
+    }
+    await this.adapter.openExternal(url);
+    onFallback?.(route.name);
+  }
+
   /** Only http(s) URLs pointing at one of the site's own hosts. */
   checkUrl(raw: string, site: Site, ctx: Pick<ShellContext, 'status' | 'extraUrls'>): string {
-    let url: URL;
-    try {
-      url = new URL(raw);
-    } catch {
-      throw new ShellError('SHELL_URL_DENIED', 'Not a valid URL');
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      throw new ShellError('SHELL_URL_DENIED', `Refusing to open ${url.protocol} URLs`);
-    }
-    if (url.username || url.password) throw new ShellError('SHELL_URL_DENIED', 'URLs with credentials are not allowed');
+    const url = new URL(webUrl(raw));
     if (!allowedHosts(site, ctx).has(url.hostname.toLowerCase())) {
       throw new ShellError('SHELL_URL_DENIED', `${url.hostname} is not one of ${site.name}'s hosts`);
     }
@@ -238,6 +267,19 @@ export function allowedHosts(site: Site, ctx: Pick<ShellContext, 'status' | 'ext
     if (env.host.type === 'sftp' || env.host.type === 'ftp') add(env.host.publicUrl);
   }
   return hosts;
+}
+
+/** An http(s) URL without credentials, normalised; anything else is refused. */
+export function webUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ShellError('SHELL_URL_DENIED', 'Not a valid URL');
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new ShellError('SHELL_URL_DENIED', `Refusing to open ${url.protocol} URLs`);
+  if (url.username || url.password) throw new ShellError('SHELL_URL_DENIED', 'URLs with credentials are not allowed');
+  return url.toString();
 }
 
 /** Real adapter for macOS (Electron's shell + `open -a`). Kept here so tests never load Electron. */

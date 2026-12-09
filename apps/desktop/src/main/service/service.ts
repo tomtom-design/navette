@@ -77,7 +77,10 @@ import type { JobMeta } from './jobs.js';
 import { LocalData } from './local-data.js';
 import { DEFAULT_SETTINGS, SettingsStore } from './settings.js';
 import { ShellService } from './shell.js';
-import type { ShellAdapter } from './shell.js';
+import type { BrowserRoute, ShellAdapter, ShellContext } from './shell.js';
+import { BrowserCatalog } from './browsers.js';
+import { knownBrowser } from '../../shared/browsers.js';
+import type { SiteBrowserSetting } from '../../shared/browsers.js';
 import { themeLaunch } from './theme.js';
 import { normaliseIcon, resolveSiteIcon, SiteIconCache, wpSiteIconFile } from './site-icon.js';
 import type { IconFs, IconImageAdapter } from './site-icon.js';
@@ -129,17 +132,28 @@ export interface CreateServiceOptions {
   siteIconImage?: IconImageAdapter;
   /** File access of the site icon lookup (tests). Default: node:fs. */
   siteIconFs?: IconFs;
+  /**
+   * Installed browsers (T64: Settings › Open sites in, the "Open in ▸" menu). Main: real detection, or a fixture
+   * list in screenshot mode and background launches. Absent: none detected (site links open in the default browser).
+   */
+  browsers?: BrowserCatalog;
 }
 
-/** One item of a native context menu (sidebar rows): an action that runs in main, or a separator. */
+/**
+ * One item of a native context menu (sidebar rows, site links' "Open in ▸"): an action that runs in main, a
+ * submenu, or a separator.
+ */
 export type ContextMenuItem =
   | {
-      id: 'runtime-start' | 'runtime-stop' | 'runtime-busy' | 'favorite-add' | 'favorite-remove' | 'site-icon-refresh';
+      id: 'runtime-start' | 'runtime-stop' | 'runtime-busy' | 'favorite-add' | 'favorite-remove' | 'site-icon-refresh' | 'open-in-system' | `open-in:${string}`;
       label: string;
       /** False: shown greyed out (e.g. Start while another job holds the site). Default true. */
       enabled?: boolean;
+      /** A small image (data: URL, e.g. a browser's icon) shown before the label. */
+      icon?: string;
       click: () => void;
     }
+  | { id: 'open-in'; label: string; submenu: ContextMenuItem[] }
   | { id: 'separator'; type: 'separator' };
 
 /** The service plus main-process-only hooks (events, teardown). */
@@ -199,6 +213,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const hub = new JobHub(events);
   const settings = new SettingsStore(opts.dataDir);
   const shell = new ShellService(opts.shell, ...(opts.home ? [opts.home] : []));
+  const browsers = opts.browsers ?? new BrowserCatalog({ detect: () => Promise.resolve([]) });
   const local = new LocalData({ localDir: opts.local.dataDir, logsDir: opts.local.logsDir });
   const { runtime, sync, setup } = opts.backends;
   const home = opts.home ?? homedir();
@@ -618,6 +633,24 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       .catch(() => undefined);
   });
 
+  /** Settings › Open sites in → where a site link opens (T64). A browser not detected any more opens in the default, with a notice. */
+  const browserRoute = async (choice: SiteBrowserSetting): Promise<BrowserRoute> => {
+    if (choice === 'system') return { kind: 'system' };
+    const found = await browsers.find(choice);
+    return { kind: 'browser', bundleId: choice, name: found?.name ?? knownBrowser(choice)?.name ?? choice, installed: !!found };
+  };
+  const browserFallback = (name: string) => events.emit({ type: 'browser-fallback', browser: name });
+
+  /** What a site link may point at: the site's hosts, its runtime's URLs (Mailpit…) and Local's URL hints. */
+  const siteUrlContext = async (site: Site): Promise<Pick<ShellContext, 'status' | 'extraUrls'>> => {
+    const status = statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined));
+    const hints: SiteHints = await local.hints(site).catch(() => ({}));
+    const extraUrls = Object.values(hints)
+      .map((h) => h.urlHint)
+      .filter((u): u is string => !!u);
+    return { ...(status ? { status } : {}), extraUrls };
+  };
+
   const setWpeSuggestionsDismissed = async (siteId: string, dismissed: boolean): Promise<Settings> => {
     await loadSettings();
     const site = await registry.getSite(siteId);
@@ -670,6 +703,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       update: async (patch) => applySettings(await settings.update(patch)),
       editors: () => Promise.resolve(shell.editors()),
       terminals: () => Promise.resolve(shell.terminals()),
+      // Detected again each time Settings opens (read-only); names and icons only, never a path.
+      browsers: () => browsers.choices(),
       chooseSitesRoot: async () => {
         const current = await settings.get();
         if (!opts.chooseFolder) throw new NavetteError('DIALOG_UNAVAILABLE', 'No folder picker in this context.');
@@ -1374,18 +1409,44 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           await shell.open(target, { site, deployRun: { url, repo }, editorPreference: s.editor, dataDir: opts.dataDir });
           return;
         }
+        if (target.kind === 'url') {
+          // A site link: in the browser of Settings › Open sites in (T64).
+          await shell.open(target, {
+            site,
+            ...(await siteUrlContext(site)),
+            browser: await browserRoute(s.siteBrowser),
+            onBrowserFallback: browserFallback,
+            editorPreference: s.editor,
+            dataDir: opts.dataDir,
+          });
+          return;
+        }
         const status = statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined));
-        const hints: SiteHints = target.kind === 'url' ? await local.hints(site).catch(() => ({})) : {};
-        const extraUrls = Object.values(hints)
-          .map((h) => h.urlHint)
-          .filter((u): u is string => !!u);
-        await shell.open(target, {
-          site,
-          ...(status ? { status } : {}),
-          extraUrls,
-          editorPreference: s.editor,
-          dataDir: opts.dataDir,
-        });
+        await shell.open(target, { site, ...(status ? { status } : {}), editorPreference: s.editor, dataDir: opts.dataDir });
+      },
+      showOpenInMenu: async (target) => {
+        if (!opts.popupMenu) throw new NavetteError('MENU_UNAVAILABLE', 'No context menu here.');
+        const site = await requireSite(target.siteId);
+        // Checked before any menu shows: the clicks open this URL only, in the browser picked (once; the setting is unchanged).
+        const url = shell.checkUrl(target.url, site, await siteUrlContext(site));
+        const [installed, systemDefault] = await Promise.all([browsers.list(), browsers.systemDefault()]);
+        const open = (route: BrowserRoute) => () => void shell.openWebUrl(url, route, browserFallback).catch(() => undefined);
+        const browserItems: ContextMenuItem[] = installed.map((b) => ({
+          id: `open-in:${b.bundleId}`,
+          label: b.name,
+          ...(b.icon ? { icon: b.icon } : {}),
+          click: open({ kind: 'browser', bundleId: b.bundleId, name: b.name, installed: true }),
+        }));
+        opts.popupMenu([
+          {
+            id: 'open-in',
+            label: 'Open in',
+            submenu: [
+              { id: 'open-in-system', label: 'System Default', ...(systemDefault?.icon ? { icon: systemDefault.icon } : {}), click: open({ kind: 'system' }) },
+              ...(browserItems.length ? [{ id: 'separator', type: 'separator' } as const, ...browserItems] : []),
+            ],
+          },
+        ]);
       },
       openTheme: async (siteId, { target }) => {
         const site = await requireSite(siteId);

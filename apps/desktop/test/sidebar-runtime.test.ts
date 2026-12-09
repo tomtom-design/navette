@@ -81,7 +81,7 @@ describe('sidebar Start/Stop: pure helpers', () => {
   });
 });
 
-type ActionItem = Extract<ContextMenuItem, { label: string }>;
+type ActionItem = Extract<ContextMenuItem, { click: () => void }>;
 
 async function menuService(opts: { running?: string[]; setup?: Record<string, 'set-up' | 'not-set-up'> } = {}) {
   const shown: ContextMenuItem[][] = [];
@@ -95,7 +95,7 @@ async function menuService(opts: { running?: string[]; setup?: Record<string, 's
     await t.service.sites.showMenu(siteId);
     return shown.at(-1)!;
   };
-  const summary = (items: ContextMenuItem[]) => items.map((i) => ('label' in i ? `${i.label}${i.enabled === false ? ' (disabled)' : ''}` : '—'));
+  const summary = (items: ContextMenuItem[]) => items.map((i) => ('click' in i ? `${i.label}${i.enabled === false ? ' (disabled)' : ''}` : 'label' in i ? i.label : '—'));
   const item = (items: ContextMenuItem[], id: ActionItem['id']) => items.find((i): i is ActionItem => i.id === id)!;
   const status = async (siteId: string) => (await t.service.runtime.statusAll())[siteId]?.state;
   /** A foreground job holding the site until `release()` (the per-site lock every site job shares). */

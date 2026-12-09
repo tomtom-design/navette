@@ -46,8 +46,11 @@ export const SiteUpdateSchema = z
 
 const EditorIdSchema = z.enum(['vscode', 'cursor']);
 
+/** A site link (main checks the URL against the site's hosts, http/https only). */
+export const SiteUrlTargetSchema = z.object({ kind: z.literal('url'), siteId: IdSchema, url: z.string().min(1).max(2048) }).strict();
+
 export const ShellTargetSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('url'), siteId: IdSchema, url: z.string().min(1).max(2048) }).strict(),
+  SiteUrlTargetSchema,
   z.object({ kind: z.literal('folder'), siteId: IdSchema, path: AbsolutePathSchema.optional() }).strict(),
   z.object({ kind: z.literal('reveal'), siteId: IdSchema, path: AbsolutePathSchema.optional() }).strict(),
   z.object({ kind: z.literal('editor'), siteId: IdSchema, editor: EditorIdSchema.optional() }).strict(),
@@ -185,6 +188,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'settings.update': z.tuple([SettingsPatchSchema]),
   'settings.editors': none,
   'settings.terminals': none,
+  // T64: no argument; main detects the browsers and answers with names and icons (data: URLs), never paths.
+  'settings.browsers': none,
   'settings.chooseSitesRoot': none,
   'settings.resetSitesRoot': none,
   // Favorites: a site id and a flag; main checks the site is in the registry before adding it.
@@ -270,6 +275,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'update.check': none,
   'update.restart': none,
   'shell.open': z.tuple([ShellTargetSchema]),
+  // T64: a site link only; main checks it, then builds the "Open in ▸" menu from its own browser list (no bundle id from here).
+  'shell.showOpenInMenu': z.tuple([SiteUrlTargetSchema]),
   'shell.openTheme': z.tuple([IdSchema, z.object({ target: z.enum(['finder', 'terminal']) }).strict()]),
 };
 

@@ -24,7 +24,19 @@ import type { SiteSetupState } from '../../../shared/adopt';
 import { RUNTIME_EDIT_TITLES, runtimeEditBlocker } from '../../../shared/runtime-edit';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { JobSnapshot, RuntimeSiteStatus, Site } from '../../../shared/types';
-import { loadTheme, openRuntimeEdit, openSetup, openShell, openSync, openTheme, restartRuntime, siteUrl, toggleFavorite, toggleRuntime } from '../lib/actions';
+import {
+  loadTheme,
+  openRuntimeEdit,
+  openSetup,
+  openShell,
+  openSync,
+  openTheme,
+  restartRuntime,
+  siteLinkHandlers,
+  siteUrl,
+  toggleFavorite,
+  toggleRuntime,
+} from '../lib/actions';
 import { hostOf, relativeTime, shortDate, tildify } from '../lib/format';
 import { activeJobForSite, isFavorite, setState, toast, useStore } from '../lib/store';
 import { EnvironmentCard } from './EnvironmentCard';
@@ -149,7 +161,7 @@ export function SiteView({ site }: { site: Site }) {
           <div className="mt-1 flex items-center gap-1.5 text-[13px]">
             <button
               className={cx('selectable truncate', running ? 'text-accent hover:underline' : 'text-fg-2')}
-              onClick={() => running && void openShell({ kind: 'url', siteId: site.id, url })}
+              {...siteLinkHandlers(() => (running ? { kind: 'url', siteId: site.id, url } : undefined))}
               title={running ? 'Open in browser' : 'Start the site to open it'}
             >
               {url.replace(/^https?:\/\//, '')}
@@ -179,16 +191,17 @@ export function SiteView({ site }: { site: Site }) {
 
       {/* Quick actions */}
       <div className="mt-5 grid grid-cols-6 gap-2">
-        <QuickAction icon={Globe} label="Open Site" hint="⌘O" disabled={!running} onClick={() => void openShell({ kind: 'url', siteId: site.id, url })} />
+        {/* Site links (T64): the browser of Settings › Open sites in; right-click or ⌥-click: "Open in ▸". */}
+        <QuickAction icon={Globe} label="Open Site" hint="⌘O" disabled={!running} {...siteLinkHandlers(() => ({ kind: 'url', siteId: site.id, url }))} />
         <QuickAction
           icon={Gauge}
           label="WP Admin"
           hint="⇧⌘A"
           disabled={!running}
-          onClick={() => {
+          {...siteLinkHandlers(() => {
             const u = siteUrl(site.id, '/wp-admin/');
-            if (u) void openShell({ kind: 'url', siteId: site.id, url: u });
-          }}
+            return u ? { kind: 'url', siteId: site.id, url: u } : undefined;
+          })}
         />
         <QuickAction
           icon={Mail}
@@ -529,17 +542,20 @@ function QuickAction({
   hint,
   disabled,
   onClick,
+  onContextMenu,
 }: {
   icon: LucideIcon;
   label: string;
   hint?: string;
   disabled?: boolean;
-  onClick: () => void;
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void;
+  onContextMenu?: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }) {
   return (
     <button
       disabled={disabled}
       onClick={onClick}
+      onContextMenu={onContextMenu}
       title={disabled ? `${label} (start the site first)` : hint ? `${label} (${hint})` : label}
       className="group flex h-[64px] flex-col items-center justify-center gap-1.5 rounded-[10px] border border-card-border bg-card text-[12px] text-fg shadow-[var(--card-shadow)] transition-colors enabled:hover:bg-fill enabled:active:bg-fill-hover disabled:opacity-45"
     >

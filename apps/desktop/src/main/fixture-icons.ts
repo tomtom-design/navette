@@ -158,3 +158,32 @@ export const ATELIER_FAVICON_SVG = [
   '</svg>',
   '',
 ].join('\n');
+
+/**
+ * Generic browser icon for the fixture browser list (T64: screenshot mode and background launches never
+ * detect real browsers nor show a real app's icon): a white globe on a coloured disc, lighter at the top.
+ */
+function globe(hex: string): Painter {
+  const [r0, g0, b0] = rgb(hex);
+  const lift = (c: number, t: number) => Math.round(c + (255 - c) * t);
+  const white = rgb('#ffffff');
+  const clear: Rgba = [0, 0, 0, 0];
+  return (x, y) => {
+    const r = dist(x, y);
+    if (r > 0.47) return clear;
+    const g = 0.3; // globe radius
+    const half = 0.03; // half a stroke (legible at 16 px)
+    const inside = r <= g + half;
+    const ring = Math.abs(r - g) <= half;
+    const meridian = inside && Math.abs(Math.hypot((x - 0.5) / (g * 0.42), (y - 0.5) / g) - 1) * g * 0.42 <= half;
+    const equator = r < g && Math.abs(y - 0.5) <= half;
+    if (ring || meridian || equator) return white;
+    const t = Math.max(0, 0.32 - y * 0.4); // soft vertical light
+    return [lift(r0, t), lift(g0, t), lift(b0, t), 255];
+  };
+}
+
+/** A fixture browser icon (64 px PNG) as a data: URL. */
+export function fixtureBrowserIcon(hex: string, size = 64): string {
+  return `data:image/png;base64,${renderPng(size, globe(hex)).toString('base64')}`;
+}

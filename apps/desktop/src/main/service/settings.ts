@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteFile, DEFAULT_SITES_ROOT, IdSchema, isNotFound, NavetteError } from '@navette/core';
 import { z } from 'zod';
+import { BROWSER_BUNDLE_IDS } from '../../shared/browsers.js';
 import { MAX_FAVORITES, pruneFavorites, withFavorite } from '../../shared/favorites.js';
 import type { Settings, SettingsPatch, SshIdentitySettings } from '../../shared/types.js';
 import { claudeCommandProblem, DEFAULT_CLAUDE_COMMAND, normalizeClaudeCommand } from './theme.js';
@@ -55,6 +56,9 @@ const StoredFavoriteSitesSchema = z
   .array(z.unknown())
   .transform((ids) => [...new Set(ids.filter((v): v is string => IdSchema.safeParse(v).success))].slice(0, MAX_FAVORITES));
 
+/** Settings › Open sites in (T64): `system` or a known browser's bundle id, never a path or another app. */
+export const SiteBrowserSchema = z.enum(['system', ...BROWSER_BUNDLE_IDS]);
+
 /** Sites whose "Found on WP Engine" card was dismissed: read like the favorites (bad entries dropped, the rest kept). */
 const StoredDismissedSchema = StoredFavoriteSitesSchema;
 
@@ -71,6 +75,7 @@ export const SettingsSchema = z.object({
   favoriteSites: StoredFavoriteSitesSchema,
   dismissedWpeSuggestions: StoredDismissedSchema,
   showSiteIcons: z.boolean(),
+  siteBrowser: SiteBrowserSchema,
 });
 
 /**
@@ -99,6 +104,8 @@ export const DEFAULT_SETTINGS: Settings = {
   dismissedWpeSuggestions: [],
   // Absent from files written before T58: site icons shown.
   showSiteIcons: true,
+  // Absent from files written before T64 (or naming a browser Navette no longer knows): the default browser.
+  siteBrowser: 'system',
 };
 
 /** Desktop preferences, `<dataDir>/desktop-settings.json` (no secrets ever go here). */

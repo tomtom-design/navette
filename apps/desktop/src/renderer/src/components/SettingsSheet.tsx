@@ -1,5 +1,7 @@
-import { Cloud, Cpu, Monitor, Moon, Network, SlidersHorizontal, Sun } from 'lucide-react';
+import { ChevronsUpDown, Cloud, Cpu, Globe, Info, Monitor, Moon, Network, SlidersHorizontal, Sun } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { isGeckoBrowser, knownBrowser } from '../../../shared/browsers';
+import type { BrowserChoices, SiteBrowserSetting } from '../../../shared/browsers';
 import type { EditorInfo, PerformanceMode, Settings, SettingsPatch, TerminalInfo, ThemePreference } from '../../../shared/types';
 import { DEFAULT_SITES_ROOT } from '../../../shared/adopt';
 import { openAbout, openShell } from '../lib/actions';
@@ -22,6 +24,7 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
   const health = useStore((s) => s.health);
   const [editors, setEditors] = useState<EditorInfo[]>([]);
   const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
+  const [browsers, setBrowsers] = useState<BrowserChoices>();
 
   // Opened again on a given tab while open (Navette › Check for Updates… → General).
   useEffect(() => {
@@ -31,6 +34,8 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
   useEffect(() => {
     api.settings.editors().then(setEditors, () => undefined);
     api.settings.terminals().then(setTerminals, () => undefined);
+    // Detected again each time Settings opens (T64).
+    api.settings.browsers().then(setBrowsers, () => setBrowsers({ installed: [] }));
   }, []);
 
   const update = async (patch: SettingsPatch) => {
@@ -125,6 +130,7 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
                 <UpdatesPanel />
               </div>
             </Field>
+            <BrowserField value={settings.siteBrowser} choices={browsers} onChange={(siteBrowser) => void update({ siteBrowser })} />
             <Field label="Code editor" hint="Used by “Open in Editor” (⇧⌘E).">
               <Segmented<Settings['editor']>
                 size="lg"
@@ -324,6 +330,71 @@ function SitesFolderField({ value }: { value: string }) {
           </Button>
         )}
       </div>
+    </Field>
+  );
+}
+
+/**
+ * Settings › Open sites in (T64): System Default or an installed browser, drawn like an NSPopUpButton with the
+ * app's icon; the native popup menu is a real <select> laid over it. Hints: a Gecko browser's own certificate
+ * store, a chosen browser that is not installed (site links then open in the default browser).
+ */
+function BrowserField({ value, choices, onChange }: { value: SiteBrowserSetting; choices: BrowserChoices | undefined; onChange: (v: SiteBrowserSetting) => void }) {
+  const installed = choices?.installed ?? [];
+  const chosen = value === 'system' ? undefined : installed.find((b) => b.bundleId === value);
+  const missing = value !== 'system' && choices !== undefined && !chosen;
+  const systemName = choices?.systemDefault?.name;
+  const name = value === 'system' ? 'System Default' : (chosen?.name ?? knownBrowser(value)?.name ?? value);
+  const icon = value === 'system' ? choices?.systemDefault?.icon : chosen?.icon;
+  return (
+    <Field label="Open sites in">
+      <div className="relative inline-flex max-w-full min-w-[230px]" data-site-browser={value}>
+        <select
+          aria-label="Open sites in"
+          value={value}
+          onChange={(e) => onChange(e.target.value as SiteBrowserSetting)}
+          className="peer absolute inset-0 z-10 w-full cursor-default appearance-none opacity-0"
+        >
+          <option value="system">{systemName ? `System Default (${systemName})` : 'System Default'}</option>
+          {installed.length > 0 && <hr />}
+          {installed.map((b) => (
+            <option key={b.bundleId} value={b.bundleId}>
+              {b.name}
+            </option>
+          ))}
+          {missing && <option value={value}>{`${name} (not installed)`}</option>}
+        </select>
+        <div
+          aria-hidden
+          className="flex h-[24px] w-full min-w-0 items-center gap-[7px] rounded-[6px] border border-input-border bg-raised pr-7 pl-[7px] text-[13px] text-fg shadow-[0_0.5px_1px_rgb(0_0_0/0.12)] peer-focus-visible:border-accent peer-focus-visible:shadow-[0_0_0_3px_var(--accent-soft)] dark:bg-fill-strong"
+        >
+          {icon ? (
+            <img src={icon} alt="" className="size-4 shrink-0" data-browser-icon draggable={false} />
+          ) : (
+            <Globe className="size-[15px] shrink-0 text-fg-3" strokeWidth={1.8} />
+          )}
+          <span className={cx('truncate', missing && 'text-fg-2')}>{name}</span>
+          {value === 'system' && systemName && <span className="-ml-1 shrink-0 truncate text-fg-3">({systemName})</span>}
+        </div>
+        <span className="pointer-events-none absolute top-[3px] right-[3px] flex h-[18px] w-[16px] items-center justify-center rounded-[4px] bg-accent text-white">
+          <ChevronsUpDown className="size-3" strokeWidth={2.4} />
+        </span>
+      </div>
+      <div className="mt-1.5 text-[11.5px] leading-snug text-fg-3">Open Site, WP Admin, Mailpit and environment links. Right-click or ⌥-click one to pick a browser just once.</div>
+      {missing && (
+        <div className="mt-1.5 flex items-start gap-1.5 text-[11.5px] leading-snug text-fg-2" data-browser-hint="missing">
+          <Info className="mt-px size-3.5 shrink-0 text-orange" strokeWidth={2} />
+          <span>{name} isn’t installed: sites open in the default browser.</span>
+        </div>
+      )}
+      {!missing && value !== 'system' && isGeckoBrowser(value) && (
+        <div className="mt-1.5 flex items-start gap-1.5 text-[11.5px] leading-snug text-fg-2" data-browser-hint="gecko">
+          <Info className="mt-px size-3.5 shrink-0 text-accent" strokeWidth={2} />
+          <span>
+            {name} keeps its own certificate store: *.ddev.site may show a certificate warning unless mkcert’s CA is installed for {name} too.
+          </span>
+        </div>
+      )}
     </Field>
   );
 }

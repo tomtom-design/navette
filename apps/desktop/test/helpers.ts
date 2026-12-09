@@ -17,6 +17,7 @@ import type { DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, WpeBackend
 import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
 import type { ShellAdapter } from '../src/main/service/shell.js';
+import type { BrowserCatalog } from '../src/main/service/browsers.js';
 import type { IconFs, IconImageAdapter } from '../src/main/service/site-icon.js';
 
 export const T_LOCAL_PULL = Date.UTC(2026, 10, 20, 20, 37, 9);
@@ -88,6 +89,13 @@ export class FakeShell implements ShellAdapter {
     this.calls.push(['openExternal', url]);
     return Promise.resolve();
   }
+  /** Bundle ids `open -b` cannot find (T64: a browser removed since it was detected). */
+  missingApps = new Set<string>();
+  openInBrowser(bundleId: string, url: string): Promise<void> {
+    if (this.missingApps.has(bundleId)) return Promise.reject(new Error(`Unable to find application with identifier ${bundleId}`));
+    this.calls.push(['openInBrowser', bundleId, url]);
+    return Promise.resolve();
+  }
   openFolder(dir: string): Promise<void> {
     this.calls.push(['openFolder', dir]);
     return Promise.resolve();
@@ -154,8 +162,10 @@ export async function createTestService(
     ftp?: (demo: DemoFtp) => FtpBackend;
     /** Process env the demo FTP backend reads (NAVETTE_DEMO_FTP); default empty. */
     ftpEnv?: NodeJS.ProcessEnv;
-    /** Native context menu stand-in (sites.showMenu). */
+    /** Native context menu stand-in (sites.showMenu, shell.showOpenInMenu). */
     popupMenu?: (items: ContextMenuItem[]) => void;
+    /** Installed browsers (T64; default: none detected). */
+    browsers?: BrowserCatalog;
     /** Site icons (T58): image codec stand-in (main: nativeImage) and file access. */
     siteIconImage?: IconImageAdapter;
     siteIconFs?: IconFs;
@@ -200,6 +210,7 @@ export async function createTestService(
     ...(opts.popupMenu ? { popupMenu: opts.popupMenu } : {}),
     ...(opts.siteIconImage ? { siteIconImage: opts.siteIconImage } : {}),
     ...(opts.siteIconFs ? { siteIconFs: opts.siteIconFs } : {}),
+    ...(opts.browsers ? { browsers: opts.browsers } : {}),
   });
   return { fx, service, registry, shell, clock, sftp, ftp };
 }

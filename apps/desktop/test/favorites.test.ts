@@ -221,11 +221,11 @@ describe('favorites: service', () => {
     // Start / Stop first (T57: sidebar-runtime.test.ts), then the favorite item, then Refresh Site Icon (T58: site-icon.test.ts).
     expect(favoriteItem()).toMatchObject({ id: 'favorite-add', label: 'Add to Favorites' });
     expect(shown.at(-1)?.map((i) => i.id).slice(-3)).toEqual(['favorite-add', 'separator', 'site-icon-refresh']);
-    (favoriteItem() as Extract<ContextMenuItem, { label: string }>).click();
+    (favoriteItem() as Extract<ContextMenuItem, { click: () => void }>).click();
     await vi.waitFor(async () => expect((await t.service.settings.get()).favoriteSites).toEqual(['site_acme']));
     await t.service.sites.showMenu('site_acme');
     expect(favoriteItem()).toMatchObject({ id: 'favorite-remove', label: 'Remove from Favorites' });
-    (favoriteItem() as Extract<ContextMenuItem, { label: string }>).click();
+    (favoriteItem() as Extract<ContextMenuItem, { click: () => void }>).click();
     await vi.waitFor(async () => expect((await t.service.settings.get()).favoriteSites).toEqual([]));
 
     const bare = await service();
