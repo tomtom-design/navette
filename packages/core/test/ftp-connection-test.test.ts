@@ -8,9 +8,11 @@ import { createServer } from 'node:net';
 import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { defaultSecretResolver, FtpSession, pinFtpTlsCertificate, SecretError, serializeError, testFtpConnection } from '../src/index.js';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createSecretResolver, defaultSecretResolver, FtpSession, pinFtpTlsCertificate, SecretError, serializeError, testFtpConnection } from '../src/index.js';
 import type { FtpConnectionTestOptions, FtpTestHost } from '../src/index.js';
+import { createFakeSecretTools } from './helpers/fake-secret-tools.js';
+import type { FakeSecretTools } from './helpers/fake-secret-tools.js';
 import { makeSelfSignedCert, startMiniFtpServer } from './helpers/mini-ftp-server.js';
 import type { MiniFtpServer, TestCert } from './helpers/mini-ftp-server.js';
 
@@ -169,8 +171,9 @@ describe('testFtpConnection: password sources', () => {
     const resolve = vi.spyOn(defaultSecretResolver, 'resolve').mockResolvedValue(PASSWORD);
     const ref = 'keychain:navette.ftp/u@127.0.0.1:21';
     const res = await testFtpConnection(plainHost({ secretRef: ref }), options({ password: undefined }));
-    expect(resolve).toHaveBeenCalledWith(ref, {});
+    expect(resolve).toHaveBeenCalledWith(ref, { fresh: true, allowEmpty: true });
     expect(JSON.stringify(res)).not.toContain(PASSWORD);
+    expect(res.secret).toStrictEqual({ provider: 'keychain', value: 'ok' });
   });
 
   it('lets SECRET_* errors through unchanged', async () => {
@@ -184,6 +187,79 @@ describe('testFtpConnection: password sources', () => {
     const err = await failure(testFtpConnection(plainHost(), options({ password: wrong })));
     expect(err).toMatchObject({ code: 'FTP_AUTH_FAILED' });
     expectNoSecret(err, wrong, PASSWORD);
+  });
+});
+
+describe('testFtpConnection: the secret used (T97)', () => {
+  const REF = 'op://Hosting/Example FTP/password?account=my';
+  const OP_READ = 'read --account my --no-newline op://Hosting/Example FTP/password';
+  const KEYCHAIN_REF = 'keychain:navette.ftp/u@127.0.0.1:21';
+  let tools: FakeSecretTools;
+  beforeEach(async () => {
+    tools = await createFakeSecretTools();
+  });
+  afterEach(async () => {
+    await tools.cleanup();
+  });
+  /** The process-wide resolver, backed by the fake `op` / `security` (never the real ones). */
+  const fakeSecrets = (extra: Record<string, string> = {}) => {
+    const r = createSecretResolver({ env: tools.env({ FAKE_SECRET: PASSWORD, ...extra }), fallbackDirs: { op: [], security: [] } });
+    vi.spyOn(defaultSecretResolver, 'resolve').mockImplementation((ref, o) => r.resolve(ref, o));
+    return r;
+  };
+  const keychainItem = (value: string): Promise<void> => writeFile(path.join(tools.store, 'navette.ftp.u@127.0.0.1:21'), value);
+
+  it('always reads 1Password again (a cached value is ignored) and reports the provider and the account', async () => {
+    const valueFile = path.join(tools.dir, 'value');
+    const r = fakeSecrets({ FAKE_OP_MODE: 'file', FAKE_SECRET_FILE: valueFile });
+    await writeFile(valueFile, 'Stale-Cached-Password');
+    expect(await r.resolve(REF)).toBe('Stale-Cached-Password'); // what a previous push left in the cache
+    await writeFile(valueFile, PASSWORD);
+    for (let i = 0; i < 2; i++) {
+      const res = await testFtpConnection(plainHost({ secretRef: REF }), options({ password: undefined }));
+      expect(res.secret).toStrictEqual({ provider: '1password', account: 'my', value: 'ok' });
+      expect(JSON.stringify(res)).not.toContain(PASSWORD);
+    }
+    expect(await tools.calls()).toEqual([OP_READ, OP_READ, OP_READ]);
+  });
+
+  it('no ?account=: the account is omitted (op used its default)', async () => {
+    fakeSecrets({ FAKE_OP_MODE: 'ok' });
+    const res = await testFtpConnection(plainHost({ secretRef: 'op://Hosting/Example FTP/password' }), options({ password: undefined }));
+    expect(res.secret).toStrictEqual({ provider: '1password', value: 'ok' });
+  });
+
+  it('typed and Keychain passwords', async () => {
+    fakeSecrets();
+    const typed = await testFtpConnection(plainHost({ secretRef: KEYCHAIN_REF }), options());
+    expect(typed.secret).toStrictEqual({ provider: 'typed', value: 'ok' });
+    await keychainItem(PASSWORD);
+    const keychain = await testFtpConnection(plainHost({ secretRef: KEYCHAIN_REF }), options({ password: undefined }));
+    expect(keychain.secret).toStrictEqual({ provider: 'keychain', value: 'ok' });
+  });
+
+  it('a value with surrounding whitespace: the refused login says so in details.secret, never the value', async () => {
+    const padded = ` ${PASSWORD}\n`;
+    fakeSecrets({ FAKE_OP_MODE: 'ok', FAKE_SECRET: padded });
+    const err = await failure(testFtpConnection(plainHost({ secretRef: REF }), options({ password: undefined })));
+    expect(err).toMatchObject({ code: 'FTP_AUTH_FAILED', details: { secret: { provider: '1password', account: 'my', value: 'surrounding-whitespace' } } });
+    expectNoSecret(err, padded.trim());
+    const typed = await failure(testFtpConnection(plainHost(), options({ password: `${PASSWORD} ` })));
+    expect(typed).toMatchObject({ code: 'FTP_AUTH_FAILED', details: { secret: { provider: 'typed', value: 'surrounding-whitespace' } } });
+    expectNoSecret(typed, PASSWORD);
+  });
+
+  it('an empty value: SECRET_NOT_FOUND with details.secret, and no connection is attempted', async () => {
+    fakeSecrets({ FAKE_OP_MODE: 'empty' });
+    const open = vi.spyOn(FtpSession, 'open');
+    const err = await failure(testFtpConnection(plainHost({ secretRef: REF }), options({ password: undefined })));
+    expect(err).toBeInstanceOf(SecretError);
+    expect(err).toMatchObject({ code: 'SECRET_NOT_FOUND', details: { secret: { provider: '1password', account: 'my', value: 'empty' } } });
+    expect(err.message).toMatch(/is empty/);
+    await keychainItem('');
+    const empty = await failure(testFtpConnection(plainHost({ secretRef: KEYCHAIN_REF }), options({ password: undefined })));
+    expect(empty).toMatchObject({ code: 'SECRET_NOT_FOUND', details: { secret: { provider: 'keychain', value: 'empty' } } });
+    expect(open).not.toHaveBeenCalled();
   });
 });
 

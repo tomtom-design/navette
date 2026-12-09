@@ -10,9 +10,11 @@ import { createServer } from 'node:net';
 import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { defaultSecretResolver, hostKeyFingerprint, SecretError, serializeError, SftpSession, testSftpConnection } from '../src/index.js';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createSecretResolver, defaultSecretResolver, hostKeyFingerprint, SecretError, serializeError, SftpSession, testSftpConnection } from '../src/index.js';
 import type { SftpConnectionTestOptions, SftpTestHost } from '../src/index.js';
+import { createFakeSecretTools } from './helpers/fake-secret-tools.js';
+import type { FakeSecretTools } from './helpers/fake-secret-tools.js';
 
 interface ServerSftp {
   on(event: string, fn: (reqid: number, p: string) => void): void;
@@ -47,6 +49,8 @@ const ssh2 = createRequire(import.meta.url)('ssh2') as {
 
 const PASSWORD = 'Corr3ct-Horse-Battery-Staple';
 const WRONG = 'Wr0ng-Password-Never-Printed';
+/** Also accepted by the server: a password whose surrounding whitespace is part of it. */
+const PADDED = ` ${PASSWORD}\t`;
 const READ_ONLY_REQUESTS = new Set(['STAT', 'LSTAT', 'FSTAT', 'OPENDIR', 'READDIR', 'CLOSE', 'REALPATH']);
 
 let dir: string;
@@ -98,7 +102,7 @@ beforeAll(async () => {
     client.on('close', () => openClients--);
     client.on('error', () => undefined);
     client.on('authentication', (ctx) => {
-      if (ctx.method === 'password' && ctx.password === PASSWORD) ctx.accept();
+      if (ctx.method === 'password' && (ctx.password === PASSWORD || ctx.password === PADDED)) ctx.accept();
       else ctx.reject(['password']);
     });
     client.on('session', (accept) =>
@@ -255,8 +259,9 @@ describe('testSftpConnection: password sources', () => {
     const resolve = vi.spyOn(defaultSecretResolver, 'resolve').mockResolvedValue(PASSWORD);
     const ref = 'keychain:navette.sftp/u@127.0.0.1:22';
     const res = await testSftpConnection(sftpHost({ secretRef: ref }), options({ password: undefined }));
-    expect(resolve).toHaveBeenCalledWith(ref, {});
+    expect(resolve).toHaveBeenCalledWith(ref, { fresh: true, allowEmpty: true });
     expect(JSON.stringify(res)).not.toContain(PASSWORD);
+    expect(res.secret).toStrictEqual({ provider: 'keychain', value: 'ok' });
   });
 
   it('lets SECRET_* errors through unchanged', async () => {
@@ -274,6 +279,68 @@ describe('testSftpConnection: password sources', () => {
     const err = await failure(testSftpConnection(sftpHost(), options({ password: WRONG })));
     expect(err).toMatchObject({ code: 'SFTP_AUTH_FAILED' });
     expectNoSecret(err, WRONG);
+  });
+});
+
+describe('testSftpConnection: the secret used (T97)', () => {
+  const REF = 'op://Hosting/Example SFTP/password?account=example.1password.com';
+  const OP_READ = 'read --account example.1password.com --no-newline op://Hosting/Example SFTP/password';
+  const KEYCHAIN_REF = 'keychain:navette.sftp/u@127.0.0.1:22';
+  let tools: FakeSecretTools;
+  beforeEach(async () => {
+    tools = await createFakeSecretTools();
+  });
+  afterEach(async () => {
+    await tools.cleanup();
+  });
+  /** The process-wide resolver, backed by the fake `op` / `security` (never the real ones). */
+  const fakeSecrets = (extra: Record<string, string> = {}) => {
+    const r = createSecretResolver({ env: tools.env({ FAKE_SECRET: PASSWORD, ...extra }), fallbackDirs: { op: [], security: [] } });
+    vi.spyOn(defaultSecretResolver, 'resolve').mockImplementation((ref, o) => r.resolve(ref, o));
+    return r;
+  };
+  const keychainItem = (value: string): Promise<void> => writeFile(path.join(tools.store, 'navette.sftp.u@127.0.0.1:22'), value);
+
+  it('always reads 1Password again and reports the provider and the account', async () => {
+    const r = fakeSecrets({ FAKE_OP_MODE: 'ok' });
+    await r.resolve(REF); // cached by an earlier push
+    for (let i = 0; i < 2; i++) {
+      const res = await testSftpConnection(sftpHost({ secretRef: REF }), options({ password: undefined }));
+      expect(res.secret).toStrictEqual({ provider: '1password', account: 'example.1password.com', value: 'ok' });
+      expect(JSON.stringify(res)).not.toContain(PASSWORD);
+    }
+    expect(await tools.calls()).toEqual([OP_READ, OP_READ, OP_READ]);
+  });
+
+  it('surrounding whitespace is reported and the test still runs (typed, 1Password, Keychain)', async () => {
+    fakeSecrets({ FAKE_OP_MODE: 'ok', FAKE_SECRET: PADDED });
+    const typed = await testSftpConnection(sftpHost(), options({ password: PADDED }));
+    expect(typed.secret).toStrictEqual({ provider: 'typed', value: 'surrounding-whitespace' });
+    const op = await testSftpConnection(sftpHost({ secretRef: 'op://Hosting/Example SFTP/password' }), options({ password: undefined }));
+    expect(op.secret).toStrictEqual({ provider: '1password', value: 'surrounding-whitespace' });
+    expect(op.root.looksLikeWordPress).toBe(true);
+    await keychainItem(PADDED);
+    const keychain = await testSftpConnection(sftpHost({ secretRef: KEYCHAIN_REF }), options({ password: undefined }));
+    expect(keychain.secret).toStrictEqual({ provider: 'keychain', value: 'surrounding-whitespace' });
+    for (const res of [typed, op, keychain]) expect(JSON.stringify(res)).not.toContain(PASSWORD);
+  });
+
+  it('a refused login carries details.secret (the wrong value is never shown)', async () => {
+    fakeSecrets({ FAKE_OP_MODE: 'ok', FAKE_SECRET: WRONG });
+    const err = await failure(testSftpConnection(sftpHost({ secretRef: REF }), options({ password: undefined })));
+    expect(err).toMatchObject({ code: 'SFTP_AUTH_FAILED', details: { secret: { provider: '1password', account: 'example.1password.com', value: 'ok' } } });
+    expectNoSecret(err, WRONG);
+  });
+
+  it('an empty value: SECRET_NOT_FOUND with details.secret, and no connection is attempted', async () => {
+    fakeSecrets({ FAKE_OP_MODE: 'empty' });
+    const open = vi.spyOn(SftpSession, 'open');
+    const err = await failure(testSftpConnection(sftpHost({ secretRef: REF }), options({ password: undefined })));
+    expect(err).toMatchObject({ code: 'SECRET_NOT_FOUND', details: { secret: { provider: '1password', account: 'example.1password.com', value: 'empty' } } });
+    await keychainItem('');
+    const empty = await failure(testSftpConnection(sftpHost({ secretRef: KEYCHAIN_REF }), options({ password: undefined })));
+    expect(empty).toMatchObject({ code: 'SECRET_NOT_FOUND', details: { secret: { provider: 'keychain', value: 'empty' } } });
+    expect(open).not.toHaveBeenCalled();
   });
 });
 

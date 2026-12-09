@@ -1,9 +1,12 @@
-import { readdir } from 'node:fs/promises';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   classifyOpStderr,
   clearSecretCache,
   createSecretResolver,
+  defaultSecretResolver,
+  evictSecret,
   isSecretRef,
   Job,
   keychainRef,
@@ -180,6 +183,147 @@ describe('1Password provider (fake op)', () => {
     expect(classifyOpStderr('More than one item matches "db".')).toBe('SECRET_REF_INVALID');
     expect(classifyOpStderr('error initializing client: connecting to desktop app: authorization prompt dismissed')).toBe('SECRET_OP_CANCELLED');
     expect(classifyOpStderr('boom')).toBeUndefined();
+  });
+});
+
+describe('1Password account (?account=)', () => {
+  const OTP = 'op://Private/Example Item/one-time password';
+
+  it('parses ?account= out of the reference and keeps the other query parameters', () => {
+    expect(parseSecretRef(`${OP_REF}?account=my`)).toEqual({ kind: 'op', ref: OP_REF, account: 'my' });
+    expect(parseSecretRef(`${OTP}?attribute=otp&account=example.1password.com`)).toEqual({ kind: 'op', ref: `${OTP}?attribute=otp`, account: 'example.1password.com' });
+    expect(parseSecretRef(`${OTP}?account=AAAAAAAAAAAAAAAAAAAAAAAAAA&attribute=otp`)).toEqual({ kind: 'op', ref: `${OTP}?attribute=otp`, account: 'AAAAAAAAAAAAAAAAAAAAAAAAAA' });
+    // without an account: unchanged, no `account` key
+    expect(parseSecretRef(OP_REF)).toStrictEqual({ kind: 'op', ref: OP_REF });
+    expect(parseSecretRef(`${OTP}?attribute=otp`)).toStrictEqual({ kind: 'op', ref: `${OTP}?attribute=otp` });
+  });
+
+  it('rejects an invalid or repeated account with SECRET_REF_INVALID, without echoing it', () => {
+    const bad = ['', '=', 'my_team', '-my', 'a b', 'my;rm', 'my%2Eteam', 'someone@example.com', '..', 'a'.repeat(256)];
+    for (const q of [...bad.map((a) => (a === '=' ? 'account' : `account=${a}`)), 'account=my&account=my', 'account=my&attribute=otp&account=other']) {
+      const ref = `${OP_REF}?${q}`;
+      expect(isSecretRef(ref), q).toBe(false);
+      try {
+        parseSecretRef(ref);
+        expect.unreachable(q);
+      } catch (err) {
+        expect(err).toMatchObject({ code: 'SECRET_REF_INVALID' });
+        expect((err as Error).message).toMatch(/\?account=/);
+        if (q.length > 12) expect((err as Error).message).not.toContain(q);
+      }
+    }
+  });
+
+  it('passes the account as `op read --account <a> --no-newline <reference without it>`', async () => {
+    const r = resolver({ FAKE_OP_MODE: 'ok' });
+    expect(await r.resolve(`${OP_REF}?account=my`)).toBe(SECRET);
+    expect(await r.resolve(`${OTP}?account=example.1password.com&attribute=otp`)).toBe(SECRET);
+    expect(await tools.calls()).toEqual([`read --account my --no-newline ${OP_REF}`, `read --account example.1password.com --no-newline ${OTP}?attribute=otp`]);
+  });
+
+  it('several accounts and none named: SECRET_OP_ACCOUNT_REQUIRED, with the shorthands and sign-in domains only', async () => {
+    const err = await rejection(resolver({ FAKE_OP_MODE: 'needs-account' }).resolve(OP_REF));
+    expect(err).toBeInstanceOf(Error);
+    expect(err).toMatchObject({ code: 'SECRET_OP_ACCOUNT_REQUIRED', details: { accounts: ['my', 'example.1password.com', 'example-team.1password.ca'] } });
+    expect(err.message).toMatch(/^Several 1Password accounts are signed in: add \?account=<shorthand> to the reference/);
+    expect(err.message).not.toMatch(/password is wrong|incorrect/i);
+    const text = JSON.stringify(serializeError(err, { includeStack: true }));
+    for (const personal of ['someone@example.com', 'other@example.org', 'AAAAAAAAAAAAAAAAAAAAAAAAAA', 'BBBBBBBBBBBBBBBBBBBBBBBBBB', 'CCCC', 'DDDD']) expect(text).not.toContain(personal);
+    expectNoLeak(err);
+    expect(await tools.calls()).toEqual([`read --no-newline ${OP_REF}`, 'account list --format=json']);
+    // naming the account fixes it
+    expect(await resolver({ FAKE_OP_MODE: 'needs-account' }).resolve(`${OP_REF}?account=my`)).toBe(SECRET);
+  });
+
+  it('omits the account list when `op account list` fails', async () => {
+    const err = await rejection(resolver({ FAKE_OP_MODE: 'multiple-accounts', FAKE_OP_ACCOUNTS: 'fail' }).resolve(OP_REF));
+    expect(err).toMatchObject({ code: 'SECRET_OP_ACCOUNT_REQUIRED' });
+    expect((err as { details?: unknown }).details).toBeUndefined();
+  });
+
+  it('an account matching several accounts, or none, is said in plain words', async () => {
+    const ambiguous = await rejection(resolver({ FAKE_OP_MODE: 'ambiguous-account' }).resolve(`${OP_REF}?account=example.1password.com`));
+    expect(ambiguous).toMatchObject({ code: 'SECRET_OP_ACCOUNT_REQUIRED' });
+    expect(ambiguous.message).toMatch(/"example\.1password\.com" matches several signed-in 1Password accounts/);
+    const unknown = await rejection(resolver({ FAKE_OP_MODE: 'unknown-account' }).resolve(`${OP_REF}?account=nowhere.1password.com`));
+    expect(unknown).toMatchObject({ code: 'SECRET_OP_NOT_SIGNED_IN' });
+    expect(unknown.message).toMatch(/1Password account "nowhere\.1password\.com" is not signed in/);
+  });
+
+  it.each([
+    '[ERROR] 2026/12/09 10:00:00 multiple accounts found. Use the --account flag or set the OP_ACCOUNT environment variable to select an account.',
+    '[ERROR] 2026/12/09 10:00:00 found multiple accounts for filter "example.1password.com"',
+    '[ERROR] 2026/12/09 10:00:00 account is not specified: more than one account is configured, use --account',
+    'You have more than one account. Please specify an account with the --account flag.',
+  ])('classifies %j as SECRET_OP_ACCOUNT_REQUIRED', (stderr) => {
+    expect(classifyOpStderr(stderr)).toBe('SECRET_OP_ACCOUNT_REQUIRED');
+  });
+
+  it('is not fooled by vault or item names about accounts', () => {
+    expect(classifyOpStderr(`"Multiple Accounts" isn't a vault in this account.`)).toBe('SECRET_NOT_FOUND');
+    expect(classifyOpStderr(`could not read secret 'op://Several accounts/x/y': account is not signed in`)).toBe('SECRET_OP_NOT_SIGNED_IN');
+    expect(classifyOpStderr('found no accounts for filter "nowhere.1password.com"')).toBe('SECRET_OP_NOT_SIGNED_IN');
+  });
+});
+
+describe('cache eviction and fresh reads', () => {
+  const OTHER = 'op://Private/Other Item/password';
+
+  it('evict(ref): the next resolve runs op again; other references stay cached', async () => {
+    const r = resolver({ FAKE_OP_MODE: 'ok' });
+    await r.resolve(OP_REF);
+    await r.resolve(OTHER);
+    r.evict(OP_REF);
+    await r.resolve(OP_REF);
+    await r.resolve(OTHER);
+    expect(await tools.calls()).toEqual([`read --no-newline ${OP_REF}`, `read --no-newline ${OTHER}`, `read --no-newline ${OP_REF}`]);
+  });
+
+  it('the cache key is the reference with its account, whatever the parameter order', async () => {
+    const r = resolver({ FAKE_OP_MODE: 'ok' });
+    const withAccount = `${OP_REF}?attribute=otp&account=my`;
+    const sameOtherOrder = `${OP_REF}?account=my&attribute=otp`;
+    const noAccount = `${OP_REF}?attribute=otp`;
+    await r.resolve(withAccount);
+    await r.resolve(sameOtherOrder);
+    await r.resolve(noAccount);
+    expect(await tools.calls()).toHaveLength(2);
+    r.evict(sameOtherOrder);
+    await r.resolve(withAccount);
+    await r.resolve(noAccount);
+    expect((await tools.calls()).slice(2)).toEqual([`read --account my --no-newline ${OP_REF}?attribute=otp`]);
+  });
+
+  it('evict ignores an invalid reference; evictSecret acts on the process-wide resolver', () => {
+    expect(() => resolver().evict('not a reference')).not.toThrow();
+    const spy = vi.spyOn(defaultSecretResolver, 'evict');
+    try {
+      evictSecret(OP_REF);
+      expect(spy).toHaveBeenCalledWith(OP_REF);
+      expect(() => evictSecret('not a reference')).not.toThrow();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('fresh: skips and drops the cached value, and caches nothing', async () => {
+    const r = resolver({ FAKE_OP_MODE: 'ok' });
+    await r.resolve(OP_REF);
+    expect(await r.resolve(OP_REF, { fresh: true })).toBe(SECRET);
+    expect(await tools.calls()).toHaveLength(2);
+    await r.resolve(OP_REF);
+    await r.resolve(OP_REF);
+    expect(await tools.calls()).toHaveLength(3);
+  });
+
+  it('allowEmpty returns an empty value (never cached); without it an empty value stays SECRET_NOT_FOUND', async () => {
+    const r = resolver({ FAKE_OP_MODE: 'empty' });
+    expect(await r.resolve(OP_REF, { fresh: true, allowEmpty: true })).toBe('');
+    await expect(r.resolve(OP_REF)).rejects.toMatchObject({ code: 'SECRET_NOT_FOUND' });
+    const k = resolver();
+    await writeFile(path.join(tools.store, 'navette.ftp.u@ftp.example.test:21'), ''); // an empty fake Keychain item
+    expect(await k.resolve('keychain:navette.ftp/u@ftp.example.test:21', { fresh: true, allowEmpty: true })).toBe('');
+    await expect(k.resolve('keychain:navette.ftp/u@ftp.example.test:21')).rejects.toMatchObject({ code: 'SECRET_NOT_FOUND' });
   });
 });
 

@@ -99,8 +99,11 @@ export interface BridgedTransportOptions {
   home?: string;
   /** Record of the bridges currently uploaded (default `~/.navette/<protocol>_bridges.json`). */
   bridgeJournalFile?: string;
-  /** Resolves `secretRef` (default: the process-wide resolver: 1Password / Keychain). */
-  secretResolver?: { resolve(ref: string, opts: { ctx?: JobContext }): Promise<string> };
+  /**
+   * Resolves `secretRef` (default: the process-wide resolver: 1Password / Keychain). `evict` is called
+   * when the host refuses the login (the next connection resolves the reference again).
+   */
+  secretResolver?: { resolve(ref: string, opts: { ctx?: JobContext }): Promise<string>; evict?(ref: string): void };
   /** Files transferred in parallel (default 4 for SFTP, 1 for FTP). */
   concurrency?: number;
   /** Bridge lifetime in seconds (default 900). */
@@ -168,6 +171,15 @@ const liveInProcess = new Set<string>();
 
 function stripTrailingSlash(u: string): string {
   return u.length > 1 ? u.replace(/\/+$/, '') : u;
+}
+
+/**
+ * The host refused the password (FTP 530/331/332, SFTP client authentication). The DB bridge needs no
+ * eviction: it authenticates with its own per-bridge key, never with the host's secret.
+ */
+function isLoginRefused(err: unknown): boolean {
+  const code = (err as { code?: unknown } | undefined)?.code;
+  return code === 'FTP_AUTH_FAILED' || code === 'SFTP_AUTH_FAILED';
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -266,7 +278,17 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       ctx?.addSecret(this.password);
       const first = this.session === undefined;
       ctx?.info(`${first ? 'Connecting to' : 'Reconnecting to'} ${this.label}`);
-      const session = await this.openSession(this.password, ctx, signal);
+      let session: S;
+      try {
+        session = await this.openSession(this.password, ctx, signal);
+      } catch (err) {
+        if (isLoginRefused(err)) {
+          // The value may be stale (or from the wrong 1Password account): resolve it again next time.
+          this.password = undefined;
+          resolver.evict?.(this.host.secretRef);
+        }
+        throw err;
+      }
       const st = await session.stat(this.root).catch((err: unknown) => {
         if (isMissingError(err)) return undefined;
         throw err;

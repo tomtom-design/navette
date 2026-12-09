@@ -6,3 +6,4 @@ export { frameStatements, splitSql, sqlChunks, SqlSplitter } from './sql-split.j
 export type { SqlChunk } from './sql-split.js';
 export { isLoopbackHost } from './remote-checks.js';
 export type { BridgedTransportOptions } from './bridged-transport.js';
+export type { ConnectionTestSecret } from './connection-test.js';

@@ -7,8 +7,8 @@
  */
 import { NavetteError } from '../../errors.js';
 import type { SftpHost } from '../../types/index.js';
-import { connectionTestPassword, inspectWordPressRoot, redactSecret, untilAborted, withConnectionTestBudget } from '../shared/connection-test.js';
-import type { RootInspection } from '../shared/connection-test.js';
+import { connectionTestPassword, inspectWordPressRoot, redactSecret, untilAborted, withConnectionTestBudget, withSecretDetails } from '../shared/connection-test.js';
+import type { ConnectionTestSecret, RootInspection } from '../shared/connection-test.js';
 import { isMissingError } from '../shared/tree.js';
 import { SftpSession } from './sftp-client.js';
 import type { HostKeyPolicy, RemoteStats } from './sftp-client.js';
@@ -34,6 +34,8 @@ export interface SftpConnectionTestOptions {
 export interface SftpConnectionTest {
   hostKey: { fingerprint: string; pinned: 'new' | 'known' };
   root: RootInspection;
+  /** What was used as the password (provider, 1Password account, value class: never the value). */
+  secret?: ConnectionTestSecret;
 }
 
 /** SFTP status PERMISSION_DENIED: an optional marker we may not see is reported as absent. */
@@ -45,19 +47,21 @@ const SFTP_PERMISSION_DENIED = 3;
  *
  * Before connecting: SFTP_UNSAFE_ROOT (same rule as the transport) and SFTP_INSECURE_HTTP (same rule as
  * push/pull, from `opts.protected` and `host.allowInsecureHttp`). Password: `opts.password` when not empty,
- * else `host.secretRef` through resolveSecret (its `SECRET_*` errors propagate), else SECRET_REF_INVALID.
+ * else `host.secretRef` read fresh, bypassing the secret cache (its `SECRET_*` errors propagate; an empty
+ * value is SECRET_NOT_FOUND with `details.secret`), else SECRET_REF_INVALID.
  *
  * Errors: SFTP_HOSTKEY_MISMATCH / SFTP_HOSTKEY_UNKNOWN (details `{ host, port, expectedFingerprint?,
  * actualFingerprint }`), SFTP_AUTH_FAILED, SFTP_CONNECT_FAILED (also on timeout and abort),
- * SFTP_SUBSYSTEM_FAILED, SFTP_KNOWN_HOSTS_INVALID. A missing root is a result (`exists: false`), not an
- * error. The password never appears in an error message or in the result.
+ * SFTP_SUBSYSTEM_FAILED, SFTP_KNOWN_HOSTS_INVALID; once the password is known they carry `details.secret`
+ * (the result's `secret`). A missing root is a result (`exists: false`), not an error. The password never
+ * appears in an error message or in the result.
  */
 export async function testSftpConnection(host: SftpTestHost, opts: SftpConnectionTestOptions): Promise<SftpConnectionTest> {
   const root = normalizeSftpRoot(host.root);
   checkSftpPublicUrl(host, { protected: opts.protected });
   const port = host.port ?? 22;
   const endpoint = `${host.user}@${host.host}:${port}`;
-  const password = await connectionTestPassword(host, opts, endpoint);
+  const { password, secret } = await connectionTestPassword(host, opts, endpoint);
 
   // One budget for the whole test (ssh2's readyTimeout stops at `ready`; the subsystem and the stats would not be bounded).
   return withConnectionTestBudget(opts, endpoint, 'SFTP_CONNECT_FAILED', async (signal, timeoutMs) => {
@@ -76,9 +80,9 @@ export async function testSftpConnection(host: SftpTestHost, opts: SftpConnectio
       if (!session.hostKey) throw new NavetteError('SFTP_CONNECT_FAILED', `${endpoint}: the server's host key was not verified`);
       const s = session;
       const rootInfo = await untilAborted(inspectWordPressRoot(root, (p, optional) => statMaybe(s, p, optional)), signal, 'SFTP_CONNECT_FAILED');
-      return { hostKey: { ...session.hostKey }, root: rootInfo };
+      return { hostKey: { ...session.hostKey }, root: rootInfo, secret };
     } catch (err) {
-      throw redactSecret(err, password);
+      throw withSecretDetails(redactSecret(err, password), secret);
     } finally {
       await session?.end();
     }

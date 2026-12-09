@@ -6,8 +6,8 @@
  * the root. Nothing is ever written, created, renamed or removed, on the remote or locally.
  */
 import type { FtpHost } from '../../types/index.js';
-import { connectionTestPassword, inspectWordPressRoot, redactSecret, untilAborted, withConnectionTestBudget } from '../shared/connection-test.js';
-import type { RootInspection, RootStat } from '../shared/connection-test.js';
+import { connectionTestPassword, inspectWordPressRoot, redactSecret, untilAborted, withConnectionTestBudget, withSecretDetails } from '../shared/connection-test.js';
+import type { ConnectionTestSecret, RootInspection, RootStat } from '../shared/connection-test.js';
 import { FtpCommandError, FtpSession } from './ftp-client.js';
 import type { FtpTlsInfo } from './ftp-tls.js';
 import { checkFtpPublicUrl, checkFtpSecurity, ftpPort, normalizeFtpRoot } from './ftp-transport.js';
@@ -30,6 +30,8 @@ export interface FtpConnectionTestOptions {
 export interface FtpConnectionTest {
   tls: FtpTlsInfo;
   root: RootInspection;
+  /** What was used as the password (provider, 1Password account, value class: never the value). */
+  secret?: ConnectionTestSecret;
 }
 
 /**
@@ -38,12 +40,13 @@ export interface FtpConnectionTest {
  *
  * Before connecting: FTP_UNSAFE_ROOT, FTP_INSECURE (plain FTP on a protected environment, or without
  * `allowInsecureFtp`) and FTP_INSECURE_HTTP. Password: `opts.password` when not empty, else
- * `host.secretRef` (its `SECRET_*` errors propagate), else SECRET_REF_INVALID.
+ * `host.secretRef` read fresh, bypassing the secret cache (its `SECRET_*` errors propagate; an empty
+ * value is SECRET_NOT_FOUND with `details.secret`), else SECRET_REF_INVALID.
  *
  * Errors: FTP_TLS_UNTRUSTED / FTP_TLS_PIN_MISMATCH (details per the contract), FTP_TLS_UNSUPPORTED,
  * FTP_TLS_PINS_INVALID, FTP_AUTH_FAILED, FTP_CONNECT_FAILED (also on timeout and abort),
- * FTP_LIST_UNSUPPORTED. A missing root is a result (`exists: false`). The password never appears in an
- * error message or in the result.
+ * FTP_LIST_UNSUPPORTED; once the password is known they carry `details.secret` (the result's `secret`).
+ * A missing root is a result (`exists: false`). The password never appears in an error or in the result.
  */
 export async function testFtpConnection(host: FtpTestHost, opts: FtpConnectionTestOptions): Promise<FtpConnectionTest> {
   const root = normalizeFtpRoot(host.root);
@@ -51,7 +54,7 @@ export async function testFtpConnection(host: FtpTestHost, opts: FtpConnectionTe
   checkFtpPublicUrl(host, { protected: opts.protected });
   const port = ftpPort(host);
   const endpoint = `${host.user}@${host.host}:${port}`;
-  const password = await connectionTestPassword(host, opts, endpoint);
+  const { password, secret } = await connectionTestPassword(host, opts, endpoint);
 
   return withConnectionTestBudget(opts, endpoint, 'FTP_CONNECT_FAILED', async (signal, timeoutMs) => {
     let session: FtpSession | undefined;
@@ -77,9 +80,9 @@ export async function testFtpConnection(host: FtpTestHost, opts: FtpConnectionTe
         }
       };
       const rootInfo = await untilAborted(inspectWordPressRoot(root, statMaybe), signal, 'FTP_CONNECT_FAILED');
-      return { tls: { ...session.tls }, root: rootInfo };
+      return { tls: { ...session.tls }, root: rootInfo, secret };
     } catch (err) {
-      throw redactSecret(err, password);
+      throw withSecretDetails(redactSecret(err, password), secret);
     } finally {
       await session?.end();
     }

@@ -4,7 +4,7 @@
  */
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
-import { SecretError } from '../../secrets/refs.js';
+import { parseSecretRef, SecretError } from '../../secrets/refs.js';
 import { resolveSecret } from '../../secrets/resolver.js';
 import { remoteJoin } from './remote-checks.js';
 
@@ -28,17 +28,56 @@ export interface RootStat {
 }
 
 /**
- * The password of a connection test: `opts.password` when not empty, else `host.secretRef` through
- * resolveSecret (its `SECRET_*` errors propagate), else SECRET_REF_INVALID.
+ * What a connection test used as the password, so that a wrong field or account shows. Never the value,
+ * its length or any part of it.
+ */
+export interface ConnectionTestSecret {
+  provider: 'typed' | 'keychain' | '1password';
+  /** The 1Password account named by the reference (`?account=`); absent when op used its default account. */
+  account?: string;
+  value: 'ok' | 'empty' | 'surrounding-whitespace';
+}
+
+/** `empty`, `surrounding-whitespace` (spaces, tabs or line breaks around it) or `ok`. */
+export function secretValueClass(value: string): ConnectionTestSecret['value'] {
+  if (value === '') return 'empty';
+  return value.trim() === value ? 'ok' : 'surrounding-whitespace';
+}
+
+/**
+ * The password of a connection test and what it was: `opts.password` when not empty, else `host.secretRef`
+ * read fresh through the process-wide resolver (never a cached value: the test shows what 1Password or the
+ * Keychain hold now; its `SECRET_*` errors propagate), else SECRET_REF_INVALID. An empty stored value is
+ * SECRET_NOT_FOUND with `details.secret`, before anything is sent to the server.
  */
 export async function connectionTestPassword(
   host: { secretRef?: string | undefined },
   opts: { password?: string | undefined; signal?: AbortSignal | undefined },
   endpoint: string,
-): Promise<string> {
-  if (opts.password) return opts.password;
-  if (host.secretRef) return resolveSecret(host.secretRef, opts.signal ? { signal: opts.signal } : {});
-  throw new SecretError('SECRET_REF_INVALID', `No password for ${endpoint}: type the password, or save it first`);
+): Promise<{ password: string; secret: ConnectionTestSecret }> {
+  if (opts.password) return { password: opts.password, secret: { provider: 'typed', value: secretValueClass(opts.password) } };
+  if (!host.secretRef) throw new SecretError('SECRET_REF_INVALID', `No password for ${endpoint}: type the password, or save it first`);
+  const parsed = parseSecretRef(host.secretRef);
+  const source: Omit<ConnectionTestSecret, 'value'> =
+    parsed.kind === 'op' ? { provider: '1password', ...(parsed.account ? { account: parsed.account } : {}) } : { provider: 'keychain' };
+  const password = await resolveSecret(host.secretRef, { ...(opts.signal ? { signal: opts.signal } : {}), fresh: true, allowEmpty: true });
+  const secret: ConnectionTestSecret = { ...source, value: secretValueClass(password) };
+  if (password === '') {
+    const what = parsed.kind === 'op' ? `The 1Password field ${parsed.ref}${parsed.account ? ` (account ${parsed.account})` : ''}` : 'The Keychain password';
+    throw new SecretError('SECRET_NOT_FOUND', `${what} for ${endpoint} is empty: nothing was sent to the server. Check the secret reference or save the password again`, {
+      secret,
+    });
+  }
+  return { password, secret };
+}
+
+/** Add `details.secret` (what the test used as the password) to an error leaving a connection test. */
+export function withSecretDetails(err: unknown, secret: ConnectionTestSecret): unknown {
+  if (err instanceof Error && typeof (err as { code?: unknown }).code === 'string') {
+    const e = err as Error & { details?: Record<string, unknown> };
+    e.details = { ...e.details, secret: { ...secret } };
+  }
+  return err;
 }
 
 /**

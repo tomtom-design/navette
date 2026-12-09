@@ -1,6 +1,7 @@
 /*
  * Secret references: non-secret strings stored in settings that point at a secret value.
- *   op://<vault>/<item>/[<section>/]<field>[?query]   1Password (`op read`)
+ *   op://<vault>/<item>/[<section>/]<field>[?query]   1Password (`op read`); `account=<shorthand or sign-in
+ *                                                    address>` in the query picks the account (`op read --account`)
  *   keychain:<service>/<account>                     macOS Keychain generic password (`security`)
  */
 import { z } from 'zod';
@@ -18,6 +19,11 @@ export type SecretErrorCode =
   | 'SECRET_OP_NOT_SIGNED_IN'
   /** Touch ID / unlock prompt dismissed (or not answered in time). */
   | 'SECRET_OP_CANCELLED'
+  /**
+   * Several 1Password accounts are signed in and the reference names none (or its `?account=` matches
+   * several). `details.accounts`: their shorthands and sign-in addresses, when `op account list` answers.
+   */
+  | 'SECRET_OP_ACCOUNT_REQUIRED'
   | 'SECRET_KEYCHAIN_DENIED';
 
 /** Non-fatal secret errors: the UI shows the message (which includes the fix). Never contains a value. */
@@ -37,42 +43,69 @@ export const WPE_API_KEYCHAIN_SERVICE = 'navette.wpengine.api';
  */
 export const KEYCHAIN_NAME_RE = /^[A-Za-z0-9._@+:-]{1,255}$/;
 
+/**
+ * The 1Password account of `?account=`: a shorthand (`my`), a sign-in address (`example.1password.com`) or
+ * an ID. Letters, digits, `.` and `-`, starting with a letter or digit (it follows `--account` on argv).
+ */
+export const OP_ACCOUNT_RE = /^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/;
+
 export type ParsedSecretRef =
-  | { kind: 'op'; ref: string }
+  /** `ref`: what `op read` gets (the reference without `account`, other query parameters kept). */
+  | { kind: 'op'; ref: string; account?: string }
   | { kind: 'keychain'; ref: string; service: string; account: string };
 
-const REF_HELP = 'expected op://<vault>/<item>/<field> or keychain:<service>/<account>';
+const REF_HELP = 'expected op://<vault>/<item>/<field>[?account=<1Password account>] or keychain:<service>/<account>';
+const ACCOUNT_HELP =
+  'the 1Password account in ?account= must be given once, as a shorthand or sign-in address (letters, digits, . and -, e.g. ?account=my or ?account=example.1password.com)';
 
 /** Parse a reference. Throws SECRET_REF_INVALID (the message never echoes the input: it may be a pasted secret). */
 export function parseSecretRef(ref: string): ParsedSecretRef {
-  const parsed = tryParseSecretRef(ref);
-  if (!parsed) throw new SecretError('SECRET_REF_INVALID', `Invalid secret reference: ${REF_HELP}`);
+  const parsed = parseRef(ref);
+  if (parsed === 'invalid') throw new SecretError('SECRET_REF_INVALID', `Invalid secret reference: ${REF_HELP}`);
+  if (parsed === 'invalid-account') throw new SecretError('SECRET_REF_INVALID', `Invalid secret reference: ${ACCOUNT_HELP}`);
   return parsed;
 }
 
 export function isSecretRef(value: string): boolean {
-  return tryParseSecretRef(value) !== undefined;
+  return typeof parseRef(value) !== 'string';
 }
 
-function tryParseSecretRef(ref: string): ParsedSecretRef | undefined {
-  if (typeof ref !== 'string' || ref.length > 1024 || hasControlChars(ref)) return undefined;
+function parseRef(ref: string): ParsedSecretRef | 'invalid' | 'invalid-account' {
+  if (typeof ref !== 'string' || ref.length > 1024 || hasControlChars(ref)) return 'invalid';
   if (ref.startsWith('op://')) {
-    const pathPart = ref.slice('op://'.length).split('?')[0] ?? '';
-    const segments = pathPart.split('/');
-    if (segments.length < 3 || segments.length > 4) return undefined;
-    if (segments.some((s) => s.trim() === '')) return undefined;
-    return { kind: 'op', ref };
+    const q = ref.indexOf('?');
+    const base = q < 0 ? ref : ref.slice(0, q);
+    const segments = base.slice('op://'.length).split('/');
+    if (segments.length < 3 || segments.length > 4) return 'invalid';
+    if (segments.some((s) => s.trim() === '')) return 'invalid';
+    if (q < 0) return { kind: 'op', ref };
+    // `account` is Navette's (passed as `op read --account`); every other parameter is op's and kept as is.
+    const kept: string[] = [];
+    let account: string | undefined;
+    for (const param of ref.slice(q + 1).split('&')) {
+      const eq = param.indexOf('=');
+      if ((eq < 0 ? param : param.slice(0, eq)) !== 'account') {
+        kept.push(param);
+        continue;
+      }
+      if (account !== undefined) return 'invalid-account';
+      account = eq < 0 ? '' : param.slice(eq + 1);
+      if (!OP_ACCOUNT_RE.test(account)) return 'invalid-account';
+    }
+    if (account === undefined) return { kind: 'op', ref };
+    const rest = kept.filter((p) => p !== '');
+    return { kind: 'op', ref: rest.length > 0 ? `${base}?${rest.join('&')}` : base, account };
   }
   if (ref.startsWith('keychain:')) {
     const rest = ref.slice('keychain:'.length);
     const slash = rest.indexOf('/');
-    if (slash <= 0) return undefined;
+    if (slash <= 0) return 'invalid';
     const service = rest.slice(0, slash);
     const account = rest.slice(slash + 1);
-    if (!KEYCHAIN_NAME_RE.test(service) || !KEYCHAIN_NAME_RE.test(account)) return undefined;
+    if (!KEYCHAIN_NAME_RE.test(service) || !KEYCHAIN_NAME_RE.test(account)) return 'invalid';
     return { kind: 'keychain', ref, service, account };
   }
-  return undefined;
+  return 'invalid';
 }
 
 function hasControlChars(s: string): boolean {

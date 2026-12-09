@@ -51,7 +51,8 @@ function mapKeychainError(err: unknown, what: string, opts: KeychainOptions, red
   );
 }
 
-export async function keychainRead(service: string, account: string, opts: KeychainOptions = {}): Promise<string> {
+/** An empty value is SECRET_NOT_FOUND unless `allowEmpty` (the connection tests report it themselves). */
+export async function keychainRead(service: string, account: string, opts: KeychainOptions & { allowEmpty?: boolean } = {}): Promise<string> {
   assertKeychainNames(service, account);
   const bin = await securityBin(opts);
   const what = `service "${service}", account "${account}"`;
@@ -65,7 +66,7 @@ export async function keychainRead(service: string, account: string, opts: Keych
     throw mapKeychainError(err, what, opts);
   }
   const value = stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
-  if (value === '') throw new SecretError('SECRET_NOT_FOUND', `The Keychain password for ${what} is empty: save it again in Navette settings`);
+  if (value === '' && !opts.allowEmpty) throw new SecretError('SECRET_NOT_FOUND', `The Keychain password for ${what} is empty: save it again in Navette settings`);
   return value;
 }
 

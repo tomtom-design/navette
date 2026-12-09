@@ -2,15 +2,40 @@
  * Fake `op` and `security` executables for secrets tests. Tests put ONLY this directory on PATH and pass
  * empty fallback dirs, so the real 1Password CLI / login keychain can never be reached.
  * Every invocation appends its argv to $FAKE_LOG; the fake keychain stores items as files in $FAKE_STORE.
+ * `op` modes ($FAKE_OP_MODE) cover the value ($FAKE_SECRET, or the content of $FAKE_SECRET_FILE for `file`) and op 2.x's
+ * error messages, the several-accounts ones included; `op account list` prints FAKE_OP_ACCOUNTS_JSON
+ * (or fails with FAKE_OP_ACCOUNTS=fail).
  */
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+const MULTIPLE_ACCOUNTS =
+  '[ERROR] 2026/12/09 10:00:00 multiple accounts found. Use the --account flag or set the OP_ACCOUNT environment variable to select an account.';
+
+/** What `op account list --format=json` prints (op 2.x fields; emails and ids must never reach an error). */
+export const FAKE_OP_ACCOUNTS_JSON = JSON.stringify([
+  { url: 'https://example.1password.com/', email: 'someone@example.com', user_uuid: 'AAAAAAAAAAAAAAAAAAAAAAAAAA', account_uuid: 'BBBBBBBBBBBBBBBBBBBBBBBBBB', shorthand: 'my' },
+  { url: 'example-team.1password.ca', email: 'other@example.org', user_uuid: 'CCCCCCCCCCCCCCCCCCCCCCCCCC', account_uuid: 'DDDDDDDDDDDDDDDDDDDDDDDDDD' },
+]);
+
 const FAKE_OP = `#!/bin/sh
 printf '%s\\n' "$*" >> "$FAKE_LOG"
+if [ "$1" = "account" ]; then
+  case "$FAKE_OP_ACCOUNTS" in
+    fail) echo '[ERROR] 2026/12/09 10:00:00 could not list accounts' >&2; exit 1 ;;
+    *) printf '%s' '${FAKE_OP_ACCOUNTS_JSON}'; exit 0 ;;
+  esac
+fi
 case "$FAKE_OP_MODE" in
   ok) printf '%s' "$FAKE_SECRET"; exit 0 ;;
+  file) /bin/cat "$FAKE_SECRET_FILE"; exit 0 ;;
+  multiple-accounts) echo '${MULTIPLE_ACCOUNTS}' >&2; exit 1 ;;
+  needs-account)
+    case " $* " in *" --account "*) printf '%s' "$FAKE_SECRET"; exit 0 ;; esac
+    echo '${MULTIPLE_ACCOUNTS}' >&2; exit 1 ;;
+  ambiguous-account) echo '[ERROR] 2026/12/09 10:00:00 found multiple accounts for filter "example.1password.com"' >&2; exit 1 ;;
+  unknown-account) echo '[ERROR] 2026/12/09 10:00:00 found no accounts for filter "nowhere.1password.com"' >&2; exit 1 ;;
   ok-newline) printf '%s\\n' "$FAKE_SECRET"; exit 0 ;;
   empty) exit 0 ;;
   not-signed-in) echo '[ERROR] 2026/12/07 14:00:00 You are not currently signed in. Please run \`op signin --help\` for instructions' >&2; exit 1 ;;
