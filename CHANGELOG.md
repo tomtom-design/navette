@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-09
+
 ### Added
 - A Start or Stop button on each site in the sidebar, shown when you point at the row, so you can run or stop a site without opening it. The site's right-click menu has Start and Stop too.
 - Site icons: each site shows its own icon in its header and in Quick Open, taken from its WordPress Site Icon, its apple-touch-icon or its favicon. Choose Refresh Site Icon in the site's right-click menu to look for it again, or turn icons off in Settings › General › Show site icons.
@@ -88,7 +90,8 @@ This is Navette's first public release. Safety comes first: every push and pull 
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
 
-[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.3...HEAD
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/tomtom-design/navette/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/tomtom-design/navette/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/tomtom-design/navette/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/tomtom-design/navette/compare/v0.1.0...v0.1.1
