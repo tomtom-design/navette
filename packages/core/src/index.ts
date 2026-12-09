@@ -28,6 +28,7 @@ export * from './importers/local/index.js';
 export * from './runtime/types.js';
 export * from './runtime/ddev/index.js';
 export * from './util/sql-dump.js';
+export * from './util/sql-collations.js';
 export * from './transports/index.js';
 export * from './sync/index.js';
 export * from './sites/theme.js';

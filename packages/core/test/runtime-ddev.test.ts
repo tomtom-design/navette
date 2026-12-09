@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   buildSearchReplacePairs,
@@ -501,9 +503,45 @@ describe('DdevRuntime / DdevLocalTarget with a mocked exec', () => {
   it('dbImport() targets the database name from navette.json and the given host file', async () => {
     const site = await makeSite(LOCAL_WP_CONFIG);
     await writeProjectFiles(site);
+    const dump = path.join(base, 'dump.sql.gz');
+    await writeFile(dump, gzipSync('CREATE TABLE t (a int) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n'));
     const { fn, calls } = fakeExec();
-    await runtimeWith(fn).localTarget(site).dbImport('/tmp/dump.sql.gz', testCtx());
-    expect(calls[0]!.args).toEqual(['import-db', '--database', 'local', '--file', '/tmp/dump.sql.gz', '--no-drop', '--no-progress']);
+    const ctx = testCtx();
+    await runtimeWith(fn).localTarget(site).dbImport(dump, ctx); // MySQL 8.0 site: nothing to translate
+    expect(calls.map((c) => c.args)).toEqual([['import-db', '--database', 'local', '--file', dump, '--no-drop', '--no-progress']]);
+    expect(ctx.lines).toEqual([]);
+    expect(await readdir(base)).toEqual(['acme', 'dump.sql.gz']);
+  });
+
+  it('dbImport() on a MariaDB 10.11 site imports a translated copy of a MySQL 8 dump and deletes it, even on failure', async () => {
+    const local = await makeSite(LOCAL_WP_CONFIG);
+    const site: Site = { ...local, runtime: { ...local.runtime, database: { type: 'mariadb', version: '10.11' } } };
+    await writeProjectFiles(site);
+    const dump = path.join(base, 'pull.sql.gz');
+    const insert = "INSERT INTO t VALUES ('COLLATE=utf8mb4_0900_ai_ci');\n";
+    await writeFile(dump, gzipSync(`CREATE TABLE t (a text) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n${insert}`));
+    const imported: string[] = [];
+    let fail = false;
+    const { fn, calls } = fakeExec((_c, a) => {
+      if (a[0] !== 'import-db') return '';
+      imported.push(readFileSync(a[a.indexOf('--file') + 1]!, 'utf8'));
+      if (fail) throw new Error('import-db failed');
+      return '';
+    });
+    const ctx = testCtx();
+    await runtimeWith(fn).localTarget(site).dbImport(dump, ctx);
+    const file = calls[0]!.args[4]!;
+    expect(calls[0]!.args).toEqual(['import-db', '--database', 'local', '--file', file, '--no-drop', '--no-progress']);
+    expect(file).toMatch(/^.*\/pull\.collations-[0-9a-f]{8}\.sql$/);
+    expect(path.dirname(file)).toBe(base);
+    expect(imported).toEqual([`CREATE TABLE t (a text) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_520_ci;\n${insert}`]);
+    expect(ctx.lines).toEqual(['info: Translated 1 MySQL 8 collation for MariaDB 10.11 (utf8mb4_0900_ai_ci → utf8mb4_unicode_520_ci ×1)']);
+    expect(await readdir(base)).toEqual(['acme', 'pull.sql.gz']);
+
+    fail = true;
+    await expect(runtimeWith(fn).localTarget(site).dbImport(dump, testCtx())).rejects.toThrow('import-db failed');
+    expect(imported).toHaveLength(2);
+    expect(await readdir(base)).toEqual(['acme', 'pull.sql.gz']);
   });
 });
 

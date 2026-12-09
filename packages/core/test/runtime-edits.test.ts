@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   adminHostsArgv,
@@ -99,6 +100,10 @@ interface World {
   projects: Array<{ name: string; approot: string }>;
   /** `ddev utility migrate-database` rewrites config.yaml (like DDEV does). */
   migrateRewritesConfig: boolean;
+  /** What mysqldump writes. */
+  dump: string;
+  /** Contents of the files `ddev import-db` was given (gunzipped), in order. */
+  imported: string[];
   failOn?: (cmd: string, args: readonly string[]) => boolean;
 }
 
@@ -145,6 +150,8 @@ function fakeWorld(site: Site, init: Partial<World> = {}): { world: World; run: 
     osascript: 'ok',
     projects: [],
     migrateRewritesConfig: true,
+    dump: '-- dump\n',
+    imported: [],
     ...init,
   };
   const ok = (stdout = '', exitCode = 0): Promise<ExecResult> =>
@@ -200,7 +207,13 @@ function fakeWorld(site: Site, init: Partial<World> = {}): { world: World; run: 
       return ok();
     }
     if (args.includes('mysqldump')) {
-      opts.stdoutTo?.end('-- dump\n');
+      opts.stdoutTo?.end(world.dump);
+      return ok();
+    }
+    if (args[0] === 'import-db') {
+      const file = args[args.indexOf('--file') + 1]!;
+      const raw = readFileSync(file);
+      world.imported.push((file.endsWith('.gz') ? gunzipSync(raw) : raw).toString('utf8'));
       return ok();
     }
     if (args.includes('wp') && args.includes('option') && args.includes('get') && args.includes('home')) return ok(world.dbHome);
@@ -217,14 +230,18 @@ const runtimeWith = (run: ExecFn): DdevRuntime =>
   new DdevRuntime({ binaries: { ddev: '/bin/ddev', mkcert: '/bin/mkcert', docker: '/bin/docker' }, exec: run, home });
 
 /** Run a task as a real Job; returns the snapshot and the step-start titles. */
-async function runAsJob<R>(task: Parameters<Job<R>['run']>[0]): Promise<{ snap: JobSnapshot; steps: string[]; result: R | undefined }> {
+async function runAsJob<R>(
+  task: Parameters<Job<R>['run']>[0],
+): Promise<{ snap: JobSnapshot; steps: string[]; result: R | undefined; logs: string[] }> {
   const job = new Job<R>({ kind: RUNTIME_JOB_KIND });
   const steps: string[] = [];
+  const logs: string[] = [];
   job.subscribe((e: JobEvent) => {
     if (e.type === 'step-start') steps.push(e.title);
+    if (e.type === 'log') logs.push(`${e.level}: ${e.message}`);
   });
   const snap = await job.run(task);
-  return { snap, steps, result: job.result };
+  return { snap, steps, result: job.result, logs };
 }
 
 const ddevArgs = (w: World): string[] => w.calls.filter((c) => c.cmd === '/bin/ddev').map((c) => c.args.join(' '));
@@ -398,6 +415,13 @@ describe('planRuntimeChange', () => {
     expect(m.method).toBe('migrate-database');
     expect(m.steps.map((s) => s.id)).toEqual(['snapshot', 'migrate', 'configure', 'verify']);
     expect(m.steps[1]!.title).toBe('Migrate the database (ddev utility migrate-database)');
+    // MySQL <-> MariaDB: Navette's own import (collation translation), even for "db".
+    const cross = (await plan(dbSite, { kind: 'database', type: 'mariadb', version: '10.11' })).plan;
+    expect(cross.method).toBe('export-import');
+    expect(cross.steps.map((s) => s.id)).toEqual(['snapshot', 'export', 'remove-volume', 'configure', 'start', 'import', 'verify']);
+    expect(cross.warnings).toContain(
+      'the "db" database is exported in full, its volume removed and recreated for MariaDB 10.11, then imported (Navette imports it itself to translate collations between MySQL and MariaDB)',
+    );
   });
 
   it('database: blockers for downgrade, unsupported version and no-op; warning across types', async () => {
@@ -409,7 +433,12 @@ describe('planRuntimeChange', () => {
     expect((await plan(site, { kind: 'database', type: 'mysql', version: '8.0' })).plan.blockers.join()).toMatch(/already uses MySQL 8\.0/);
     const cross = (await plan(site, { kind: 'database', type: 'mariadb', version: '11.4' })).plan;
     expect(cross.blockers).toEqual([]);
-    expect(cross.warnings.join()).toMatch(/from MySQL to MariaDB/);
+    expect(cross.warnings).toContain('switching from MySQL to MariaDB (the snapshot keeps the current data)'); // 11.4 knows utf8mb4_0900_*
+    const old = (await plan(site, { kind: 'database', type: 'mariadb', version: '10.11' })).plan;
+    expect(old.warnings).toContain(
+      'switching from MySQL to MariaDB: MySQL 8 collations that MariaDB 10.11 does not know are translated during the import (utf8mb4_0900_bin → utf8mb4_bin, utf8mb4_0900_* → utf8mb4_unicode_520_ci) (the snapshot keeps the current data)',
+    );
+    expect(old.warnings.join()).not.toMatch(/may not import/);
   });
 
   it('local URL under ddev.site: no admin, router port kept, host-boundary search-replace pairs', async () => {
@@ -562,18 +591,43 @@ describe('applyRuntimeChange', () => {
   });
 
   it('database (migrate-database): DDEV migrates "db"; its config.yaml rewrite is replaced by Navette\'s, not backed up', async () => {
-    const { site, world, apply } = await setup({ kind: 'database', type: 'mariadb', version: '11.4' }, { dbName: 'db' });
+    const { site, world, apply } = await setup({ kind: 'database', type: 'mysql', version: '8.4' }, { dbName: 'db' });
     const { snap } = await apply();
     expect(snap.status).toBe('succeeded');
     const args = ddevArgs(world);
-    expect(args).toContain('utility migrate-database mariadb:11.4');
+    expect(args).toContain('utility migrate-database mysql:8.4');
     expect(args).not.toContain('stop --remove-data --omit-snapshot');
     const cfg = await configOf(site);
     expect(cfg).toContain('Generated by Navette');
     expect(cfg).toContain('name: acme\n');
-    expect(cfg).toMatch(/type: mariadb\n {2}version: "11.4"/);
+    expect(cfg).toMatch(/type: mysql\n {2}version: "8.4"/);
     expect(await readdir(path.join(site.root, '.ddev'))).not.toContain('config.yaml.navette-bak');
-    expect((await registry.requireSite(site.id)).runtime.database).toEqual({ type: 'mariadb', version: '11.4' });
+    expect((await registry.requireSite(site.id)).runtime.database).toEqual({ type: 'mysql', version: '8.4' });
+  });
+
+  it('database MySQL 8.0 → MariaDB 10.11: the import gets a copy with the utf8mb4_0900_* collations translated', async () => {
+    const table = 'CREATE TABLE `wp_nv` (\n  `a` varchar(9) COLLATE utf8mb4_0900_bin\n) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n';
+    const rows = "INSERT INTO `wp_nv` VALUES ('COLLATE=utf8mb4_0900_ai_ci');\n";
+    for (const dbName of ['local', 'db']) {
+      const { site, world, plan, apply } = await setup(
+        { kind: 'database', type: 'mariadb', version: '10.11' },
+        { slug: `acme-${dbName}`, dbName },
+        { dump: `${table}${rows}` },
+      );
+      expect(plan.method).toBe('export-import');
+      const { snap, logs } = await apply();
+      expect(snap.status).toBe('succeeded');
+      const translated = table.replace('utf8mb4_0900_bin', 'utf8mb4_bin').replace('COLLATE=utf8mb4_0900_ai_ci', 'COLLATE=utf8mb4_unicode_520_ci');
+      expect(world.imported).toEqual([`${translated}${rows}`]);
+      const importArgs = ddevArgs(world).find((a) => a.startsWith('import-db'))!;
+      expect(importArgs).toMatch(new RegExp(`^import-db --database ${dbName} --file .*/\\.ddev/navette-tmp/navette-database-[0-9a-f-]+\\.collations-[0-9a-f]{8}\\.sql --no-drop --no-progress$`));
+      expect(logs.filter((l) => l.includes('Translated'))).toEqual([
+        'info: Translated 2 MySQL 8 collations for MariaDB 10.11 (utf8mb4_0900_bin → utf8mb4_bin ×1, utf8mb4_0900_ai_ci → utf8mb4_unicode_520_ci ×1)',
+      ]);
+      expect(ddevArgs(world)).not.toContainEqual(expect.stringMatching(/migrate-database/));
+      expect(await readdir(path.join(site.root, '.ddev', 'navette-tmp'))).toEqual([]); // dump and copy removed
+      expect((await registry.requireSite(site.id)).runtime.database).toEqual({ type: 'mariadb', version: '10.11' });
+    }
   });
 
   it('local URL under ddev.site: config, restart, live search-replace, registry localUrl, status URL', async () => {

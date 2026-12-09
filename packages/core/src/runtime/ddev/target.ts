@@ -10,6 +10,7 @@ import { wpSearchReplacePasses } from '../../sync/search-replace.js';
 import type { SearchReplacePair } from '../../sync/search-replace.js';
 import type { Site } from '../../types/index.js';
 import type { ExecResult } from '../../util/exec.js';
+import { translatedDumpFor } from '../../util/sql-collations.js';
 import type { DbExportOptions, LocalTarget } from '../types.js';
 import type { DdevCli } from './cli.js';
 import { CONTAINER_ROOT, relativeDocroot, TMP_DIR_REL } from './paths.js';
@@ -159,8 +160,19 @@ export class DdevLocalTarget implements LocalTarget {
     await this.dump(await this.dbName(), [], destFile, destFile.endsWith('.gz'), ctx);
   }
 
+  /**
+   * Replace the site's database with a .sql / .sql.gz dump. Collations this site's server
+   * (`site.runtime.database`) does not know, e.g. MySQL 8's utf8mb4_0900_* on MariaDB 10.11, are
+   * rewritten on a copy next to the dump first, which is imported and then deleted.
+   */
   async dbImport(srcFile: string, ctx: JobContext): Promise<void> {
-    await this.importInto(await this.dbName(), srcFile, ctx);
+    const db = await this.dbName();
+    const translated = await translatedDumpFor(srcFile, this.site.runtime.database, ctx);
+    try {
+      await this.importInto(db, translated ?? srcFile, ctx);
+    } finally {
+      if (translated) await rm(translated, { force: true });
+    }
   }
 
   private async importInto(db: string, srcFile: string, ctx: JobContext): Promise<void> {

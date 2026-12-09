@@ -10,8 +10,10 @@
  *   `ddev utility migrate-database <type:version>` exports, deletes the project with a snapshot,
  *   rewrites .ddev/config.yaml itself (Navette's header is lost), starts and imports, but ONLY the
  *   `db` database. Navette sites usually keep WordPress's own database name (Local: `local`), so
- *   it is used only when that name is `db`; otherwise Navette exports every table of the site's
- *   database, removes the volume (`ddev stop --remove-data`), reconfigures, starts and imports.
+ *   it is used only when that name is `db` and the server type stays the same (MySQL <-> MariaDB
+ *   needs Navette's import, which translates collations); otherwise Navette exports every table
+ *   of the site's database, removes the volume (`ddev stop --remove-data`), reconfigures, starts
+ *   and imports.
  * - Snapshots only restore into the same DB type/version (hence the revert order).
  * - Hostnames outside ddev.site need a hosts-file line. DDEV's helper `ddev-hostname <name> <ip>`
  *   (next to the ddev binary) re-runs itself through sudo, which has no TTY in the app; and it does
@@ -33,6 +35,7 @@ import type { Runtime, RuntimeChange, Site } from '../../types/index.js';
 import { exec, ExecError } from '../../util/exec.js';
 import { atomicWriteFile } from '../../util/fs.js';
 import { isPathInside } from '../../util/paths.js';
+import { collationSwitchNote } from '../../util/sql-collations.js';
 import type { RuntimeSiteStatus } from '../types.js';
 import type { ExecFn } from './cli.js';
 import { ddevEnv, parseDdevVersion } from './health.js';
@@ -409,21 +412,29 @@ export async function planRuntimeChange(site: Site, change: RuntimeChange, opts:
           `downgrading ${dbLabel(cur.type)} ${cur.version} to ${change.version} is refused: a database written by a newer server may not load into an older one`,
         );
       } else if (change.type !== cur.type) {
+        // The import translates the collations the new server does not know (util/sql-collations).
+        const note = collationSwitchNote(cur, { type: change.type, version: change.version });
         warnings.push(
-          `switching from ${dbLabel(cur.type)} to ${dbLabel(change.type)}: tables using server-specific collations may not import (the snapshot keeps the current data)`,
+          `switching from ${dbLabel(cur.type)} to ${dbLabel(change.type)}${note ? `: ${note}` : ''} (the snapshot keeps the current data)`,
         );
       }
       // migrate-database only carries `db`: use it only when both the generated prepend
-      // (navette.json) and wp-config.php point WordPress there.
+      // (navette.json) and wp-config.php point WordPress there. It imports with DDEV's own
+      // import-db, so a switch between MySQL and MariaDB goes through dbImport instead
+      // (collation translation).
       const dbName = await readProjectDbName(site.root);
       const wpDbName = await readWpConfig(site.docroot)
         .then((info) => resolveDbSettings(info).dbName)
         .catch(() => undefined);
-      method = dbName === 'db' && wpDbName === 'db' ? 'migrate-database' : 'export-import';
+      const crossType = change.type !== cur.type;
+      method = dbName === 'db' && wpDbName === 'db' && !crossType ? 'migrate-database' : 'export-import';
+      const why = crossType
+        ? `Navette imports it itself to translate collations between ${dbLabel(cur.type)} and ${dbLabel(change.type)}`
+        : `DDEV's migrate-database only carries a database named "db"`;
       warnings.push(
         method === 'migrate-database'
           ? "DDEV's migrate-database exports the database, recreates its volume and imports it (DDEV keeps a snapshot of its own too)"
-          : `the "${dbName}" database is exported in full, its volume removed and recreated for ${dbLabel(change.type)} ${change.version}, then imported (DDEV's migrate-database only carries a database named "db")`,
+          : `the "${dbName}" database is exported in full, its volume removed and recreated for ${dbLabel(change.type)} ${change.version}, then imported (${why})`,
       );
       break;
     }
@@ -729,7 +740,8 @@ async function applyChange(plan: RuntimeChangePlan, ctx: JobContext, opts: Runti
           );
           await step('configure', () => runtime.ensureProject(next, ctx));
           await step('start', () => expectRunning(runtime.start(next, ctx)));
-          await step('import', () => target.dbImport(file, ctx));
+          // Through the new server's target: the dump's collations are translated for it.
+          await step('import', () => runtime.localTarget(next).dbImport(file, ctx));
         }
         break;
       case 'localUrl': {
