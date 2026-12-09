@@ -76,6 +76,7 @@ export const SettingsSchema = z.object({
   dismissedWpeSuggestions: StoredDismissedSchema,
   showSiteIcons: z.boolean(),
   siteBrowser: SiteBrowserSchema,
+  notifyBackgroundJobs: z.boolean(),
 });
 
 /**
@@ -106,6 +107,8 @@ export const DEFAULT_SETTINGS: Settings = {
   showSiteIcons: true,
   // Absent from files written before T64 (or naming a browser Navette no longer knows): the default browser.
   siteBrowser: 'system',
+  // Absent from files written before T71: job notifications on.
+  notifyBackgroundJobs: true,
 };
 
 /** Desktop preferences, `<dataDir>/desktop-settings.json` (no secrets ever go here). */

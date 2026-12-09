@@ -89,7 +89,7 @@ export async function bootstrap(): Promise<void> {
         toast({ kind: 'info', title: `${e.browser} isn’t installed`, message: 'Opened in the default browser instead.' }, 3600);
         break;
       case 'menu':
-        runCommand(e.command);
+        runCommand(e.command, e);
         break;
     }
   });
@@ -509,7 +509,15 @@ export function openActivity(jobId?: string): void {
 // Menu commands
 // ---------------------------------------------------------------------------
 
-export function runCommand(command: MenuCommand): void {
+/**
+ * A menu, menu-bar or keyboard command. `target`: what main named with it (a job notification's site and
+ * the job whose log to open, T71).
+ */
+export function runCommand(command: MenuCommand, target: { siteId?: string; logJobId?: string } = {}): void {
+  if (command === 'job.show') {
+    showNotifiedJob(target);
+    return;
+  }
   const s = getState();
   const siteId = s.selectedSiteId;
   if (s.sheet && command !== 'settings.open' && command !== 'import.local' && command !== 'about.open' && command !== 'updates.show') return;
@@ -574,4 +582,18 @@ export function runCommand(command: MenuCommand): void {
       void toggleFavorite(siteId);
       return;
   }
+}
+
+/**
+ * A job notification was clicked (T71; main has shown and focused the window): select its site and open the
+ * saved log of a job that failed or needs attention. A sheet already open (a form, a running job's own
+ * sheet) stays: the log is also in Activity and Recent Syncs. Before the sites have loaded, the site is
+ * selected anyway (bootstrap keeps a selection).
+ */
+function showNotifiedJob(target: { siteId?: string; logJobId?: string }): void {
+  const s = getState();
+  const { siteId, logJobId } = target;
+  if (siteId && s.selectedSiteId !== siteId && (!s.sitesLoaded || s.sites.some((x) => x.id === siteId))) selectSite(siteId);
+  if (logJobId && (!s.sheet || s.sheet.kind === 'job-log')) openJobLog(logJobId);
+  else if (s.quickOpen) setState({ quickOpen: false });
 }

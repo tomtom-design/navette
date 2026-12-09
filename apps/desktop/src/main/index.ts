@@ -15,6 +15,8 @@ import { withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
 import { launchMode } from './launch-mode.js';
 import { buildAppMenu, contextMenuTemplate } from './menu.js';
+import { electronNotificationPort } from './notification-electron.js';
+import { FocusTracker, JobNotifier, notificationPort, NOTIFICATIONS_GLOBAL } from './notifier.js';
 import { backgroundQuitAnswer, guardedUpdater, QUIT_DIALOG_GLOBAL, QuitGuard, siteLabels } from './quit-guard.js';
 import type { QuitDialogScript, QuitPrompt } from './quit-guard.js';
 import { updateMenuKey } from './update-menu.js';
@@ -185,9 +187,9 @@ function send(event: RendererEvent): void {
   }
 }
 
-function sendCommand(command: MenuCommand): void {
+function sendCommand(command: MenuCommand, target: { siteId?: string; logJobId?: string } = {}): void {
   const win = showWindow();
-  const post = () => broadcaster?.send({ type: 'menu', command });
+  const post = () => broadcaster?.send({ type: 'menu', command, ...target });
   // A window opened just now (tray → Settings… with no window) has no listener yet: wait for the
   // page, plus a beat for the renderer to subscribe.
   if (win.webContents.isLoading()) win.webContents.once('did-finish-load', () => setTimeout(post, 300));
@@ -485,6 +487,33 @@ async function main(): Promise<void> {
   broadcaster = new Broadcaster(send);
   svc.onEvent((e) => broadcaster?.send(e));
   registerIpc(ipcMain, svc, { isTrustedSender: (u) => isTrusted(u) });
+
+  // Job notifications (T71), only while no Navette window has focus. A background launch never shows one: it
+  // records them (globalThis.__navetteNotifications), with a scripted focus and click for the e2e suite.
+  const focus = new FocusTracker({ focused: false });
+  if (!background) {
+    app.on('browser-window-focus', () => focus.focus());
+    app.on('browser-window-blur', () => focus.blur());
+  }
+  const notifications = notificationPort({
+    background,
+    real: electronNotificationPort((line) => console.warn(`[navette] ${line}`)),
+    focus,
+    log: (line) => console.warn(`[navette] ${line}`),
+  });
+  if (notifications.script) (globalThis as Record<string, unknown>)[NOTIFICATIONS_GLOBAL] = notifications.script;
+  const notifier = new JobNotifier({
+    enabled: async () => (await svc.settings.get()).notifyBackgroundJobs,
+    site: (id) => svc.registry.getSite(id),
+    // A missed blur: no window has focus now, so it has been unfocused since at least now.
+    unfocusedSince: () => (background ? focus.unfocusedSince() : BrowserWindow.getFocusedWindow() ? undefined : (focus.unfocusedSince() ?? Date.now())),
+    port: notifications,
+    // Click: show and focus Navette on the site (and the job's saved log), through the renderer's command path.
+    open: (n) => sendCommand('job.show', { ...(n.siteId ? { siteId: n.siteId } : {}), ...(n.openLog ? { logJobId: n.jobId } : {}) }),
+    home: homedir(),
+    log: (line) => console.warn(`[navette] ${line}`),
+  });
+  svc.onEvent((e) => notifier.onEvent(e));
 
   quitGuard = new QuitGuard({
     jobs: () => svc.hub.list(),

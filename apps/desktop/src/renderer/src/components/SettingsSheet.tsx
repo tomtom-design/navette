@@ -119,6 +119,15 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
               </label>
             </Field>
             <Field
+              label="Notifications"
+              hint="When a pull, push, deploy, setup or new site ends, or a start fails, while you’re in another app. Click one for its site, and its log if it failed."
+            >
+              <label className="flex w-fit items-center gap-2.5 pt-0.5">
+                <Switch checked={settings.notifyBackgroundJobs} onChange={(notifyBackgroundJobs) => void update({ notifyBackgroundJobs })} />
+                <span className="text-[13px]">Notify when long jobs finish in the background</span>
+              </label>
+            </Field>
+            <Field
               label="Updates"
               hint="Release builds check GitHub Releases shortly after launch and every 6 hours, download in the background and install when you quit."
             >

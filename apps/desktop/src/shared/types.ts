@@ -129,6 +129,12 @@ export interface Settings {
    * URLs): `system` (the default browser) or a KNOWN_BROWSERS bundle id. Absent from older files: `system`.
    */
   siteBrowser: SiteBrowserSetting;
+  /**
+   * Settings › General › Notifications (T71): a macOS notification when a pull, push, deploy, setup or new
+   * site ends, or a start fails, while no Navette window has focus (see src/main/job-notification.ts).
+   * Absent from older files: on.
+   */
+  notifyBackgroundJobs: boolean;
 }
 
 /**
@@ -366,7 +372,9 @@ export type MenuCommand =
   | 'about.open'
   | 'sidebar.toggle'
   /** Navette › Check for Updates… (main runs the check): Settings › General shows its progress. */
-  | 'updates.show';
+  | 'updates.show'
+  /** A job notification was clicked (T71): select the event's `siteId`, open the saved log of its `logJobId`. */
+  | 'job.show';
 
 export type ServiceEvent =
   | { type: 'job-added'; job: JobSnapshot }
@@ -394,7 +402,7 @@ export type ServiceEvent =
   /** A finished job's log was saved (T70): its Show Log buttons appear. */
   | { type: 'job-log-saved'; log: JobLogHeader };
 
-export type RendererEvent = ServiceEvent | { type: 'menu'; command: MenuCommand; siteId?: string };
+export type RendererEvent = ServiceEvent | { type: 'menu'; command: MenuCommand; siteId?: string; logJobId?: string };
 
 // ---------------------------------------------------------------------------
 // Service
