@@ -130,6 +130,21 @@ describe('plan', () => {
     expect(plan.files!.skipped).toHaveLength(53);
   });
 
+  it('T128: a tie in a group whose left-out file sorts past the 50-warning cap still carries tie: true, the others none', async () => {
+    const skipped = Array.from({ length: 60 }, (_, i) => leftOut(`f${i}.pdf`, `F${i}.pdf`));
+    const groups = skipped.map((s, i) => ({ paths: [s.kept!, s.path], kept: s.kept!, ...(i === 55 ? { tie: true as const } : {}) }));
+    transport.planExtra = { nameCollisions: { groups, folders: [{ path: FORMS, groups: 60 }], sameTime: [] }, skipped };
+    const plan = await planSync(request('pull', { paths: [], collisions: 'keep-newest' }), deps(), createTestContext());
+    const resultGroups = plan.files!.nameCollisions!.groups;
+    const tieGroup = resultGroups.find((g) => g.paths.includes(`${FORMS}/f55.pdf`));
+    expect(tieGroup).toMatchObject({ tie: true });
+    for (const g of resultGroups) if (g !== tieGroup) expect('tie' in g).toBe(false);
+    // the warnings still hold exactly 50 "Left out" lines plus the "…and N more" line, unaffected by tie
+    const lines = plan.warnings.filter((w) => w.startsWith('Left out ') || w.startsWith('…and '));
+    expect(lines).toHaveLength(51);
+    expect(lines[50]).toBe('…and 10 more');
+  });
+
   it('no group: neither nameCollisions nor skipped on the plan', async () => {
     const plan = await planSync(request('pull', { paths: [], collisions: 'keep-newest' }), deps(), createTestContext());
     expect(plan.files).not.toHaveProperty('nameCollisions');

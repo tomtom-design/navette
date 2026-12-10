@@ -52,7 +52,8 @@ export interface FilePlan {
   codeDeployed?: { repo: string; branch: string; paths: string[] };
   /**
    * A `keep-newest` pull (request `files.collisions`) that found remote names that are one file on this
-   * Mac: the groups (with `kept`) and the folders holding them (contract sync-name-collisions).
+   * Mac: the groups (with `kept`) and the folders holding them (contract sync-name-collisions), groups
+   * with `tie` when kept by name order (T128).
    */
   nameCollisions?: { groups: NameCollisionGroup[]; folders: CollisionFolder[] };
   /**

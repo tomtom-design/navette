@@ -295,7 +295,7 @@ export function keepNewest(groups: ReadonlyArray<readonly string[]>, mtimeOf: (p
   for (const g of groups) {
     let kept = g[0]!;
     for (const p of g) if (mtimeOf(p) > mtimeOf(kept)) kept = p;
-    out.groups.push({ paths: [...g], kind: 'files', kept });
+    out.groups.push({ paths: [...g], kind: 'files', kept, ...(g.some((p) => p !== kept && mtimeOf(p) === mtimeOf(kept)) ? { tie: true as const } : {}) });
     for (const p of g) if (p !== kept) out.leftOut.set(p, { kept, sameTime: mtimeOf(p) === mtimeOf(kept) });
   }
   return out;

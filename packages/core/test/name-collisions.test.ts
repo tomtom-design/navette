@@ -24,6 +24,7 @@ import {
   nameCollisionError,
   nameCollisions,
   nameFold,
+  sameNameCollisions,
   utf8Order,
 } from '../src/transports/shared/local-names.js';
 import { leaveOut, LocalTreeFs, walkTree } from '../src/transports/shared/tree.js';
@@ -179,9 +180,12 @@ describe('keep-newest', () => {
     ];
     const r = keepNewest(groups, (p) => mtimes.get(p)!);
     expect(r.groups).toEqual([
-      { paths: groups[0], kind: 'files', kept: `${FORMS}/CV.pdf` },
+      // kept is the first path in byte order; two others tie with it on mtime (T128)
+      { paths: groups[0], kind: 'files', kept: `${FORMS}/CV.pdf`, tie: true },
       { paths: groups[1], kind: 'files', kept: `${FORMS}/Report.pdf` },
     ]);
+    // a strictly newest member carries no tie key at all, not merely a falsy one
+    expect('tie' in r.groups[1]!).toBe(false);
     expect([...r.leftOut]).toEqual([
       [`${FORMS}/cV.pdf`, { kept: `${FORMS}/CV.pdf`, sameTime: true }],
       [`${FORMS}/cv.pdf`, { kept: `${FORMS}/CV.pdf`, sameTime: true }],
@@ -189,6 +193,15 @@ describe('keep-newest', () => {
     ]);
     // the newest wins whatever its place in byte order
     expect(keepNewest([[`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`]], (p) => (p.endsWith('/report.pdf') ? 300 : 1)).groups[0]!.kept).toBe(`${FORMS}/report.pdf`);
+  });
+
+  it('T128: sameNameCollisions treats groups that differ only by tie as the same', () => {
+    const withTie: NameCollisionGroup[] = [{ paths: [`${FORMS}/CV.pdf`, `${FORMS}/cv.pdf`], kind: 'files', kept: `${FORMS}/CV.pdf`, tie: true }];
+    const withoutTie: NameCollisionGroup[] = [{ paths: [`${FORMS}/CV.pdf`, `${FORMS}/cv.pdf`], kind: 'files', kept: `${FORMS}/CV.pdf` }];
+    expect(sameNameCollisions(withTie, withoutTie)).toBe(true);
+    // still distinguishes a different kept member
+    const otherKept: NameCollisionGroup[] = [{ paths: [`${FORMS}/CV.pdf`, `${FORMS}/cv.pdf`], kind: 'files', kept: `${FORMS}/cv.pdf` }];
+    expect(sameNameCollisions(withTie, otherKept)).toBe(false);
   });
 
   it('only groups of regular files can be resolved', () => {
@@ -299,6 +312,8 @@ describe('SSH pull under keep-newest (foldPullChanges)', () => {
     expect(out.changes.map((c) => `${c.action} ${c.path}`)).toEqual([`update ${FORMS}/Report.pdf`]);
     expect(out.skipped).toEqual([{ path: `${FORMS}/report.pdf`, action: 'update', kind: 'file', reason: 'name-collision', kept: `${FORMS}/Report.pdf` }]);
     expect(out.nameCollisions?.sameTime).toEqual([`${FORMS}/report.pdf`]);
+    // T128: equal mtimes mark the group as a tie (kept was chosen by name order)
+    expect(out.nameCollisions?.groups).toEqual([{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kind: 'files', kept: `${FORMS}/Report.pdf`, tie: true }]);
     const adds: FileChange[] = [
       { path: `${FORMS}/Report.pdf`, action: 'add', kind: 'file', bytes: 7 },
       { path: `${FORMS}/report.pdf`, action: 'add', kind: 'file', bytes: 9 },

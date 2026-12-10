@@ -50,6 +50,11 @@ export interface NameCollisionGroup {
   kind?: 'files' | 'folders' | 'mixed';
   /** `keep-newest` only: the member kept (the newest; a tie goes to the first path). */
   kept?: string;
+  /**
+   * `keep-newest` only: another member has the same modification time as `kept`, which was chosen by
+   * UTF-8 name order (T128). Absent otherwise; never in SYNC_NAME_COLLISION details.
+   */
+  tie?: true;
 }
 
 /**

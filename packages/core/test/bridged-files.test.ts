@@ -289,6 +289,15 @@ describe.each<Kind>(['sftp', 'ftp'])('%s: names that are one file on this Mac, k
     expect(await readFile(localPath(`${FORMS}/Report.pdf`), 'utf8')).toBe('newer report');
   });
 
+  it('T128: equal remote mtimes mark the group as a tie (kept was chosen by name order)', async () => {
+    await put(remote(''), { [`${FORMS}/Report.pdf`]: 'a', [`${FORMS}/report.pdf.alias`]: 'b' });
+    await utimes(remote(`${FORMS}/Report.pdf`), T0 + 500, T0 + 500);
+    await utimes(remote(`${FORMS}/report.pdf.alias`), T0 + 500, T0 + 500);
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const plan = await t.planFiles(keepNewest('pull', false), createTestContext());
+    expect(plan.nameCollisions).toMatchObject({ groups: [{ ...group, kind: 'files', tie: true }] });
+  });
+
   it('keep-newest pull with delete onto a local copy: an update in place (local spelling), the local file of the group never deleted', async () => {
     await seed();
     await put(local, { [`${FORMS}/REPORT.pdf`]: 'local copy', [`${FORMS}/stale.txt`]: 's' });
