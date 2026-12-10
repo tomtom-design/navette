@@ -12,6 +12,7 @@
  */
 import type { EnvironmentInput, NewSiteInput, NewSitePlan, NewSiteStepId, Runtime, RuntimeChoices } from '@navette/core';
 import { runtimeProblemHint } from './runtime-problem.js';
+import type { NewSiteTemplateChoice, NewSiteTemplatePlan } from './templates.js';
 
 export type { NewSiteInput, NewSitePlan, NewSiteResult, NewSiteSource, NewSiteStepId } from '@navette/core';
 
@@ -31,6 +32,11 @@ export interface NewSiteEnvironmentDraft {
 /** What `sites.planNew` takes: core's NewSiteInput without the admin password. No paths (folder name only). */
 export interface NewSiteDraft extends Omit<NewSiteInput, 'source'> {
   source: NewSiteBlankDraft | NewSiteEnvironmentDraft;
+  /**
+   * T76, blank sites only: "Start from" a site template, applied by a `site.template` job once the site is created
+   * (main reads the template from its store; the renderer sends its id and inputs).
+   */
+  template?: NewSiteTemplateChoice;
 }
 
 /** Sent once with `sites.create` (blank sites only); never stored, logged or returned. */
@@ -43,6 +49,8 @@ export interface NewSitePlanView extends NewSitePlan {
   id: string;
   /** Planned by the demo backend (nothing will be created on disk or in DDEV). */
   demo?: boolean;
+  /** T76: the template applied after the creation steps (nothing is cloned while planning). */
+  template?: NewSiteTemplatePlan;
 }
 
 /** What the installed DDEV supports, and what a new site gets when nothing is picked. */
@@ -187,6 +195,8 @@ export function newSiteErrorHint(code: string | undefined): { hint: string; acti
       return { hint: 'Navette’s SSH key is not available. Fix it in Settings › Connections, then retry.', action: 'connections' };
     case 'SYNC_BLOCKED':
       return { hint: 'The pull from the environment was refused. Nothing was kept.', action: 'back' };
+    case 'TEMPLATE_NOT_FOUND':
+      return { hint: 'The template was removed meanwhile. Choose another one under Start from.', action: 'back' };
     case 'PLAN_EXPIRED':
     case 'PLAN_NOT_FOUND':
       return { hint: 'The preview is out of date. Check it again before creating the site.', action: 'back' };

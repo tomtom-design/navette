@@ -5,6 +5,7 @@ import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { sameValue } from '../../../shared/same-value';
 import { isNothingToDo, isSyncResult, nothingToSyncText, syncDirectionOf } from '../../../shared/sync-view';
 import { whatsNewVersions } from '../../../shared/release-notes';
+import { TEMPLATE_JOB_KIND } from '../../../shared/templates';
 import type { AppInfo, MenuCommand, ShellTarget, Site, SiteLinkTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
 import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
@@ -225,6 +226,7 @@ function onJobFinished(jobId: string): void {
   if (job.kind === 'site.adopt' && s.sheet?.kind === 'setup' && s.sheet.siteId === siteId) return; // the sheet shows the outcome
   if (job.kind === 'site.runtime' && s.sheet?.kind === 'runtime' && s.sheet.siteId === siteId) return;
   if (job.kind === 'site.create' && s.sheet?.kind === 'new-site') return; // the sheet shows the outcome
+  if (job.kind === TEMPLATE_JOB_KIND && s.sheet?.kind === 'new-site') return; // T76: so does its template's
   if (job.kind === 'site.deploy' && s.sheet?.kind === 'deploy' && s.sheet.siteId === siteId) return; // the sheet shows the outcome
   if (job.kind === 'site.deploy' && job.status === 'succeeded') {
     const r = job.result as DeployResultView | undefined;
@@ -235,6 +237,10 @@ function onJobFinished(jobId: string): void {
   if (job.kind === 'site.create' && job.status === 'succeeded') {
     const url = (job.result as { url?: unknown } | undefined)?.url;
     toast({ kind: 'success', title: job.title, ...(typeof url === 'string' ? { message: `Running at ${url.replace(/^https?:\/\//, '')}` } : {}) });
+    return;
+  }
+  if (job.kind === TEMPLATE_JOB_KIND && job.status === 'succeeded') {
+    toast({ kind: 'success', title: job.title, message: 'Template applied' });
     return;
   }
   if (job.kind === 'site.runtime' && job.status === 'succeeded') {

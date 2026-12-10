@@ -29,6 +29,7 @@ import { SettingsPatchSchema } from './service/settings.js';
 import { NotificationEmailSchema, WpeKeychainInputSchema, WpeRefsInputSchema } from './service/wpe.js';
 import { RELEASE_TAG_VERSION_RE } from './service/shell.js';
 import { FtpDraftSchema, FtpPasswordInputSchema, FtpTestOptionsSchema, FtpTrustOptionsSchema, FtpTrustTargetSchema } from './service/ftp.js';
+import { NewSiteTemplateChoiceSchema, TemplateDraftSchema } from './service/templates.js';
 import { SftpDraftSchema, SftpPasswordInputSchema, SftpTestOptionsSchema, SftpTrustOptionsSchema, SftpTrustTargetSchema } from './service/sftp.js';
 
 // ---------------------------------------------------------------------------
@@ -174,8 +175,11 @@ export const NewSiteDraftSchema = z
         .strict(),
       z.object({ kind: z.literal('environment'), environment: EnvironmentInputSchema }).strict(),
     ]),
+    // T76: a template id and its inputs (main reads the template itself); a blank site only.
+    template: NewSiteTemplateChoiceSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((d) => !d.template || d.source.kind === 'blank', { message: 'a template only applies to a blank site', path: ['template'] });
 
 /** `sites.create` options: the admin password, sent once. Issue messages never quote it. */
 export const NewSiteCreateOptionsSchema = z
@@ -311,6 +315,12 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'logs.read': id,
   'logs.reveal': id,
   'logs.copy': z.tuple([IdSchema, z.object({ selection: z.string().min(1).max(LOG_COPY_MAX_CHARS).optional() }).strict().optional()]),
+  // Settings › Templates (T76): form values only (core's schema; never a path outside the repository, commands are argv).
+  // A masked repository URL sent back keeps the stored one (main); an id names the template to replace.
+  'templates.list': none,
+  'templates.save': z.tuple([TemplateDraftSchema]),
+  'templates.remove': id,
+  'templates.check': z.tuple([TemplateDraftSchema]),
   // Auto-update: no arguments (the "Check for updates automatically" toggle is a settings.update boolean).
   'update.status': none,
   'update.check': none,

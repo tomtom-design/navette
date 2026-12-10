@@ -1,0 +1,352 @@
+/*
+ * Site templates (T76, CONTRACTS.md#site-templates): a new blank site's theme from a boilerplate git
+ * repository. Settings › Templates edits them (core's TemplateStore in the data dir, through main), New
+ * Site offers them under "Start from", and a `site.template` job applies one after the site is created.
+ * Renderer-safe: type-only imports from core, plus copies of core's step ids, titles and theme slug rule
+ * (test/templates.test.ts keeps them equal).
+ *
+ * A repository URL may carry a token (`https://user:token@host/…`): main only ever sends it masked
+ * (`***`, core's displayRepoUrl), and a draft that sends the masked URL back keeps the stored one.
+ */
+import type { JobEvent, JobSnapshot, SerializedError, SiteTemplate, TemplateReplacement, TemplateStepId, TemplateStepResult } from '@navette/core';
+
+export type { SiteTemplate, TemplateReplacement, TemplateStepId, TemplateStepResult } from '@navette/core';
+
+/** Core's TEMPLATE_JOB_KIND. */
+export const TEMPLATE_JOB_KIND = 'site.template';
+
+/** Core's TEMPLATE_STEP_IDS (run order; job step ids = result step ids). */
+export const TEMPLATE_STEP_ORDER: readonly TemplateStepId[] = ['clone', 'theme', 'plugins', 'mu-plugins', 'replace', 'git', 'commands', 'activate'];
+
+/** Core's TEMPLATE_STEPS: plain labels, also the job's step titles. */
+export const TEMPLATE_STEP_TITLES: Record<TemplateStepId, string> = {
+  clone: 'Clone the template repository',
+  theme: 'Copy the theme',
+  plugins: 'Copy the plugins',
+  'mu-plugins': 'Copy the must-use plugins',
+  replace: 'Apply the replacements',
+  git: 'Start a fresh git repository',
+  commands: 'Run the template commands',
+  activate: 'Activate the theme and plugins',
+};
+
+export function templateSteps(): Array<{ id: TemplateStepId; title: string }> {
+  return TEMPLATE_STEP_ORDER.map((id) => ({ id, title: TEMPLATE_STEP_TITLES[id] }));
+}
+
+export function isTemplateStepId(v: unknown): v is TemplateStepId {
+  return typeof v === 'string' && (TEMPLATE_STEP_ORDER as readonly string[]).includes(v);
+}
+
+/** Core's theme slug rule (apply-template.ts THEME_SLUG_RE): the theme folder name and `{slug}`. */
+export const THEME_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const TEMPLATE_NAME_MAX = 200;
+export const THEME_NAME_MAX = 200;
+/** Core's default commands (DEFAULT_TEMPLATE_COMMANDS). */
+export const DEFAULT_TEMPLATE_COMMANDS: readonly (readonly string[])[] = [
+  ['npm', 'install'],
+  ['npm', 'run', 'build'],
+];
+/** Placeholders a replacement's `with` may hold (core's TEMPLATE_PLACEHOLDERS). */
+export const TEMPLATE_PLACEHOLDERS = ['{slug}', '{name}', '{localUrl}'] as const;
+
+// ---------------------------------------------------------------------------
+// IPC shapes
+// ---------------------------------------------------------------------------
+
+/** A stored template as the renderer sees it: `repo.url` masked when it carries a password. */
+export interface SiteTemplateView extends SiteTemplate {
+  /** The stored URL holds a password, shown as `***`: sending the URL back unchanged keeps it. */
+  repoCredentials?: true;
+}
+
+/** What Settings › Templates sends to save or check. No `id`: a new template (main derives one from the name). */
+export interface TemplateDraft {
+  id?: string;
+  name: string;
+  repo: { url: string; branch?: string };
+  themePath: string;
+  copyPlugins: boolean;
+  copyMuPlugins: boolean;
+  replacements: TemplateReplacement[];
+  gitMode: 'fresh' | 'none';
+  commands: string[][];
+  activate: { theme: boolean; plugins: string[] };
+}
+
+/** "Check": a shallow clone that only looks for the theme path (core's checkTemplate), as the renderer shows it. */
+export interface TemplateCheckView {
+  ok: boolean;
+  themePathFound: boolean;
+  /** The repository checked (credentials masked). */
+  repo: string;
+  branch?: string;
+  themePath: string;
+  error?: { code: string; message: string };
+}
+
+/** New Site › Start from a template: the template and its inputs (the theme folder and `{name}`). */
+export interface NewSiteTemplateChoice {
+  id: string;
+  /** Theme folder name in wp-content/themes, and `{slug}`. Default: the site's slug. */
+  slug: string;
+  /** `{name}`, e.g. the theme's display name. Default: the site's name. */
+  name: string;
+}
+
+/** What the New Site plan says about its template (read-only: nothing is cloned while planning). */
+export interface NewSiteTemplatePlan {
+  id: string;
+  name: string;
+  /** Repository, credentials masked. */
+  repo: string;
+  branch?: string;
+  themePath: string;
+  slug: string;
+  themeName: string;
+  /** `<docroot>/wp-content/themes/<slug>`. */
+  themeDir: string;
+  steps: Array<{ id: TemplateStepId; title: string }>;
+}
+
+/** `meta` of a `site.template` job (set by main; display only). */
+export interface TemplateJobMeta {
+  siteId: string;
+  templateId: string;
+  templateName: string;
+  themeSlug: string;
+  themeName: string;
+  /** The `site.create` job it follows (New Site). */
+  createJobId?: string;
+  copyPlugins: boolean;
+  copyMuPlugins: boolean;
+  gitMode: 'fresh' | 'none';
+  /** The template's commands, as command lines (display). */
+  commands: string[];
+  activateTheme: boolean;
+  activatePlugins: string[];
+}
+
+/** The template part of a `site.create` result (main adds it): the job that applies it, or why none was queued. */
+export interface NewSiteTemplateOutcome {
+  templateJobId?: string;
+  templateError?: SerializedError;
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' ? v : undefined;
+}
+
+/** A job's meta read as TemplateJobMeta (undefined when it is not one). */
+export function templateJobMeta(job: Pick<JobSnapshot, 'kind' | 'meta'> | undefined): TemplateJobMeta | undefined {
+  const m = job?.kind === TEMPLATE_JOB_KIND ? job.meta : undefined;
+  if (!m || typeof m.siteId !== 'string' || typeof m.templateId !== 'string') return undefined;
+  const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  return {
+    siteId: m.siteId,
+    templateId: m.templateId,
+    templateName: str(m.templateName) ?? m.templateId,
+    themeSlug: str(m.themeSlug) ?? '',
+    themeName: str(m.themeName) ?? '',
+    ...(str(m.createJobId) ? { createJobId: str(m.createJobId)! } : {}),
+    copyPlugins: m.copyPlugins === true,
+    copyMuPlugins: m.copyMuPlugins === true,
+    gitMode: m.gitMode === 'fresh' ? 'fresh' : 'none',
+    commands: strings(m.commands),
+    activateTheme: m.activateTheme === true,
+    activatePlugins: strings(m.activatePlugins),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Form helpers: commands as lines, lists as comma-separated text
+// ---------------------------------------------------------------------------
+
+/** `npm run build`; an argument with spaces or quotes is quoted (`"my arg"`). */
+export function formatCommandLine(argv: readonly string[]): string {
+  return argv.map((a) => (a === '' || /[\s"'\\]/.test(a) ? `"${a.replace(/(["\\])/g, '\\$1')}"` : a)).join(' ');
+}
+
+/**
+ * One command line → argv (no shell: no variables, pipes or globs). Words split on spaces; "…" and '…'
+ * group, `\` escapes the next character. Undefined when a quote is left open or the line is empty.
+ */
+export function parseCommandLine(line: string): string[] | undefined {
+  const out: string[] = [];
+  let cur = '';
+  let has = false;
+  let quote: '"' | "'" | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === '\\' && quote !== "'" && i + 1 < line.length) {
+      cur += line[++i];
+      has = true;
+    } else if (quote) {
+      if (ch === quote) quote = undefined;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      has = true;
+    } else if (/\s/.test(ch)) {
+      if (has) out.push(cur);
+      cur = '';
+      has = false;
+    } else {
+      cur += ch;
+      has = true;
+    }
+  }
+  if (quote) return undefined;
+  if (has) out.push(cur);
+  return out.length ? out : undefined;
+}
+
+/** The commands field (one command per line) → argv arrays; `problem` names the first bad line. */
+export function parseCommands(text: string): { commands: string[][]; problem?: string } {
+  const commands: string[][] = [];
+  for (const [i, raw] of text.split('\n').entries()) {
+    if (!raw.trim()) continue;
+    const argv = parseCommandLine(raw.trim());
+    if (!argv) return { commands, problem: `Line ${i + 1}: a quote is not closed.` };
+    const cmd = argv[0]!;
+    if (cmd.includes('/') && !cmd.startsWith('/')) return { commands, problem: `Line ${i + 1}: the program must be a command name (npm) or an absolute path.` };
+    commands.push(argv);
+  }
+  return { commands };
+}
+
+/** `a, b c` → ['a', 'b', 'c'] (commas or spaces), empty entries dropped. */
+export function splitList(text: string): string[] {
+  return text
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** A theme slug problem, or undefined. */
+export function themeSlugProblem(slug: string): string | undefined {
+  if (!slug) return 'Enter the theme folder name.';
+  return THEME_SLUG_RE.test(slug) ? undefined : 'Lowercase letters, digits, - and _ (64 max), starting with a letter or digit.';
+}
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\x00-\x1f\x7f]/;
+
+export function themeNameProblem(name: string): string | undefined {
+  const n = name.trim();
+  if (!n) return 'Enter the theme name.';
+  if (n.length > THEME_NAME_MAX) return `At most ${THEME_NAME_MAX} characters.`;
+  if (CONTROL_RE.test(n)) return 'The name must be a single line.';
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Progress and the result card
+// ---------------------------------------------------------------------------
+
+export type TemplateStepState = 'pending' | 'active' | 'done' | 'skipped' | 'failed' | 'cancelled' | 'not-run';
+
+/** The steps a finished job reports: its result's, or (TEMPLATE_STEP_FAILED) its error's details. */
+export function finishedTemplateSteps(job: Pick<JobSnapshot, 'status' | 'result' | 'error'> | undefined): TemplateStepResult[] | undefined {
+  const raw = job?.status === 'succeeded' ? (job.result as { steps?: unknown } | undefined)?.steps : job?.status === 'failed' ? job.error?.details?.steps : undefined;
+  if (!Array.isArray(raw)) return undefined;
+  const steps = raw.filter(
+    (s): s is TemplateStepResult => !!s && typeof s === 'object' && isTemplateStepId((s as { id?: unknown }).id) && ['ok', 'skipped', 'failed'].includes((s as { status?: unknown }).status as string),
+  );
+  return steps.length ? steps : undefined;
+}
+
+/** Each step's state: from the finished job's steps when it has them, else from its live events (by step id). */
+export function templateStepStates(
+  job: Pick<JobSnapshot, 'status' | 'result' | 'error'> | undefined,
+  events: readonly JobEvent[] | undefined,
+): Record<TemplateStepId, TemplateStepState> {
+  const out = Object.fromEntries(TEMPLATE_STEP_ORDER.map((id) => [id, 'pending'])) as Record<TemplateStepId, TemplateStepState>;
+  const finished = finishedTemplateSteps(job);
+  if (finished) {
+    for (const s of finished) {
+      out[s.id] = s.status === 'ok' ? 'done' : s.status === 'failed' ? 'failed' : s.detail?.startsWith('not run') ? 'not-run' : 'skipped';
+    }
+    return out;
+  }
+  let last = -1;
+  for (const e of events ?? []) {
+    if (e.type === 'step-start' && !e.parentStepId && isTemplateStepId(e.stepId)) {
+      out[e.stepId] = 'active';
+      last = Math.max(last, TEMPLATE_STEP_ORDER.indexOf(e.stepId));
+    } else if (e.type === 'step-end' && isTemplateStepId(e.stepId)) {
+      out[e.stepId] = e.status === 'succeeded' ? 'done' : e.status === 'cancelled' ? 'cancelled' : e.status === 'skipped' ? 'skipped' : 'failed';
+    }
+  }
+  // Steps the template turns off never start: those before the last one that started were skipped.
+  for (let i = 0; i < last; i++) if (out[TEMPLATE_STEP_ORDER[i]!] === 'pending') out[TEMPLATE_STEP_ORDER[i]!] = 'skipped';
+  if (job?.status === 'cancelled' || job?.status === 'failed') {
+    for (const id of TEMPLATE_STEP_ORDER) if (out[id] === 'pending') out[id] = 'not-run';
+  }
+  return out;
+}
+
+export interface TemplateCardLine {
+  id: TemplateStepId;
+  title: string;
+  detail?: string;
+}
+
+/** The done state's card (T76): what was done, what was not, and what is left to do by hand. */
+export interface TemplateCard {
+  outcome: 'applied' | 'failed' | 'cancelled';
+  done: TemplateCardLine[];
+  /** Turned off by the template, or nothing to do. */
+  skipped: TemplateCardLine[];
+  failed?: TemplateCardLine & {
+    reason: string;
+    /** The commands step: its reason usually says a program is not on PATH; link to Settings › Runtime › Node and npm. */
+    nodeTools: boolean;
+  };
+  /** Not run because a step failed or the job was stopped. */
+  notRun: TemplateCardLine[];
+  /** What is left to do by hand (licenses, activation, the build, a git remote). */
+  manual: string[];
+}
+
+/** The card of a finished `site.template` job (undefined while it runs). */
+export function templateCard(
+  job: Pick<JobSnapshot, 'status' | 'result' | 'error'> | undefined,
+  events: readonly JobEvent[] | undefined,
+  meta: TemplateJobMeta,
+): TemplateCard | undefined {
+  if (!job || (job.status !== 'succeeded' && job.status !== 'failed' && job.status !== 'cancelled')) return undefined;
+  const finished = finishedTemplateSteps(job);
+  const states = templateStepStates(job, events);
+  const detailOf = (id: TemplateStepId) => finished?.find((s) => s.id === id)?.detail;
+  const line = (id: TemplateStepId): TemplateCardLine => {
+    const detail = detailOf(id);
+    return { id, title: TEMPLATE_STEP_TITLES[id], ...(detail && states[id] !== 'not-run' ? { detail } : {}) };
+  };
+  const pick = (...want: TemplateStepState[]) => TEMPLATE_STEP_ORDER.filter((id) => want.includes(states[id])).map(line);
+  const failedId = TEMPLATE_STEP_ORDER.find((id) => states[id] === 'failed');
+  const details = job.error?.details;
+  const reason = typeof details?.reason === 'string' ? details.reason : (job.error?.message ?? 'unknown error');
+  const ok = (id: TemplateStepId) => states[id] === 'done';
+  const notDone = (id: TemplateStepId) => states[id] === 'failed' || states[id] === 'not-run' || states[id] === 'cancelled';
+
+  const manual: string[] = [];
+  if (ok('plugins')) manual.push('Enter the license keys of the premium plugins the template copied, in WP Admin.');
+  if (meta.commands.length && notDone('commands')) {
+    manual.push(`Run ${meta.commands.join(', then ')} in the theme folder.`);
+  }
+  if (meta.activateTheme ? notDone('activate') : ok('theme')) {
+    manual.push(`Activate the ${meta.themeName || meta.themeSlug} theme in WP Admin › Appearance › Themes.`);
+  }
+  if (meta.activatePlugins.length && notDone('activate')) manual.push(`Activate ${meta.activatePlugins.join(', ')} in WP Admin › Plugins.`);
+  if (ok('git')) manual.push('Add a remote to the theme’s new git repository before you push it: Navette adds none.');
+
+  return {
+    outcome: job.status === 'succeeded' ? 'applied' : job.status === 'cancelled' ? 'cancelled' : 'failed',
+    done: pick('done'),
+    skipped: pick('skipped'),
+    ...(failedId ? { failed: { ...line(failedId), reason, nodeTools: failedId === 'commands' } } : {}),
+    notRun: pick('not-run', 'cancelled', 'pending'),
+    manual: job.status === 'succeeded' || ok('theme') ? manual : [],
+  };
+}

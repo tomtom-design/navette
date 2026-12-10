@@ -90,6 +90,7 @@ jobs (0):
 - Push preview with typed confirmation: `click button "Push" --nth 0`, then `click button "Production"`, `click button "Preview Push"`, `fill textbox "Confirmation phrase" ateliernord`, and `click button "Push to Production"`.
 - Start-then-pull: `click button "Stop" --exact`, `wait button "Start" --exact`, `click button "Pull" --nth 0`, `click button "Start Site and Pull"`, then `wait button "/^Pull from /" --timeout 25000`.
 - Demo jobs on one site run one after another: a stop waits for a running push to finish (about 10 s).
+- Site templates (T76): Settings › Templates lists the demo's two fictional templates (in memory, never git). New Site: `fill textbox "Name" …`, then pick the **Start from** popup (`drive ipc templates.list` gives the ids; select it in the page: `atelier-starter`, or `classic-yarn`, whose commands step fails because yarn is not one of the demo's installed commands), `click button "Create Site"`; the sheet follows the `site.create` job, then its `site.template` job, and ends on the result card (`[data-template-card]`).
 
 ## Background mode (invisible launches)
 
@@ -159,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 172 PNGs = 86 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 182 PNGs = 91 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 

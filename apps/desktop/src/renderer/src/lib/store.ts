@@ -37,7 +37,7 @@ export type Sheet =
   | { kind: 'new-site'; mode?: 'blank' | 'environment' }
   /** Git deploy of an environment's code (plan preview, then the job's GitHub Actions run). */
   | { kind: 'deploy'; siteId: string; envId: string }
-  | { kind: 'settings'; tab?: 'general' | 'runtime' | 'hosting' | 'connections' }
+  | { kind: 'settings'; tab?: 'general' | 'runtime' | 'hosting' | 'connections' | 'templates' }
   /** About Navette; `back`: the Settings sheet it was opened over (closing returns there). */
   | { kind: 'about'; back?: Extract<Sheet, { kind: 'settings' }> }
   /** A finished job's saved log (T70): search, copy, Reveal in Finder. */

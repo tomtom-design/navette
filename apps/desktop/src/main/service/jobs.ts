@@ -27,7 +27,8 @@ export interface JobMeta {
     | 'deploy-plan'
     | 'deploy'
     | 'delete'
-    | 'remove';
+    | 'remove'
+    | 'template';
   [key: string]: unknown;
 }
 

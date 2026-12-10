@@ -33,6 +33,7 @@ import type { FtpDraft, FtpPasswordInput, FtpPasswordSaved, FtpTestOptions, FtpT
 import type { SftpDraft, SftpPasswordInput, SftpPasswordSaved, SftpTestOptions, SftpTestView, SftpTrustResult, SftpTrustTarget } from './sftp.js';
 import type { SshIdentityView } from './ssh-identity.js';
 import type { SkippedGroup } from './sync-safety.js';
+import type { SiteTemplateView, TemplateCheckView, TemplateDraft } from './templates.js';
 import type { SiteIconView } from './site-icon.js';
 import type { UpdateStatus } from './updates.js';
 import type { ImportWpeChoice, ImportWpeSuggestions, WpeSiteSuggestionsView, WpeSuggestionChoice } from './wpe-suggest.js';
@@ -675,6 +676,18 @@ export interface NavetteService {
     reveal(jobId: string): Promise<void>;
     /** Put the whole log on the clipboard, or `selection` (text the user selected in it). */
     copy(jobId: string, opts?: { selection?: string }): Promise<JobLogCopyResult>;
+  };
+  /**
+   * Settings › Templates (T76): site templates in core's TemplateStore (`<dataDir>/templates.json`, shared with the CLI).
+   * A repository URL comes back with its password masked (`***`); sending it back unchanged keeps the stored one.
+   */
+  templates: {
+    list(): Promise<SiteTemplateView[]>;
+    /** Add (no `id`: main derives one from the name) or replace a template; core validates it (TEMPLATE_INVALID). */
+    save(draft: TemplateDraft): Promise<SiteTemplateView>;
+    remove(id: string): Promise<void>;
+    /** A shallow clone into a temp folder (removed) that only looks for the theme path; problems are in `error`. */
+    check(draft: TemplateDraft): Promise<TemplateCheckView>;
   };
   /** Auto-update (release builds only; see UpdateStatus.disabled otherwise). No arguments from the renderer. */
   update: {

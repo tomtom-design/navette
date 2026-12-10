@@ -1055,6 +1055,44 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     if (!clickButton('Preview Pull')) return false;
     return waitFor(() => !!document.querySelector('[role="dialog"] [data-plan-ready] > [data-listed-empty]:first-child'), 10_000);
   },
+  async 'settings-templates'() {
+    reset();
+    // T76: the demo's fictional templates (in memory; main's demo reset restores them before each theme pass).
+    await show(shotSite('showcase'));
+    await openFresh({ kind: 'settings', tab: 'templates' });
+    return waitFor(() => document.querySelectorAll('[role="dialog"] [data-templates="ready"] [data-template-row]').length >= 2);
+  },
+  async 'settings-template-edit'() {
+    if (!(await scenes['settings-templates']())) return false;
+    const { templateId } = SHOT_NEW_SITES.template;
+    if (!clickIn(`[data-template-row="${templateId}"] button`, 'Edit')) return false;
+    if (!(await waitFor(() => !!document.querySelector(`[role="dialog"] [data-template-form="${templateId}"]`)))) return false;
+    await wait(100);
+    if (!clickButton('Check')) return false;
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-template-check="ok"]'));
+  },
+  async 'new-site-template'() {
+    if (!(await newTemplateSiteScene(SHOT_NEW_SITES.template))) return false;
+    // The Theme section (Start from, theme folder and name) in view.
+    document.querySelector('[role="dialog"] input[aria-label="Theme name"]')?.scrollIntoView({ block: 'center' });
+    await wait(100);
+    return true;
+  },
+  async 'new-site-template-done'() {
+    // Created again in each theme pass (main's demo reset removes the site in between).
+    if (!(await scenes['new-site-template']())) return false;
+    if (!clickIn('[data-new-site-create]')) return false;
+    return waitFor(() => !!document.querySelector('[data-new-site-phase="done"] [data-template-card="applied"]'), 25_000);
+  },
+  async 'new-site-template-failed'() {
+    if (!(await newTemplateSiteScene(SHOT_NEW_SITES.templateFailed))) return false;
+    if (!clickIn('[data-new-site-create]')) return false;
+    const until = '[data-new-site-phase="done"] [data-template-card="failed"][data-template-failed-step="commands"]';
+    if (!(await waitFor(() => !!document.querySelector(until), 25_000))) return false;
+    document.querySelector('[role="dialog"] [data-template-failure]')?.scrollIntoView({ block: 'center' });
+    await wait(150);
+    return true;
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');
@@ -1210,6 +1248,25 @@ async function newSiteScene(mode: 'blank' | 'environment', fields: Array<[string
 }
 
 const createJobs = () => Object.values(getState().jobs).filter((j) => j.kind === 'site.create');
+
+/** Pick a `<select>` option in the open sheet by its value (React listens to `change`). */
+function selectIn(label: string, value: string): boolean {
+  const select = document.querySelector<HTMLSelectElement>(`[role="dialog"] select[aria-label="${label}"]`);
+  if (!select || ![...select.options].some((o) => o.value === value)) return false;
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set?.call(select, value);
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  return true;
+}
+
+/** New Site (blank) named `name`, starting from the demo template `templateId`, until its plan shows the template. */
+async function newTemplateSiteScene({ name, templateId }: { name: string; templateId: string }): Promise<boolean> {
+  if (!(await newSiteScene('blank', [['Name', name]]))) return false;
+  if (!(await waitFor(() => !!document.querySelector<HTMLSelectElement>('[role="dialog"] select[aria-label="Start from"]:not(:disabled)')))) return false;
+  if (!selectIn('Start from', templateId)) return false;
+  return waitFor(
+    () => document.querySelector('[data-new-site-plan]')?.getAttribute('data-new-site-plan') === 'ready' && !!document.querySelector(`[data-new-site-template="${templateId}"]`),
+  );
+}
 
 /** Fraction of the pull's file transfer in the site.create job started after `earlier` (byte progress events). */
 function pullFraction(earlier: Set<string>): number {

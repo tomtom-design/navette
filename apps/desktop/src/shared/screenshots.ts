@@ -133,6 +133,15 @@ export const SCREENSHOT_SCENES = [
   'sync-skipped',
   'recent-syncs-skipped',
   'sync-listed-empty',
+  // Site templates (T76, the demo's fictional templates): Settings › Templates listing them, one edited with its Check
+  // found; New Site starting from Atelier Starter (theme folder and name from the site), its result card once created
+  // (what was done, what is left: licenses, a git remote), and Classic Theme (Yarn), whose commands step fails (yarn is
+  // not installed: core's PATH reason, and a link to Settings › Runtime › Node and npm).
+  'settings-templates',
+  'settings-template-edit',
+  'new-site-template',
+  'new-site-template-done',
+  'new-site-template-failed',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];
@@ -204,4 +213,8 @@ export const SHOT_NEW_SITES = {
   clone: { name: 'Lakeside Yoga', slug: 'lakeside-yoga', install: 'lakesideyoga' },
   /** Its folder name is one the demo pretends is already in the sites folder (DEMO_EXISTING_FOLDERS). */
   folderTaken: { name: 'Sandbox' },
+  /** T76: blank, started from a demo template (src/main/service/demo/templates.ts DEMO_TEMPLATES ids). */
+  template: { name: 'Maison Tilleul', slug: 'maison-tilleul', templateId: 'atelier-starter' },
+  /** T76: its template's commands step fails (yarn is not one of the demo's installed commands). */
+  templateFailed: { name: 'Verger Rouge', slug: 'verger-rouge', templateId: 'classic-yarn' },
 } as const;

@@ -61,7 +61,7 @@ export interface UpdateStatus {
 
 /**
  * Jobs a restart for an update must never interrupt: syncs, deploys, Set Up in Navette (adopt),
- * runtime start/stop/changes, new sites and imports. Read-only lookups (WP Engine API) do not count.
+ * runtime start/stop/changes, new sites (and their templates) and imports. Read-only lookups (WP Engine API) do not count.
  */
 export function blocksUpdateRestart(kind: string): boolean {
   return (
@@ -72,7 +72,8 @@ export function blocksUpdateRestart(kind: string): boolean {
     kind === 'site.deploy' ||
     kind === 'site.adopt' ||
     kind === 'site.runtime' ||
-    kind === 'site.create'
+    kind === 'site.create' ||
+    kind === 'site.template'
   );
 }
 

@@ -8,6 +8,7 @@ import type {
   AdminUser,
   AdoptPlan,
   AdoptResult,
+  CheckTemplateResult,
   CodeDeployCandidate,
   DbTableInfo,
   DeployPlan,
@@ -30,6 +31,8 @@ import type {
   SftpTestHost,
   Site,
   SiteRegistry,
+  SiteTemplate,
+  SiteTemplateInput,
   SiteSetupState,
   SshIdentitySettings,
   SshIdentityStatus,
@@ -38,6 +41,8 @@ import type {
   SyncPlan,
   SyncRequest,
   SyncResult,
+  TemplateInputs,
+  TemplateResult,
   WpeApiClient,
   WpeApiSettings,
 } from '@navette/core';
@@ -340,6 +345,35 @@ export interface AdminLoginBackend {
   users(site: Site, opts: { signal?: AbortSignal }): Promise<AdminUser[]>;
 }
 
+/** Where templates live (core's TemplateStore has exactly this surface). */
+export interface TemplateStoreLike {
+  list(): Promise<SiteTemplate[]>;
+  get(id: string): Promise<SiteTemplate | undefined>;
+  /** Validated (TEMPLATE_INVALID); adds, or replaces the template with the same id. */
+  put(template: SiteTemplateInput): Promise<SiteTemplate>;
+  /** False when there was none with this id. */
+  remove(id: string): Promise<boolean>;
+}
+
+/**
+ * Site templates (T76, core: TemplateStore, checkTemplate, applyTemplate; CONTRACTS.md#site-templates). Real: core's
+ * TemplateStore in the data dir, a shallow `git clone` to check, then the template applied to a new site (clone, copies,
+ * replacements, git, the template's commands on the host, wp activate). Demo: an in-memory store seeded with fictional
+ * templates and simulated steps; never runs git, a command or WP-CLI, nor touches the disk.
+ */
+export interface TemplateBackend {
+  readonly store: TemplateStoreLike;
+  /** Shallow clone into a temp dir (removed) that looks for the theme path; never throws for a clone problem (`error`). */
+  check(template: SiteTemplate, opts: { extraPath: readonly string[]; signal?: AbortSignal }): Promise<CheckTemplateResult>;
+  /**
+   * The `site.template` job body on a newly created site. `extraPath`: absolute folders searched first for git and the
+   * template's commands (main's host command PATH, T94). A failed step: TEMPLATE_STEP_FAILED `{ step, reason, steps, themeDir }`.
+   */
+  apply(site: Site, template: SiteTemplate, inputs: TemplateInputs, ctx: JobContext, opts: { extraPath: readonly string[] }): Promise<TemplateResult & { demo?: boolean }>;
+  /** Demo only: back to the fictional templates (screenshot passes). */
+  reset?(): void;
+}
+
 export interface Backends {
   kind: BackendKind;
   runtime: RuntimeBackend;
@@ -363,4 +397,6 @@ export interface Backends {
   deleteSite?: DeleteSiteBackend;
   /** Absent (tests): WP Admin opens /wp-admin/ (a note says why) and Log In As… reports ADMIN_LOGIN_UNAVAILABLE. */
   adminLogin?: AdminLoginBackend;
+  /** Absent (tests): Settings › Templates and New Site › Start from report TEMPLATES_UNAVAILABLE; nothing is called. */
+  templates?: TemplateBackend;
 }

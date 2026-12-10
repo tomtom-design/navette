@@ -1,4 +1,4 @@
-import { ChevronsUpDown, Cloud, Cpu, Globe, Info, Monitor, Moon, Network, SlidersHorizontal, Sun } from 'lucide-react';
+import { ChevronsUpDown, Cloud, Cpu, Globe, Info, LayoutTemplate, Monitor, Moon, Network, SlidersHorizontal, Sun } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { isGeckoBrowser, knownBrowser } from '../../../shared/browsers';
 import type { BrowserChoices, SiteBrowserSetting } from '../../../shared/browsers';
@@ -14,9 +14,10 @@ import type { Sheet as SheetState } from '../lib/store';
 import { Badge, Button, CloseButton, cx, Group, Row, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch, TextField } from './ui';
 import { WpeApiSection } from './WpeApiSettings';
 import { ConnectionsTab } from './ConnectionsTab';
+import { TemplatesTab } from './TemplatesTab';
 import { UpdatesPanel } from './Updates';
 
-type Tab = 'general' | 'runtime' | 'hosting' | 'connections';
+type Tab = 'general' | 'runtime' | 'hosting' | 'connections' | 'templates';
 
 export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, { kind: 'settings' }>['tab'] }) {
   const close = () => setState({ sheet: undefined });
@@ -54,6 +55,8 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
     { id: 'runtime', label: 'Runtime', icon: Cpu },
     { id: 'hosting', label: 'Hosting', icon: Cloud },
     { id: 'connections', label: 'Connections', icon: Network },
+    // T76: site templates New Site can start from.
+    { id: 'templates', label: 'Templates', icon: LayoutTemplate },
   ];
 
   return (
@@ -251,6 +254,7 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
 
         {tab === 'hosting' && <HostingTab onOpenConnections={() => setTab('connections')} />}
         {tab === 'connections' && <ConnectionsTab />}
+        {tab === 'templates' && <TemplatesTab />}
       </div>
       <SheetFooter
         left={

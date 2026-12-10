@@ -8,13 +8,14 @@ import { DemoDeploy } from '../src/main/service/demo/deploy.js';
 import { DemoNewSite } from '../src/main/service/demo/new-site.js';
 import { DemoRuntimeEdit } from '../src/main/service/demo/runtime-edit.js';
 import { DemoRuntime } from '../src/main/service/demo/runtime.js';
+import { DemoTemplates } from '../src/main/service/demo/templates.js';
 import { DemoSetup } from '../src/main/service/demo/setup.js';
 import { DemoFtp } from '../src/main/service/demo/ftp.js';
 import { DemoSftp } from '../src/main/service/demo/sftp.js';
 import { DemoSync } from '../src/main/service/demo/sync.js';
 import { DemoWpe } from '../src/main/service/demo/wpe.js';
 import { DemoAdminLogin } from '../src/main/service/demo/admin-login.js';
-import type { AdminLoginBackend, DeleteSiteBackend, DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
+import type { AdminLoginBackend, DeleteSiteBackend, DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, TemplateBackend, WpeBackend } from '../src/main/service/backends.js';
 import type { MenuCommand } from '../src/shared/types.js';
 import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
@@ -214,6 +215,8 @@ export async function createTestService(
     adminLogin?: ((deps: { runtime: DemoRuntime; setup: DemoSetup }) => AdminLoginBackend) | null;
     /** Process env the demo WP Admin login reads (NAVETTE_DEMO_ADMIN_LOGIN); default empty. */
     adminLoginEnv?: NodeJS.ProcessEnv;
+    /** Site templates (T76): their backend (default: the demo one, in memory, which never runs git or a command); `null`: none. */
+    templates?: TemplateBackend | null;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -251,6 +254,7 @@ export async function createTestService(
       sftp: opts.sftp ? opts.sftp(sftp) : sftp,
       ftp: opts.ftp ? opts.ftp(ftp) : ftp,
       ...(opts.deleteSite ? { deleteSite: opts.deleteSite(registry) } : {}),
+      ...(opts.templates === null ? {} : { templates: opts.templates ?? new DemoTemplates({ speed }) }),
       ...(opts.adminLogin === null
         ? {}
         : {

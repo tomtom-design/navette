@@ -298,7 +298,7 @@ async function captureAndQuit(win: BrowserWindow, dir: string): Promise<void> {
   try {
     // Let the renderer load sites and statuses first.
     await new Promise((r) => setTimeout(r, 1500));
-    const run = await runScreenshots(win, dir, log, { beforePass: resetDemo });
+    const run = await runScreenshots(win, dir, log, { beforePass: resetDemo, removeSite: (slug) => service?.registry.removeSite(slug) ?? Promise.resolve() });
     log(`done: ${run.files.length} PNG(s) in ${dir}`);
     // The line e2e/screenshots.spec.ts checks; a scene that did not report ready fails the run.
     log(screenshotSummary(run));

@@ -46,6 +46,7 @@ import type {
   SyncHistoryEntry,
   SyncPlan,
   SyncRequest,
+  SiteTemplate,
   WpeInstall,
 } from '@navette/core';
 import { adoptedFrom } from '../../shared/adopt.js';
@@ -113,6 +114,9 @@ import { assertNoEnvironments, selectedImportItems, suggestedEnvironments } from
 import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
 import { assertFtpEnvironment, FtpEnvironments, navetteFtpAccounts } from './ftp.js';
 import { jobLogsService, JobLogStore } from './job-logs.js';
+import { templateView, TemplatesService, usableExtraPath } from './templates.js';
+import { formatCommandLine, TEMPLATE_JOB_KIND, templateSteps } from '../../shared/templates.js';
+import type { NewSiteTemplateChoice, NewSiteTemplateOutcome, TemplateJobMeta } from '../../shared/templates.js';
 import { hasPriorUse, WhatsNew } from './whats-new.js';
 
 export interface CreateServiceOptions {
@@ -632,11 +636,54 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
 
   /**
    * Core's input from a renderer draft. Planning passes a placeholder password (core validates a
-   * non-empty one; a plan never contains it); creating passes the one typed, sent once.
+   * non-empty one; a plan never contains it); creating passes the one typed, sent once. The template
+   * (T76) is Navette's own: it runs as a job of its own once the site exists.
    */
   const newSiteInput = (draft: NewSiteDraft, adminPassword: string): NewSiteInput => {
-    const { source, ...rest } = draft;
+    const { source, template: _template, ...rest } = draft;
     return { ...rest, source: source.kind === 'blank' ? { ...source, admin: { ...source.admin, password: adminPassword } } : source };
+  };
+
+  /** Site templates (T76): Settings › Templates and New Site › Start from. */
+  const templateBackend = () => {
+    if (!opts.backends.templates) throw new NavetteError('TEMPLATES_UNAVAILABLE', 'Site templates are not available here.');
+    return opts.backends.templates;
+  };
+  const templates = new TemplatesService({ backend: templateBackend, hostCommandPath: () => hostTools.dirs() });
+
+  /**
+   * Queue the template on a site New Site just created (job kind `site.template`, the site's job key): called by the
+   * creation job itself, so it runs right after it and before anything else queued on the site. Core's
+   * applyTemplate (real) gets main's host command PATH as `extraPath`, read when the job starts.
+   */
+  const queueTemplate = (site: Site, template: SiteTemplate, choice: NewSiteTemplateChoice, createJobId: string): JobSnapshot => {
+    const backend = templateBackend();
+    const meta: TemplateJobMeta = {
+      siteId: site.id,
+      templateId: template.id,
+      templateName: template.name,
+      themeSlug: choice.slug,
+      themeName: choice.name,
+      createJobId,
+      copyPlugins: template.copyPlugins,
+      copyMuPlugins: template.copyMuPlugins,
+      gitMode: template.gitMode,
+      commands: template.commands.map((argv) => formatCommandLine(argv)),
+      activateTheme: template.activate.theme,
+      activatePlugins: [...template.activate.plugins],
+    };
+    const job = hub.run(
+      {
+        kind: TEMPLATE_JOB_KIND,
+        title: `${site.name}: ${template.name} template`,
+        meta: { ...meta, action: 'template' },
+        exclusiveKey: siteJobKey(site.id),
+      },
+      async (ctx) => backend.apply(site, template, { slug: choice.slug, name: choice.name }, ctx, { extraPath: usableExtraPath(await hostTools.dirs()) }),
+    );
+    // A new theme (and maybe its activation): what WordPress says about the site is stale either way.
+    void job.done.then(() => refreshThemeAfterDbImport(site.id).catch(() => undefined));
+    return job.snapshot();
   };
 
   /** Core's plan without the site (the renderer has it): main keeps the plan under `id`. */
@@ -1282,13 +1329,34 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       planNew: async (draft) => {
         const backend = newSiteBackend();
         const root = await sitesRoot();
-        const plan = await backend.plan(newSiteInput(draft, PLAN_PASSWORD_PLACEHOLDER), { sitesRoot: root, registry });
+        const raw = await backend.plan(newSiteInput(draft, PLAN_PASSWORD_PLACEHOLDER), { sitesRoot: root, registry });
+        // T76: the template the site starts from (read from the store now and again at create; nothing cloned here).
+        let plan = raw;
+        let templatePlan: NewSitePlanView['template'];
+        if (draft.template) {
+          const t = await templates.get(draft.template.id);
+          if (!t) plan = { ...raw, blockers: [...raw.blockers, `the template "${draft.template.id}" no longer exists: choose another one`] };
+          else {
+            const view = templateView(t);
+            templatePlan = {
+              id: t.id,
+              name: t.name,
+              repo: view.repo.url,
+              ...(t.repo.branch ? { branch: t.repo.branch } : {}),
+              themePath: t.themePath,
+              slug: draft.template.slug,
+              themeName: draft.template.name,
+              themeDir: path.join(raw.docroot, 'wp-content', 'themes', draft.template.slug),
+              steps: templateSteps(),
+            };
+          }
+        }
         for (const [id, p] of newSitePlans) if (p.expiresAt < now()) newSitePlans.delete(id);
         // The sheet plans again while the user types: keep only the most recent previews.
         while (newSitePlans.size >= 50) newSitePlans.delete(newSitePlans.keys().next().value!);
         const id = newId('nsplan');
         newSitePlans.set(id, { plan, draft, sitesRoot: root, expiresAt: now() + planTtl });
-        const view: NewSitePlanView = { ...plan, id, ...(opts.backends.kind === 'demo' ? { demo: true } : {}) };
+        const view: NewSitePlanView = { ...plan, id, ...(opts.backends.kind === 'demo' ? { demo: true } : {}), ...(templatePlan ? { template: templatePlan } : {}) };
         return view;
       },
 
@@ -1307,6 +1375,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         if (draft.source.kind === 'environment' && password !== undefined) {
           throw new NavetteError('SITE_CREATE_BAD_INPUT', 'A copy of an environment keeps its own WordPress users: it takes no admin password.');
         }
+        // T76: the template as stored now (refused before anything is created when it was removed meanwhile).
+        const choice = draft.template;
+        const template = choice ? await templates.require(choice.id) : undefined;
         newSitePlans.delete(planId); // single use
         const input = newSiteInput(draft, password ?? '');
         const { sshIdentity } = await settings.get();
@@ -1315,13 +1386,34 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
             kind: 'site.create',
             title: plan.source.kind === 'environment' ? `Create ${plan.name} from ${plan.source.envName}` : `Create ${plan.name}`,
             // siteName / siteSlug: the saved log names the site even when a failed creation removed it (T70).
-            meta: { siteId: plan.siteId, action: 'create', source: plan.source.kind, planId, siteName: plan.name, siteSlug: plan.slug },
+            meta: {
+              siteId: plan.siteId,
+              action: 'create',
+              source: plan.source.kind,
+              planId,
+              siteName: plan.name,
+              siteSlug: plan.slug,
+              ...(template ? { templateId: template.id, templateName: template.name } : {}),
+            },
             exclusiveKey: siteJobKey(plan.siteId),
             // Registered before the job starts: masked in every log line, step and error.
             ...(password ? { secrets: [password] } : {}),
           },
           // Core adds the site to the registry only after success; a failure removes what it created.
-          (ctx) => backend.create(plan, input, ctx, { registry, sitesRoot: entry.sitesRoot, sshIdentity }),
+          async (ctx) => {
+            const result = await backend.create(plan, input, ctx, { registry, sitesRoot: entry.sitesRoot, sshIdentity });
+            if (!template || !choice) return result;
+            // The site exists and works from here on: its template is a job of its own (queued before this one ends).
+            let outcome: NewSiteTemplateOutcome;
+            try {
+              outcome = { templateJobId: queueTemplate(result.site, template, choice, ctx.jobId).id };
+              ctx.info(`the ${template.name} template is applied next (its own job)`);
+            } catch (err) {
+              outcome = { templateError: serializeError(err) };
+              ctx.warn(`the ${template.name} template could not be queued: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            return { ...result, ...outcome };
+          },
         );
         void job.done.then(async (snap) => {
           events.emit({ type: 'sites-changed' });
@@ -1867,6 +1959,13 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       subscribe: () => Promise.resolve(hub.replay()),
       events: (jobId, sinceSeq) => Promise.resolve(hub.events(jobId, sinceSeq)),
       cancel: (jobId) => Promise.resolve(hub.cancel(jobId)),
+    },
+
+    templates: {
+      list: () => templates.list(),
+      save: (draft) => templates.save(draft),
+      remove: (id) => templates.remove(id),
+      check: (draft) => templates.check(draft),
     },
 
     logs: jobLogsService({

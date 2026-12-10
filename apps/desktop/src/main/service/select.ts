@@ -14,6 +14,7 @@ import { DemoSftp } from './demo/sftp.js';
 import type { DemoSetupPin } from './demo/setup.js';
 import { DemoSshIdentity } from './demo/ssh-identity.js';
 import { DemoSync } from './demo/sync.js';
+import { DemoTemplates } from './demo/templates.js';
 import { DemoWpe } from './demo/wpe.js';
 import { CoreSetupBackend } from './real/adopt.js';
 import { CoreAdminLoginBackend } from './real/admin-login.js';
@@ -25,6 +26,7 @@ import { createRealFtpBackend } from './real/ftp.js';
 import { createRealSftpBackend } from './real/sftp.js';
 import { CoreSshIdentity } from './real/ssh-identity.js';
 import { CoreSyncBackend } from './real/sync.js';
+import { CoreTemplateBackend } from './real/templates.js';
 import { createRealWpeBackend } from './real/wpe.js';
 import { ftpTlsPinsFile } from './ftp.js';
 import { sftpKnownHostsFile } from './sftp.js';
@@ -105,6 +107,8 @@ export function createBackends(
         deleteSite: new CoreDeleteSiteBackend(runtime),
         // WP Admin login (T74): a one-time token file in the project's .ddev and `wp user list`, only when the user asks.
         adminLogin: new CoreAdminLoginBackend(runtime, deps.dataDir),
+        // Site templates (T76): core's TemplateStore in the data dir; git and the template's commands only when the user asks.
+        templates: new CoreTemplateBackend(runtime, deps.dataDir),
       },
     };
   }
@@ -123,6 +127,8 @@ export function createBackends(
   const ftp = new DemoFtp(speed);
   // Simulated export and removal; a deleted site is only hidden (never the disk, DDEV or the registry).
   const deleteSite = new DemoDeleteSite({ listSites: deps.listSites, ...speed });
+  // Fictional templates in memory and simulated steps (one fails its commands: yarn); never git, a command or WP-CLI.
+  const templates = new DemoTemplates(speed);
   return {
     backends: {
       kind: 'demo',
@@ -150,6 +156,7 @@ export function createBackends(
       deleteSite,
       // Fictional administrators and a random token (NAVETTE_DEMO_ADMIN_LOGIN=fail | no-users | users-fail); never WP-CLI.
       adminLogin: new DemoAdminLogin({ runtime, setupState: (site) => setup.state(site), ...speed }),
+      templates,
     },
     resetDemo: () => {
       runtime.reset();
@@ -158,6 +165,7 @@ export function createBackends(
       sftp.reset();
       ftp.reset();
       deleteSite.reset();
+      templates.reset();
       return newSite.reset();
     },
   };

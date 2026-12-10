@@ -13,7 +13,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { nativeTheme } from 'electron';
 import type { BrowserWindow } from 'electron';
-import { SCREENSHOT_SCENES } from '../shared/screenshots.js';
+import { SCREENSHOT_SCENES, SHOT_NEW_SITES } from '../shared/screenshots.js';
 import type { ScreenshotScene } from '../shared/screenshots.js';
 
 /** `NAVETTE_SCREENSHOT_ONLY=runtime-,site` stages only the scenes whose name starts with one of these (iteration). */
@@ -65,6 +65,16 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'sync-listed-empty': { NAVETTE_DEMO_SYNC: 'listed-empty' },
 };
 
+/**
+ * Sites a scene creates, by slug, removed once its PNG is saved (T76 cleanup): otherwise the site
+ * stays in the sidebar for every later scene and pass. The same removal screenshot-fixture.ts runs
+ * at launch for a run an earlier interrupted one left behind.
+ */
+const SCENE_CLEANUP: Partial<Record<ScreenshotScene, string>> = {
+  'new-site-template-done': SHOT_NEW_SITES.template.slug,
+  'new-site-template-failed': SHOT_NEW_SITES.templateFailed.slug,
+};
+
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {
   if (!vars) return () => undefined;
   const saved = Object.keys(vars).map((k) => [k, process.env[k]] as const);
@@ -100,7 +110,11 @@ export async function runScreenshots(
   win: BrowserWindow,
   dir: string,
   log: (m: string) => void,
-  opts: { beforePass?: (() => void | Promise<void>) | undefined } = {},
+  opts: {
+    beforePass?: (() => void | Promise<void>) | undefined;
+    /** Removes a site by slug (SCENE_CLEANUP); best-effort, called once a scene's PNG is saved. */
+    removeSite?: ((slug: string) => Promise<unknown>) | undefined;
+  } = {},
 ): Promise<ScreenshotRun> {
   await mkdir(dir, { recursive: true });
   const files: string[] = [];
@@ -129,6 +143,8 @@ export async function runScreenshots(
       await writeFile(file, image.toPNG());
       files.push(file);
       log(`saved ${file}`);
+      const cleanupSlug = SCENE_CLEANUP[scene];
+      if (cleanupSlug) await opts.removeSite?.(cleanupSlug).catch(() => undefined);
     }
   }
   return { files, total, notReady };

@@ -2,7 +2,9 @@
  * New Site sheet: a blank WordPress, or a copy of an environment (WP Engine install or SSH host),
  * created in the sites folder and run with DDEV. The form is planned again (debounced) on every
  * change; the plan stays in main. The admin password is generated here, sent once with
- * `sites.create`, and never comes back.
+ * `sites.create`, and never comes back. A blank site may start from a site template (T76): main
+ * queues its `site.template` job once the site exists; the sheet follows both jobs, then shows the
+ * template's result card.
  */
 import { CheckCircle2, ChevronsUpDown, CloudDownload, Copy, Eye, EyeOff, Globe, Lock, Plus, RefreshCw, RotateCw, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -21,6 +23,17 @@ import {
   slugProblem,
 } from '../../../shared/new-site';
 import type { NewSiteChoicesView, NewSiteDraft, NewSitePlanView } from '../../../shared/new-site';
+import {
+  TEMPLATE_JOB_KIND,
+  TEMPLATE_STEP_ORDER,
+  TEMPLATE_STEP_TITLES,
+  templateJobMeta,
+  templateStepStates,
+  templateSteps,
+  themeNameProblem,
+  themeSlugProblem,
+} from '../../../shared/templates';
+import type { NewSiteTemplateOutcome, SiteTemplateView } from '../../../shared/templates';
 import { dbLabel, webserverLabel } from '../../../shared/runtime-edit';
 import { sshIdentityOf } from '../../../shared/ssh-identity';
 import type { SshIdentityMode } from '../../../shared/ssh-identity';
@@ -35,6 +48,8 @@ import { readProgress, Section, StepList } from './SetupSheet';
 import type { PlannedStep, StepState } from './SetupSheet';
 import { Banner } from './SyncSheet';
 import { WpeInstallFinder } from './WpeInstallFinder';
+import { TemplateResultCard, TemplateSteps } from './TemplateRun';
+import { openTemplateSettings } from './TemplatesTab';
 import { Button, CloseButton, cx, Group, Segmented, Sheet, SheetFooter, Spinner, Switch, TextField } from './ui';
 
 type Mode = 'blank' | 'environment';
@@ -52,8 +67,14 @@ const describe = (err: unknown): Failure => ({ message: errorMessage(err), ...(e
 
 export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
   const sitesRoot = useStore((s) => s.settings?.sitesRoot) ?? DEFAULT_SITES_ROOT;
-  // A creation still running (sheet closed and opened again): follow it instead of a new form.
-  const running = useStore((s) => Object.values(s.jobs).find((j) => j.kind === 'site.create' && isActive(j)));
+  // A creation still running (sheet closed and opened again), or the template that follows it: follow it instead of a new form.
+  const running = useStore((s) => {
+    const jobs = Object.values(s.jobs);
+    const creating = jobs.find((j) => j.kind === 'site.create' && isActive(j));
+    if (creating) return creating;
+    const applying = templateJobMeta(jobs.find((j) => j.kind === TEMPLATE_JOB_KIND && isActive(j)))?.createJobId;
+    return applying ? s.jobs[applying] : undefined;
+  });
 
   const [mode, setMode] = useState<Mode>(initialMode ?? (running?.meta?.source === 'environment' ? 'environment' : 'blank'));
   // Site
@@ -67,6 +88,11 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
   const [password, setPassword] = useState(() => generatePassword());
   const [showPassword, setShowPassword] = useState(false);
   const [copied, setCopied] = useState(false);
+  // Start from a site template (T76): '' is Blank WordPress; the theme folder and name follow the site until edited.
+  const [templates, setTemplates] = useState<SiteTemplateView[]>();
+  const [startFrom, setStartFrom] = useState('');
+  const [themeSlugInput, setThemeSlugInput] = useState<string>();
+  const [themeNameInput, setThemeNameInput] = useState<string>();
   // From an environment
   const [envName, setEnvName] = useState<EnvName>('production');
   const [hostType, setHostType] = useState<'wpengine' | 'ssh'>('wpengine');
@@ -92,6 +118,9 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
   const [runError, setRunError] = useState<Failure>();
   const job = useStore((s) => (jobId ? s.jobs[jobId] : undefined));
   const events = useStore((s) => (jobId ? s.jobEvents[jobId] : undefined));
+  // The template job main queued at the end of this creation (T76).
+  const templateJob = useStore((s) => (jobId ? Object.values(s.jobs).find((j) => j.kind === TEMPLATE_JOB_KIND && j.meta?.createJobId === jobId) : undefined));
+  const templateEvents = useStore((s) => (templateJob ? s.jobEvents[templateJob.id] : undefined));
 
   useEffect(() => {
     api.sites.newChoices().then(
@@ -103,11 +132,15 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
       },
       () => undefined,
     );
+    api.templates.list().then(setTemplates, () => setTemplates([]));
   }, []);
 
   const derivedSlug = name.trim() ? slugify(name) : '';
   const slug = slugInput ?? derivedSlug;
   const folderName = folderInput ?? slug;
+  const template = mode === 'blank' && startFrom ? templates?.find((t) => t.id === startFrom) : undefined;
+  const themeSlug = themeSlugInput ?? slug;
+  const themeName = themeNameInput ?? name.trim();
 
   const environment = useMemo((): EnvironmentInput => {
     const ssh = identity ? { ssh: { identity } } : {};
@@ -129,6 +162,10 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
       set('locale', localeProblem(locale));
       set('adminUser', adminUserProblem(adminUser));
       if (!isEmail(adminEmail)) p.adminEmail = 'Enter a valid email address.';
+      if (template) {
+        if (name.trim() || themeSlugInput !== undefined) set('themeSlug', themeSlugProblem(themeSlug));
+        if (name.trim() || themeNameInput !== undefined) set('themeName', themeNameProblem(themeName));
+      }
     } else if (hostType === 'wpengine') {
       if (install && !INSTALL_RE.test(install)) p.install = '3 to 14 lowercase letters and digits, starting with a letter.';
     } else {
@@ -138,7 +175,7 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
       if (!root.startsWith('/')) p.root = 'The WordPress root must be an absolute path.';
     }
     return p;
-  }, [name, slugInput, slug, folderInput, folderName, mode, locale, adminUser, adminEmail, hostType, install, host, port, user, root]);
+  }, [name, slugInput, slug, folderInput, folderName, mode, locale, adminUser, adminEmail, hostType, install, host, port, user, root, template, themeSlug, themeSlugInput, themeName, themeNameInput]);
   const formProblem = Object.values(problems)[0];
   const pwProblem = mode === 'blank' ? passwordProblem(password) : undefined;
 
@@ -151,8 +188,9 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
       folderName,
       runtime: { php, webserver, database: { type: dbType, version: dbVersion } },
       source: mode === 'blank' ? { kind: 'blank', locale, admin: { user: adminUser, email: adminEmail } } : { kind: 'environment', environment },
+      ...(template ? { template: { id: template.id, slug: themeSlug, name: themeName.trim() } } : {}),
     };
-  }, [formProblem, php, database, name, slug, folderName, webserver, mode, locale, adminUser, adminEmail, environment]);
+  }, [formProblem, php, database, name, slug, folderName, webserver, mode, locale, adminUser, adminEmail, environment, template, themeSlug, themeName]);
   const draftKey = draft ? JSON.stringify(draft) : '';
 
   // Plan on open (once the runtime choices are in) and again after every change, once typing pauses;
@@ -228,11 +266,22 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
     setPlanKey((k) => k + 1);
   }
 
-  const phase: Phase = !jobId ? 'configure' : !job || isActive(job) ? 'running' : job.status === 'succeeded' ? 'done' : 'failed';
+  const createPhase: Phase = !jobId ? 'configure' : !job || isActive(job) ? 'running' : job.status === 'succeeded' ? 'done' : 'failed';
   const runKind: Mode = job?.meta?.source === 'environment' ? 'environment' : job?.meta?.source === 'blank' ? 'blank' : mode;
-  const steps = phase === 'configure' ? (current?.steps ?? newSiteSteps(mode)) : newSiteSteps(runKind);
-  const result = job?.result as { site?: { id: string; name: string; root: string }; url?: string; warnings?: string[]; demo?: boolean } | undefined;
+  const result = job?.result as
+    | ({ site?: { id: string; name: string; root: string }; url?: string; warnings?: string[]; demo?: boolean } & NewSiteTemplateOutcome)
+    | undefined;
+  // T76: a creation with a template is running until its template job has ended too (or could not be queued).
+  const templateName = typeof job?.meta?.templateName === 'string' ? job.meta.templateName : undefined;
+  const templateExpected = !!templateName && !result?.templateError;
+  const phase: Phase = createPhase === 'done' && templateExpected && (!templateJob || isActive(templateJob)) ? 'running' : createPhase;
+  const steps =
+    phase === 'configure'
+      ? [...(current?.steps ?? newSiteSteps(mode)), ...(template ? templateSteps().map((st) => ({ id: `template:${st.id}`, title: st.title })) : [])]
+      : newSiteSteps(runKind);
   const siteId = result?.site?.id ?? (typeof job?.meta?.siteId === 'string' ? job.meta.siteId : undefined);
+  /** What Stop cancels: the template once it runs, else the creation. */
+  const activeJobId = templateJob && isActive(templateJob) ? templateJob.id : jobId;
 
   const showInNavette = async () => {
     await refreshSites();
@@ -415,7 +464,65 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
                     </FieldRow>
                   </Group>
                 </Section>
-              ) : (
+              ) : null}
+
+              {mode === 'blank' && (
+                <Section
+                  title="Theme"
+                  right={
+                    <button className="text-[11.5px] text-accent hover:underline" onClick={openTemplateSettings}>
+                      Manage Templates…
+                    </button>
+                  }
+                >
+                  <Group>
+                    <FieldRow
+                      label="Start from"
+                      note={
+                        template
+                          ? `${template.repo.url}${template.repo.branch ? ` · ${template.repo.branch}` : ''}`
+                          : templates?.length === 0
+                            ? 'WordPress’s default theme. Add a theme boilerplate in Settings › Templates to start from it.'
+                            : 'WordPress’s default theme.'
+                      }
+                    >
+                      <PopupSelect aria-label="Start from" value={startFrom} onChange={setStartFrom} disabled={!templates}>
+                        <option value="">Blank WordPress</option>
+                        {(templates ?? []).map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </PopupSelect>
+                    </FieldRow>
+                    {template && (
+                      <>
+                        <FieldRow
+                          label="Theme folder"
+                          problem={problems.themeSlug}
+                          note={problems.themeSlug ? undefined : `wp-content/themes/${themeSlug || '…'} · {slug} in the template`}
+                        >
+                          <TextField
+                            mono
+                            aria-label="Theme folder"
+                            aria-invalid={!!problems.themeSlug}
+                            value={themeSlug}
+                            maxLength={64}
+                            placeholder="bluebird-pottery"
+                            onChange={(e) => setThemeSlugInput(e.target.value.toLowerCase())}
+                            className={cx(problems.themeSlug && 'border-red-dot focus:border-red-dot')}
+                          />
+                        </FieldRow>
+                        <FieldRow label="Theme name" problem={problems.themeName} note={problems.themeName ? undefined : '{name} in the template'}>
+                          <TextField aria-label="Theme name" value={themeName} maxLength={200} placeholder="Bluebird Pottery" onChange={(e) => setThemeNameInput(e.target.value)} />
+                        </FieldRow>
+                      </>
+                    )}
+                  </Group>
+                </Section>
+              )}
+
+              {mode === 'environment' && (
                 <EnvironmentSection
                   envName={envName}
                   onEnvName={(n) => {
@@ -486,7 +593,16 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
           </div>
         </div>
       ) : (
-        <RunView job={job} events={events} steps={steps} phase={phase} kind={runKind} name={result?.site?.name ?? current?.name ?? name} planWarnings={current?.warnings ?? []} />
+        <RunView
+          job={job}
+          events={events}
+          steps={steps}
+          phase={phase}
+          kind={runKind}
+          name={result?.site?.name ?? current?.name ?? name}
+          planWarnings={current?.warnings ?? []}
+          template={templateName ? { name: templateName, job: templateJob, events: templateEvents, queueError: result?.templateError?.message } : undefined}
+        />
       )}
 
       <SheetFooter left={<FooterNote phase={phase} jobId={jobId} demo={!!(current?.demo || result?.demo)} />}>
@@ -504,7 +620,7 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
           </>
         ) : phase === 'running' ? (
           <>
-            <Button size="lg" onClick={() => jobId && void api.jobs.cancel(jobId)}>
+            <Button size="lg" onClick={() => activeJobId && void api.jobs.cancel(activeJobId)}>
               Stop
             </Button>
             <Button size="lg" onClick={closeSheet}>
@@ -722,6 +838,19 @@ function Summary({
             </>
           ),
         ],
+        ...(plan.template
+          ? ([
+              [
+                'Theme',
+                <span data-new-site-template={plan.template.id}>
+                  {plan.template.name} template
+                  <span className="block truncate font-mono text-[11px] text-fg-2" title={plan.template.themeDir}>
+                    wp-content/themes/{plan.template.slug}
+                  </span>
+                </span>,
+              ],
+            ] as Array<[string, React.ReactNode]>)
+          : []),
       ]
     : [['Folder', <FolderValue root={`${sitesRoot.replace(/\/+$/, '')}/${folderName || '…'}`} />]];
   return (
@@ -798,6 +927,15 @@ function readSubProgress(events: JobEvent[] | undefined, steps: readonly Planned
   return out;
 }
 
+/** T76: the template a creation applies once the site exists (its job, once main queued it). */
+interface RunTemplate {
+  name: string;
+  job?: JobSnapshot;
+  events?: JobEvent[];
+  /** Main could not queue it (the site was created). */
+  queueError?: string;
+}
+
 function RunView({
   job,
   events,
@@ -806,6 +944,7 @@ function RunView({
   kind,
   name,
   planWarnings,
+  template,
 }: {
   job?: JobSnapshot;
   events?: JobEvent[];
@@ -814,16 +953,37 @@ function RunView({
   kind: Mode;
   name: string;
   planWarnings: string[];
+  template?: RunTemplate;
 }) {
   const progress = readProgress(events, steps);
   const sub = readSubProgress(events, steps);
   const result = job?.result as { url?: string; site?: { root?: string }; warnings?: string[]; demo?: boolean } | undefined;
   const error = job?.error;
   const cancelled = job?.status === 'cancelled';
-  const activeIndex = steps.findIndex((s) => progress.states[s.id] === 'active');
-  const doneCount = steps.filter((s) => progress.states[s.id] === 'done').length;
   const warnings = [...new Set([...planWarnings, ...(result?.warnings ?? [])])];
   const siteName = name || 'The site';
+  // The template's steps follow the creation's in the count (T76).
+  const created = job?.status === 'succeeded';
+  const templateMeta = templateJobMeta(template?.job);
+  const templateStates = template ? templateStepStates(template.job, template.events) : undefined;
+  const applying = !!template && created && phase === 'running';
+  const total = steps.length + (template && !template.queueError ? TEMPLATE_STEP_ORDER.length : 0);
+  const templateActive = templateStates ? TEMPLATE_STEP_ORDER.findIndex((id) => templateStates[id] === 'active') : -1;
+  const activeIndex = applying ? (templateActive >= 0 ? steps.length + templateActive : -1) : steps.findIndex((s) => progress.states[s.id] === 'active');
+  const activeTitle = applying ? (templateActive >= 0 ? TEMPLATE_STEP_TITLES[TEMPLATE_STEP_ORDER[templateActive]!] : undefined) : steps[activeIndex]?.title;
+  const doneCount =
+    steps.filter((s) => progress.states[s.id] === 'done').length +
+    (templateStates ? TEMPLATE_STEP_ORDER.filter((id) => templateStates[id] === 'done' || templateStates[id] === 'skipped').length : 0);
+  const templateEnded = !!template?.job && !isActive(template.job);
+  const doneTitle = !template
+    ? `${siteName} is ready`
+    : template.queueError
+      ? `${siteName} is ready, without its template`
+      : template.job?.status === 'failed'
+        ? `${siteName} is ready; its template stopped`
+        : template.job?.status === 'cancelled'
+          ? `${siteName} is ready; its template was stopped`
+          : `${siteName} is ready`;
 
   const detail = (step: PlannedStep, state: StepState) => {
     if (state !== 'active' || phase !== 'running' || (!sub.title && !sub.bar)) return null;
@@ -865,12 +1025,20 @@ function RunView({
         </div>
         <div className="min-w-0 flex-1">
           <div className="truncate text-[15px] font-semibold">
-            {phase === 'running' ? `Creating ${siteName}…` : phase === 'done' ? `${siteName} is ready` : cancelled ? 'Site creation stopped' : 'The site was not created'}
+            {phase === 'running'
+              ? applying
+                ? `Applying the ${template.name} template…`
+                : `Creating ${siteName}…`
+              : phase === 'done'
+                ? doneTitle
+                : cancelled
+                  ? 'Site creation stopped'
+                  : 'The site was not created'}
           </div>
           <div className="text-[12.5px] leading-snug text-fg-2">
             {phase === 'running' ? (
-              activeIndex >= 0 ? (
-                `Step ${activeIndex + 1} of ${steps.length} · ${steps[activeIndex]!.title}`
+              activeIndex >= 0 && activeTitle ? (
+                `Step ${activeIndex + 1} of ${total} · ${activeTitle}`
               ) : (
                 'Starting…'
               )
@@ -892,7 +1060,7 @@ function RunView({
         </div>
         {phase !== 'failed' && (
           <span className="tabular shrink-0 text-[12px] text-fg-2">
-            {doneCount}/{steps.length}
+            {doneCount}/{total}
           </span>
         )}
       </div>
@@ -904,7 +1072,18 @@ function RunView({
           ))}
         </div>
       )}
+      {phase === 'done' && template?.queueError && <Banner level="danger" message={`The ${template.name} template was not applied: ${template.queueError}`} className="mb-4" />}
+      {phase === 'done' && templateEnded && templateMeta && template?.job && (
+        <div className="mb-4">
+          <TemplateResultCard meta={templateMeta} job={template.job} {...(template.events ? { events: template.events } : {})} />
+        </div>
+      )}
       <StepList steps={steps} progress={progress} failed={phase === 'failed'} detail={detail} />
+      {template && phase === 'running' && created && (
+        <div className="mt-4">
+          <TemplateSteps name={template.name} {...(template.job ? { job: template.job } : {})} {...(template.events ? { events: template.events } : {})} />
+        </div>
+      )}
     </div>
   );
 }

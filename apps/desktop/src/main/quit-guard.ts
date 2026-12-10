@@ -98,6 +98,10 @@ export function jobLabel(job: QuitJob, sites: SiteLabels): string {
         return meta.reimport ? `Re-importing the database of ${name} from Local` : `Setting up ${name} in Navette`;
       case 'site.create':
         return `Creating ${name}`;
+      case 'site.template': {
+        const template = typeof meta.templateName === 'string' ? meta.templateName : undefined;
+        return template ? `Applying the ${template} template to ${name}` : `Applying a template to ${name}`;
+      }
       case RUNTIME_JOB_KIND:
         return meta.revert ? `Reverting the runtime change of ${name}` : `Changing the runtime of ${name}`;
       case 'runtime.start':
@@ -120,6 +124,7 @@ export function interruptRisk(kind: string): string {
   if (kind === 'sync.pull') return 'A pull stopped midway can leave the local site half-updated.';
   if (kind === 'site.adopt') return 'A setup stopped midway can leave the site half-copied.';
   if (kind === 'site.create') return 'A new site stopped midway can be left half-created.';
+  if (kind === 'site.template') return 'A template stopped midway can leave the new theme half-set-up.';
   if (kind === RUNTIME_JOB_KIND) return 'A runtime change stopped midway can leave the site half-configured.';
   if (kind.startsWith('import.')) return 'An import stopped midway can leave the site half-imported.';
   return 'A job stopped midway can leave a site half-updated.';

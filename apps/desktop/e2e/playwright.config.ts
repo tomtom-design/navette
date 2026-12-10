@@ -25,6 +25,7 @@ export default defineConfig({
     // job-logs.spec.ts: its own app (its last test relaunches it on the same scratch data, T70).
     // notifications.spec.ts: its own app (it imports a site and scripts the recorded notifications' focus, T71).
     // release-notes.spec.ts: its own app (scripted "updated from 0.1.4" settings; its last test relaunches it, T88).
+    // templates.spec.ts: its own app (it adds a template and creates sites from templates, T76).
     {
       name: 'smoke',
       testMatch: [
@@ -35,6 +36,7 @@ export default defineConfig({
         'job-logs.spec.ts',
         'notifications.spec.ts',
         'release-notes.spec.ts',
+        'templates.spec.ts',
         'screenshots.spec.ts',
       ],
     },

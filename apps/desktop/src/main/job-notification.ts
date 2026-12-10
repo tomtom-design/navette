@@ -5,7 +5,7 @@
  *
  * Notified: a pull, push, deploy, setup (or database re-import) or new site that succeeded, failed, or
  * succeeded with something to look at ("attention": warnings, skipped changes, a failed verification),
- * and a start that failed. A pull or push that had nothing to do (T93, core's SYNC_NOTHING_TO_DO: the
+ * a start that failed, and a site template (T76: applied after New Site) that failed. A pull or push that had nothing to do (T93, core's SYNC_NOTHING_TO_DO: the
  * destination already matched, nothing ran) is told as a success without changes, never as a failure:
  * such a job may have waited behind another one on the site and end long after the click, so the user
  * who looked away still learns the push or pull is not coming, and there is no failure log to open.
@@ -22,6 +22,7 @@
 import type { JobSnapshot } from '@navette/core';
 import { runtimeProblem } from '../shared/runtime-problem.js';
 import { isNothingToDo, isSyncResult, nothingToSyncText, syncProblem } from '../shared/sync-view.js';
+import { isTemplateStepId, TEMPLATE_JOB_KIND, TEMPLATE_STEP_TITLES } from '../shared/templates.js';
 
 /** Kinds notified whatever their outcome (runtime.start: only when it failed). */
 export const NOTIFIED_JOB_KINDS: ReadonlySet<string> = new Set(['sync.pull', 'sync.push', 'site.deploy', 'site.adopt', 'site.create']);
@@ -71,9 +72,12 @@ export interface JobEndInput {
   home?: string;
 }
 
+/** Kinds notified only when they failed (their success is told by another job, or seen). */
+export const FAILURE_NOTIFIED_JOB_KINDS: ReadonlySet<string> = new Set(['runtime.start', TEMPLATE_JOB_KIND]);
+
 /** Cheap first check (kind and status only), before main reads the settings or the registry. */
 export function mayNotify(job: Pick<JobSnapshot, 'kind' | 'status'>): boolean {
-  if (job.status === 'failed') return NOTIFIED_JOB_KINDS.has(job.kind) || job.kind === 'runtime.start';
+  if (job.status === 'failed') return NOTIFIED_JOB_KINDS.has(job.kind) || FAILURE_NOTIFIED_JOB_KINDS.has(job.kind);
   return job.status === 'succeeded' && NOTIFIED_JOB_KINDS.has(job.kind);
 }
 
@@ -185,6 +189,17 @@ function describe(job: JobSnapshot, site: NotifiedSite | undefined, home: string
     }
     case 'runtime.start':
       return failed ? failure('Start') : undefined;
+    case TEMPLATE_JOB_KIND: {
+      // T76: the site was created (its own notification said so); its template stopped at a step. The step's reason
+      // (core's TEMPLATE_STEP_FAILED details) rather than the message, which repeats the step's title.
+      if (!failed) return undefined;
+      const template = oneLine(str(meta.templateName) ?? 'site', 40);
+      const details = job.error?.details;
+      const step = isTemplateStepId(details?.step) ? details.step : undefined;
+      if (!step) return failure(`The ${template} template`);
+      const reason = shortReason({ name: 'Error', message: str(details?.reason) ?? '' }, home ? { home } : {});
+      return { outcome: 'failed', body: sentence(`The ${template} template stopped at “${TEMPLATE_STEP_TITLES[step]}”${reason ? `: ${reason}` : ''}`) };
+    }
     default:
       return undefined;
   }

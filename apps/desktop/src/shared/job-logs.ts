@@ -1,5 +1,5 @@
 /*
- * Saved job logs (T70): main writes every finished sync, deploy, setup, new-site and runtime job to
+ * Saved job logs (T70): main writes every finished sync, deploy, setup, new-site, template and runtime job to
  * `<dataDir>/logs/jobs/*.log` from its already-redacted events (src/main/service/job-logs.ts). The
  * renderer names a log by its job id only: it never gets nor sends a path.
  */
@@ -17,6 +17,8 @@ export const LOGGED_JOB_KINDS: Readonly<Record<string, { word: string; label: st
   'runtime.restart': { word: 'restart', label: 'Restart' },
   // T72: Delete Site and Remove from Navette (meta.siteName / siteSlug name the site once it is gone).
   'site.delete': { word: 'delete', label: 'Delete Site' },
+  // T76: a site template applied after New Site (clone, theme copy, replacements, git, its commands, activation).
+  'site.template': { word: 'template', label: 'Site Template' },
 };
 
 export function isLoggedJobKind(kind: string): boolean {
