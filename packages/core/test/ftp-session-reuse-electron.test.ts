@@ -63,14 +63,27 @@ function strictConn(): StrictConn | undefined {
   }
 }
 
-/** The probe runs the built core: a dist older than the FTP transport sources would test old code. */
+/**
+ * The probe runs the built core: a dist built before the FTP transport sources would test old code.
+ *
+ * Comparing each dist `.js` mtime to its src `.ts` mtime (the obvious check) is unreliable: `tsc -b`
+ * (composite, `tsBuildInfoFile` dist/.tsbuildinfo) skips re-emitting an output whose content did not
+ * change, so a checkout or a patch apply that restores byte-identical content gives the `.ts` file a
+ * fresh mtime that the unchanged `.js` file never catches up to, even right after a clean build. Verified
+ * empirically: touching (not editing) ftp-client.ts and rebuilding leaves dist/transports/ftp/ftp-client.js
+ * at its old mtime, while dist/.tsbuildinfo's mtime always moves forward on every `tsc -b` run, whether or
+ * not it re-emitted anything (it still re-checks every input). So: dist/.tsbuildinfo's mtime against the
+ * newest mtime under src/transports/ftp is what actually tracks "was this built after these sources".
+ */
 function assertDistFresh(): void {
   const src = path.join(CORE, 'src/transports/ftp');
-  for (const f of readdirSync(src).filter((n) => n.endsWith('.ts'))) {
-    const built = path.join(CORE, 'dist/transports/ftp', f.replace(/\.ts$/, '.js'));
-    if (!existsSync(built) || statSync(built).mtimeMs < statSync(path.join(src, f)).mtimeMs) {
-      throw new Error(`packages/core/dist is missing or older than src/transports/ftp/${f}: run \`pnpm --filter @navette/core build\` first`);
-    }
+  const buildInfo = path.join(CORE, 'dist/.tsbuildinfo');
+  if (!existsSync(DIST) || !existsSync(buildInfo)) {
+    throw new Error('packages/core/dist is missing: run `pnpm --filter @navette/core build` first');
+  }
+  const newestSrcMs = Math.max(...readdirSync(src).filter((n) => n.endsWith('.ts')).map((f) => statSync(path.join(src, f)).mtimeMs));
+  if (statSync(buildInfo).mtimeMs < newestSrcMs) {
+    throw new Error('packages/core/dist is older than src/transports/ftp: run `pnpm --filter @navette/core build` first');
   }
 }
 

@@ -11,10 +11,23 @@ import type { AddressInfo, Server as NetServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSecretResolver, defaultSecretResolver, hostKeyFingerprint, SecretError, serializeError, SftpSession, testSftpConnection } from '../src/index.js';
-import type { SftpConnectionTestOptions, SftpTestHost } from '../src/index.js';
+import {
+  createSecretResolver,
+  defaultSecretResolver,
+  enqueueSftpConnectionTest,
+  hostKeyFingerprint,
+  JobManager,
+  SecretError,
+  serializeError,
+  SFTP_TEST_JOB_KIND,
+  siteJobKey,
+  SftpSession,
+  testSftpConnection,
+} from '../src/index.js';
+import type { JobEvent, SftpConnectionTestOptions, SftpTestHost } from '../src/index.js';
 import { createFakeSecretTools } from './helpers/fake-secret-tools.js';
 import type { FakeSecretTools } from './helpers/fake-secret-tools.js';
+import { testCtx } from './helpers/ctx.js';
 import { TEST_HOST_KEY_PRIVATE } from './helpers/test-host-key.js';
 
 interface ServerSftp {
@@ -460,5 +473,86 @@ describe('testSftpConnection: timeouts and cancel', () => {
     const freePort = (closed.address() as AddressInfo).port;
     await new Promise<void>((resolve) => closed.close(() => resolve()));
     await expect(testSftpConnection(sftpHost({ port: freePort }), options())).rejects.toMatchObject({ code: 'SFTP_CONNECT_FAILED' });
+  });
+});
+
+describe('testSftpConnection: ctx steps (T114)', () => {
+  it('logs one line per step (public URL, connect, host key, login, root) via ctx.info, and never the password', async () => {
+    const ctx = testCtx();
+    const res = await testSftpConnection(sftpHost(), options({ knownHostsFile: knownHosts() }), ctx);
+    expect(res.root.looksLikeWordPress).toBe(true);
+    for (const step of [/Public URL: https:\/\/staging\.example\.test/, /Connecting to u@127\.0\.0\.1:\d+/, /Host key .*: pinned on first use/, /Logged in as u/, /Password: typed/, /WordPress markers in \/wp/]) {
+      expect(ctx.lines.some((l) => step.test(l)), String(step)).toBe(true);
+    }
+    expect(JSON.stringify(ctx.lines)).not.toContain(PASSWORD);
+  });
+
+  it('a known (already pinned) host key is logged as matching, not as a new pin', async () => {
+    const file = knownHosts();
+    await testSftpConnection(sftpHost(), options({ knownHostsFile: file }));
+    const ctx = testCtx();
+    await testSftpConnection(sftpHost(), options({ knownHostsFile: file }), ctx);
+    expect(ctx.lines.some((l) => /Host key .*: matches the pinned key/.test(l))).toBe(true);
+  });
+
+  it('callers without ctx behave as today (no throw, same result shape)', async () => {
+    const res = await testSftpConnection(sftpHost(), options({ knownHostsFile: knownHosts() }));
+    expect(res.root.looksLikeWordPress).toBe(true);
+  });
+});
+
+describe('testSftpConnection: job log (T114)', () => {
+  const logs = (events: JobEvent[]): string[] => events.flatMap((e) => (e.type === 'log' ? [e.message] : []));
+
+  it('enqueueSftpConnectionTest: kind sftp.test, title, one log line per step, the result, never the password', async () => {
+    const jobs = new JobManager();
+    const job = enqueueSftpConnectionTest(jobs, sftpHost(), options({ knownHostsFile: knownHosts() }));
+    expect(SFTP_TEST_JOB_KIND).toBe('sftp.test');
+    expect(job.kind).toBe('sftp.test');
+    expect(job.title).toBe(`Test SFTP connection to u@127.0.0.1:${port}`);
+    const snap = await job.done;
+    expect(snap.status).toBe('succeeded');
+    expect(snap.result).toMatchObject({ hostKey: { pinned: 'new' }, root: { path: '/wp', looksLikeWordPress: true }, secret: { provider: 'typed', value: 'ok' } });
+    const lines = logs(job.getEvents());
+    for (const step of [/Public URL: https:\/\/staging\.example\.test/, /Connecting to u@127\.0\.0\.1:\d+/, /Host key .*: pinned on first use/, /Logged in as u/, /Password: typed/]) {
+      expect(lines.some((l) => step.test(l)), String(step)).toBe(true);
+    }
+    expect(JSON.stringify(job.getEvents())).not.toContain(PASSWORD);
+  });
+
+  it('a stored secret: its source is logged (T97 shape), never its value', async () => {
+    vi.spyOn(defaultSecretResolver, 'resolve').mockResolvedValue(PASSWORD);
+    const job = enqueueSftpConnectionTest(
+      new JobManager(),
+      sftpHost({ secretRef: `keychain:navette.sftp/u@127.0.0.1:${port}` }),
+      options({ knownHostsFile: knownHosts(), password: undefined }),
+    );
+    const snap = await job.done;
+    expect(snap.status).toBe('succeeded');
+    expect(logs(job.getEvents()).some((l) => /Password: from the Keychain/.test(l))).toBe(true);
+    expect(JSON.stringify(job.getEvents())).not.toContain(PASSWORD);
+  });
+
+  it('a failed test fails the job with the error (logged), never the password', async () => {
+    const wrong = 'Wr0ng-Sftp-Password-Never-Logged';
+    const job = enqueueSftpConnectionTest(new JobManager(), sftpHost(), options({ knownHostsFile: knownHosts(), password: wrong }));
+    const snap = await job.done;
+    expect(snap.status).toBe('failed');
+    expect(snap.error).toMatchObject({ code: 'SFTP_AUTH_FAILED' });
+    expect(logs(job.getEvents()).some((l) => /SFTP_AUTH_FAILED/.test(l))).toBe(true);
+    const all = JSON.stringify([job.getEvents(), snap]);
+    expect(all).not.toContain(wrong);
+    expect(all).not.toContain(PASSWORD);
+  });
+
+  it('its key never waits for a site job', async () => {
+    const jobs = new JobManager();
+    let release!: () => void;
+    const site = jobs.enqueue('site.sync', () => new Promise<void>((resolve) => (release = resolve)), { exclusiveKey: siteJobKey('site-1') });
+    const test = enqueueSftpConnectionTest(jobs, sftpHost(), options({ knownHostsFile: knownHosts() }));
+    expect((await test.done).status).toBe('succeeded');
+    expect(site.status).toBe('running');
+    release();
+    await site.done;
   });
 });
