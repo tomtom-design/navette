@@ -171,6 +171,13 @@ export const SCREENSHOT_SCENES = [
   // on its own demo site, the resume banner ("…moving the folder to the Trash failed: …"), Try Again and Remove
   // from Navette both enabled.
   'delete-site-trash-failed',
+  // Engine T116's desktop side (T118): Studio Pivot's unprotected SFTP staging (added by the scene, removed before any
+  // other scene) whose folder holds production's WordPress: a files-only push with Delete extraneous files on is
+  // refused there in plain words, with Push Without Deleting next to Edit Environment; then a database push to the
+  // showcase's staging that loses its ssh link once the remote import started (NAVETTE_DEMO_SYNC=import-interrupted):
+  // Activity says the database may be partly imported, core's message names the backup, the log has the heartbeats.
+  'sync-delete-mismatch',
+  'sync-import-interrupted',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

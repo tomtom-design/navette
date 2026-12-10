@@ -343,6 +343,14 @@ export function hostKeyDetailsOf(err: { code?: string | undefined; details?: Rec
 }
 
 /**
+ * Core's refusal of a files-only push that deletes into another site's WordPress root (engine T116: its files-push
+ * text, then "A push that deletes files is refused there, on any environment: …, or push without deleting").
+ */
+export function isDeletesRefused(blocker: string): boolean {
+  return /\bA push that deletes files is refused there\b/.test(blocker);
+}
+
+/**
  * Core's "home host differs" plan blocker (sftpHomeHostBlocker) as a plain sentence; undefined for
  * any other blocker.
  */
@@ -352,7 +360,12 @@ export function homeHostBlockerText(blocker: string): string | undefined {
   const m = /has its home URL on (\S+), but this environment's public URL is on (\S+?)(?:\.\s|:\s+(files will be written|the files come from)\b)/.exec(blocker);
   if (!m) return undefined;
   const site = `The WordPress in this root belongs to ${m[1]}, not to ${m[2]} (the public URL).`;
-  const fix = 'fix the WordPress root or the public URL in the environment’s settings so both point at the same site.';
+  const settings = 'fix the WordPress root or the public URL in the environment’s settings so both point at the same site';
+  const fix = `${settings}.`;
+  // Engine T116: a files-only push that deletes is refused there on any environment; core's way out stays said.
+  if (m[3] === 'files will be written' && isDeletesRefused(blocker)) {
+    return `${site} Navette won’t delete files in a folder that may be another site’s, on any environment: ${settings}, or push without deleting.`;
+  }
   if (m[3] === 'files will be written') return `${site} The files would be written (and deleted, if the plan deletes) in another site’s folder: ${fix}`;
   if (m[3] === 'the files come from') return `${site} These files may be another site’s: ${fix}`;
   return `${site} Navette won’t touch a database that may be another site’s: ${fix}`;

@@ -1265,7 +1265,79 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
         !!document.querySelector<HTMLButtonElement>('[role="dialog"] [data-delete-remove-after]:not(:disabled)'),
     );
   },
+  async 'sync-delete-mismatch'() {
+    reset();
+    // T118 (engine T116): main sets NAVETTE_DEMO_SYNC_HOME=other-site, so the staging folder holds production's
+    // WordPress. Files only (wp-content), Delete extraneous files on: core refuses the push on any environment.
+    const site = await withShotSftpStaging();
+    const env = site?.environments.find((e) => e.name === SHOT_SFTP_STAGING.name && e.host.type === 'sftp');
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'push', envId: env.id });
+    const database = () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[role="checkbox"][aria-label="Database"]');
+    if (!(await waitFor(() => !!database() && !!deleteSwitch()))) return false;
+    if (database()?.getAttribute('aria-checked') === 'true') database()?.click();
+    if (deleteSwitch()?.getAttribute('aria-checked') !== 'true') deleteSwitch()?.click();
+    if (!(await waitFor(() => database()?.getAttribute('aria-checked') === 'false' && deleteSwitch()?.getAttribute('aria-checked') === 'true'))) return false;
+    if (!clickButton('Preview Push')) return false;
+    const until = '[role="dialog"] [data-plan-ready] [data-public-url="mismatch"][data-blocks="true"] [data-public-url-without-deleting]';
+    return waitFor(() => !!document.querySelector(until), 10_000);
+  },
+  async 'sync-import-interrupted'() {
+    reset();
+    // T118 (engine T116): main sets NAVETTE_DEMO_SYNC=import-interrupted: a database push to the showcase's staging
+    // (WP Engine, over SSH) loses its link once the remote import started; its failed job opened in Activity.
+    const site = shotSite('showcase');
+    const env = site?.environments.find((e) => !isProtected(e) && wpeInstall(e));
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    const plan = await api.sync.plan({ siteId: site.id, envId: env.id, direction: 'push', db: { mode: 'full' } });
+    const job = await api.sync.execute(plan.id, plan.confirmationPhrase ? { confirmation: plan.confirmationPhrase } : undefined);
+    setState({ activity: { open: true, jobId: job.id }, toasts: [] });
+    if ((await waitForJob(job.id)).status !== 'failed') return false;
+    await clearJobToast();
+    return waitFor(() => !!document.querySelector('section[aria-label="Activity"] [data-job-problem="DB_IMPORT_FAILED"]'));
+  },
 };
+
+/**
+ * T118: Studio Pivot's unprotected SFTP staging (sync-delete-mismatch). Only that scene shows it: every other scene's
+ * prelude removes it (dropShotSftpStaging), so no other capture, nor the next theme pass, lists it.
+ */
+const SHOT_SFTP_STAGING = {
+  name: 'staging',
+  url: 'https://staging.studiopivot.example',
+  host: {
+    type: 'sftp',
+    host: 'sftp.studiopivot.example',
+    user: 'pivotstaging',
+    root: '/staging',
+    secretRef: 'op://Private/Studio Pivot SFTP/password',
+    publicUrl: 'https://staging.studiopivot.example',
+  },
+} as const satisfies Omit<Environment, 'id'>;
+
+/** Studio Pivot with its SFTP staging (added when missing), as the renderer has it. */
+async function withShotSftpStaging(): Promise<Site | undefined> {
+  const site = shotSite('sftp');
+  if (!site) return undefined;
+  if (!site.environments.some((e) => e.name === SHOT_SFTP_STAGING.name)) {
+    await api.sites.update(site.id, { addEnvironments: [{ ...SHOT_SFTP_STAGING, host: { ...SHOT_SFTP_STAGING.host } }] });
+    await refreshSites();
+  }
+  return shotSite('sftp');
+}
+
+/** Removes the SFTP staging sync-delete-mismatch added to Studio Pivot (any other scene; nothing when absent). */
+async function dropShotSftpStaging(): Promise<void> {
+  const site = shotSite('sftp');
+  const env = site?.environments.find((e) => e.name === SHOT_SFTP_STAGING.name && e.host.type === 'sftp' && e.host.user === SHOT_SFTP_STAGING.host.user);
+  if (!site || !env) return;
+  await api.sites.update(site.id, { removeEnvironments: [env.id] });
+  await refreshSites();
+}
 
 /** T117: a blank demo site made to delete right away (delete-site-trash-failed owns it; nothing else uses it). */
 async function createDeleteDemoSite(name: string): Promise<Site | undefined> {
@@ -1467,6 +1539,8 @@ export function installScreenshotDriver(): void {
       if (scene !== 'settings-browser') await setSiteBrowser('system');
       // T74: WP Admin logs in by itself in every scene (a driver session may have turned it off on this scratch data).
       if (getState().settings?.wpAdminAutoLogin === false) setState({ settings: await api.settings.update({ wpAdminAutoLogin: true }) });
+      // T118: Studio Pivot's SFTP staging belongs to its own scene only.
+      if (scene !== 'sync-delete-mismatch') await dropShotSftpStaging();
       ok = await run();
     } catch (err) {
       console.error(`[screenshots] scene ${scene} failed`, err);

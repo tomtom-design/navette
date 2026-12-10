@@ -9,6 +9,9 @@
  *    left a destination file aside (`previous`, `target`) or stopped a remote import past the point of no return
  *    (`importStarted`, `backup`: the database backup taken before the push) appends that report to core's
  *    message, which then stays on screen under the plain words.
+ *  - DB_IMPORT_FAILED { importStarted: true, backup? } (T118, engine T116): a remote import over SSH that ended once it
+ *    had started (the link dropped, the ssh client killed, WP-CLI's own error): the same report as the import timeout,
+ *    core's message (what ended it, the backup's path) kept on screen.
  * Pure, type-only imports: shared by main (which passes the validated details to the renderer), the renderer
  * and the tests.
  */
@@ -17,6 +20,7 @@ import type { SftpProblem } from './sftp.js';
 
 export const FTP_DATA_UNREACHABLE = 'FTP_DATA_UNREACHABLE';
 export const SYNC_STEP_TIMEOUT = 'SYNC_STEP_TIMEOUT';
+export const DB_IMPORT_FAILED = 'DB_IMPORT_FAILED';
 /** WP Engine backup point that did not finish in time, before T111 (old history entries and saved logs). */
 export const WPE_BACKUP_TIMEOUT = 'WPE_BACKUP_TIMEOUT';
 
@@ -120,6 +124,9 @@ const STEP_FIX: Readonly<Partial<Record<SyncStepName, string>>> = {
   verify: 'Open the site to check that it works.',
 };
 
+/** A detail string as main passes it on: non-empty, at most 4096 characters; undefined otherwise. */
+const text = (v: unknown) => (typeof v === 'string' && v.length > 0 && v.length <= 4096 ? v : undefined);
+
 /** Core's `{ step, seconds, endpoint }` of a SYNC_STEP_TIMEOUT; undefined for any other error or bad details. */
 export function stepTimeoutDetailsOf(err: ErrorLike): StepTimeoutDetails | undefined {
   if (err?.code !== SYNC_STEP_TIMEOUT) return undefined;
@@ -130,7 +137,6 @@ export function stepTimeoutDetailsOf(err: ErrorLike): StepTimeoutDetails | undef
   if (typeof step !== 'string' || !/^[a-z][a-z-]{0,39}$/.test(step)) return undefined;
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return undefined;
   if (typeof endpoint !== 'string' || endpoint.length > 2048) return undefined;
-  const text = (v: unknown) => (typeof v === 'string' && v.length > 0 && v.length <= 4096 ? v : undefined);
   const previous = text(d?.previous);
   const target = text(d?.target);
   const backup = text(d?.backup);
@@ -171,11 +177,9 @@ export function stepTimeoutProblem(err: ErrorLike): SftpProblem & { short?: stri
   // Engine v2: what core appended to its message must stay on screen (the file left aside, the database backup).
   const report = d.previous
     ? 'A file may be missing on the destination: its previous version was kept under another name (named below). Check it before syncing again.'
-    : d.backup
-      ? 'The database may be only partly imported: its copy from before the push is backed up (named below). Check the site, and restore that backup if it is broken.'
-      : d.importStarted
-        ? 'The database may be only partly imported. Check the site before syncing again.'
-        : undefined;
+    : d.importStarted || d.backup
+      ? partialImportReport(d.backup !== undefined)
+      : undefined;
   return {
     title: d.endpoint ? `${short} (${d.endpoint})` : short,
     fix: report ? `${stalled}${report}` : `${stalled}${STEP_FIX[d.step] ?? TRY_AGAIN}`,
@@ -187,17 +191,60 @@ export function stepTimeoutProblem(err: ErrorLike): SftpProblem & { short?: stri
   };
 }
 
+/**
+ * A remote import that stopped once it had started (the import timeout, an interrupted import): the database may be
+ * partly imported; `backup`: core named the backup taken before the push in its message, which stays on screen.
+ */
+function partialImportReport(backup: boolean): string {
+  return backup
+    ? 'The database may be only partly imported. Its copy from before the push is backed up in the file the error names: check the site, and restore that backup if it is broken.'
+    : 'The database may be only partly imported. Check the site before syncing again.';
+}
+
+// ---------------------------------------------------------------------------
+// DB_IMPORT_FAILED once the remote import had started (engine T116)
+// ---------------------------------------------------------------------------
+
+export interface DbImportInterruptedDetails {
+  importStarted: true;
+  /** The database backup taken before the push (core also names it in its message). */
+  backup?: string;
+}
+
+/** Core's `{ importStarted: true, backup? }` of a DB_IMPORT_FAILED; undefined for any other error, or an import that never started. */
+export function dbImportInterruptedDetailsOf(err: ErrorLike): DbImportInterruptedDetails | undefined {
+  if (err?.code !== DB_IMPORT_FAILED || err.details?.importStarted !== true) return undefined;
+  const backup = text(err.details.backup);
+  return { importStarted: true, ...(backup ? { backup } : {}) };
+}
+
+/**
+ * DB_IMPORT_FAILED past the import's point of no return, in plain words: what ended it (core's "The ssh connection
+ * to … ended during the database import": the link; else the import itself failed) and the import timeout's report.
+ * Core's message (the exit code or stderr, the backup's path) is not replaced. Undefined when the import never started.
+ */
+export function dbImportInterruptedProblem(err: ErrorLike): SftpProblem | undefined {
+  const d = dbImportInterruptedDetailsOf(err);
+  if (!d) return undefined;
+  const dropped = /^The ssh connection to .+ ended during the database import\b/.test(err?.message ?? '');
+  return {
+    title: dropped ? 'The connection to the server dropped during the database import' : 'The database import failed on the server',
+    fix: partialImportReport(d.backup !== undefined),
+  };
+}
+
 /** WPE_BACKUP_TIMEOUT (before T111): the same words as the `wpe-backup-point` step, without its details. */
 export function wpeBackupTimeoutProblem(): SftpProblem {
   return { title: `Timed out while ${SYNC_STEP_WORDS['wpe-backup-point']}`, fix: STEP_FIX['wpe-backup-point']! };
 }
 
 /**
- * The details of these errors main passes on to the renderer (rendererJobError, the connection tests), validated:
- * `{ host, port, security }` or `{ step, seconds, endpoint }`; undefined for any other error.
+ * The details of these errors main passes on to the renderer (rendererJobError, the connection tests) and saves in job
+ * logs, validated: `{ host, port, security }`, `{ step, seconds, endpoint, … }` or `{ importStarted, backup? }`;
+ * undefined for any other error.
  */
-export function transportErrorDetails(err: ErrorLike): FtpDataUnreachableDetails | StepTimeoutDetails | undefined {
-  return ftpDataUnreachableDetailsOf(err) ?? stepTimeoutDetailsOf(err);
+export function transportErrorDetails(err: ErrorLike): FtpDataUnreachableDetails | StepTimeoutDetails | DbImportInterruptedDetails | undefined {
+  return ftpDataUnreachableDetailsOf(err) ?? stepTimeoutDetailsOf(err) ?? dbImportInterruptedDetailsOf(err);
 }
 
 /**

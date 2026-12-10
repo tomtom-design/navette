@@ -4,17 +4,20 @@
 import type { DbTableInfo, Environment, EnvironmentPatch, FileChange, SyncDirection, SyncPlan, SyncResult } from '@navette/core';
 import { deployNoun } from './deploy.js';
 import { ftpProblem, PLAIN_FTP_WARNING } from './ftp.js';
-import { homeHostBlockerText, sftpProblem } from './sftp.js';
+import { homeHostBlockerText, isDeletesRefused, sftpProblem } from './sftp.js';
 import type { SftpProblem } from './sftp.js';
 import type { BridgeLeftoversView } from './types.js';
 import { backupFailedPath, isListedEmptyWarning, nameCollisionGroups, skippedCount, SYNC_BACKUP_FAILED, SYNC_NAME_COLLISION, syncSkippedGroups } from './sync-safety.js';
-import { stepTimeoutProblem, SYNC_STEP_TIMEOUT, WPE_BACKUP_TIMEOUT, wpeBackupTimeoutProblem } from './transport-errors.js';
+import { DB_IMPORT_FAILED, dbImportInterruptedProblem, stepTimeoutProblem, SYNC_STEP_TIMEOUT, WPE_BACKUP_TIMEOUT, wpeBackupTimeoutProblem } from './transport-errors.js';
 
 /**
  * Core's error when a plan with nothing to do is run (CONTRACTS.md#sync-empty-plan): thrown before any
  * backup, cache flush or purge, and no history entry is written. An outcome, not a failure.
  */
 export const SYNC_NOTHING_TO_DO = 'SYNC_NOTHING_TO_DO';
+
+/** Core's (and main's) refusal of a plan with blockers; at run time, core's re-check of the live environment. */
+export const SYNC_BLOCKED = 'SYNC_BLOCKED';
 
 export type WarningLevel = 'info' | 'warn' | 'danger';
 
@@ -112,6 +115,11 @@ export type PublicUrlView =
       title: string;
       detail: string;
       action: 'Edit Environment';
+      /**
+       * Engine T116: core refused this files-only push because it deletes, on an unprotected environment, where the
+       * same push without deletes only warns: the sheet previews again with Delete extraneous files off.
+       */
+      withoutDeleting?: 'Push Without Deleting';
     };
 
 function parseUrl(u: string): URL | undefined {
@@ -212,16 +220,32 @@ export function publicUrlView(plan: SyncPlan, env: Environment | undefined): Pub
   }
   const isSiteCheck = (m: string) => homeHostBlockerText(m) !== undefined;
   const blocks = plan.blockers.some(isSiteCheck) || (!plan.warnings.some(isSiteCheck) && !!plan.db);
+  // Engine T116: a files-only push that deletes is refused on any environment; unprotected, it can run without deleting.
+  const deletes = !plan.db && plan.blockers.some((b) => isSiteCheck(b) && isDeletesRefused(b));
+  const withoutDeleting = deletes && !plan.env.protected;
+  const check = 'check the server folder, then edit the environment so both point at the same site.';
+  const why = !blocks
+    ? 'These files may be another site’s.'
+    : plan.db
+      ? 'Navette won’t touch a database that may be another site’s.'
+      : withoutDeleting
+        ? 'Navette won’t delete files in a folder that may be another site’s.'
+        : deletes
+          ? 'Navette won’t write or delete files on a protected environment whose folder may be another site’s.'
+          : 'Navette won’t write files to a protected environment whose folder may be another site’s.';
   return {
     relation: 'mismatch',
     blocks,
     publicUrl,
     detectedUrl: d.url,
     title: `${blocks ? 'Cannot run: the' : 'The'} WordPress in this folder answers at another address`,
-    detail: `${blocks ? (plan.db ? 'Navette won’t touch a database that may be another site’s.' : 'Navette won’t write files to a protected environment whose folder may be another site’s.') : 'These files may be another site’s.'} Check the server folder, then edit the environment so both point at the same site.`,
+    detail: `${why} ${withoutDeleting ? `Push without deleting, or ${check}` : capitalize(check)}`,
     action: 'Edit Environment',
+    ...(withoutDeleting ? { withoutDeleting: 'Push Without Deleting' as const } : {}),
   };
 }
+
+const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** SFTP and FTP previews that include the database: how it travels (core's temporary PHP bridge, always deleted). */
 export function bridgeLine(plan: SyncPlan): string | undefined {
@@ -285,8 +309,10 @@ export interface SyncProblemContext {
 /**
  * Title and fix of a failed preview or sync over SFTP or FTP (SFTP_*, FTP_*, BRIDGE_*, SECRET_*), of a step that
  * timed out on any transport (SYNC_STEP_TIMEOUT, T109; WPE_BACKUP_TIMEOUT of older entries), of a sync core
- * refused for its safety (SYNC_NAME_COLLISION, SYNC_BACKUP_FAILED: nothing was changed), or of a sync that had
- * nothing to do (SYNC_NOTHING_TO_DO: neutral, worded from `context`); undefined for other codes.
+ * refused for its safety (SYNC_NAME_COLLISION, SYNC_BACKUP_FAILED: nothing was changed; SYNC_BLOCKED by the site
+ * check at run time, engine T116), of a remote import interrupted once started (DB_IMPORT_FAILED with
+ * `importStarted`, engine T116), or of a sync that had nothing to do (SYNC_NOTHING_TO_DO: neutral, worded from
+ * `context`); undefined for other codes.
  * `hostType`: the environment's (names the protocol in the bridge fixes).
  */
 export function syncProblem(code: string | undefined, hostType?: string, context: SyncProblemContext = {}): SyncProblem | undefined {
@@ -297,6 +323,13 @@ export function syncProblem(code: string | undefined, hostType?: string, context
   if (code === SYNC_BACKUP_FAILED) return backupFailedProblem(context);
   if (code === SYNC_STEP_TIMEOUT) return stepTimeoutProblem({ code, message: context.message, details: context.details });
   if (code === WPE_BACKUP_TIMEOUT) return wpeBackupTimeoutProblem();
+  // Engine T116: a remote import that ended once started reads like the import timeout (core's message stays shown).
+  const interrupted = code === DB_IMPORT_FAILED ? dbImportInterruptedProblem({ code, message: context.message, details: context.details }) : undefined;
+  if (interrupted) return interrupted;
+  // Engine T116: the run re-checks the site the DB bridge finds (a push that deletes into another site's folder, a
+  // protected environment): refused before any change; the site check in plain words.
+  const site = code === SYNC_BLOCKED && context.message ? homeHostBlockerText(context.message) : undefined;
+  if (site) return { title: 'Stopped before changing anything: the WordPress in this folder answers at another address', fix: site, replacesMessage: true };
   if (isPlanOutOfDate(code)) {
     // Core's (or main's) message says what changed: it stays on screen.
     return {

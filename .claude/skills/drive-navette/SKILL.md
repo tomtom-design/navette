@@ -160,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 204 PNGs = 102 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 208 PNGs = 104 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 
@@ -180,7 +180,18 @@ The demo engines read these from main's `process.env` on each call, so a test fl
   "2 leftover DB bridges on the server: removed at the next connection" line, `[data-bridge-leftovers]`, until a
   preview connects there; `sync.reset()` with the demo reset brings them back), `plan-stale` (the run's preflight finds
   the server's home changed: SYNC_PLAN_STALE, Activity's "Preview Again" reopens the sheet on a new preview; a run
-  main refuses as expired, PLAN_EXPIRED, rebuilds the preview in the sheet with a `[data-plan-stale]` note).
+  main refuses as expired, PLAN_EXPIRED, rebuilds the preview in the sheet with a `[data-plan-stale]` note);
+  T118: `import-interrupted` (a push with a database step over SSH or WP Engine loses its ssh link once the remote
+  import started: core's "Still importing the database on the remote (1 min)…" heartbeat lines and warning, then
+  DB_IMPORT_FAILED with `details: { importStarted: true, backup }`; Activity's `[data-job-problem="DB_IMPORT_FAILED"]`
+  says the database may be partly imported, core's message names the backup; SFTP/FTP, pulls and files-only pushes
+  are unaffected).
+- `NAVETTE_DEMO_SYNC_HOME`: `www` (the server's WordPress answers on the public URL's www alias: "Use https://www.…")
+  or `other-site` (another site's WordPress at the root: blocked with a database step; files only, a warning (a push
+  to a protected environment is blocked), except T118's rule from engine T116: a push with Delete extraneous files on
+  is blocked on any environment,
+  `[data-public-url="mismatch"][data-blocks="true"]`, and an unprotected one offers Push Without Deleting,
+  `[data-public-url-without-deleting]`, which turns Delete off and previews again; a protected one is blocked either way).
 - `NAVETTE_DEMO_FTP`: `self-signed`, `cert-changed`, …; T109: `data-unreachable` (FTP_DATA_UNREACHABLE after the
   login, Test Connection and previews; also any host containing "firewalled").
 - `NAVETTE_DEMO_DELETE` (T117): `trash-fails` (Delete Site stops at "Move the site folder to the Trash" after the
@@ -189,8 +200,8 @@ The demo engines read these from main's `process.env` on each call, so a test fl
   Remove from Navette; unset it and Try Again resumes from the first export, never exporting again). The record of
   the stopped delete is kept in memory (the demo reset clears it); the real engines keep it in
   `<dataDir>/delete-progress/<siteId>.json`.
-- `NAVETTE_DEMO_SFTP`, `NAVETTE_DEMO_OP`, `NAVETTE_DEMO_SSH_IDENTITY`, `NAVETTE_DEMO_DEPLOY`, `NAVETTE_DEMO_ADMIN_LOGIN`,
-  `NAVETTE_DEMO_SYNC_HOME`: see `src/main/service/demo/*.ts`.
+- `NAVETTE_DEMO_SFTP`, `NAVETTE_DEMO_OP`, `NAVETTE_DEMO_SSH_IDENTITY`, `NAVETTE_DEMO_DEPLOY`, `NAVETTE_DEMO_ADMIN_LOGIN`:
+  see `src/main/service/demo/*.ts`.
 
 Previews are saved job logs too (T109, kind `sync.plan`, file `…-<slug>-preview-<job id>.log`, the newest 50 kept
 apart from the 200): a failed one is in Activity with Show Log, a succeeded one is saved but not listed under Earlier.

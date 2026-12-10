@@ -887,6 +887,95 @@ test('transport follow-ups: leftover DB bridges on the card until a preview conn
   expect(await storedEnv()).toBeUndefined();
 });
 
+test('engine T116: a push that deletes into another site’s folder is refused, Push Without Deleting previews it again; an interrupted remote import says the database may be partly imported (demo, T118)', async ({ page, navette }) => {
+  const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
+  const HOST = 'files.ateliernord-t118.example';
+  type StoredEnv = { id: string; host: { host?: string } };
+  const storedEnv = async () =>
+    (await bridge<Array<{ id: string; environments: StoredEnv[] }>>(page, 'sites.list', [])).find((s) => s.id === siteId)?.environments.find((e) => e.host.host === HOST);
+  const demoEnv = (name: 'NAVETTE_DEMO_SYNC_HOME' | 'NAVETTE_DEMO_SYNC', mode: string | undefined) =>
+    navette.app.evaluate(
+      (_electron, [k, m]) => {
+        if (m === undefined) delete process.env[k];
+        else process.env[k] = m;
+      },
+      [name, mode] as const,
+    );
+  // An unprotected SFTP development whose folder holds another site's WordPress (demo switch, read on each preview).
+  const bare = 'https://dev.ateliernord-t118.example';
+  const host = { type: 'sftp', host: HOST, user: 'ateliernord', root: '/var/www/ateliernord-dev', secretRef: 'op://Private/Atelier Nord SFTP/password', publicUrl: bare };
+  await bridge(page, 'sites.update', [siteId, { addEnvironments: [{ name: 'development', url: bare, host }] }]);
+  expect((await storedEnv())?.id).toBeTruthy();
+  await ensureRuntime(page, 'running');
+  const sheet = page.getByRole('dialog', { name: `Push ${SITE}` });
+  try {
+    await demoEnv('NAVETTE_DEMO_SYNC_HOME', 'other-site');
+    await toolbar(page, 'Push').click();
+    await sheet.getByRole('button', { name: /^Development/ }).click();
+    // Files only, Delete extraneous files on.
+    const db = sheet.getByRole('checkbox', { name: 'Database' });
+    await db.click();
+    await expect(db).toHaveAttribute('aria-checked', 'false');
+    const deletes = sheet.getByRole('switch');
+    await deletes.click();
+    await expect(deletes).toHaveAttribute('aria-checked', 'true');
+    await sheet.getByRole('button', { name: 'Preview Push' }).click();
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+    const mismatch = sheet.locator('[data-public-url="mismatch"]');
+    await expect(mismatch).toHaveAttribute('data-blocks', 'true');
+    await expect(mismatch).toContainText('Cannot run: the WordPress in this folder answers at another address');
+    await expect(mismatch).toContainText(
+      'Navette won’t delete files in a folder that may be another site’s. Push without deleting, or check the server folder, then edit the environment so both point at the same site.',
+    );
+    await expect(mismatch.locator('[data-url="detected"]')).toContainText('https://staging.dev.ateliernord-t118.example');
+    const pushButton = sheet.getByRole('button', { name: 'Push to Development' });
+    await expect(pushButton).toBeDisabled();
+    await expect(sheet.locator('span[title="This plan has blocking problems (see the preview)"]')).toContainText('Push to Development');
+
+    // Push Without Deleting: Delete extraneous files goes off and a new preview is built; it only warns (unprotected).
+    const firstPlan = await sheet.locator('[data-plan-ready]').getAttribute('data-plan-ready');
+    await mismatch.getByRole('button', { name: 'Push Without Deleting' }).click();
+    await expect.poll(async () => sheet.locator('[data-plan-ready]').getAttribute('data-plan-ready')).not.toBe(firstPlan);
+    await expect(mismatch).toHaveAttribute('data-blocks', 'false');
+    await expect(mismatch).toContainText('These files may be another site’s.');
+    await expect(mismatch.getByRole('button', { name: 'Push Without Deleting' })).toHaveCount(0);
+    await expect(sheet.getByText('Delete is off')).toBeVisible();
+    await expect(pushButton).toBeEnabled();
+    // Back on the options: the switch is off.
+    await sheet.getByRole('button', { name: 'Back' }).click();
+    await expect(deletes).toHaveAttribute('aria-checked', 'false');
+    await sheet.getByRole('button', { name: 'Close' }).first().click();
+    await expect(sheet).toBeHidden();
+    await demoEnv('NAVETTE_DEMO_SYNC_HOME', undefined);
+
+    // A database push to staging (WP Engine) loses its ssh link once the remote import started: Activity says the
+    // database may be partly imported, core's message names the backup; the log has core's heartbeat lines.
+    await demoEnv('NAVETTE_DEMO_SYNC', 'import-interrupted');
+    await toolbar(page, 'Push').click();
+    await sheet.getByRole('button', { name: /^Staging/ }).click();
+    await sheet.getByRole('checkbox', { name: 'Files' }).click();
+    await sheet.getByRole('button', { name: 'Preview Push' }).click();
+    await sheet.getByRole('button', { name: 'Push to Staging' }).click();
+    await expect(sheet).toBeHidden();
+    const activity = page.getByRole('region', { name: 'Activity' });
+    const problem = activity.locator('[data-job-problem="DB_IMPORT_FAILED"]');
+    await expect(problem).toContainText('The connection to the server dropped during the database import', { timeout: 20_000 });
+    await expect(problem).toContainText(
+      'The database may be only partly imported. Its copy from before the push is backed up in the file the error names: check the site, and restore that backup if it is broken.',
+    );
+    await expect(activity).toContainText(/may be partially imported \(the import may also still be running\): check the site before syncing again\. Its database from before the push is backed up in backups\/atelier-nord\/\S+-staging-pre-push\.sql\.gz/);
+    await expect(activity.getByText('Still importing the database on the remote (2 min)…')).toBeVisible();
+  } finally {
+    await demoEnv('NAVETTE_DEMO_SYNC_HOME', undefined);
+    await demoEnv('NAVETTE_DEMO_SYNC', undefined);
+  }
+  // Leave the shared app state as found.
+  await resetUi(page);
+  const envId = (await storedEnv())?.id;
+  if (envId) await bridge(page, 'sites.update', [siteId, { removeEnvironments: [envId] }]);
+  expect(await storedEnv()).toBeUndefined();
+});
+
 test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {
   await sidebar(page).getByRole('button', { name: 'New Site… (⌘N)' }).click();
   const sheet = page.getByRole('dialog', { name: 'New Site' });

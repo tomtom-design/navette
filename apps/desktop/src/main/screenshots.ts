@@ -72,6 +72,9 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'env-ftp-test-log': { NAVETTE_DEMO_FTP: 'data-unreachable' },
   // Demo Delete Site (service/demo/delete-site.ts): the Trash fails right after the simulated DDEV project removal.
   'delete-site-trash-failed': { NAVETTE_DEMO_DELETE: 'trash-fails' },
+  // T118 (engine T116): the SFTP staging's folder holds production's WordPress; a database push's ssh link drops mid-import.
+  'sync-delete-mismatch': { NAVETTE_DEMO_SYNC_HOME: 'other-site' },
+  'sync-import-interrupted': { NAVETTE_DEMO_SYNC: 'import-interrupted' },
 };
 
 /**

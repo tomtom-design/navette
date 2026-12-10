@@ -344,7 +344,7 @@ describe('SYNC_STEP_TIMEOUT in plain words', () => {
     };
     const db = syncProblem(backedUp.code, 'ssh', { details: backedUp.details, message: backedUp.message })!;
     expect(db.replacesMessage).toBeUndefined();
-    expect(db.fix).toBe('The database may be only partly imported: its copy from before the push is backed up (named below). Check the site, and restore that backup if it is broken.');
+    expect(db.fix).toBe('The database may be only partly imported. Its copy from before the push is backed up in the file the error names: check the site, and restore that backup if it is broken.');
     expect(db.title).toBe('Timed out after 10 min while importing the database (ssh://deploy@dev.harbor.example/srv/www)');
     expect(transportErrorDetails(backedUp)).toEqual({ ...imported.details, importStarted: true, backup: '/srv/www/.navette/backup.sql.gz' });
     // Without a backup (none was taken): still not hidden.

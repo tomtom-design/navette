@@ -56,7 +56,8 @@ import { sleep } from './sleep.js';
  *  - `www`: the public URL's host with `www.` (the same site: "This site answers at https://www.…" and "Use");
  *    a public URL already on www. matches;
  *  - `other-site`: the WordPress at the root is another environment's (`staging.` + the host, or the host
- *    without `staging.`): a blocker with a database step, a warning for files only.
+ *    without `staging.`): a blocker with a database step, a warning for files only, except a push to a protected
+ *    environment and (engine T116) a push that deletes, on any environment (siteMismatchNote).
  * Unset: the environment's Site URL, else its public URL (as before).
  */
 export const DEMO_SYNC_HOME_ENV = 'NAVETTE_DEMO_SYNC_HOME';
@@ -80,7 +81,11 @@ export const DEMO_SYNC_HOME_ENV = 'NAVETTE_DEMO_SYNC_HOME';
  *  - `bridge-leftovers` (T109): each SFTP/FTP environment's server has two DB bridges an earlier run could not
  *    delete (core's pendingBridgeLeftovers), until a preview connects to it and deletes them (core's log lines);
  *  - `plan-stale` (T109): the run's preflight finds the server's home URL changed since the preview
- *    (SYNC_PLAN_STALE, core's wording), before anything is written: Activity offers a new preview.
+ *    (SYNC_PLAN_STALE, core's wording), before anything is written: Activity offers a new preview;
+ *  - `import-interrupted` (T118, engine T116): a push with a database step over SSH (WP Engine, SSH hosts) loses
+ *    its ssh link once the remote `wp db import` started: core's heartbeat lines ("Still importing the database
+ *    on the remote (1 min)…"), its warning, then DB_IMPORT_FAILED (`details: { importStarted: true, backup }`,
+ *    the message naming the database backup taken before the push).
  * Unset (or another value): none of these.
  */
 export const DEMO_SYNC_SCENARIO_ENV = 'NAVETTE_DEMO_SYNC';
@@ -93,7 +98,8 @@ export type DemoSyncScenario =
   | 'step-timeout'
   | 'wpe-backup-timeout'
   | 'bridge-leftovers'
-  | 'plan-stale';
+  | 'plan-stale'
+  | 'import-interrupted';
 
 const DEMO_SYNC_SCENARIOS: readonly DemoSyncScenario[] = [
   'name-collision',
@@ -104,6 +110,7 @@ const DEMO_SYNC_SCENARIOS: readonly DemoSyncScenario[] = [
   'wpe-backup-timeout',
   'bridge-leftovers',
   'plan-stale',
+  'import-interrupted',
 ];
 
 /** The scenario NAVETTE_DEMO_SYNC picks; undefined when unset or unknown. */
@@ -250,8 +257,8 @@ export class DemoSync implements SyncBackend {
     });
 
     // SFTP / FTP, as core's engine: the DB bridge must reach the public URL's site. Its www alias is the same site
-    // (INFO line); a genuine mismatch blocks a plan with a database step and, files only (engine v2's
-    // siteMismatchNote, files-worded), a push to a protected environment; any other files-only plan warns.
+    // (INFO line); a genuine mismatch blocks a plan with a database step, a files-only push that deletes (any
+    // environment, engine T116) and a files-only push to a protected environment; any other files-only plan warns.
     const blockers: string[] = [];
     let detectedPublicUrl: SyncPlan['detectedPublicUrl'];
     const siteCheck = bridgeSiteCheckOf(env, remote.url);
@@ -259,11 +266,7 @@ export class DemoSync implements SyncBackend {
       ctx.info(siteCheck.message);
       detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'www-alias' };
     } else if (siteCheck?.relation === 'mismatch') {
-      const note = request.db
-        ? { blocks: true, message: siteCheck.message }
-        : direction === 'push'
-          ? { blocks: isEnvironmentProtected(env), message: siteCheck.filesPushMessage }
-          : { blocks: false, message: siteCheck.filesPullMessage };
+      const note = siteMismatchNote(siteCheck, direction, { withDb: request.db !== undefined, deletes: request.files?.delete === true }, env);
       (note.blocks ? blockers : warnings).push(note.message);
       if (siteCheck.detectedUrl !== undefined) detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'mismatch' };
     }
@@ -572,9 +575,22 @@ export class DemoSync implements SyncBackend {
           await this.searchReplace(db.searchReplace, ctx, d, r);
         } else {
           await this.searchReplace(db.searchReplace, ctx, d, r);
-          for (let i = 1; i <= 5; i++) {
+          // T118 (engine T116): over SSH, the link drops once the remote `wp db import` started (core's heartbeats,
+          // warning and error, the backup taken before the push named).
+          const interrupted = scenario === 'import-interrupted' && plan.transport.kind === 'ssh';
+          for (let i = 1; i <= (interrupted ? 2 : 5); i++) {
             await d(420);
             ctx.progress(i * 20, 100, { unit: '%', message: 'Uploading and importing' });
+          }
+          if (interrupted) {
+            const label = `${plan.transport.label}:${plan.remote.root}`;
+            for (const minutes of [1, 2]) {
+              await d(400);
+              ctx.info(`Still importing the database on the remote (${minutes} min)…`);
+            }
+            await d(300);
+            ctx.warn(`The import may still be running on ${label}: check the site before syncing again`);
+            throw demoImportInterrupted(label, backups.find((b) => b.kind === 'remote-db')?.path);
           }
           ctx.log('info', "Success: Imported from 'STDIN'.", { stream: 'stdout' });
         }
@@ -721,6 +737,42 @@ export function endpointLabel(env: Environment): string {
 /** NAVETTE_DEMO_SYNC=step-timeout: core's SYNC_STEP_TIMEOUT of `step` with its default timeout (message and details). */
 export function demoStepTimeout(step: 'list' | 'call-bridge' | 'probe', endpoint: string): NavetteError {
   return syncStepTimeoutError(step, SYNC_STEP_TIMEOUTS_MS[step], endpoint);
+}
+
+/**
+ * NAVETTE_DEMO_SYNC=import-interrupted: core's DB_IMPORT_FAILED of a remote import whose ssh link dropped once it
+ * started (SshTransport.importInterrupted, exit code 255), with the database backup the engine appends (withDbBackup).
+ * `label`: core's SSH transport label (`user@host:root`).
+ */
+export function demoImportInterrupted(label: string, backup: string | undefined): NavetteError {
+  const partial = `The database on ${label} may be partially imported`;
+  const message = `The ssh connection to ${label} ended during the database import (ssh exit code 255: client_loop: send disconnect: Broken pipe). ${partial} (the import may also still be running): check the site before syncing again`;
+  return new NavetteError('DB_IMPORT_FAILED', backup ? `${message}. Its database from before the push is backed up in ${backup}` : message, {
+    details: { importStarted: true, ...(backup ? { backup } : {}) },
+  });
+}
+
+/**
+ * Core's text appended to a site mismatch's files-push text when the push deletes (engine T116,
+ * sync/engine.ts MISMATCH_DELETES_REFUSED: not exported by core; test/sync-t116-followups.test.ts guards the copy).
+ */
+export const MISMATCH_DELETES_REFUSED = 'A push that deletes files is refused there, on any environment: fix the environment settings, or push without deleting';
+
+/**
+ * Core's siteMismatchNote (sync/engine.ts, not exported): where a genuine mismatch of the DB bridge's site check goes.
+ * A blocker for a plan with a database step, for a files-only push that deletes (any environment, T116) and for a
+ * files-only push to a protected environment; a files-worded warning for any other files-only plan.
+ */
+export function siteMismatchNote(
+  check: Extract<BridgeSiteCheck, { relation: 'mismatch' }>,
+  direction: SyncDirection,
+  plan: { withDb: boolean; deletes: boolean },
+  env: Environment,
+): { blocks: boolean; message: string } {
+  if (plan.withDb) return { blocks: true, message: check.message };
+  if (direction === 'push' && plan.deletes) return { blocks: true, message: `${check.filesPushMessage}. ${MISMATCH_DELETES_REFUSED}` };
+  if (direction === 'push') return { blocks: isEnvironmentProtected(env), message: check.filesPushMessage };
+  return { blocks: false, message: check.filesPullMessage };
 }
 
 /** `plan-stale`: the home the server answers with at run time, the preview's on its www alias (or without it). */

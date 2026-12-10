@@ -242,17 +242,18 @@ export function SyncSheet({
   const customInvalid = scope === 'custom' && (paths.length === 0 || paths.some((p) => p.split('/').includes('..')));
   const canPreview = !!env && (withFiles || withDb) && !(withFiles && customInvalid) && !(withDb && dbMode === 'tables' && picked.size === 0);
 
-  const request = (): SyncRequest | undefined => {
+  /** `opts.delete`: overrides Delete extraneous files (Push Without Deleting builds its preview before the switch re-renders). */
+  const request = (opts: { delete?: boolean } = {}): SyncRequest | undefined => {
     if (!env) return undefined;
     const r: SyncRequest = { siteId, envId: env.id, direction };
-    if (withFiles) r.files = { paths, delete: deleteExtra };
+    if (withFiles) r.files = { paths, delete: opts.delete ?? deleteExtra };
     if (withDb) r.db = dbMode === 'full' ? { mode: 'full' } : { mode: 'tables', include: [...picked] };
     return r;
   };
 
   /** Build the preview; with `start`, start the local site first (only ever on a click). */
-  const preview = async (start = false) => {
-    const r = request();
+  const preview = async (start = false, opts: { delete?: boolean } = {}) => {
+    const r = request(opts);
     if (!r || !canPreview) return;
     setError(undefined);
     setUrlError(undefined);
@@ -308,6 +309,16 @@ export function SyncSheet({
     }
     // Closed meanwhile: no preview nobody would discard.
     if (sheetOpen.current) await preview();
+  };
+
+  /**
+   * "Push Without Deleting" (engine T116): core refuses a push that deletes into a folder that may be another site's;
+   * the same push without deletes only warns there (unprotected). Delete extraneous files goes off, then preview again.
+   */
+  const previewWithoutDeleting = async () => {
+    if (publicUrl?.relation !== 'mismatch' || !publicUrl.withoutDeleting) return;
+    setDeleteExtra(false);
+    await preview(false, { delete: false });
   };
 
   /** Edit Environment replaces this sheet: a preview holds no edits (its plan is discarded on close). */
@@ -563,7 +574,15 @@ export function SyncSheet({
           plainFtp={!!plainFtpLine(env)}
           error={error}
           staleNote={staleNote}
-          publicUrl={{ view: publicUrl, saving: urlSaving, error: urlError, disabled: running, onUse: () => void applyAnsweringUrl(), onEdit: editEnvironment }}
+          publicUrl={{
+            view: publicUrl,
+            saving: urlSaving,
+            error: urlError,
+            disabled: running,
+            onUse: () => void applyAnsweringUrl(),
+            onEdit: editEnvironment,
+            onWithoutDeleting: () => void previewWithoutDeleting(),
+          }}
         />
       )}
 
@@ -936,6 +955,8 @@ interface PublicUrlNoticeProps {
   disabled: boolean;
   onUse: () => void;
   onEdit: () => void;
+  /** "Push Without Deleting" (the mismatch box's `withoutDeleting`): Delete extraneous files off, then preview again. */
+  onWithoutDeleting: () => void;
 }
 
 function PlanPreview({
@@ -1130,7 +1151,7 @@ function PlanNotices({ plan, publicUrl }: { plan: SyncPlan; publicUrl: PublicUrl
       {blockers.map((b, i) => (
         <Banner key={`b${i}`} level="danger" message={`Cannot run: ${b}`} />
       ))}
-      {view?.relation === 'mismatch' && <SiteMismatch view={view} disabled={publicUrl.disabled} onEdit={publicUrl.onEdit} />}
+      {view?.relation === 'mismatch' && <SiteMismatch view={view} disabled={publicUrl.disabled} onEdit={publicUrl.onEdit} onWithoutDeleting={publicUrl.onWithoutDeleting} />}
       {view?.relation === 'www-alias' && (
         <WwwAlias view={view} saving={publicUrl.saving} error={publicUrl.error} disabled={publicUrl.disabled} onUse={publicUrl.onUse} />
       )}
@@ -1178,9 +1199,20 @@ function WwwAlias({
 
 /**
  * Another site at the root (or the public URL is wrong): both URLs side by side and Edit Environment, never a
- * one-click fix. Red when it blocks the run (database step), yellow for a files-only plan.
+ * one-click fix of the environment. Red when it blocks the run (database step, a push that deletes, a protected
+ * environment), yellow for a files-only plan; a push refused for its deletes also offers Push Without Deleting.
  */
-function SiteMismatch({ view, disabled, onEdit }: { view: Extract<PublicUrlView, { relation: 'mismatch' }>; disabled: boolean; onEdit: () => void }) {
+function SiteMismatch({
+  view,
+  disabled,
+  onEdit,
+  onWithoutDeleting,
+}: {
+  view: Extract<PublicUrlView, { relation: 'mismatch' }>;
+  disabled: boolean;
+  onEdit: () => void;
+  onWithoutDeleting: () => void;
+}) {
   const Icon = view.blocks ? AlertOctagon : AlertTriangle;
   return (
     <div
@@ -1199,9 +1231,16 @@ function SiteMismatch({ view, disabled, onEdit }: { view: Extract<PublicUrlView,
           </div>
           <div className="mt-2 flex items-end gap-3">
             <div className="min-w-0 flex-1 text-[12px] text-fg">{view.detail}</div>
-            <Button size="sm" disabled={disabled} onClick={onEdit} data-public-url-edit>
-              {view.action}
-            </Button>
+            <div className="flex shrink-0 gap-2">
+              {view.withoutDeleting && (
+                <Button size="sm" disabled={disabled} onClick={onWithoutDeleting} data-public-url-without-deleting>
+                  {view.withoutDeleting}
+                </Button>
+              )}
+              <Button size="sm" disabled={disabled} onClick={onEdit} data-public-url-edit>
+                {view.action}
+              </Button>
+            </div>
           </div>
         </div>
       </div>
