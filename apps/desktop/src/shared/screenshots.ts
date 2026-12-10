@@ -167,6 +167,10 @@ export const SCREENSHOT_SCENES = [
   // Template notes and manual steps (T115, engine T113): Settings › Templates editing Atelier Starter, scrolled to its
   // Notes and its Manual steps (each one moved up or down, removed; Add Step).
   'settings-template-notes',
+  // A Trash failure after the DDEV project is removed (T117, NAVETTE_DEMO_DELETE=trash-fails): Delete Site reopened
+  // on its own demo site, the resume banner ("…moving the folder to the Trash failed: …"), Try Again and Remove
+  // from Navette both enabled.
+  'delete-site-trash-failed',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];
@@ -242,4 +246,6 @@ export const SHOT_NEW_SITES = {
   template: { name: 'Maison Tilleul', slug: 'maison-tilleul', templateId: 'atelier-starter' },
   /** T76: its template's commands step fails (yarn is not one of the demo's installed commands). */
   templateFailed: { name: 'Verger Rouge', slug: 'verger-rouge', templateId: 'classic-yarn' },
+  /** T117: deleted here (NAVETTE_DEMO_DELETE=trash-fails stops it right after the DDEV project is removed). */
+  deleteTrashFailed: { name: 'Studio Argile', slug: 'studio-argile' },
 } as const;

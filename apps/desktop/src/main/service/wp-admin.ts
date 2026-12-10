@@ -5,7 +5,9 @@
  * falls back to /wp-admin/ with the plain reason, for a quiet note. Pure: no Electron, no I/O of its own.
  *
  * The token is a secret: the URL is never logged, recorded or sent to the renderer. `redactLoginToken` masks it in
- * anything that might show it (a background launch's record of opens, error messages).
+ * anything that might show it (a background launch's record of opens, error messages). One exposure is accepted
+ * (T117): in a chosen browser, the URL is an argument of `/usr/bin/open -b <bundle id>`, so the token is briefly in
+ * that process's argv (single use, 60 s, local DDEV hosts only; see main/index.ts).
  */
 import { ADMIN_LOGIN_PARAM, REDACTED } from '@navette/core';
 import type { RuntimeSiteStatus, Site } from '@navette/core';

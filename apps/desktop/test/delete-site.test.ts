@@ -2,23 +2,26 @@
  * Delete Site / Remove from Navette (T72): the job body over a fake runtime and backend (step order, the
  * export before anything is removed, a failure at each step and what it leaves), the service (mode, typed
  * name, the site's lock, registry, menu items, demo hiding, plan refusals), IPC payloads and main's Trash
- * adapter. Temp folders only.
+ * adapter. T117: a delete stopped after `ddev delete` resumes (each failure point), or Remove from Navette;
+ * its record in the data dir. Temp folders only.
  */
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { dumpTableNames, inspectDumpFile, JobManager, NavetteError, siteJobKey } from '@navette/core';
 import type { DdevRuntime, Environment, JobContext, JobSnapshot, SftpHost, Site, SiteInput } from '@navette/core';
 import { describe, expect, it, vi } from 'vitest';
-import { DELETE_SITE_JOB_KIND, DELETE_STEPS, deleteNameConfirmed, EXPORT_FILE_RE, exportFileName } from '../src/shared/delete-site.js';
+import { DELETE_SITE_JOB_KIND, DELETE_STEPS, deleteNameConfirmed, EXPORT_FILE_RE, exportFileName, resumeSentence } from '../src/shared/delete-site.js';
 import type { DeleteSiteResult } from '../src/shared/delete-site.js';
 import type { MenuCommand } from '../src/shared/types.js';
 import { dispatch } from '../src/main/ipc.js';
 import type { DeleteSiteBackend } from '../src/main/service/backends.js';
 import { checkTrashFolder } from '../src/main/service/delete-guard.js';
 import type { DdevProjectRef, FolderGuardInput } from '../src/main/service/delete-guard.js';
-import { deleteSiteFlow, folderGuardInput, removeFromNavetteFlow } from '../src/main/service/delete-site.js';
+import { DeleteProgressSchema, FileDeleteProgressStore, MemoryDeleteProgressStore, resumeView } from '../src/main/service/delete-progress.js';
+import type { DeleteProgress } from '../src/main/service/delete-progress.js';
+import { deleteSiteFlow, folderGuardInput, removeAfterDeleteFlow, removeFromNavetteFlow } from '../src/main/service/delete-site.js';
 import type { DeleteFlowDeps } from '../src/main/service/delete-site.js';
 import { DemoDeleteSite } from '../src/main/service/demo/delete-site.js';
 import { DemoSetup } from '../src/main/service/demo/setup.js';
@@ -71,9 +74,12 @@ function world(
     dump?: DumpCheck;
     /** T101: the site's table prefix (default wp_; null: unknown). */
     tablePrefix?: string | null;
+    /** The job's clock (default 2026-12-09 14:03:07, local time). */
+    at?: Date;
   } = {},
 ) {
   const calls: string[] = [];
+  const progress = new MemoryDeleteProgressStore();
   let guardCalls = 0;
   let identityCalls = 0;
   let running = opts.running ?? true;
@@ -166,11 +172,12 @@ function world(
       fail('forget');
       return Promise.resolve();
     },
-    now: () => new Date(2026, 11, 9, 14, 3, 7),
+    progress,
+    now: () => opts.at ?? new Date(2026, 11, 9, 14, 3, 7),
   };
-  const run = async (): Promise<{ snap: JobSnapshot; steps: string[]; failedStep?: string }> => {
+  const run = async (flow: (site: Site, ctx: JobContext, deps: DeleteFlowDeps) => Promise<DeleteSiteResult> = deleteSiteFlow): Promise<{ snap: JobSnapshot; steps: string[]; failedStep?: string }> => {
     const manager = new JobManager();
-    const job = manager.enqueue('site.delete', (ctx: JobContext) => deleteSiteFlow(SITE, ctx, deps));
+    const job = manager.enqueue('site.delete', (ctx: JobContext) => flow(SITE, ctx, deps));
     const snap = await job.done;
     const titles = new Map<string, string>();
     const steps: string[] = [];
@@ -184,7 +191,16 @@ function world(
     }
     return { snap, steps, ...(failedStep ? { failedStep } : {}) };
   };
-  return { calls, run, files };
+  /** DDEV's project list from now on (e.g. the project back after a start). */
+  const list = (refs: DdevProjectRef[]) => {
+    listed = refs;
+  };
+  /** The calls made from now on. */
+  const since = () => {
+    const from = calls.length;
+    return () => calls.slice(from);
+  };
+  return { calls, run, files, progress, opts, list, since };
 }
 
 const EXPORT = 'navette-final-20261209-140307.sql.gz';
@@ -348,6 +364,260 @@ describe('delete job: the export is inspected before anything is removed (T101)'
   });
 });
 
+describe('delete job: resumable once past `ddev delete` (T117)', () => {
+  const FILE = `${ROOT}/${EXPORT}`;
+  /** What would start the site again, make a new export or touch DDEV's project: never in a resumed delete. */
+  const redo = (calls: string[]) => calls.filter((c) => c === 'start' || c === 'describe' || c.startsWith('export') || c === 'stop' || c === 'remove');
+  const record = async (w: ReturnType<typeof world>): Promise<DeleteProgress | undefined> => w.progress.get('site_acme');
+
+  it('a Trash failure is recorded (the export, the folder’s identity, the reason); the retry reuses the export and finishes, never starting, exporting, stopping or removing again', async () => {
+    const w = world({ fail: 'trash' });
+    const first = await w.run();
+    expect(first.snap.error?.code).toBe('DELETE_TRASH_FAILED');
+    const r = await record(w);
+    expect(r).toMatchObject({
+      siteId: 'site_acme',
+      project: 'acme',
+      realRoot: ROOT,
+      folderIdentity: '1:100',
+      exportFile: FILE,
+      exportBytes: 1234,
+      stage: 'project-removed',
+      failure: { step: 'trash', code: 'DELETE_TRASH_FAILED', reason: 'trash broke' },
+    });
+    expect(resumeSentence(resumeView(r!))).toBe('The site’s database was exported and its DDEV project deleted; moving the folder to the Trash failed: trash broke.');
+
+    delete w.opts.fail;
+    const calls = w.since();
+    const second = await w.run();
+    expect(second.snap.status).toBe('succeeded');
+    expect(second.steps).toEqual(DELETE_STEPS.map((s) => s.title));
+    expect(redo(calls())).toEqual([]);
+    expect(calls()).toEqual(['list', 'list', `trash ${ROOT}`, 'forget site_acme']);
+    expect(second.snap.result).toMatchObject({ mode: 'delete', root: ROOT, exportFile: FILE, exportBytes: 1234, resumed: true });
+    expect(await record(w)).toBeUndefined();
+  });
+
+  it('a Trash failure, then Remove from Navette: the registry entry only (the folder and its export stay), the record goes', async () => {
+    const w = world({ fail: 'trash' });
+    await w.run();
+    delete w.opts.fail;
+    const calls = w.since();
+    const { snap } = await w.run(removeAfterDeleteFlow);
+    expect(snap.status).toBe('succeeded');
+    expect(snap.result).toEqual({ mode: 'remove', siteName: 'Acme', root: ROOT, exportFile: FILE, exportBytes: 1234 });
+    expect(calls()).toEqual(['list', 'forget site_acme']);
+    expect(await record(w)).toBeUndefined();
+  });
+
+  it('Remove from Navette is refused without a record, or while DDEV lists the project again (it would be left behind)', async () => {
+    const none = world();
+    const refused = await none.run(removeAfterDeleteFlow);
+    expect(refused.snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'no-progress' } });
+    expect(none.calls).toEqual([]);
+
+    const w = world({ fail: 'trash' });
+    await w.run();
+    w.list([{ name: 'acme', approot: ROOT }]);
+    const calls = w.since();
+    const { snap } = await w.run(removeAfterDeleteFlow);
+    expect(snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'ddev-listed' } });
+    expect(calls()).toEqual(['list']);
+    expect(await record(w)).toBeDefined();
+  });
+
+  it('a folder re-check refusal at the Trash (another site moved inside): the retry checks again first (refused, nothing started), then finishes once the folder is clear', async () => {
+    const w = world({ guardAtTrash: { otherSites: [{ name: 'Newcomer', root: `${ROOT}/newcomer` }] } });
+    const first = await w.run();
+    expect(first.snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'other-site', projectRemoved: true } });
+    expect((await record(w))?.failure).toMatchObject({ step: 'trash', code: 'DELETE_REFUSED' });
+    expect((await record(w))?.failure?.reason).toContain('Newcomer');
+
+    let calls = w.since();
+    const second = await w.run();
+    expect(second.failedStep).toBe('Check the site folder and its DDEV project');
+    expect(second.snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'other-site', exportFile: FILE, projectRemoved: true } });
+    expect(second.snap.error?.message).not.toContain('Nothing was deleted');
+    expect(second.snap.error?.message).toContain(FILE);
+    expect(calls()).toEqual(['list']);
+    const r = await record(w);
+    expect(r?.failure?.step).toBe('check');
+    expect(resumeSentence(resumeView(r!))).toMatch(/^The site’s database was exported and its DDEV project deleted; checking the site folder again failed: .*Newcomer.*\.$/);
+
+    delete w.opts.guardAtTrash;
+    calls = w.since();
+    const third = await w.run();
+    expect(third.snap.status).toBe('succeeded');
+    expect(redo(calls())).toEqual([]);
+    expect(calls()).toContain(`trash ${ROOT}`);
+  });
+
+  it('the folder replaced since (another device/inode): every retry refuses at the check (root-changed), never starting the site; Remove from Navette still works', async () => {
+    const w = world({ identities: ['1:100', '1:200'] });
+    const first = await w.run();
+    expect(first.snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'root-changed' } });
+    for (let i = 0; i < 2; i++) {
+      const calls = w.since();
+      const again = await w.run();
+      expect(again.failedStep).toBe('Check the site folder and its DDEV project');
+      expect(again.snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'root-changed', projectRemoved: true } });
+      expect(calls()).toEqual(['list']);
+    }
+    const removed = await w.run(removeAfterDeleteFlow);
+    expect(removed.snap.status).toBe('succeeded');
+    expect(w.calls.filter((c) => c.startsWith('trash'))).toEqual([]);
+  });
+
+  it('the site folder now resolving elsewhere: refused at the check (root-changed), nothing started', async () => {
+    const w = world({ fail: 'trash' });
+    await w.run();
+    delete w.opts.fail;
+    w.opts.guardAtTrash = { realRoot: '/scratch/elsewhere/acme' };
+    const calls = w.since();
+    const { snap, failedStep } = await w.run();
+    expect(failedStep).toBe('Check the site folder and its DDEV project');
+    expect(snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'root-changed', projectRemoved: true } });
+    expect(calls()).toEqual(['list']);
+  });
+
+  it('`ddev delete` reported an error but DDEV no longer lists the project: recorded; the retry resumes without starting the site', async () => {
+    const w = world({ fail: 'remove-after-delete' });
+    const first = await w.run();
+    expect(first.snap.error).toMatchObject({ code: 'DELETE_REMOVE_FAILED', details: { projectRemoved: true } });
+    const r = await record(w);
+    expect(r).toMatchObject({ stage: 'project-removed', failure: { step: 'remove-ddev', code: 'DELETE_REMOVE_FAILED' } });
+    expect(resumeSentence(resumeView(r!))).toBe(
+      'The site’s database was exported and its DDEV project deleted; the delete then stopped: DDEV reported an error while removing it (remove-after-delete broke).',
+    );
+    delete w.opts.fail;
+    const calls = w.since();
+    const { snap } = await w.run();
+    expect(snap.status).toBe('succeeded');
+    expect(redo(calls())).toEqual([]);
+  });
+
+  it('a registry failure after the Trash: recorded as trashed; only the list entry is left', async () => {
+    const w = world({ fail: 'forget' });
+    await w.run();
+    const r = await record(w);
+    expect(r).toMatchObject({ stage: 'trashed', failure: { step: 'forget', code: 'DELETE_REGISTRY_FAILED', reason: 'forget broke' } });
+    expect(resumeSentence(resumeView(r!))).toBe(
+      'The site’s database was exported, its DDEV project deleted and its folder moved to the Trash; removing it from Navette failed: forget broke.',
+    );
+  });
+
+  it('an export gone, changed or unreadable since: refused at the export (project already removed), never trashed nor made again', async () => {
+    const cases: Array<{ name: string; change: (w: ReturnType<typeof world>) => void; message: RegExp }> = [
+      { name: 'gone', change: (w) => w.files.delete(FILE), message: /is no longer there/ },
+      { name: 'another size', change: (w) => w.files.set(FILE, 999), message: /changed since it was read back \(1234 bytes then, 999 now\)/ },
+      { name: 'unreadable', change: (w) => (w.opts.dump = { corrupt: true }), message: /cannot be read back \(incorrect header check\)/ },
+    ];
+    for (const c of cases) {
+      const w = world({ fail: 'trash' });
+      await w.run();
+      delete w.opts.fail;
+      c.change(w);
+      const calls = w.since();
+      const { snap, failedStep } = await w.run();
+      expect(failedStep, c.name).toBe('Export the database');
+      expect(snap.error, c.name).toMatchObject({ code: 'DELETE_EXPORT_FAILED', details: { exportFile: FILE, projectRemoved: true } });
+      expect(snap.error?.message, c.name).toMatch(c.message);
+      expect(snap.error?.message, c.name).not.toContain('Nothing was deleted');
+      expect(redo(calls()), c.name).toEqual([]);
+      expect(calls().filter((x) => x.startsWith('trash')), c.name).toEqual([]);
+      expect((await record(w))?.failure?.step, c.name).toBe('export');
+    }
+  });
+
+  it('a record DDEV contradicts (the project is listed again: started meanwhile) is dropped: the delete starts over with a new export', async () => {
+    const w = world({ fail: 'trash' });
+    await w.run();
+    delete w.opts.fail;
+    w.list([{ name: 'acme', approot: ROOT }]);
+    w.opts.at = new Date(2026, 11, 10, 9, 0, 0);
+    const calls = w.since();
+    const { snap } = await w.run();
+    expect(snap.status).toBe('succeeded');
+    expect(calls()).toContain('export navette-final-20261210-090000.sql.gz');
+    expect(calls()).toContain('remove');
+    expect((snap.result as DeleteSiteResult).resumed).toBeUndefined();
+    expect(await record(w)).toBeUndefined();
+  });
+
+  it('a project of that name at another folder: refused by the DDEV rules (record kept), never a new project here', async () => {
+    const w = world({ fail: 'trash' });
+    await w.run();
+    delete w.opts.fail;
+    w.list([{ name: 'acme', approot: '/scratch/elsewhere/acme' }]);
+    const calls = w.since();
+    const { snap, failedStep } = await w.run();
+    expect(failedStep).toBe('Check the site folder and its DDEV project');
+    expect(snap.error).toMatchObject({ code: 'DELETE_DDEV_MISMATCH', details: { rule: 'ddev-name-elsewhere', projectRemoved: true } });
+    expect(calls()).toEqual(['list']);
+    expect(await record(w)).toMatchObject({ failure: { step: 'check', code: 'DELETE_DDEV_MISMATCH' } });
+  });
+
+  it('a failure before `ddev delete` writes no record: the retry exports again', async () => {
+    const w = world({ fail: 'stop' });
+    await w.run();
+    expect(await record(w)).toBeUndefined();
+    delete w.opts.fail;
+    w.opts.at = new Date(2026, 11, 10, 9, 0, 0);
+    const calls = w.since();
+    expect((await w.run()).snap.status).toBe('succeeded');
+    expect(calls()).toContain('export navette-final-20261210-090000.sql.gz');
+  });
+});
+
+describe('delete progress record (T117)', () => {
+  const valid: DeleteProgress = {
+    version: 1,
+    siteId: 'site_acme',
+    project: 'acme',
+    realRoot: ROOT,
+    folderIdentity: '1:100',
+    exportFile: `${ROOT}/${EXPORT}`,
+    exportBytes: 1234,
+    projectRemovedAt: '2026-12-09T19:03:07.000Z',
+    stage: 'project-removed',
+  };
+
+  it('zod: the export must be a navette-final file at the top of the site folder; paths absolute and plain', () => {
+    expect(DeleteProgressSchema.safeParse(valid).success).toBe(true);
+    expect(DeleteProgressSchema.safeParse({ ...valid, exportFile: `/scratch/other/${EXPORT}` }).success).toBe(false);
+    expect(DeleteProgressSchema.safeParse({ ...valid, exportFile: `${ROOT}/dump.sql.gz` }).success).toBe(false);
+    expect(DeleteProgressSchema.safeParse({ ...valid, realRoot: `${ROOT}/../acme` }).success).toBe(false);
+    expect(DeleteProgressSchema.safeParse({ ...valid, extra: true }).success).toBe(false);
+  });
+
+  it('file store: <dataDir>/delete-progress/<siteId>.json (0600); a file that is not JSON, not valid, or another site’s is ignored with a warning', async () => {
+    const base = await mkdtemp(path.join(tmpdir(), 'navette-delete-progress-'));
+    try {
+      const warned: string[] = [];
+      const store = new FileDeleteProgressStore(base, (m) => warned.push(m));
+      expect(await store.get('site_acme')).toBeUndefined();
+      await store.set(valid);
+      const file = path.join(base, 'delete-progress', 'site_acme.json');
+      expect((await stat(file)).mode & 0o777).toBe(0o600);
+      expect(await store.get('site_acme')).toEqual(valid);
+      await writeFile(file, '{');
+      expect(await store.get('site_acme')).toBeUndefined();
+      await writeFile(file, JSON.stringify({ ...valid, exportBytes: -1 }));
+      expect(await store.get('site_acme')).toBeUndefined();
+      await writeFile(path.join(base, 'delete-progress', 'site_other.json'), JSON.stringify(valid));
+      expect(await store.get('site_other')).toBeUndefined();
+      expect(warned).toHaveLength(3);
+      await expect(store.set({ ...valid, siteId: '../x' })).rejects.toThrow();
+      expect(await store.get('../x')).toBeUndefined();
+      await store.clear('site_acme');
+      await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+      await store.clear('site_acme');
+    } finally {
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('remove from Navette job', () => {
   it('forgets the site only', async () => {
     const forget = vi.fn(() => Promise.resolve());
@@ -374,6 +644,8 @@ function ownSite(fx: Fixture, slug: string, name = slug[0]!.toUpperCase() + slug
 function fsBackend(opts: { failExport?: boolean; holdExport?: Promise<void>; unreadable?: Record<string, string> } = {}) {
   const removed = new Set<string>();
   const calls: string[] = [];
+  /** What `ddev list` answers (T117: a project back after a start). */
+  const listed: DdevProjectRef[] = [];
   const backend: DeleteSiteBackend = {
     realpath: (p) => realpath(p),
     isSymlink: async (p) => (await lstat(p)).isSymbolicLink(),
@@ -386,7 +658,7 @@ function fsBackend(opts: { failExport?: boolean; holdExport?: Promise<void>; unr
       }
     },
     isNavetteProject: () => Promise.resolve(true),
-    projects: () => Promise.resolve([]),
+    projects: () => Promise.resolve([...listed]),
     describe: async (site) => (removed.has(site.id) ? undefined : { name: site.slug, approot: await realpath(site.root) }),
     exportDatabase: async (_site, file) => {
       calls.push('export');
@@ -410,7 +682,7 @@ function fsBackend(opts: { failExport?: boolean; holdExport?: Promise<void>; unr
     tablePrefix: () => Promise.resolve('wp_'),
     unreadableReason: (root) => Promise.resolve(Object.entries(opts.unreadable ?? {}).find(([r]) => root.endsWith(`/${r}`))?.[1]),
   };
-  return { backend, calls };
+  return { backend, calls, listed };
 }
 
 async function deleteService(
@@ -422,22 +694,28 @@ async function deleteService(
     trash?: boolean;
     siteCommand?: (c: MenuCommand, id: string) => void;
     demo?: boolean;
+    /** Process env the demo delete reads (NAVETTE_DEMO_DELETE, T117). */
+    demoEnv?: NodeJS.ProcessEnv;
     setup?: Record<string, 'set-up' | 'not-set-up' | 'foreign-ddev'>;
+    /** T117: main's Trash fails this many times first (as on a volume without a Trash). */
+    trashFailures?: number;
   } = {},
 ) {
   const fake = fsBackend(opts);
   const trashDir = await mkdtemp(path.join(tmpdir(), 'navette-delete-trash-'));
   const trashed: string[] = [];
+  let trashFailures = opts.trashFailures ?? 0;
   const shown: ContextMenuItem[][] = [];
   const t = await createTestService({
     sites: (fx) => [ownSite(fx, 'gamma', 'Gamma Studio'), siteInput(fx, 'acme'), { ...siteInput(fx, 'beta'), importedFrom: { tool: 'local', localSiteId: fx.local.beta, localDomain: 'beta.local' } }],
     // Gamma set up (Navette's DDEV project in its own folder); Beta a Local import not set up.
     setup: { site_gamma: 'set-up', site_beta: 'not-set-up', site_acme: 'set-up', ...opts.setup },
-    deleteSite: opts.demo ? (registry) => new DemoDeleteSite({ listSites: () => registry.listSites(), speed: 0 }) : () => fake.backend,
+    deleteSite: opts.demo ? (registry) => new DemoDeleteSite({ listSites: () => registry.listSites(), speed: 0, env: opts.demoEnv ?? {} }) : () => fake.backend,
     ...(opts.trash === false
       ? {}
       : {
           trashItem: async (folder: string) => {
+            if (trashFailures-- > 0) throw new Error('Operation not permitted');
             trashed.push(folder);
             await rename(folder, path.join(trashDir, path.basename(folder)));
           },
@@ -580,6 +858,110 @@ describe('service: Delete Site', () => {
     await expect(t.service.sites.get('site_gamma')).rejects.toMatchObject({ code: 'SITE_NOT_FOUND' });
     expect(await t.registry.getSite('site_gamma')).toBeDefined();
     await expect(stat(t.gammaRoot)).resolves.toBeTruthy();
+  });
+});
+
+describe('service: a delete stopped after `ddev delete` resumes, or Remove from Navette (T117)', () => {
+  const recordFile = (t: { fx: Fixture }) => path.join(t.fx.dataDir, 'delete-progress', 'site_gamma.json');
+  const failAtTrash = async (t: Awaited<ReturnType<typeof deleteService>>) => {
+    const snap = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' });
+    await t.wait(snap);
+    expect(t.job(snap.id)).toMatchObject({ status: 'failed', error: { code: 'DELETE_TRASH_FAILED' } });
+    return DeleteProgressSchema.parse(JSON.parse(await readFile(recordFile(t), 'utf8')));
+  };
+
+  it('a Trash failure is recorded in the data dir; the plan says so plainly; the next delete finishes with the first export, never exporting or removing again', async () => {
+    const t = await deleteService({ trashFailures: 1 });
+    const real = await realpath(t.gammaRoot);
+    const saved = await failAtTrash(t);
+    expect(saved).toMatchObject({ siteId: 'site_gamma', realRoot: real, stage: 'project-removed', failure: { step: 'trash', code: 'DELETE_TRASH_FAILED', reason: 'Operation not permitted' } });
+    expect(path.dirname(saved.exportFile)).toBe(real);
+    expect((await stat(recordFile(t))).mode & 0o777).toBe(0o600);
+
+    const plan = await t.service.sites.deletePlan('site_gamma');
+    expect(plan).toMatchObject({ mode: 'delete', resume: { stage: 'project-removed', exportFile: saved.exportFile, exportBytes: saved.exportBytes, failure: { step: 'trash', code: 'DELETE_TRASH_FAILED' } } });
+    expect(plan.refusal).toBeUndefined();
+    expect(resumeSentence(plan.resume!)).toBe('The site’s database was exported and its DDEV project deleted; moving the folder to the Trash failed: Operation not permitted.');
+
+    const again = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' });
+    await t.wait(again);
+    expect(t.job(again.id)).toMatchObject({ status: 'succeeded', result: { mode: 'delete', exportFile: saved.exportFile, resumed: true } });
+    expect(t.fake.calls).toEqual(['export', 'remove']);
+    expect(t.trashed).toEqual([real]);
+    expect((await readdir(path.join(t.trashDir, 'gamma'))).filter((f) => EXPORT_FILE_RE.test(f))).toEqual([path.basename(saved.exportFile)]);
+    expect(await t.registry.getSite('site_gamma')).toBeUndefined();
+    await expect(stat(recordFile(t))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('Remove from Navette after a Trash failure: out of the list; the folder and its export stay; the record goes; nothing trashed', async () => {
+    const t = await deleteService({ trashFailures: 1 });
+    const saved = await failAtTrash(t);
+    const snap = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio', action: 'remove' });
+    expect(snap).toMatchObject({ title: 'Remove Gamma Studio from Navette', meta: { action: 'remove', siteId: 'site_gamma' } });
+    await t.wait(snap);
+    expect(t.job(snap.id)).toMatchObject({ status: 'succeeded', result: { mode: 'remove', exportFile: saved.exportFile } });
+    expect(await t.registry.getSite('site_gamma')).toBeUndefined();
+    await expect(stat(saved.exportFile)).resolves.toBeTruthy();
+    expect(t.trashed).toEqual([]);
+    expect(t.fake.calls).toEqual(['export', 'remove']);
+    await expect(stat(recordFile(t))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('Remove from Navette of a set-up site is refused without a record (Delete Site exports it first); nothing runs', async () => {
+    const t = await deleteService();
+    await expect(t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio', action: 'remove' })).rejects.toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'no-progress' } });
+    expect(t.service.hub.list().filter((j) => j.kind === 'site.delete')).toHaveLength(0);
+    expect(await t.registry.getSite('site_gamma')).toBeDefined();
+  });
+
+  it('the plan: Try Again refused for a folder replaced since (Remove from Navette still offered); a record DDEV contradicts is not shown', async () => {
+    const t = await deleteService({ trashFailures: 1 });
+    await failAtTrash(t);
+    await rename(t.gammaRoot, `${t.gammaRoot}-old`);
+    await mkdir(path.join(t.gammaRoot, 'app', 'public'), { recursive: true });
+    const plan = await t.service.sites.deletePlan('site_gamma');
+    expect(plan).toMatchObject({ mode: 'delete', resume: { stage: 'project-removed' }, refusal: { rule: 'root-changed' } });
+    expect(plan.refusal?.message).toContain('Remove from Navette leaves it where it is');
+
+    t.fake.listed.push({ name: 'gamma', approot: await realpath(t.gammaRoot) });
+    const stale = await t.service.sites.deletePlan('site_gamma');
+    expect(stale.resume).toBeUndefined();
+  });
+
+  it('a site started again drops the record: it has a DDEV project again', async () => {
+    const t = await deleteService({ trashFailures: 1 });
+    await failAtTrash(t);
+    const start = await t.service.runtime.start('site_gamma');
+    await t.wait(start);
+    expect(t.job(start.id).status).toBe('succeeded');
+    await expect(stat(recordFile(t))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await t.service.sites.deletePlan('site_gamma')).resume).toBeUndefined();
+  });
+
+  it('demo: NAVETTE_DEMO_DELETE=trash-fails stops at the Trash; the plan says so; the next delete resumes (no new export) and hides the site', async () => {
+    const env: NodeJS.ProcessEnv = { NAVETTE_DEMO_DELETE: 'trash-fails' };
+    const t = await deleteService({ demo: true, trash: false, demoEnv: env });
+    const exports = vi.spyOn(DemoDeleteSite.prototype, 'exportDatabase');
+    try {
+      const snap = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' });
+      await t.wait(snap);
+      expect(t.job(snap.id)).toMatchObject({ status: 'failed', error: { code: 'DELETE_TRASH_FAILED', details: { projectRemoved: true } } });
+      expect(exports).toHaveBeenCalledTimes(1);
+      const plan = await t.service.sites.deletePlan('site_gamma');
+      expect(plan).toMatchObject({ mode: 'delete', demo: true, resume: { stage: 'project-removed', failure: { step: 'trash' } } });
+      expect(resumeSentence(plan.resume!)).toBe('The site’s database was exported and its DDEV project deleted; moving the folder to the Trash failed: the volume that holds it has no Trash.');
+      // Nothing written in the data dir by the demo.
+      await expect(stat(recordFile(t))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      delete env.NAVETTE_DEMO_DELETE;
+      const again = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' });
+      await t.wait(again);
+      expect(t.job(again.id)).toMatchObject({ status: 'succeeded', result: { mode: 'delete', demo: true, resumed: true, exportFile: plan.resume!.exportFile } });
+      expect(exports).toHaveBeenCalledTimes(1);
+      expect((await t.service.sites.list()).map((s) => s.id)).not.toContain('site_gamma');
+    } finally {
+      exports.mockRestore();
+    }
   });
 });
 
@@ -813,6 +1195,9 @@ describe('IPC: sites.deletePlan / sites.delete', () => {
     expect(await dispatch(t.service, 'sites.delete', ['site_gamma'])).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     expect(await dispatch(t.service, 'sites.deletePlan', ['site_gamma', '/tmp'])).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     expect(await dispatch(t.service, 'sites.delete', ['site_gamma', { confirmName: 'nope' }])).toMatchObject({ ok: false, error: { code: 'CONFIRMATION_REQUIRED' } });
+    // T117: `action` is 'remove' or nothing.
+    expect(await dispatch(t.service, 'sites.delete', ['site_gamma', { confirmName: 'x', action: 'delete' }])).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    expect(await dispatch(t.service, 'sites.delete', ['site_gamma', { confirmName: 'nope', action: 'remove' }])).toMatchObject({ ok: false, error: { code: 'CONFIRMATION_REQUIRED' } });
   });
 });
 

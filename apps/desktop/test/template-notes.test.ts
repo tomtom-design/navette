@@ -55,7 +55,7 @@ const stored = async (t: ServiceFixture, id: string) => (await t.service.templat
 async function createWithTemplate(t: ServiceFixture, templateId: string, name: string) {
   const plan = await t.service.sites.planNew(blankDraft(name, templateId));
   expect(plan.blockers).toEqual([]);
-  const create = await t.service.sites.create(plan.id, { adminPassword: PASSWORD });
+  const create = await t.service.sites.create(plan.id, { adminPassword: PASSWORD, templateHash: plan.template!.hash });
   const created = await t.service.hub.manager.get(create.id)!.done;
   const templateJobId = (created.result as { templateJobId?: string }).templateJobId!;
   const applied = await t.service.hub.manager.get(templateJobId)!.done;

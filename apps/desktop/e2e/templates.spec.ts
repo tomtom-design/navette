@@ -108,6 +108,8 @@ test('new site from a template: theme from the site, the steps, then the result 
   await expect(sheet.getByRole('textbox', { name: 'Theme name' })).toHaveValue('Bluebird Pottery');
   await expect(sheet.locator('[data-new-site-template="bluebird-starter"]')).toContainText('Bluebird Starter template');
   await expect(sheet.getByText('Run the template commands')).toBeVisible(); // the plan's steps include the template's
+  // T117: the preview lists what the template runs (Create sends its hash back: exactly this template runs).
+  await expect(sheet.locator('[data-new-site-template-commands] > span')).toHaveText(['npm install', 'npm run build']);
 
   const create = sheet.getByRole('button', { name: 'Create Site' });
   await expect(create).toBeEnabled();

@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, GitBranch, Lock, Plus, Trash2 } from 'lucide
 import { useEffect, useMemo, useState } from 'react';
 import { candidatesFor, codeDeployOf, codeDeployProblem, codeLabel, draftOf, sameCodeDeploy } from '../../../shared/deploy';
 import type { CodeDeployCandidate, CodeDeployDetection, CodeDeployDraft } from '../../../shared/deploy';
-import { envFormDirty, portAfterSwitch } from '../../../shared/env-form';
+import { envCloseAction, envFormDirty, portAfterSwitch, testRuns } from '../../../shared/env-form';
 import type { EnvFormDraft } from '../../../shared/env-form';
 import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem } from '../../../shared/ftp';
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
@@ -133,11 +133,15 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
     return [hostProblem, secretProblem].filter((p): p is string => !!p);
   }, [type, host, portNum, user, root, publicUrl, insecureAllowed, security, allowPlain, prot, secretMode, opRef, password, keychainSaved]);
 
-  // A result describes the fields it was run with: any change makes it stale.
+  /** Test Connection runs: a result lands only while its run is the latest (T117). */
+  const [runs] = useState(testRuns);
+  // A result describes the fields it was run with: any change of a field the test sends (the typed password
+  // included) clears it, and a run still in flight is superseded: its result is dropped (T117).
   useEffect(() => {
+    runs.supersede();
     setTestOutcome({ kind: 'idle' });
     setFtpOutcome({ kind: 'idle' });
-  }, [type, host, port, user, root, publicUrl, insecureAllowed, security, plainAllowed, prot, secretMode, opRef]);
+  }, [runs, type, host, port, user, root, publicUrl, insecureAllowed, security, plainAllowed, prot, secretMode, opRef, password]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -175,16 +179,18 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const dirty = envFormDirty(initialDraft, formDraft);
   /** "Discard changes?" over the sheet (Escape, a click outside, Cancel or the close button on a dirty form). */
   const [discardPrompt, setDiscardPrompt] = useState(false);
+  /** Nothing while a save is in flight (T117): it closes the sheet itself, or shows its error. */
   const requestClose = () => {
-    if (discardPrompt) setDiscardPrompt(false); // Escape or a click outside while it asks: Keep Editing
-    else if (dirty) setDiscardPrompt(true);
-    else close();
+    const action = envCloseAction({ saving, discardPrompt, dirty });
+    if (action === 'keep-editing') setDiscardPrompt(false);
+    else if (action === 'ask') setDiscardPrompt(true);
+    else if (action === 'close') close();
   };
-  // Menu and tray commands that replace sheets leave a form with unsaved edits open.
+  // Menu and tray commands that replace sheets leave a form with unsaved edits, or a save in flight, open.
   useEffect(() => {
-    setState({ sheetUnsaved: dirty });
+    setState({ sheetUnsaved: dirty || saving });
     return () => setState({ sheetUnsaved: false });
-  }, [dirty]);
+  }, [dirty, saving]);
 
   /** "Use This Folder" (a suggested WordPress root) or "Use <account>": test again once the field it set is on screen. */
   const [retest, setRetest] = useState(0);
@@ -249,14 +255,17 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const testSftp = async (approved?: string) => {
     if (remoteProblems.length) return;
     const typed = secretMode === 'keychain' && !!password;
+    const run = runs.start();
     setTestOutcome({ kind: 'testing', source: secretMode, typed });
     try {
       const result = await api.environments.testSftp(site.id, sftpDraft(), {
         ...(typed ? { password } : {}),
         ...(existing ? { envId: existing.id } : {}),
       });
+      if (!runs.isLatest(run)) return; // the fields changed meanwhile: this result is not theirs
       setTestOutcome({ kind: 'ok', result, user, host, port: portNum ?? SFTP_DEFAULT_PORT, ...(approved ? { approved } : {}) });
     } catch (err) {
+      if (!runs.isLatest(run)) return;
       const details = err instanceof ApiError ? hostKeyDetailsOf(err) : undefined;
       if (details?.testId) {
         setTestOutcome({ kind: 'hostkey', details, jobId: testJobIdOf(err instanceof ApiError ? err : undefined) });
@@ -285,14 +294,17 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const testFtp = async (trusted?: string) => {
     if (remoteProblems.length) return;
     const typed = secretMode === 'keychain' && !!password;
+    const run = runs.start();
     setFtpOutcome({ kind: 'testing', source: secretMode, typed });
     try {
       const result = await api.environments.testFtp(site.id, ftpDraft(), {
         ...(typed ? { password } : {}),
         ...(existing ? { envId: existing.id } : {}),
       });
+      if (!runs.isLatest(run)) return; // the fields changed meanwhile: this result is not theirs
       setFtpOutcome({ kind: 'ok', result, user, host, port: effectivePort, ...(trusted ? { trusted } : {}) });
     } catch (err) {
+      if (!runs.isLatest(run)) return;
       const code = err instanceof ApiError ? err.code : undefined;
       const details = err instanceof ApiError ? certificateDetailsOf(err) : undefined;
       if (details?.testId && (code === 'FTP_TLS_UNTRUSTED' || code === 'FTP_TLS_PIN_MISMATCH')) {
@@ -399,7 +411,8 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   };
 
   const save = async () => {
-    if (problems.length) return;
+    // Not while "Discard changes?" asks (a Discard would close the sheet while the save completes), nor twice.
+    if (problems.length || saving || discardPrompt) return;
     setSaving(true);
     setError(undefined);
     const codeDeploy = codeOn ? codeDeployOf(code) : undefined;
@@ -429,7 +442,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   };
 
   const remove = async () => {
-    if (!existing) return;
+    if (!existing || saving) return;
     try {
       await api.sites.update(site.id, { removeEnvironments: [existing.id] });
       toast({ kind: 'success', title: `${capitalize(existing.name)} removed` }, 2200);
@@ -709,7 +722,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
             confirmDelete ? (
               <span className="inline-flex items-center gap-2">
                 Remove {existing.name}?
-                <Button size="sm" variant="danger" onClick={() => void remove()}>
+                <Button size="sm" variant="danger" disabled={saving} onClick={() => void remove()}>
                   Remove
                 </Button>
                 <Button size="sm" onClick={() => setConfirmDelete(false)}>
@@ -717,21 +730,21 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
                 </Button>
               </span>
             ) : (
-              <Button size="sm" variant="ghost" icon={Trash2} onClick={() => setConfirmDelete(true)} className="text-red">
+              <Button size="sm" variant="ghost" icon={Trash2} disabled={saving} onClick={() => setConfirmDelete(true)} className="text-red">
                 Remove Environment
               </Button>
             )
           ) : null
         }
       >
-        <Button size="lg" onClick={requestClose}>
+        <Button size="lg" disabled={saving} onClick={requestClose}>
           Cancel
         </Button>
         <Button size="lg" variant="primary" disabled={problems.length > 0} loading={saving} onClick={() => void save()}>
           {existing ? 'Save' : 'Add Environment'}
         </Button>
       </SheetFooter>
-      {discardPrompt && (
+      {discardPrompt && !saving && (
         <SheetAlert
           title="Discard changes?"
           message={existing ? `Your changes to ${capitalize(existing.name)} aren’t saved.` : 'This environment isn’t added yet.'}

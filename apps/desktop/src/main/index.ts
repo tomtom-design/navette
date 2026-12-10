@@ -397,7 +397,10 @@ async function main(): Promise<void> {
       openExternal: (url) => shell.openExternal(url),
       // T64: a site link in the chosen browser, through core's exec (spawn, never a shell); main checked the URL.
       openInBrowser: async (bundleId, url) => {
-        // T74: a WP Admin login URL's token is masked in exec's command line and errors.
+        // T74: exec's `redact` masks a WP Admin login URL's token in its logged command line and its errors only. The
+        // token itself is still in /usr/bin/open's argv while open runs, briefly visible to other local processes (ps),
+        // like the CLI's `open <url>`: accepted (T117), as it is single use, valid 60 s and only taken on the project's
+        // local DDEV hosts (CONTRACTS.md#admin-login).
         await exec('/usr/bin/open', ['-b', bundleId, url], { timeoutMs: 15_000, redact: loginTokens(url) });
       },
       openUri: async (uri) => {

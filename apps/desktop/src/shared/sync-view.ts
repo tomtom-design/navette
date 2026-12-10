@@ -89,7 +89,7 @@ export type PublicUrlView =
   | {
       /** The same site with and without www: nothing is blocked, one click aligns the environment. */
       relation: 'www-alias';
-      /** What "Use" saves as the Public URL and the Site URL: the address the site answers at (path kept). */
+      /** What "Use" saves as the Public URL: the address the site answers at (path kept). The Site URL: the patch's. */
       url: string;
       /** The environment's Public URL now. */
       publicUrl: string;
@@ -160,18 +160,32 @@ export function aliasPublicUrl(publicUrl: string, detected: string): string | un
 }
 
 /**
- * The environment update of "Use <url>": `url` becomes the host's public URL (the DB bridge's) and the Site URL.
- * Sending `url` makes it an explicit choice (the registry drops a sync's `urlSource`, T56). SFTP / FTP only.
+ * The Site URL "Use" saves (T117): the remote home as the server's WordPress reports it (`plan.remote.url`, what
+ * core compares the Site URL with), no trailing slash; its own path, never the public URL's (WordPress in its own
+ * directory has a public URL with a path and a home without). Undefined unless it is an http(s) URL on the host the
+ * site answers at (`alias`, aliasPublicUrl's): no telling otherwise, and the Site URL is then left as it is.
  */
-export function useAnsweringUrlPatch(env: Environment, url: string): EnvironmentPatch | undefined {
+export function answeringSiteUrl(home: string, alias: string): string | undefined {
+  const at = parseUrl(home);
+  const to = parseUrl(alias);
+  if (!at || !to || !isHttp(at) || at.hostname !== to.hostname) return undefined;
+  return home.trim().replace(/\/+$/, '');
+}
+
+/**
+ * The environment update of "Use <url>": `publicUrl` becomes the host's public URL (the DB bridge's), `siteUrl` (the
+ * remote home, answeringSiteUrl) the Site URL. Sending `url` makes it an explicit choice (the registry drops a
+ * sync's `urlSource`, T56); without `siteUrl` the Site URL is not touched. SFTP / FTP only.
+ */
+export function useAnsweringUrlPatch(env: Environment, publicUrl: string, siteUrl?: string): EnvironmentPatch | undefined {
   if (env.host.type !== 'sftp' && env.host.type !== 'ftp') return undefined;
-  return { host: { ...env.host, publicUrl: url }, url };
+  return { host: { ...env.host, publicUrl }, ...(siteUrl ? { url: siteUrl } : {}) };
 }
 
 /**
  * What the preview shows for `plan.detectedPublicUrl` (T107), given the environment as it is now:
- * - `www-alias`: a neutral row "This site answers at <url>" and "Use <url>" (updates the Public URL and the Site
- *   URL, then the preview is built again). Gone once the environment already uses that address.
+ * - `www-alias`: a neutral row "This site answers at <url>" and "Use <url>" (updates the Public URL to <url> and the
+ *   Site URL to the remote home, then the preview is built again). Gone once the environment already uses that address.
  * - `mismatch`: both URLs side by side and Edit Environment, never a one-click fix (the root may point at another
  *   site, and the click would silence the database blocker). A blocker with a database step, else a warning.
  * Undefined without a detected URL, for another environment, or one that is not SFTP / FTP.
@@ -182,7 +196,8 @@ export function publicUrlView(plan: SyncPlan, env: Environment | undefined): Pub
   if (!d || !env || !publicUrl) return undefined;
   if (d.relation === 'www-alias') {
     const url = aliasPublicUrl(publicUrl, d.url);
-    const patch = url ? useAnsweringUrlPatch(env, url) : undefined;
+    const siteUrl = url ? answeringSiteUrl(plan.remote.url, url) : undefined;
+    const patch = url ? useAnsweringUrlPatch(env, url, siteUrl) : undefined;
     if (!url || !patch) return undefined;
     const www = hostnameOf(url)?.startsWith('www.') ? 'without' : 'with';
     return {
@@ -190,7 +205,7 @@ export function publicUrlView(plan: SyncPlan, env: Environment | undefined): Pub
       url,
       publicUrl,
       title: `This site answers at ${url}`,
-      detail: `Same site as its Public URL ${publicUrl} (${www} www). Using it updates the environment’s Public URL and Site URL and builds the preview again.`,
+      detail: `Same site as its Public URL ${publicUrl} (${www} www). Using it updates the environment’s Public URL${siteUrl ? ' and Site URL' : ''} and builds the preview again.`,
       action: `Use ${url}`,
       patch,
     };

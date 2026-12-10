@@ -293,7 +293,7 @@ export function SyncSheet({
   // The site the DB bridge found (SFTP / FTP, T107): its www alias offers "Use <url>", another site Edit Environment.
   const publicUrl = ready ? publicUrlView(ready, env) : undefined;
 
-  /** "Use <url>": the environment's Public URL and Site URL become the address the site answers at, then plan again. */
+  /** "Use <url>": the environment's Public URL becomes the address the site answers at, its Site URL the remote home, then plan again. */
   const applyAnsweringUrl = async () => {
     if (publicUrl?.relation !== 'www-alias' || !env || urlSaving) return;
     setUrlSaving(true);

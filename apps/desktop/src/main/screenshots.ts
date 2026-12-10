@@ -70,6 +70,8 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   // Demo FTP: the login works, the passive data ports never answer (FTP_DATA_UNREACHABLE); T112: that test's saved log.
   'env-ftp-data-unreachable': { NAVETTE_DEMO_FTP: 'data-unreachable' },
   'env-ftp-test-log': { NAVETTE_DEMO_FTP: 'data-unreachable' },
+  // Demo Delete Site (service/demo/delete-site.ts): the Trash fails right after the simulated DDEV project removal.
+  'delete-site-trash-failed': { NAVETTE_DEMO_DELETE: 'trash-fails' },
 };
 
 /**
@@ -80,6 +82,7 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
 const SCENE_CLEANUP: Partial<Record<ScreenshotScene, string>> = {
   'new-site-template-done': SHOT_NEW_SITES.template.slug,
   'new-site-template-failed': SHOT_NEW_SITES.templateFailed.slug,
+  'delete-site-trash-failed': SHOT_NEW_SITES.deleteTrashFailed.slug,
 };
 
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {

@@ -5,8 +5,9 @@
  * Renderer-safe: type-only imports from core, plus copies of core's step ids, titles and theme slug rule
  * (test/templates.test.ts keeps them equal).
  *
- * A repository URL may carry a token (`https://user:token@host/…`): main only ever sends it masked
- * (`***`, core's displayRepoUrl), and a draft that sends the masked URL back keeps the stored one.
+ * A repository URL may carry a token (`https://user:token@host/…`, or T117 `https://token@host/…`): main only ever
+ * sends it masked (`***`), and a draft that sends the masked URL back keeps the stored one; an edited URL keeps the
+ * stored credential behind its `***` on the same host, and the mask itself is never saved.
  *
  * T115 (engine T113): a template may hold notes (plain text) and manual steps (what is left to do by hand after it
  * ran). The result card's "Left to do" lists the template's manual steps when it has any, else the ones Navette
@@ -62,9 +63,9 @@ export const TEMPLATE_MANUAL_STEPS_MAX = 50;
 // IPC shapes
 // ---------------------------------------------------------------------------
 
-/** A stored template as the renderer sees it: `repo.url` masked when it carries a password. */
+/** A stored template as the renderer sees it: `repo.url` masked when it carries a password or a username token. */
 export interface SiteTemplateView extends SiteTemplate {
-  /** The stored URL holds a password, shown as `***`: sending the URL back unchanged keeps it. */
+  /** The stored URL holds a password or token, shown as `***`: sending the URL back (`***` kept) keeps it. */
   repoCredentials?: true;
 }
 
@@ -119,6 +120,13 @@ export interface NewSiteTemplatePlan {
   /** `<docroot>/wp-content/themes/<slug>`. */
   themeDir: string;
   steps: Array<{ id: TemplateStepId; title: string }>;
+  /** T117: the template's commands as command lines (run in the theme folder, on the Mac), shown before Create. */
+  commands: string[];
+  /**
+   * T117: main's keyed hash of the template previewed; `sites.create` sends it back (`templateHash`) and main refuses
+   * a template that changed since (TEMPLATE_CHANGED): what runs is what the preview showed.
+   */
+  hash: string;
 }
 
 /** `meta` of a `site.template` job (set by main; display only). */

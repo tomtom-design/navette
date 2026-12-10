@@ -1,14 +1,23 @@
 /*
  * Demo Delete Site (T72): DDEV-like output for the export and the removal, an export size kept in memory,
  * and a Trash that moves nothing. Never touches the disk, DDEV nor the registry: a "deleted" or "removed"
- * site is only hidden (the service's site list leaves it out) until the next launch or demo reset.
+ * site is only hidden (the service's site list leaves it out) until the next launch or demo reset. T117: the
+ * record of a delete that got past `ddev delete` is kept in memory too (reset with the rest).
+ *
+ * Scenario (NAVETTE_DEMO_DELETE, read on each Trash call; the e2e suite sets it):
+ *  - unset / `ok`: the Trash works;
+ *  - `trash-fails`: the Trash fails after the simulated project removal (DELETE_TRASH_FAILED), as on a volume
+ *    without a Trash; the next delete resumes from the earlier export, or the sheet offers Remove from Navette.
  */
 import path from 'node:path';
 import { projectName } from '@navette/core';
 import type { JobContext, Site } from '@navette/core';
 import type { DeleteSiteBackend, ExportCheck } from '../backends.js';
 import type { DdevProjectRef } from '../delete-guard.js';
+import { MemoryDeleteProgressStore } from '../delete-progress.js';
 import { sleep } from './sleep.js';
+
+export const DEMO_DELETE_ENV = 'NAVETTE_DEMO_DELETE';
 
 const DEMO_TABLES = ['wp_options', 'wp_posts', 'wp_postmeta', 'wp_users', 'wp_usermeta', 'wp_terms', 'wp_term_taxonomy', 'wp_comments'];
 
@@ -20,20 +29,31 @@ export class DemoDeleteSite implements DeleteSiteBackend {
   /** Folders whose simulated DDEV project was removed. */
   private readonly removed = new Set<string>();
 
+  private readonly progress = new MemoryDeleteProgressStore();
+  private readonly env: NodeJS.ProcessEnv;
+
   readonly simulated: NonNullable<DeleteSiteBackend['simulated']>;
 
-  constructor(private readonly opts: { listSites: () => Promise<Site[]>; speed?: number }) {
+  /** `env` default: process.env (NAVETTE_DEMO_DELETE). */
+  constructor(private readonly opts: { listSites: () => Promise<Site[]>; speed?: number; env?: NodeJS.ProcessEnv }) {
     this.speed = opts.speed ?? 1;
+    this.env = opts.env ?? process.env;
     this.simulated = {
       trash: async (folder, ctx) => {
         await this.delay(320, ctx);
+        if (this.scenario() === 'trash-fails') throw new Error('the volume that holds it has no Trash');
         ctx.info(`demo: ${folder} stays where it is (nothing is moved to the Trash)`);
       },
       forget: (siteId) => {
         this.hidden.add(siteId);
       },
       isHidden: (siteId) => this.hidden.has(siteId),
+      progress: this.progress,
     };
+  }
+
+  private scenario(): string {
+    return this.env[DEMO_DELETE_ENV]?.trim().toLowerCase() ?? '';
   }
 
   private delay(ms: number, ctx: JobContext): Promise<void> {
@@ -118,5 +138,6 @@ export class DemoDeleteSite implements DeleteSiteBackend {
     this.hidden.clear();
     this.exports.clear();
     this.removed.clear();
+    this.progress.reset();
   }
 }

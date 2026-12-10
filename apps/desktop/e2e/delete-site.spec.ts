@@ -4,7 +4,9 @@
  * keeps its button disabled until the site's name is typed; a Local site not set up gets Remove from Navette
  * (nothing deleted on disk). The demo delete runs through its steps and only hides the site: no folder moves
  * (main's Trash record stays empty) and the scratch files stay. A site whose setup main cannot read (T101:
- * main's answer stubbed for one test) gets only the reason. Its own app: it removes its sites.
+ * main's answer stubbed for one test) gets only the reason. T117: a demo Trash failure (NAVETTE_DEMO_DELETE=trash-fails)
+ * after the project removal is said plainly with Try Again / Remove from Navette, and Try Again finishes from the
+ * first export (a site of its own, made with New Site). Its own app: it removes its sites.
  */
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -219,6 +221,101 @@ test('a Local site not set up: Remove from Navette… (nothing deleted on disk),
   await expect(row(page, LOCAL_SITE)).toHaveCount(0);
   // Local's folder is still there.
   await expect(stat(path.join(navette.scratch.localSitesDir, 'studio-lumen'))).resolves.toBeTruthy();
+});
+
+/** A set-up demo site of its own (New Site, blank), once its job has ended. */
+async function newDemoSite(page: Page, name: string): Promise<{ id: string }> {
+  const plan = await bridge<{ id: string; blockers: string[] }>(page, 'sites.planNew', [{ name, source: { kind: 'blank', admin: { user: 'admin', email: 'you@example.com' } } }]);
+  expect(plan.blockers).toEqual([]);
+  const job = await bridge<{ id: string }>(page, 'sites.create', [plan.id, { adminPassword: 'demo-only-password' }]);
+  await expect
+    .poll(async () => (await bridge<Array<{ id: string; status: string }>>(page, 'jobs.list', [])).find((j) => j.id === job.id)?.status, { timeout: 60_000 })
+    .toBe('succeeded');
+  const site = (await bridge<Array<{ id: string; name: string }>>(page, 'sites.list', [])).find((s) => s.name === name);
+  expect(site).toBeTruthy();
+  return site!;
+}
+
+/** NAVETTE_DEMO_DELETE in main (read on each simulated Trash); undefined deletes it. */
+async function demoDelete(navette: Navette, value: string | undefined): Promise<void> {
+  await navette.app.evaluate((_electron, v) => {
+    if (v === undefined) delete process.env.NAVETTE_DEMO_DELETE;
+    else process.env.NAVETTE_DEMO_DELETE = v;
+  }, value);
+}
+
+test('a Trash failure after the DDEV project is removed: said plainly with Try Again / Remove from Navette; Try Again finishes from the first export (T117)', async ({ navette, page }) => {
+  // New Site (demo) and three delete jobs at the demo's pace.
+  test.setTimeout(120_000);
+  const NAME = 'Galerie Sud';
+  await resetUi(page);
+  const site = await newDemoSite(page, NAME);
+  const EXPORT_RE = /navette-final-\d{8}-\d{6}\.sql\.gz/;
+  await demoDelete(navette, 'trash-fails');
+  try {
+    await showSite(page, NAME);
+    await clickMenuItem(navette, 'site-delete');
+    const dialog = sheet(page, 'Delete Site', NAME);
+    await expect(dialog.locator('[data-delete-plan="ready"]')).toBeVisible();
+    await dialog.getByLabel('Confirmation phrase').fill(NAME);
+    await dialog.getByLabel('Confirmation phrase').press('Enter');
+    const failed = dialog.locator('[data-delete-phase="failed"]');
+    await expect(failed).toBeVisible({ timeout: 30_000 });
+    await expect(failed.locator('[data-delete-error="DELETE_TRASH_FAILED"]')).toBeVisible();
+    await expect(failed.locator('[data-delete-resume="project-removed"]')).toHaveText(
+      'The site’s database was exported and its DDEV project deleted; moving the folder to the Trash failed: the volume that holds it has no Trash.',
+    );
+    // The name typed for the delete still holds: both offered at once.
+    await expect(dialog.getByRole('button', { name: 'Try Again', exact: true })).toBeEnabled();
+    await expect(dialog.getByRole('button', { name: 'Remove from Navette', exact: true })).toBeEnabled();
+    const firstExport = EXPORT_RE.exec((await failed.locator('[data-delete-error]').textContent()) ?? '')?.[0];
+    expect(firstExport).toBeTruthy();
+
+    // Opened again later: the same state in the form; both wait for the name.
+    await showSite(page, NAME);
+    await clickMenuItem(navette, 'site-delete');
+    const again = sheet(page, 'Delete Site', NAME);
+    await expect(again.locator('[data-delete-plan="ready"]')).toBeVisible();
+    await expect(again.locator('[data-delete-resume="project-removed"]')).toContainText('moving the folder to the Trash failed');
+    await expect(again.locator('[data-delete-resume-steps] [data-delete-step="export"]')).toContainText(firstExport!);
+    await expect(again.locator('[data-delete-remove-option]')).toContainText('its folder stays where it is');
+    const tryAgain = again.getByRole('button', { name: 'Try Again', exact: true });
+    const removeAfter = again.getByRole('button', { name: 'Remove from Navette', exact: true });
+    await expect(tryAgain).toBeDisabled();
+    await expect(removeAfter).toBeDisabled();
+    await again.getByLabel('Confirmation phrase').fill(NAME);
+    await expect(tryAgain).toBeEnabled();
+    await expect(removeAfter).toBeEnabled();
+
+    // The Trash still fails: Try Again stops there again, with the same export.
+    await tryAgain.click();
+    await expect(again.locator('[data-delete-phase="failed"]')).toBeVisible({ timeout: 30_000 });
+    await expect(again.locator('[data-delete-error="DELETE_TRASH_FAILED"]')).toContainText(firstExport!);
+
+    // The Trash works again: Try Again finishes, from the first export.
+    await demoDelete(navette, undefined);
+    await again.getByRole('button', { name: 'Try Again', exact: true }).click();
+    const done = again.locator('[data-delete-phase="done"]');
+    await expect(done).toBeVisible({ timeout: 30_000 });
+    await expect(done).toContainText(`${NAME} was moved to the Trash`);
+    await expect(done.locator('[data-delete-export]')).toContainText(firstExport!);
+    await expect(done.locator('[data-step-state="done"]')).toHaveCount(6);
+
+    // Three delete jobs, one export: the resumed ones never dumped the database nor started the site.
+    const jobs = (await bridge<Array<{ id: string; kind: string; meta?: { siteId?: string } }>>(page, 'jobs.list', [])).filter((j) => j.kind === 'site.delete' && j.meta?.siteId === site.id);
+    expect(jobs).toHaveLength(3);
+    const lines = await Promise.all(
+      jobs.map(async (j) => (await bridge<Array<{ type: string; message?: string }>>(page, 'jobs.events', [j.id])).filter((e) => e.type === 'log').map((e) => e.message ?? '')),
+    );
+    expect(lines.map((l) => l.filter((m) => m.includes('mysqldump')).length).sort()).toEqual([0, 0, 1]);
+    expect(lines.filter((l) => l.some((m) => m.includes('resuming the delete'))).length).toBe(2);
+    expect(lines.filter((l) => l.some((m) => m.includes('resuming the delete')) && l.some((m) => m.includes('starting it to read its database')))).toEqual([]);
+
+    await again.getByRole('button', { name: 'Done', exact: true }).click();
+    await expect(row(page, NAME)).toHaveCount(0);
+  } finally {
+    await demoDelete(navette, undefined);
+  }
 });
 
 test('the demo delete runs its steps and only hides the site: no Trash, no file touched; never visible', async ({ navette, page }) => {

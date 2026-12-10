@@ -49,6 +49,7 @@ import type {
 } from '@navette/core';
 import type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from './ftp-core.js';
 import type { DdevProjectRef } from './delete-guard.js';
+import type { DeleteProgressStore } from './delete-progress.js';
 import type { BackendKind } from '../../shared/types.js';
 
 /**
@@ -302,6 +303,8 @@ export interface DeleteSiteBackend {
     trash(folder: string, ctx: JobContext): Promise<void>;
     forget(siteId: string): void;
     isHidden(siteId: string): boolean;
+    /** T117: the record of a delete that got past `ddev delete`, in memory like the simulated projects. */
+    progress: DeleteProgressStore;
   };
   realpath(p: string): Promise<string>;
   /** The path itself (not its parents) is a symbolic link. */

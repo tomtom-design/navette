@@ -74,7 +74,7 @@ const stepIds = (events: readonly JobEvent[]) => events.flatMap((e) => (e.type =
 async function createWithTemplate(t: ServiceFixture, templateId: string, name = 'Harbor Bakery') {
   const plan = await t.service.sites.planNew(blankDraft({ name, template: { id: templateId, slug: 'harbor-theme', name: 'Harbor Theme' } }));
   expect(plan.blockers).toEqual([]);
-  const create = await t.service.sites.create(plan.id, { adminPassword: PASSWORD });
+  const create = await t.service.sites.create(plan.id, { adminPassword: PASSWORD, templateHash: plan.template!.hash });
   const created = await done(t, create.id);
   expect(created.status).toBe('succeeded');
   const templateJobId = (created.result as { templateJobId?: string }).templateJobId!;
@@ -190,7 +190,7 @@ describe('templates: the store through the service', () => {
     const t = await createTestService({ templates: Object.assign(new DemoTemplates({ speed: 0, templates: [] }), { store }) });
     const url = `https://deploy:${REPO_SECRET}@git.example.com/studio/starter.git`;
     const saved = await t.service.templates.save(draft({ repo: { url } }));
-    expect(saved.repo.url).toBe('https://deploy:***@git.example.com/studio/starter.git');
+    expect(saved.repo.url).toBe('https://***@git.example.com/studio/starter.git');
     expect(saved.repoCredentials).toBe(true);
     expect(JSON.stringify(await t.service.templates.list())).not.toContain(REPO_SECRET);
 

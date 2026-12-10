@@ -181,7 +181,7 @@ export const NewSiteDraftSchema = z
   .strict()
   .refine((d) => !d.template || d.source.kind === 'blank', { message: 'a template only applies to a blank site', path: ['template'] });
 
-/** `sites.create` options: the admin password, sent once. Issue messages never quote it. */
+/** `sites.create` options: the admin password, sent once (issue messages never quote it), and the previewed template's hash. */
 export const NewSiteCreateOptionsSchema = z
   .object({
     adminPassword: z
@@ -190,6 +190,8 @@ export const NewSiteCreateOptionsSchema = z
       .max(PASSWORD_MAX, 'the admin password is too long')
       .refine((v) => !CONTROL_RE.test(v), 'the admin password must be a single line')
       .optional(),
+    // T117: the previewed template's hash (main's HMAC-SHA256, hex), sent back so Create runs that template.
+    templateHash: z.string().regex(/^[0-9a-f]{64}$/, 'not a template hash').optional(),
   })
   .strict();
 
@@ -279,7 +281,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sites.addSuggestedEnvironments': z.tuple([IdSchema, WpeSuggestionChoiceSchema]),
   // Delete Site / Remove from Navette (T72): the site id and the name as typed; main decides the mode and every path.
   'sites.deletePlan': id,
-  'sites.delete': z.tuple([IdSchema, z.object({ confirmName: z.string().max(500) }).strict()]),
+  // T117: `action: 'remove'`: Remove from Navette for a set-up site whose delete got past `ddev delete` (main checks).
+  'sites.delete': z.tuple([IdSchema, z.object({ confirmName: z.string().max(500), action: z.literal('remove').optional() }).strict()]),
   'import.planLocal': none,
   'import.wpeSuggestions': none,
   // Choices: install names per Local site, checked against the suggestions of the plan main keeps.

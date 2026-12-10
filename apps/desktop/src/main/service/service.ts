@@ -57,7 +57,7 @@ import { hostnameOf, restorableSnapshot } from '../../shared/runtime-edit.js';
 import type { RuntimeChangePlanView } from '../../shared/runtime-edit.js';
 import type { NewSiteDraft, NewSitePlanView } from '../../shared/new-site.js';
 import { DELETE_SITE_JOB_KIND, deleteNameConfirmed, deleteSteps } from '../../shared/delete-site.js';
-import type { DeletePlanMode, DeleteSitePlanView, RemoveReason } from '../../shared/delete-site.js';
+import type { DeletePlanMode, DeleteResumeView, DeleteSitePlanView, RemoveReason } from '../../shared/delete-site.js';
 import type {
   AppInfo,
   BridgeLeftoversView,
@@ -76,7 +76,9 @@ import type {
 import type { Backends, DeleteSiteBackend } from './backends.js';
 import { createConnections } from './connections.js';
 import { checkTrashFolder } from './delete-guard.js';
-import { deleteSiteFlow, folderGuardInput, removeFromNavetteFlow } from './delete-site.js';
+import { FileDeleteProgressStore, resumeView } from './delete-progress.js';
+import type { DeleteProgress, DeleteProgressStore } from './delete-progress.js';
+import { deleteSiteFlow, folderGuardInput, removeAfterDeleteFlow, removeFromNavetteFlow } from './delete-site.js';
 import type { FolderContext } from './delete-site.js';
 import type { ChooseFile } from './connections.js';
 import { bridgeLeftoversView, isSyncResult } from '../../shared/sync-view.js';
@@ -115,7 +117,7 @@ import { assertNoEnvironments, selectedImportItems, suggestedEnvironments } from
 import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
 import { assertFtpEnvironment, FtpEnvironments, navetteFtpAccounts } from './ftp.js';
 import { jobLogsService, JobLogStore } from './job-logs.js';
-import { templateView, TemplatesService, usableExtraPath } from './templates.js';
+import { redactingRepoSecrets, repoUrlSecrets, templateView, TemplatesService, usableExtraPath } from './templates.js';
 import { formatCommandLine, TEMPLATE_JOB_KIND, templateSteps } from '../../shared/templates.js';
 import type { NewSiteTemplateChoice, NewSiteTemplateOutcome, TemplateJobMeta } from '../../shared/templates.js';
 import { SITE_UPDATES_JOB_KIND } from '../../shared/site-updates.js';
@@ -350,8 +352,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const runtimePlans = new Map<string, { plan: RuntimeChangePlan; expiresAt: number }>();
   const runtimeReverts = new Map<string, { plan: RuntimeChangePlan; snapshot: string; jobId?: string }>();
   let lastImportPlan: LocalImportPlan | undefined;
-  /** New-site previews (single use, expire after planTtl): the draft (no password) and the sites folder they were planned for. */
-  const newSitePlans = new Map<string, { plan: NewSitePlan; draft: NewSiteDraft; sitesRoot: string; expiresAt: number }>();
+  /**
+   * New-site previews (single use, expire after planTtl): the draft (no password) and the sites folder they were planned
+   * for; `templateHash` (T117), the hash of the template the preview showed (TemplatesService.contentHash).
+   */
+  const newSitePlans = new Map<string, { plan: NewSitePlan; draft: NewSiteDraft; sitesRoot: string; expiresAt: number; templateHash?: string }>();
   /** Git deploy previews (single use, expire after planTtl). */
   const deployPlans = new Map<string, { plan: DeployPlan; expiresAt: number }>();
   /** GitHub Actions runs main last listed per `<siteId>\0<envId>` (run id → checked URL and repo): `actionsRun` opens only these or history's. */
@@ -389,6 +394,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
 
   /** Demo (T72): a site its simulated Delete Site or Remove from Navette hid (still in the registry, never shown again until the next launch). */
   const hiddenByDemo = (id: string): boolean => opts.backends.deleteSite?.simulated?.isHidden(id) ?? false;
+  /** T117: records of deletes that got past `ddev delete` (`<dataDir>/delete-progress`; the demo's in memory). */
+  const deleteProgress: DeleteProgressStore = opts.backends.deleteSite?.simulated?.progress ?? new FileDeleteProgressStore(opts.dataDir);
 
   const requireSite = async (id: string): Promise<Site> => {
     const site = await registry.getSite(id);
@@ -569,11 +576,17 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
    * passwords Navette wrote that no environment of any site uses any more (T101).
    */
   const forgetSite = async (siteId: string): Promise<void> => {
+    // T117: out of Navette, an earlier delete's record goes too (best effort: it is only read for a listed site).
+    const clearProgress = () => deleteProgress.clear(siteId).catch((err: unknown) => console.warn(`[navette] delete record of ${siteId}: ${err instanceof Error ? err.message : String(err)}`));
     const sim = opts.backends.deleteSite?.simulated;
-    if (sim) return sim.forget(siteId);
+    if (sim) {
+      sim.forget(siteId);
+      return clearProgress();
+    }
     const sitesBefore = await registry.listSites();
     const keychainBefore = { sftp: navetteSftpAccounts(sitesBefore), ftp: navetteFtpAccounts(sitesBefore) };
     await registry.removeSite(siteId);
+    await clearProgress();
     // Best effort: the site is out of Navette already, whatever happens here.
     try {
       const sitesAfter = await registry.listSites();
@@ -582,6 +595,20 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     } catch (err) {
       console.warn(`[navette] Keychain cleanup after removing ${siteId}: ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+  /**
+   * T117: what an earlier delete of `site` that got past `ddev delete` had done, for the sheet; undefined when there
+   * is no record, or DDEV lists the project again (the record no longer holds: the delete starts over).
+   */
+  const deleteResume = async (site: Site, mode: DeletePlanMode, realRoot: string): Promise<{ view: DeleteResumeView; record: DeleteProgress } | undefined> => {
+    if (mode === 'unknown') return undefined;
+    const record = await deleteProgress.get(site.id).catch(() => undefined);
+    if (!record) return undefined;
+    const listed = await opts.backends.deleteSite?.projects().catch(() => undefined);
+    // A project at the folder again (started meanwhile): the delete starts over, as the job decides.
+    if (listed?.some((p) => p.approot === record.realRoot || p.approot === realRoot)) return undefined;
+    // A folder still there is never "trashed" (taken back out of the Trash): the delete resumes from the Trash step.
+    return { view: resumeView(record, mode === 'delete' ? 'project-removed' : record.stage), record };
   };
   const deleteSiteItems = async (site: Site): Promise<ContextMenuItem[]> => {
     const command = opts.siteCommand;
@@ -660,7 +687,10 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   /**
    * Queue the template on a site New Site just created (job kind `site.template`, the site's job key): called by the
    * creation job itself, so it runs right after it and before anything else queued on the site. Core's
-   * applyTemplate (real) gets main's host command PATH as `extraPath`, read when the job starts.
+   * applyTemplate (real) gets main's host command PATH as `extraPath`, read when the job starts. T117: the repository
+   * URL's credentials (its password, or a token given as its username, which core does not know is one) are the job's
+   * secrets before core runs (masked in every log line, progress and error message, so in the saved log), and are
+   * redacted from its result and error details (step details and reasons quote the repository).
    */
   const queueTemplate = (site: Site, template: SiteTemplate, choice: NewSiteTemplateChoice, createJobId: string): JobSnapshot => {
     const backend = templateBackend();
@@ -681,14 +711,19 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       ...(template.notes?.trim() ? { notes: template.notes } : {}),
       ...(template.manualSteps?.length ? { manualSteps: [...template.manualSteps] } : {}),
     };
+    const secrets = repoUrlSecrets(template.repo.url);
     const job = hub.run(
       {
         kind: TEMPLATE_JOB_KIND,
         title: `${site.name}: ${template.name} template`,
         meta: { ...meta, action: 'template' },
         exclusiveKey: siteJobKey(site.id),
+        ...(secrets.length ? { secrets } : {}),
       },
-      async (ctx) => backend.apply(site, template, { slug: choice.slug, name: choice.name }, ctx, { extraPath: usableExtraPath(await hostTools.dirs()) }),
+      async (ctx) => {
+        const extraPath = usableExtraPath(await hostTools.dirs());
+        return redactingRepoSecrets(template.repo.url, () => backend.apply(site, template, { slug: choice.slug, name: choice.name }, ctx, { extraPath }));
+      },
     );
     // A new theme (and maybe its activation): what WordPress says about the site is stale either way.
     void job.done.then(() => refreshThemeAfterDbImport(site.id).catch(() => undefined));
@@ -745,6 +780,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         try {
           const status = action === 'start' ? await runtime.start(site, ctx) : await runtime.restart(site, ctx);
           setStatus(site.id, status);
+          // T117: started again, the site has a DDEV project again: an earlier delete's record no longer holds.
+          await deleteProgress.clear(site.id).catch(() => undefined);
           return { state: status.state, url: status.url };
         } finally {
           startingSites.delete(site.id);
@@ -1371,6 +1408,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
               themeName: draft.template.name,
               themeDir: path.join(raw.docroot, 'wp-content', 'themes', draft.template.slug),
               steps: templateSteps(),
+              // T117: what it will run, and the hash Create sends back (the template that runs is this one).
+              commands: t.commands.map((argv) => formatCommandLine(argv)),
+              hash: templates.contentHash(t),
             };
           }
         }
@@ -1378,7 +1418,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         // The sheet plans again while the user types: keep only the most recent previews.
         while (newSitePlans.size >= 50) newSitePlans.delete(newSitePlans.keys().next().value!);
         const id = newId('nsplan');
-        newSitePlans.set(id, { plan, draft, sitesRoot: root, expiresAt: now() + planTtl });
+        newSitePlans.set(id, { plan, draft, sitesRoot: root, expiresAt: now() + planTtl, ...(templatePlan ? { templateHash: templatePlan.hash } : {}) });
         const view: NewSitePlanView = { ...plan, id, ...(opts.backends.kind === 'demo' ? { demo: true } : {}), ...(templatePlan ? { template: templatePlan } : {}) };
         return view;
       },
@@ -1401,6 +1441,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         // T76: the template as stored now (refused before anything is created when it was removed meanwhile).
         const choice = draft.template;
         const template = choice ? await templates.require(choice.id) : undefined;
+        // T117: exactly the template the preview showed (its hash, sent back), unchanged in the store since.
+        if (template && (!entry.templateHash || createOpts.templateHash !== entry.templateHash || templates.contentHash(template) !== entry.templateHash)) {
+          newSitePlans.delete(planId);
+          throw new NavetteError('TEMPLATE_CHANGED', 'The template changed since the preview: preview again.');
+        }
         newSitePlans.delete(planId); // single use
         const input = newSiteInput(draft, password ?? '');
         const { sshIdentity } = await settings.get();
@@ -1485,6 +1530,18 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
             }
           }
         }
+        const resume = await deleteResume(site, mode, root);
+        // T117: Try Again needs the folder the earlier attempt checked (the job checks again); Remove from Navette does not.
+        if (resume && mode === 'delete' && !refusal && backend && !backend.simulated) {
+          const r = resume.record;
+          const now = root === r.realRoot ? await backend.folderIdentity(root).catch(() => undefined) : undefined;
+          if (root !== r.realRoot || now === undefined || now !== r.folderIdentity) {
+            refusal = {
+              rule: 'root-changed',
+              message: `${root} is no longer the folder the delete started with (moved or replaced meanwhile), so Navette does not move it to the Trash. Remove from Navette leaves it where it is.`,
+            };
+          }
+        }
         return {
           siteId: site.id,
           siteName: site.name,
@@ -1496,27 +1553,37 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           ...(refusal ? { refusal } : {}),
           ...(busy ? { busy } : {}),
           ...(opts.backends.deleteSite?.simulated ? { demo: true } : {}),
+          ...(resume ? { resume: resume.view } : {}),
         };
       },
 
-      delete: async (id, { confirmName }) => {
+      delete: async (id, { confirmName, action }) => {
         const site = await requireSite(id);
         if (!deleteNameConfirmed(site.name, confirmName)) {
           throw new NavetteError('CONFIRMATION_REQUIRED', `Type the site’s name, “${site.name}”, to confirm.`);
         }
         const { mode, unknownReason } = await deleteMode(site);
         if (mode === 'unknown') throw new NavetteError('DELETE_REFUSED', `${unknownReason} Nothing was deleted.`, { details: { rule: 'setup-unknown' } });
+        // T117: Remove from Navette for a set-up site, only once a delete got past `ddev delete` (its record; the job asks DDEV again).
+        const afterDelete = action === 'remove' && mode === 'delete';
+        const removeBackend = opts.backends.deleteSite;
+        if (afterDelete && (!removeBackend || !(await deleteProgress.get(site.id).catch(() => undefined)))) {
+          throw new NavetteError('DELETE_REFUSED', `${site.name} is set up in Navette: Delete Site exports its database and removes its DDEV project first. Nothing was changed.`, {
+            details: { rule: 'no-progress' },
+          });
+        }
         const backend = deleteBackend();
-        if (mode === 'delete' && !backend) throw new NavetteError('DELETE_UNAVAILABLE', 'Deleting a site is not available here.');
+        if (mode === 'delete' && !afterDelete && !backend) throw new NavetteError('DELETE_UNAVAILABLE', 'Deleting a site is not available here.');
+        const runAs = afterDelete ? 'remove' : mode;
         // Checked right before the job is queued (no await in between), so no other job of the site slips in.
         const busy = activeSiteJobs(hub.list(), site.id)[0];
         if (busy) throw new NavetteError('SITE_BUSY', `Wait for “${busy.title}” to finish.`);
         const job = hub.run(
           {
             kind: DELETE_SITE_JOB_KIND,
-            title: mode === 'delete' ? `Delete ${site.name}` : `Remove ${site.name} from Navette`,
+            title: runAs === 'delete' ? `Delete ${site.name}` : `Remove ${site.name} from Navette`,
             // The name and slug outlive the registry entry (saved log, Activity).
-            meta: { siteId: site.id, action: mode, siteName: site.name, siteSlug: site.slug },
+            meta: { siteId: site.id, action: runAs, siteName: site.name, siteSlug: site.slug },
             exclusiveKey: siteJobKey(site.id),
           },
           async (ctx) => {
@@ -1527,6 +1594,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
             if (current.mode !== mode) {
               throw new NavetteError('DELETE_REFUSED', `${fresh.name} changed since the sheet opened (set up or not). Nothing was deleted.`);
             }
+            if (afterDelete) return removeAfterDeleteFlow(fresh, ctx, { backend: removeBackend!, forget: forgetSite, progress: deleteProgress });
             if (mode === 'remove') return removeFromNavetteFlow(fresh, ctx, { forget: forgetSite, simulated: !!opts.backends.deleteSite?.simulated });
             const b = backend!;
             return deleteSiteFlow(fresh, ctx, {
@@ -1536,6 +1604,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
               guardInput: async (s) => (b.simulated ? undefined : folderGuardInput(s, await deleteFolderContext(), b)),
               trash: (folder) => (opts.trashItem ? opts.trashItem(folder) : Promise.reject(new Error('no Trash here'))),
               forget: forgetSite,
+              progress: deleteProgress,
               now: () => new Date(now()),
             });
           },

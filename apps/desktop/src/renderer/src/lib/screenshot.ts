@@ -1239,7 +1239,46 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await show(site);
     return waitFor(() => !!document.querySelector('main [data-bridge-leftovers]'));
   },
+  async 'delete-site-trash-failed'() {
+    reset();
+    // T117: its own demo site (created here, removed once its PNG is saved). Main sets NAVETTE_DEMO_DELETE=trash-fails,
+    // so its delete gets past the simulated DDEV project removal and stops at the Trash. Reopened fresh, the sheet
+    // shows the resume banner with Try Again and Remove from Navette, confirmed and both enabled, as it would after
+    // the first failure or any time later.
+    const { name } = SHOT_NEW_SITES.deleteTrashFailed;
+    const site = await createDeleteDemoSite(name);
+    if (!site) return false;
+    const job = await api.sites.delete(site.id, { confirmName: site.name }).catch(() => undefined);
+    if (!job) return false;
+    if (!(await waitFor(() => !!getState().jobs[job.id], 2000))) return false;
+    const finished = await Promise.race([waitForJob(job.id), wait(20_000).then(() => undefined)]);
+    if (finished?.status !== 'failed') return false;
+    await show(site);
+    await openFresh({ kind: 'delete', siteId: site.id });
+    if (!(await waitFor(() => !!document.querySelector('[data-delete-sheet="delete"] ~ [data-delete-plan="ready"] [data-delete-resume="project-removed"]')))) return false;
+    if (!typeInto('Confirmation phrase', site.name)) return false;
+    // The creation and the failed delete each toast (neither ran behind an open sheet): never captured.
+    setState({ toasts: [] });
+    return waitFor(
+      () =>
+        !!document.querySelector<HTMLButtonElement>('[role="dialog"] [data-delete-retry]:not(:disabled)') &&
+        !!document.querySelector<HTMLButtonElement>('[role="dialog"] [data-delete-remove-after]:not(:disabled)'),
+    );
+  },
 };
+
+/** T117: a blank demo site made to delete right away (delete-site-trash-failed owns it; nothing else uses it). */
+async function createDeleteDemoSite(name: string): Promise<Site | undefined> {
+  const plan = await api.sites.planNew({ name, source: { kind: 'blank', admin: { user: 'admin', email: 'you@example.com' } } }).catch(() => undefined);
+  if (!plan || plan.blockers.length > 0) return undefined;
+  const job = await api.sites.create(plan.id, { adminPassword: 'navette-demo-only' }).catch(() => undefined);
+  if (!job) return undefined;
+  if (!(await waitFor(() => !!getState().jobs[job.id], 2000))) return undefined;
+  const done = await Promise.race([waitForJob(job.id), wait(30_000).then(() => undefined)]);
+  if (done?.status !== 'succeeded') return undefined;
+  await refreshSites();
+  return getState().sites.find((s) => s.name === name);
+}
 
 /**
  * Pull preview (files and database) from Studio Pivot's SFTP production, its public URL as the fixture has it, until

@@ -212,7 +212,14 @@ export async function stageScreenshotFixture(opts: { dataDir: string; localDirSe
   const fixture: ScreenshotFixture = { demo: { running: [], setup: {} }, added: [], home: shotHome };
 
   // Sites a New Site scene created in an interrupted run (the demo reset removes them otherwise).
-  for (const slug of [SHOT_NEW_SITES.blank.slug, SHOT_NEW_SITES.clone.slug, SHOT_NEW_SITES.template.slug, SHOT_NEW_SITES.templateFailed.slug]) await registry.removeSite(slug).catch(() => undefined);
+  for (const slug of [
+    SHOT_NEW_SITES.blank.slug,
+    SHOT_NEW_SITES.clone.slug,
+    SHOT_NEW_SITES.template.slug,
+    SHOT_NEW_SITES.templateFailed.slug,
+    SHOT_NEW_SITES.deleteTrashFailed.slug,
+  ])
+    await registry.removeSite(slug).catch(() => undefined);
 
   for (const shot of SITES) {
     const slug = slugOf(shot.role);

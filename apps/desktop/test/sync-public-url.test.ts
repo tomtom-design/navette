@@ -1,14 +1,15 @@
 /*
  * The site the DB bridge found (T107, CONTRACTS.md#sync-public-url-alias): which box a preview shows per
  * relation (www alias: "Use <url>"; another site: both URLs and Edit Environment, a blocker only with a database
- * step), the environment update "Use" sends (Public URL and Site URL), and the demo backend's plans for both
- * relations (NAVETTE_DEMO_SYNC_HOME), with core's wording.
+ * step), the environment update "Use" sends (Public URL from the alias, Site URL from the remote home: never the
+ * public URL's path, T117), and the demo backend's plans for both relations (NAVETTE_DEMO_SYNC_HOME), with core's
+ * wording.
  */
 import { bridgeSiteCheck, sftpEndpointLabel } from '@navette/core';
 import type { Environment, FtpHost, SftpHost, SyncPlan, SyncRequest } from '@navette/core';
 import { describe, expect, it } from 'vitest';
 import { DEMO_SYNC_HOME_ENV, demoServerHome } from '../src/main/service/demo/sync.js';
-import { aliasPublicUrl, planBlockers, planWarnings, publicUrlView, useAnsweringUrlPatch } from '../src/shared/sync-view.js';
+import { aliasPublicUrl, answeringSiteUrl, planBlockers, planWarnings, publicUrlView, useAnsweringUrlPatch } from '../src/shared/sync-view.js';
 import { createTestService, siteInput, wpeEnv } from './helpers.js';
 
 const BARE = 'https://harbor.example';
@@ -59,10 +60,32 @@ describe('the address "Use" saves', () => {
   });
 
   it('the update: the host’s public URL and the Site URL (explicit: no urlSource), every other host field kept; SFTP and FTP only', () => {
-    expect(useAnsweringUrlPatch(sftpEnv({ urlSource: 'sync' }), WWW)).toEqual({ host: sftpHost({ publicUrl: WWW }), url: WWW });
-    expect(useAnsweringUrlPatch(sftpEnv({}, { allowInsecureHttp: true, port: 2222 }), WWW)).toEqual({ host: sftpHost({ publicUrl: WWW, allowInsecureHttp: true, port: 2222 }), url: WWW });
-    expect(useAnsweringUrlPatch({ id: 'env_ftp', name: 'staging', host: ftpHost }, WWW)).toEqual({ host: { ...ftpHost, publicUrl: WWW }, url: WWW });
-    expect(useAnsweringUrlPatch(wpeEnv('env_prod', 'production', 'harbor'), WWW)).toBeUndefined();
+    expect(useAnsweringUrlPatch(sftpEnv({ urlSource: 'sync' }), WWW, WWW)).toEqual({ host: sftpHost({ publicUrl: WWW }), url: WWW });
+    expect(useAnsweringUrlPatch(sftpEnv({}, { allowInsecureHttp: true, port: 2222 }), WWW, WWW)).toEqual({ host: sftpHost({ publicUrl: WWW, allowInsecureHttp: true, port: 2222 }), url: WWW });
+    expect(useAnsweringUrlPatch({ id: 'env_ftp', name: 'staging', host: ftpHost }, WWW, WWW)).toEqual({ host: { ...ftpHost, publicUrl: WWW }, url: WWW });
+    expect(useAnsweringUrlPatch(wpeEnv('env_prod', 'production', 'harbor'), WWW, WWW)).toBeUndefined();
+    // Each from its own source: the Public URL keeps its path (the WordPress root), the Site URL is the remote home.
+    expect(useAnsweringUrlPatch(sftpEnv(), `${WWW}/wp`, WWW)).toEqual({ host: sftpHost({ publicUrl: `${WWW}/wp` }), url: WWW });
+    // No Site URL to set: the Public URL only, the Site URL (and its source) left as they are.
+    expect(useAnsweringUrlPatch(sftpEnv({ urlSource: 'sync' }), WWW)).toEqual({ host: sftpHost({ publicUrl: WWW }) });
+  });
+
+  it('the Site URL: the remote home as the server reports it (its own path, never the public URL’s); none when it is not on the alias’s host', () => {
+    expect(answeringSiteUrl(WWW, WWW)).toBe(WWW);
+    expect(answeringSiteUrl(`${WWW}/`, WWW)).toBe(WWW);
+    // WordPress in its own directory: the public URL (the WordPress root) has a path, the home has none.
+    expect(answeringSiteUrl(WWW, `${WWW}/wp`)).toBe(WWW);
+    // The whole site in a subfolder: the home's own path.
+    expect(answeringSiteUrl(`${WWW}/blog/`, `${WWW}/blog`)).toBe(`${WWW}/blog`);
+    // Core compares the Site URL with the home as WordPress reports it ("Configured URL … differs …"): its scheme too.
+    expect(answeringSiteUrl('http://www.harbor.example', WWW)).toBe('http://www.harbor.example');
+    expect(answeringSiteUrl('https://WWW.Harbor.example', WWW)).toBe('https://WWW.Harbor.example');
+    // Not the host the site answers at, or not a web address: no Site URL from it.
+    expect(answeringSiteUrl(STAGING, WWW)).toBeUndefined();
+    expect(answeringSiteUrl(BARE, WWW)).toBeUndefined();
+    expect(answeringSiteUrl('ftp://www.harbor.example', WWW)).toBeUndefined();
+    expect(answeringSiteUrl('', WWW)).toBeUndefined();
+    expect(answeringSiteUrl(WWW, 'not a url')).toBeUndefined();
   });
 });
 
@@ -95,6 +118,31 @@ describe('what the preview shows per relation', () => {
     expect(publicUrlView(plan, undefined)).toBeUndefined();
     const { detectedPublicUrl: _d, ...plain } = plan;
     expect(publicUrlView(plain, env)).toBeUndefined();
+  });
+
+  it('a public URL with a path (WordPress in its own directory): Public URL on the alias, path kept; Site URL the remote home', async () => {
+    const { plan } = await demoPlan('www');
+    // The server's WordPress root answers at https://harbor.example/wp, its home is https://www.harbor.example (core's plan).
+    const ownDir: SyncPlan = { ...plan, remote: { ...plan.remote, url: WWW, siteUrl: `${WWW}/wp` }, detectedPublicUrl: { url: WWW, relation: 'www-alias' } };
+    const env = sftpEnv({ url: BARE }, { publicUrl: `${BARE}/wp` });
+    expect(publicUrlView(ownDir, env)).toEqual({
+      relation: 'www-alias',
+      url: `${WWW}/wp`,
+      publicUrl: `${BARE}/wp`,
+      title: `This site answers at ${WWW}/wp`,
+      detail: `Same site as its Public URL ${BARE}/wp (without www). Using it updates the environment’s Public URL and Site URL and builds the preview again.`,
+      action: `Use ${WWW}/wp`,
+      patch: { host: sftpHost({ publicUrl: `${WWW}/wp` }), url: WWW },
+    });
+    // A home core reports on another host (no telling which Site URL is right): the Public URL only, and the row says so.
+    const elsewhere: SyncPlan = { ...ownDir, remote: { ...ownDir.remote, url: STAGING } };
+    const view = publicUrlView(elsewhere, env);
+    expect(view).toMatchObject({
+      relation: 'www-alias',
+      url: `${WWW}/wp`,
+      detail: `Same site as its Public URL ${BARE}/wp (without www). Using it updates the environment’s Public URL and builds the preview again.`,
+    });
+    expect(view?.relation === 'www-alias' ? view.patch : undefined).toEqual({ host: sftpHost({ publicUrl: `${WWW}/wp` }) });
   });
 
   it('another site with a database step: the blocker shows both URLs and Edit Environment (never a one-click fix)', async () => {
@@ -194,6 +242,21 @@ describe('demo previews (NAVETTE_DEMO_SYNC_HOME)', () => {
     expect(again.blockers).toEqual([]);
     expect(again.warnings.filter((w) => w.startsWith('Configured URL'))).toEqual([]);
     expect(publicUrlView(again, saved)).toBeUndefined();
+  });
+
+  it('www alias, the whole site in a subfolder: Use saves the home as the Site URL, and the next preview has no "Configured URL" warning', async () => {
+    const blog = sftpEnv({ url: `${BARE}/blog` }, { publicUrl: `${BARE}/blog` });
+    const { t, plan } = await demoPlan('www', true, [blog]);
+    expect(plan.remote.url).toBe(`${WWW}/blog`);
+    const view = publicUrlView(plan, blog);
+    if (view?.relation !== 'www-alias') throw new Error('expected the www-alias row');
+    expect(view.patch).toEqual({ host: sftpHost({ publicUrl: `${WWW}/blog` }), url: `${WWW}/blog` });
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: blog.id, patch: view.patch }] });
+    const saved = (await t.service.sites.get('site_acme')).environments[0]!;
+    expect(saved).toMatchObject({ url: `${WWW}/blog`, host: { publicUrl: `${WWW}/blog` } });
+    const again = await t.service.sync.plan(req());
+    expect(again.detectedPublicUrl).toBeUndefined();
+    expect(again.warnings.filter((w) => w.startsWith('Configured URL'))).toEqual([]);
   });
 
   it('another site: the database plan is blocked and cannot run, the files-only plan warns; unset: as before', async () => {

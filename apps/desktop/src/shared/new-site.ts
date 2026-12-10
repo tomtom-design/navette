@@ -42,6 +42,8 @@ export interface NewSiteDraft extends Omit<NewSiteInput, 'source'> {
 /** Sent once with `sites.create` (blank sites only); never stored, logged or returned. */
 export interface NewSiteCreateOptions {
   adminPassword?: string;
+  /** T117: the previewed template's hash (`NewSiteTemplatePlan.hash`); required when the plan has a template. */
+  templateHash?: string;
 }
 
 /** Core's plan as the renderer sees it; the plan (and its draft) stay in main under `id`. */

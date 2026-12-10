@@ -89,11 +89,56 @@ export interface DeleteSitePlanView {
   busy?: string;
   /** Demo engines: nothing is deleted, the site is only hidden until the next launch. */
   demo?: boolean;
+  /**
+   * T117: an earlier delete of this site got past `ddev delete` and stopped. `delete` mode: Try Again resumes it
+   * (`refusal` / `busy` block it), Remove from Navette is offered too (`busy` blocks it); `remove` mode (the folder
+   * is gone): what was done before.
+   */
+  resume?: DeleteResumeView;
 }
 
-/** `sites.delete` options: the name as typed (checked in main against the site's name). */
+/** T117: what an earlier delete that got past `ddev delete` had done, and why it stopped. */
+export interface DeleteResumeView {
+  /** `project-removed`: exported and the DDEV project removed, the folder still there. `trashed`: the folder is in the Trash too. */
+  stage: 'project-removed' | 'trashed';
+  /** The export read back before the project was removed, at the top of the site folder. */
+  exportFile: string;
+  exportBytes: number;
+  /** When the DDEV project was removed (ISO). */
+  projectRemovedAt: string;
+  /** Why the last attempt stopped: its step, its error code, the plain reason. */
+  failure?: { step: DeleteStepId; code: string; reason: string };
+}
+
+/** What stopped, by step, in the sheet's sentence about a stopped delete. */
+const RESUME_STOPPED: Record<DeleteStepId, string> = {
+  check: 'checking the site folder again failed',
+  export: 'reading its database export back failed',
+  stop: 'the delete then stopped',
+  'remove-ddev': 'the delete then stopped',
+  trash: 'moving the folder to the Trash failed',
+  forget: 'removing it from Navette failed',
+};
+
+/** T117: the plain sentence the sheet shows for a delete that got past `ddev delete` and stopped. */
+export function resumeSentence(r: DeleteResumeView): string {
+  const reason = r.failure ? r.failure.reason.trim().replace(/[.\s]+$/, '') : '';
+  if (r.stage === 'trashed') {
+    const done = 'The site’s database was exported, its DDEV project deleted and its folder moved to the Trash';
+    return reason ? `${done}; removing it from Navette failed: ${reason}.` : `${done}; it is still listed in Navette.`;
+  }
+  const done = 'The site’s database was exported and its DDEV project deleted';
+  if (!r.failure) return `${done}; the folder was not moved to the Trash yet.`;
+  return `${done}; ${RESUME_STOPPED[r.failure.step]}${reason ? `: ${reason}` : ''}.`;
+}
+
+/**
+ * `sites.delete` options: the name as typed (checked in main against the site's name). `action: 'remove'` (T117):
+ * Remove from Navette for a set-up site whose delete got past `ddev delete` (main checks its record and DDEV).
+ */
 export interface DeleteSiteOptions {
   confirmName: string;
+  action?: 'remove';
 }
 
 /** A finished delete job's result. */
@@ -101,10 +146,12 @@ export interface DeleteSiteResult {
   mode: DeleteSiteMode;
   siteName: string;
   root: string;
-  /** `delete`: the database export, inside the folder that went to the Trash. */
+  /** `delete`: the database export, inside the folder that went to the Trash. `remove` after a stopped delete (T117): the export left in the folder. */
   exportFile?: string;
   /** `delete`: the size of the export in bytes. */
   exportBytes?: number;
+  /** T117: a delete that resumed an earlier one: its export is the earlier attempt's (read back again, not made again). */
+  resumed?: boolean;
   demo?: boolean;
 }
 

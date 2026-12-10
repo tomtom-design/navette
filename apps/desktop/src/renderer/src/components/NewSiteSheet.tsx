@@ -229,11 +229,14 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
   // After a failed re-plan the plan on screen is an older one: never create from it.
   const canCreate = !!current && !planError && blockers.length === 0 && !pwProblem && !submitting;
 
-  const create = async (planId: string) => {
+  /** `sites.create`'s options: the admin password, and the hash of the template the preview showed (T117). */
+  const createOptions = (templateHash: string | undefined) => (mode === 'blank' ? { adminPassword: password, ...(templateHash ? { templateHash } : {}) } : {});
+
+  const create = async (p: NewSitePlanView) => {
     setSubmitting(true);
     setRunError(undefined);
     try {
-      const snap = await api.sites.create(planId, mode === 'blank' ? { adminPassword: password } : {});
+      const snap = await api.sites.create(p.id, createOptions(p.template?.hash));
       setJobId(snap.id);
     } catch (err) {
       setRunError(describe(err));
@@ -243,15 +246,19 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
     }
   };
 
-  /** Retry after a failure (core removed what it created): plan the same form again, then create. */
+  /**
+   * Retry after a failure (core removed what it created): plan the same form again, then create. With the hash of the
+   * template shown before (T117): main refuses it when the template changed meanwhile, and the form shows the new one.
+   */
   const retry = async () => {
     if (!draft) return back();
+    const shownTemplate = plan?.template?.hash;
     setSubmitting(true);
     try {
       const p = await api.sites.planNew(draft);
       setPlan(p);
       if (p.blockers.length) return back();
-      const snap = await api.sites.create(p.id, mode === 'blank' ? { adminPassword: password } : {});
+      const snap = await api.sites.create(p.id, createOptions(p.template ? shownTemplate : undefined));
       setJobId(snap.id);
     } catch (err) {
       setRunError(describe(err));
@@ -613,7 +620,7 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
             </Button>
             {/* Wrapper: a disabled button shows no tooltip. */}
             <span title={blockers[0] ?? formProblem ?? pwProblem} className="inline-flex">
-              <Button size="lg" variant="primary" disabled={!canCreate} loading={submitting} onClick={() => current && void create(current.id)} data-new-site-create>
+              <Button size="lg" variant="primary" disabled={!canCreate} loading={submitting} onClick={() => current && void create(current)} data-new-site-create>
                 Create Site
               </Button>
             </span>
@@ -848,6 +855,21 @@ function Summary({
                     wp-content/themes/{plan.template.slug}
                   </span>
                 </span>,
+              ],
+              // T117: what the template runs in the theme folder, on the Mac (Create runs exactly this template).
+              [
+                'Template commands',
+                plan.template.commands.length ? (
+                  <span className="block" data-new-site-template-commands>
+                    {plan.template.commands.map((c, i) => (
+                      <span key={i} className="selectable block font-mono text-[11.5px] break-all">
+                        {c}
+                      </span>
+                    ))}
+                  </span>
+                ) : (
+                  'None'
+                ),
               ],
             ] as Array<[string, React.ReactNode]>)
           : []),

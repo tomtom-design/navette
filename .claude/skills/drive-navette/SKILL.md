@@ -160,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 202 PNGs = 101 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 204 PNGs = 102 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 
@@ -183,6 +183,12 @@ The demo engines read these from main's `process.env` on each call, so a test fl
   main refuses as expired, PLAN_EXPIRED, rebuilds the preview in the sheet with a `[data-plan-stale]` note).
 - `NAVETTE_DEMO_FTP`: `self-signed`, `cert-changed`, …; T109: `data-unreachable` (FTP_DATA_UNREACHABLE after the
   login, Test Connection and previews; also any host containing "firewalled").
+- `NAVETTE_DEMO_DELETE` (T117): `trash-fails` (Delete Site stops at "Move the site folder to the Trash" after the
+  simulated project removal, DELETE_TRASH_FAILED: the sheet says "The site’s database was exported and its DDEV
+  project deleted; moving the folder to the Trash failed: …" (`[data-delete-resume]`) with Try Again /
+  Remove from Navette; unset it and Try Again resumes from the first export, never exporting again). The record of
+  the stopped delete is kept in memory (the demo reset clears it); the real engines keep it in
+  `<dataDir>/delete-progress/<siteId>.json`.
 - `NAVETTE_DEMO_SFTP`, `NAVETTE_DEMO_OP`, `NAVETTE_DEMO_SSH_IDENTITY`, `NAVETTE_DEMO_DEPLOY`, `NAVETTE_DEMO_ADMIN_LOGIN`,
   `NAVETTE_DEMO_SYNC_HOME`: see `src/main/service/demo/*.ts`.
 

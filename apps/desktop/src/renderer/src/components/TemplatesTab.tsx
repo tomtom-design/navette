@@ -2,7 +2,8 @@
  * Settings › Templates (T76): site templates a new blank site can start from (New Site › Start from). Stored by
  * main in core's TemplateStore (the data folder's templates.json, shared with the navette CLI). Add, edit and
  * remove them here; Check clones the repository into a temporary folder and only looks for the theme path. A
- * repository password never comes back from main: its URL shows `***`, and saving it unchanged keeps it.
+ * repository password or token never comes back from main: its URL shows `***`, and saving it with `***` kept keeps it
+ * (T117: also with another path or branch on the same host; another host needs it typed again).
  * T115: a template's notes and manual steps (what is left to do by hand; New Site's "Left to do" lists them instead of
  * the steps Navette derives), with core's limits checked here in plain words.
  */
@@ -45,6 +46,8 @@ interface Form {
   id?: string;
   name: string;
   url: string;
+  /** The stored URL holds a password or token, shown as `***` (T117: the Repository hint says how to keep it). */
+  repoCredentials?: boolean;
   branch: string;
   themePath: string;
   copyPlugins: boolean;
@@ -79,6 +82,7 @@ function formOf(t: SiteTemplateView): Form {
     id: t.id,
     name: t.name,
     url: t.repo.url,
+    ...(t.repoCredentials ? { repoCredentials: true } : {}),
     branch: t.repo.branch ?? '',
     themePath: t.themePath,
     copyPlugins: t.copyPlugins,
@@ -366,7 +370,14 @@ function TemplateForm({ initial, onDone }: { initial: Form; onDone: (saved?: Sit
         <FormRow label="Name">
           <TextField aria-label="Template name" value={f.name} maxLength={200} placeholder="Studio Starter" onChange={(e) => set({ name: e.target.value })} data-autofocus />
         </FormRow>
-        <FormRow label="Repository" hint="HTTPS, SSH (git@host:owner/repo.git) or a local folder. SSH uses your own keys and ~/.ssh/config.">
+        <FormRow
+          label="Repository"
+          hint={
+            f.repoCredentials
+              ? 'The password or token is hidden (***): leave *** as it is to keep it, on the same host.'
+              : 'HTTPS, SSH (git@host:owner/repo.git) or a local folder. SSH uses your own keys and ~/.ssh/config.'
+          }
+        >
           <TextField mono aria-label="Repository URL" value={f.url} placeholder="git@github.com:studio/starter.git" onChange={(e) => set({ url: e.target.value })} />
         </FormRow>
         <FormRow label="Branch">
