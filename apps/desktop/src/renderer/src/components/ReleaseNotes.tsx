@@ -15,6 +15,7 @@ import { dismissWhatsNew, openShell, restartToUpdate } from '../lib/actions';
 import { bundledReleaseNotes } from '../lib/changelog';
 import { setState, updateStatus, useStore } from '../lib/store';
 import type { Sheet as SheetState } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { Badge, Button, CloseButton, Sheet, SheetFooter } from './ui';
 import type { Tone } from './ui';
 
@@ -151,7 +152,7 @@ export function ReleaseNotesSheet({ back }: { back?: Extract<SheetState, { kind:
   const versions = bundledReleaseNotes();
   const close = useCallback(() => setState({ sheet: back }), [back]);
   return (
-    <Sheet onClose={close} width={640} label="Release Notes">
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES['release-notes']} width={640} label="Release Notes">
       <Header title="Release Notes" subtitle={installed ? `Every version of Navette, newest first. Installed: ${installed}.` : 'Every version of Navette, newest first.'} onClose={close} />
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-6" data-release-notes={versions.length ? 'ready' : 'empty'}>
         {versions.length ? (
@@ -175,7 +176,7 @@ export function WhatsNewSheet({ from }: { from?: string }) {
   const versions = whatsNewVersions(bundledReleaseNotes(), version, from);
   const more = versions.length > 1 ? ` · ${versions.length} versions` : '';
   return (
-    <Sheet onClose={dismissWhatsNew} width={580} label={`What’s New in Navette ${version}`}>
+    <Sheet onClose={dismissWhatsNew} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES['whats-new']} width={580} label={`What’s New in Navette ${version}`}>
       <div className="shrink-0 px-8 pt-7 pb-5 text-center" data-whats-new={from ?? ''}>
         <img src={icon} alt="" width={64} height={64} draggable={false} className="mx-auto size-16 select-none" />
         <h2 className="mt-2.5 text-[18px] font-semibold tracking-[-0.015em]">What’s New in Navette {version}</h2>
@@ -210,7 +211,7 @@ export function UpdateNotesSheet({ back }: { back?: Extract<SheetState, { kind: 
   const allowed = status.restart?.allowed ?? false;
   const reason = status.restart?.reason;
   return (
-    <Sheet onClose={close} width={640} label={`What’s New in Navette ${ready.version}`}>
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES['update-notes']} width={640} label={`What’s New in Navette ${ready.version}`}>
       <Header title={`What’s New in Navette ${ready.version}`} subtitle="Downloaded: it installs when you quit Navette, or now with Restart to Update." onClose={close} />
       <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-6" data-update-notes={notes.length ? 'ready' : 'missing'}>
         {notes.length ? (

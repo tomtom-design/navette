@@ -44,6 +44,7 @@ import { PLAN_DEBOUNCE_MS, usePlanner } from '../lib/debounced-plan';
 import { openActivity, openShell, refreshSites, selectSite } from '../lib/actions';
 import { bytes, capitalize, count, hostOf, tildify } from '../lib/format';
 import { isActive, setState, useStore } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { readProgress, Section, StepList } from './SetupSheet';
 import type { PlannedStep, StepState } from './SetupSheet';
 import { Banner } from './SyncSheet';
@@ -297,7 +298,7 @@ export function NewSiteSheet({ mode: initialMode }: { mode?: Mode }) {
   };
 
   return (
-    <Sheet onClose={closeSheet} width={800} label="New Site">
+    <Sheet onClose={closeSheet} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES['new-site']} width={800} label="New Site">
       <div className="relative shrink-0 border-b border-sep bg-accent-soft/40 px-5 py-3.5">
         <div className="flex items-center gap-3">
           <div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-accent text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]">

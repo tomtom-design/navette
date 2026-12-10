@@ -195,12 +195,57 @@ test('start-then-pull: a stopped site starts, then the preview is built', async 
   await expect(sheet.getByText(`${SITE} is stopped`)).toBeVisible();
   await sheet.getByRole('button', { name: 'Start Site and Pull' }).click();
 
+  // While the site starts (T124): Escape leaves the sheet; its X says what closing would do.
+  await expect(sheet.getByText('The preview is built as soon as the site is running.')).toBeVisible();
+  await expect(sheet.getByRole('button', { name: 'Close', exact: true })).toHaveAttribute('title', 'Close without pulling. The site keeps starting (see Activity).');
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeVisible();
+
   // The site starts (demo job), then the preview replaces the start progress.
   await expect(sheet.getByRole('button', { name: /^Pull from / })).toBeEnabled({ timeout: 25_000 });
   await expect(sheet.getByRole('button', { name: /^Show all \d+ tables$/ })).toBeVisible();
   await sheet.getByRole('button', { name: 'Close' }).first().click();
   await expect(sheet).toBeHidden();
   await expect(toolbar(page, 'Stop')).toBeVisible();
+});
+
+test('pull sheet: a click outside never closes it, Escape only on its first screen; a shown preview closes with X only (T124)', async ({ page, navette }) => {
+  await ensureRuntime(page, 'running');
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  const close = sheet.getByRole('button', { name: 'Close', exact: true });
+
+  // First screen, nothing in progress: a click on the dimmed window leaves it, Escape closes it.
+  await toolbar(page, 'Pull').click();
+  await expect(sheet.getByRole('button', { name: 'Preview Pull' })).toBeVisible();
+  await page.mouse.click(8, 400);
+  await page.waitForTimeout(200);
+  await expect(sheet).toBeVisible();
+  await expect(close).toHaveAttribute('title', 'Close');
+  await page.keyboard.press('Escape');
+  await expect(sheet).toBeHidden();
+
+  // A preview shown: a click outside, Escape and Settings… (menu) all leave it as it is.
+  await toolbar(page, 'Pull').click();
+  await sheet.getByRole('button', { name: /^Staging/ }).click();
+  await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+  const pull = sheet.getByRole('button', { name: 'Pull from Staging' });
+  await expect(pull).toBeEnabled();
+  await page.mouse.click(8, 400);
+  await page.keyboard.press('Escape');
+  await navette.app.evaluate(({ Menu }) => {
+    type Item = { label: string; click: () => void; submenu?: { items: Item[] } | null };
+    const find = (items: Item[]): Item | undefined => items.map((i) => (i.label === 'Settings…' ? i : find(i.submenu?.items ?? []))).find(Boolean);
+    find((Menu.getApplicationMenu()?.items ?? []) as unknown as Item[])?.click();
+  });
+  await page.waitForTimeout(300);
+  await expect(page.getByRole('dialog', { name: 'Settings' })).toHaveCount(0);
+  await expect(sheet).toBeVisible();
+  await expect(pull).toBeEnabled();
+
+  // X says what it does, and closes it.
+  await expect(close).toHaveAttribute('title', 'Close without pulling.');
+  await close.click();
+  await expect(sheet).toBeHidden();
 });
 
 test('nothing to push: the empty preview says so and Push stays disabled; run anyway, it ends as a neutral outcome (T93)', async ({ page }) => {
@@ -579,13 +624,14 @@ test('Edit Environment: trusting a certificate keeps the sheet and its edits; un
   await expect(edit.getByRole('button', { name: /^Trust/ })).toHaveCount(0);
   await edit.getByRole('textbox', { name: 'Host name' }).fill('files.ateliernord.example');
 
-  // The close button and a click outside ask too; Discard closes, and nothing was saved.
+  // The close button asks too; a click outside does nothing (T124); Discard closes, and nothing was saved.
   await edit.getByRole('button', { name: 'Close' }).click();
   await expect(prompt).toBeVisible();
   await prompt.getByRole('button', { name: 'Keep Editing' }).click();
   await page.mouse.click(8, 400);
-  await expect(prompt).toBeVisible();
-  await prompt.getByRole('button', { name: 'Keep Editing' }).click();
+  await page.waitForTimeout(200);
+  await expect(prompt).toBeHidden();
+  await expect(edit).toBeVisible();
   await edit.getByRole('button', { name: 'Cancel', exact: true }).click();
   await expect(prompt).toBeVisible();
   await prompt.getByRole('button', { name: 'Discard' }).click();

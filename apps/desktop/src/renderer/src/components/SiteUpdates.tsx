@@ -28,6 +28,7 @@ import { checkSiteUpdates, loadSiteUpdates, loadUpdatesOverview, openJobLog, ope
 import { api, errorMessage } from '../lib/api';
 import { plural, relativeTime } from '../lib/format';
 import { activeJobForSite, setState, useStore } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { SiteAvatar } from './SiteIcon';
 import { Button, CloseButton, cx, Group, IconButton, SectionTitle, Segmented, Sheet, SheetFooter, Spinner } from './ui';
 
@@ -182,7 +183,7 @@ export function SiteUpdatesSheet({ siteId, back }: { siteId: string; back?: { ki
   const sub = job ? progressText(job) : report ? `Checked ${relativeTime(report.generatedAt)}` : report === null ? 'Not checked yet' : 'Reading the last check…';
 
   return (
-    <Sheet onClose={close} width={880} label={`Updates · ${site.name}`}>
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES['site-updates']} width={880} label={`Updates · ${site.name}`}>
       <div className="flex shrink-0 items-center gap-3 border-b border-sep px-5 pt-4 pb-4">
         {back && <IconButton icon={ChevronLeft} label="All Sites" onClick={close} />}
         <div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-accent text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]">
@@ -431,7 +432,7 @@ export function UpdatesOverviewSheet() {
     .join(' · ');
 
   return (
-    <Sheet onClose={close} width={620} label="Site Updates">
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES['updates-overview']} width={620} label="Site Updates">
       <div className="flex shrink-0 items-center gap-3 border-b border-sep px-5 pt-4 pb-4">
         <div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-accent text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]">
           <CircleArrowUp className="size-[18px]" strokeWidth={1.9} />

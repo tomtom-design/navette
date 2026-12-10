@@ -11,6 +11,7 @@ import { api, errorMessage } from '../lib/api';
 import { tildify } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
 import type { Sheet as SheetState } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { Badge, Button, CloseButton, cx, Group, Row, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch, TextField } from './ui';
 import { WpeApiSection } from './WpeApiSettings';
 import { ConnectionsTab } from './ConnectionsTab';
@@ -60,7 +61,7 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
   ];
 
   return (
-    <Sheet onClose={close} width={640} label="Settings">
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES.settings} width={640} label="Settings">
       <div className="relative flex shrink-0 flex-col items-center border-b border-sep bg-group/60 pt-3 pb-2">
         <div className="absolute top-2.5 right-3">
           <CloseButton onClick={close} />

@@ -10,6 +10,7 @@ import type { WpAdminUser } from '../../../shared/wp-admin';
 import { openWpAdmin, siteLinkHandlers } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { setState, useStore } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { Banner } from './SyncSheet';
 import { Button, CloseButton, Group, Sheet, SheetFooter, Spinner } from './ui';
 
@@ -52,7 +53,7 @@ export function LoginAsSheet({ siteId }: { siteId: string }) {
   };
 
   return (
-    <Sheet onClose={close} width={480} label={`Log In As · ${site.name}`}>
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES['login-as']} width={480} label={`Log In As · ${site.name}`}>
       <div className="flex shrink-0 items-center gap-3 border-b border-sep px-5 pt-4 pb-4">
         <div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-accent text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]">
           <Users className="size-[18px]" strokeWidth={1.9} />

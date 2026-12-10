@@ -17,6 +17,7 @@ import { openActivity, openJobLog } from '../lib/actions';
 import { api, ApiError, errorMessage } from '../lib/api';
 import { bytes, tildify } from '../lib/format';
 import { activeJobForSite, setState, useStore } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { ConfirmPhrase } from './Confirmation';
 import { readProgress, Section, StepList } from './SetupSheet';
 import { Banner } from './SyncSheet';
@@ -109,7 +110,7 @@ export function DeleteSiteSheet({ siteId }: { siteId: string }) {
   const submit = () => void run();
 
   return (
-    <Sheet onClose={close} width={640} label={`${title} · ${site.name}`}>
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES.delete} width={640} label={`${title} · ${site.name}`}>
       <div className={cx('shrink-0 border-b border-sep px-5 pt-4 pb-4', neutral ? 'bg-fill/60' : 'bg-red-soft/50')} data-delete-sheet={mode ?? 'loading'}>
         <div className="flex items-center gap-3">
           <div className={cx('flex size-9 shrink-0 items-center justify-center rounded-[9px] text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]', neutral ? 'bg-fg-3' : 'bg-red-dot')}>

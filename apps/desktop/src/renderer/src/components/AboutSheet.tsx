@@ -3,6 +3,7 @@ import icon from '../../../../resources/icon.png';
 import { openReleaseNotes, openShell } from '../lib/actions';
 import { setState, useStore } from '../lib/store';
 import type { Sheet as SheetState } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { CloseButton, Sheet } from './ui';
 
 /**
@@ -41,7 +42,7 @@ export function AboutSheet({ back }: { back?: Extract<SheetState, { kind: 'about
   }, [opener]);
 
   return (
-    <Sheet onClose={close} width={340} label="About Navette">
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES.about} width={340} label="About Navette">
       <div ref={body} className="relative flex flex-col items-center px-7 pt-8 pb-7 text-center" data-about>
         <div className="absolute top-2.5 right-3">
           <CloseButton onClick={close} />

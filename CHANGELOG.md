@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Sheets that hold your work or typing no longer close when you click outside them: Pull and Push, New Site, Delete Site, Import from Local, Set Up, Deploy, Add and Edit Environment, Settings and the PHP, database and URL sheet close with their close button or Cancel. Sheets you only read, such as Release Notes, What's New and logs, still close with a click outside. Once Pull or Push is starting the site, building or showing a preview, or starting the run, Escape and Settings… leave it open too, and its close button says what closing does: the preview is dropped, while a site that's starting or a pull or push that has started keeps going in Activity.
+
 ## [0.1.7] - 2026-12-10
 
 ### Added

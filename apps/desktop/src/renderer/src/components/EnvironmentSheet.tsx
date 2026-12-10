@@ -19,6 +19,7 @@ import type { InstallListContext } from '../../../shared/wpe-install-list';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { capitalize } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { CertificateTrust, FtpTestResult } from './FtpParts';
 import type { FtpTestOutcome } from './FtpParts';
 import { HostKeyChanged, PasswordField, SftpTestResult } from './SftpParts';
@@ -453,7 +454,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   };
 
   return (
-    <Sheet onClose={requestClose} width={560} label={existing ? 'Edit environment' : 'Add environment'} className="relative">
+    <Sheet onClose={requestClose} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES.env} width={560} label={existing ? 'Edit environment' : 'Add environment'} className="relative">
       <div className="flex shrink-0 items-center gap-3 border-b border-sep px-5 py-3.5">
         <div className="min-w-0 flex-1">
           <div className="text-[15px] font-semibold">{existing ? `Edit ${capitalize(existing.name)}` : 'Add Environment'}</div>

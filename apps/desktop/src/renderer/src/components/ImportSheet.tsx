@@ -7,6 +7,7 @@ import { selectSite } from '../lib/actions';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { plural, relativeTime, tildify } from '../lib/format';
 import { setState, useStore } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { Badge, Button, Checkbox, CloseButton, cx, Sheet, SheetFooter, Spinner } from './ui';
 import { DEFAULT_SITES_ROOT } from '../../../shared/adopt';
 import { Banner } from './SyncSheet';
@@ -103,7 +104,7 @@ export function ImportSheet() {
   };
 
   return (
-    <Sheet onClose={close} width={900} label="Import from Local">
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES.import} width={900} label="Import from Local">
       <div className="flex shrink-0 items-start gap-3.5 border-b border-sep px-5 pt-4 pb-3.5">
         <div className="flex size-10 shrink-0 items-center justify-center rounded-[10px] bg-accent-soft text-accent">
           <Download className="size-5" strokeWidth={1.9} />

@@ -31,6 +31,7 @@ import { api, ApiError, errorMessage } from '../lib/api';
 import { PLAN_DEBOUNCE_MS, usePlanner } from '../lib/debounced-plan';
 import { capitalize, plural } from '../lib/format';
 import { setState, useStore } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { Field, readProgress, Section, StepList } from './SetupSheet';
 import type { Progress } from './SetupSheet';
 import { Banner, Endpoint } from './SyncSheet';
@@ -234,7 +235,7 @@ export function RuntimeSheet({ siteId, mode: initialMode }: { siteId: string; mo
   const Icon = MODE_ICONS[mode];
 
   return (
-    <Sheet onClose={close} width={720} label={`${title} · ${site.name}`}>
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES.runtime} width={720} label={`${title} · ${site.name}`}>
       <div className="relative shrink-0 border-b border-sep bg-accent-soft/40 px-5 pt-4 pb-4">
         <div className="flex items-center gap-3">
           <div className="flex size-9 shrink-0 items-center justify-center rounded-[9px] bg-accent text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]">

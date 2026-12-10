@@ -16,6 +16,7 @@ import { isNothingToDo, syncDirectionOf, syncProblem } from '../../../shared/syn
 import { ApiError, api, errorMessage } from '../lib/api';
 import { capitalize, clockTime, count, duration, plural, shortDate } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { ProblemBox } from './SftpParts';
 import { Button, CloseButton, cx, Segmented, Sheet, SheetFooter, Spinner } from './ui';
 
@@ -139,7 +140,7 @@ export function LogViewerSheet({ jobId, onClose }: { jobId: string; /** Over ano
   const phase = loadError ? 'error' : view === undefined ? 'loading' : view === null ? 'missing' : 'ready';
 
   return (
-    <Sheet onClose={close} width={820} label="Job Log">
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES['job-log']} width={820} label="Job Log">
       <div className="shrink-0 border-b border-sep px-5 pt-4 pb-3.5" data-job-log={phase}>
         <div className="flex items-center gap-3">
           <StatusTile header={header} />

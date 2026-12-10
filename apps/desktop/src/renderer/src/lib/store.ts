@@ -173,8 +173,9 @@ export interface State {
   /** Over `sheet`, which it never replaces (T112); it goes when `sheet` changes or closes. */
   overSheet?: OverSheet;
   /**
-   * The open sheet holds edits not saved yet (T100: the environment form sets it). Menu and tray commands
-   * that replace sheets (Settings…, Import from Local…, Check for Updates…) then leave it open.
+   * The open sheet holds edits not saved yet (T100: the environment form sets it) or work in progress (T124: the
+   * Pull/Push sheet from the start of its preview to its run). Menu and tray commands that replace sheets
+   * (Settings…, Import from Local…, Check for Updates…) then leave it open.
    */
   sheetUnsaved?: boolean;
   quickOpen: boolean;

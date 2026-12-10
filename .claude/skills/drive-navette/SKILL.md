@@ -146,7 +146,7 @@ pnpm --filter desktop exec playwright test -c e2e/playwright.config.ts --project
 ```
 
 - Not part of `pnpm -r test` (vitest only collects `test/**`). ESLint and typecheck cover `e2e/`.
-- `e2e/fixtures.ts`: each spec file gets one app instance on fresh scratch data (worker fixture, removed afterwards). Use `test` and `expect` from there, and call `resetUi(page)` to close sheets and the activity drawer.
+- `e2e/fixtures.ts`: each spec file gets one app instance on fresh scratch data (worker fixture, removed afterwards). Use `test` and `expect` from there, and call `resetUi(page)` to close sheets and the activity drawer. Sheets that hold work or typing ignore a click outside (T124: only read-only ones, `OUTSIDE_CLICK_CLOSES` in `src/renderer/src/lib/sheet-dismiss.ts`), and Pull/Push ignores Escape past its first screen: close those with `click button Close --exact` (resetUi does).
 - On failure, `window.png` and `error-context.md` (which holds an aria snapshot) are written to `<os tmp>/navette-e2e-results/`.
 - Write tests against roles and accessible names. Each test sets up the state it needs, so `-g` works.
 - Shared helpers (`e2e/lib/*.ts`) also run under plain `node` (type stripping). Use erasable TypeScript only (no parameter properties, enums or namespaces), and keep the `.ts` extension in relative imports.

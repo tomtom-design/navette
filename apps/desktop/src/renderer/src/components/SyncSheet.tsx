@@ -49,6 +49,7 @@ import {
 import type { EmptyPlanView, PublicUrlView, WarningLevel } from '../../../shared/sync-view';
 import { listedEmptyView } from '../../../shared/sync-safety';
 import { openActivity, openSetup } from '../lib/actions';
+import { OUTSIDE_CLICK_CLOSES, syncSheetClose } from '../lib/sheet-dismiss';
 import { api, ApiError, errorMessage } from '../lib/api';
 import { bytes, capitalize, count, hostOf, plural } from '../lib/format';
 import { localReadiness, StartThenPlan } from '../lib/start-then-plan';
@@ -187,6 +188,14 @@ export function SyncSheet({
   const ready = flow.phase === 'ready' ? flow.plan : undefined;
   const step: 'configure' | 'preview' =
     flow.phase === 'starting' || flow.phase === 'planning' || flow.phase === 'ready' || (flow.phase === 'error' && flow.stage === 'start') ? 'preview' : 'configure';
+  // T124: Escape closes the first screen only; while the sheet works, X and Back say what closing does.
+  const ways = syncSheetClose({ step, flow: flow.phase, running, direction });
+  // Menu commands that replace sheets (Settings…, Import from Local…) leave it open while it works, as an unsaved form.
+  useEffect(() => {
+    if (!ways.holdsWork) return;
+    setState({ sheetUnsaved: true });
+    return () => setState({ sheetUnsaved: false });
+  }, [ways.holdsWork]);
   const readiness = localReadiness(runtimeState, setupState);
   const cannotStart = readiness === 'cannot-start';
   const needsStart = !cannotStart && (readiness === 'needs-start' || (flow.phase === 'needs-start' && flow.cause === 'unreachable'));
@@ -270,7 +279,8 @@ export function SyncSheet({
     try {
       executedPlan.current = ready.id;
       const job = await api.sync.execute(ready.id, ready.requiresConfirmation ? { confirmation } : undefined);
-      close();
+      // Closed with X meanwhile: the run goes on in Activity, and a sheet opened since stays.
+      if (sheetOpen.current) close();
       openActivity(job.id);
     } catch (err) {
       executedPlan.current = undefined;
@@ -337,7 +347,7 @@ export function SyncSheet({
   const starting = flow.phase === 'starting' || !!startJob;
 
   return (
-    <Sheet onClose={close} width={720} label={`${capitalize(direction)} ${site.name}`}>
+    <Sheet onClose={() => ways.escape && close()} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES.sync} width={720} label={`${capitalize(direction)} ${site.name}`}>
       {/* Header: direction + route */}
       <div className={cx('relative shrink-0 border-b border-sep px-5 pt-4 pb-4', dangerous ? 'bg-red-soft/50' : direction === 'push' ? 'bg-orange-soft/40' : 'bg-accent-soft/40')}>
         <div className="flex items-center gap-3">
@@ -360,7 +370,7 @@ export function SyncSheet({
           <div className="min-w-0 flex-1 truncate text-[13px] text-fg-2">
             {direction === 'pull' ? 'Bring a remote copy into your Mac' : 'Send your local work to a server'} · <span className="text-fg">{site.name}</span>
           </div>
-          <CloseButton onClick={close} />
+          <CloseButton onClick={close} hint={ways.closeHint} />
         </div>
         <Route
           site={site}
@@ -645,7 +655,7 @@ export function SyncSheet({
           </>
         ) : (
           <>
-            <Button size="lg" onClick={() => flowCtl.reset()} disabled={running || urlSaving}>
+            <Button size="lg" onClick={() => flowCtl.reset()} disabled={running || urlSaving} title={ways.backHint}>
               Back
             </Button>
             {/* Wrapper: a disabled button shows no tooltip. */}

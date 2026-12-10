@@ -333,12 +333,20 @@ export function Sheet({
   width = 680,
   className,
   label,
+  dismissOnOutsideClick = false,
 }: {
+  /** Escape on the top sheet and, with `dismissOnOutsideClick`, a click outside it. Its own buttons close it themselves. */
   onClose: () => void;
   children: ReactNode;
   width?: number;
   className?: string;
   label: string;
+  /**
+   * A click on the dimmed window around the sheet closes it (T124). Off by default: a sheet that holds work (a plan,
+   * a running job) or typing closes only through its own buttons, and Escape where it allows; a read-only sheet
+   * (notes, a log, About) turns it on. Each sheet takes its value from OUTSIDE_CLICK_CLOSES (lib/sheet-dismiss.ts).
+   */
+  dismissOnOutsideClick?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const id = useId();
@@ -391,7 +399,7 @@ export function Sheet({
     <div
       className="anim-fade fixed inset-0 z-40 flex items-start justify-center bg-[var(--overlay)] pt-[46px]"
       inert={covered}
-      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+      onMouseDown={(e) => dismissOnOutsideClick && e.target === e.currentTarget && onClose()}
     >
       <div
         ref={ref}
@@ -436,8 +444,8 @@ export function SheetFooter({ children, left, top }: { children: ReactNode; left
 /**
  * A question over the sheet it belongs to, like a macOS alert sheet (T100: "Discard changes?"). Render it
  * inside a `Sheet` with `className="relative"`. The default button (`cancelLabel`, rightmost) has the focus,
- * so Return picks it, and Tab stays between the two buttons. The parent sheet's onClose (Escape, a click
- * outside) should call `onCancel` while it shows. The focus goes back where it was when it goes.
+ * so Return picks it, and Tab stays between the two buttons. The parent sheet's onClose (Escape, and a click
+ * outside where the sheet takes one) should call `onCancel` while it shows. The focus goes back where it was when it goes.
  */
 export function SheetAlert({
   title,
@@ -492,6 +500,7 @@ export function SheetAlert({
   );
 }
 
-export function CloseButton({ onClick }: { onClick: () => void }) {
-  return <IconButton icon={X} label="Close" onClick={onClick} />;
+/** `hint`: the tooltip when closing does more than close (T124: "Close and drop the preview…"); the name stays "Close". */
+export function CloseButton({ onClick, hint }: { onClick: () => void; hint?: string | undefined }) {
+  return <IconButton icon={X} label="Close" onClick={onClick} {...(hint ? { title: hint } : {})} />;
 }

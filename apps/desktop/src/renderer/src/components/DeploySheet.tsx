@@ -31,6 +31,7 @@ import { api, ApiError, errorMessage } from '../lib/api';
 import { capitalize, plural, tildify } from '../lib/format';
 import { activeJobForSite, setState, useStore } from '../lib/store';
 import type { State } from '../lib/store';
+import { OUTSIDE_CLICK_CLOSES } from '../lib/sheet-dismiss';
 import { ConfirmPhrase, phraseConfirmed } from './Confirmation';
 import { hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
 import { readProgress, StepList } from './SetupSheet';
@@ -163,7 +164,7 @@ export function DeploySheet({ siteId, envId }: { siteId: string; envId: string }
   };
 
   return (
-    <Sheet onClose={close} width={780} label={`Deploy ${noun} · ${site.name}`}>
+    <Sheet onClose={close} dismissOnOutsideClick={OUTSIDE_CLICK_CLOSES.deploy} width={780} label={`Deploy ${noun} · ${site.name}`}>
       <div className={cx('relative shrink-0 border-b border-sep px-5 pt-4 pb-4', prot ? 'bg-red-soft/50' : 'bg-accent-soft/40')}>
         <div className="flex items-center gap-3">
           <div className={cx('flex size-9 shrink-0 items-center justify-center rounded-[9px] text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]', prot ? 'bg-red-dot' : 'bg-accent')}>
