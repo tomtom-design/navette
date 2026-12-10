@@ -10,11 +10,12 @@
  * `<dataDir>/ftp_tls_pins.json`. Nothing is pinned implicitly (no trust on first use): "Trust This
  * Certificate…" pins the fingerprint main itself saw in a recent test or preview of this site (the renderer
  * sends the id main issued, never a host nor a fingerprint), and only with the explicit confirmation flag.
- * Plain FTP: only with `allowInsecureFtp`, never for a protected environment (FTP_INSECURE).
+ * Plain FTP: only with `allowInsecureFtp` (FTP_INSECURE without it), protected environments included since engine
+ * T120 (T121: the form confirms it first); a test's result then carries core's `securityWarnings`, validated here.
  */
 import path from 'node:path';
-import { createRedactor, FtpSecuritySchema, IdSchema, isEnvironmentProtected, isSecretRef, NavetteError, newId } from '@navette/core';
-import type { Environment, JobSnapshot, SerializedError, Site } from '@navette/core';
+import { createRedactor, FtpSecuritySchema, IdSchema, isEnvironmentProtected, isSecretRef, NavetteError, newId, SecurityWarningSchema } from '@navette/core';
+import type { Environment, JobSnapshot, SecurityWarning, SerializedError, Site } from '@navette/core';
 import { z } from 'zod';
 import {
   certificateDetailsOf,
@@ -116,6 +117,14 @@ export const FtpTrustTargetSchema = z.object({ testId: IdSchema }).strict();
 /** "Trust This Certificate" only with the explicit confirmation flag (the form asks first). */
 export const FtpTrustOptionsSchema = z.object({ confirmed: z.literal(true) }).strict();
 
+/** Core's `securityWarnings` (engine T120), as main passes them on: well-formed and not empty, else undefined. */
+const SecurityWarningsSchema = z.array(SecurityWarningSchema).min(1);
+
+export function securityWarningsOf(value: unknown): SecurityWarning[] | undefined {
+  const parsed = SecurityWarningsSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Rules of a stored FTP host
 // ---------------------------------------------------------------------------
@@ -134,8 +143,8 @@ type Place = Pick<FtpHost, 'user' | 'host' | 'port' | 'security'>;
 const samePlace = (a: Place, b: Place) => a.user === b.user && a.host === b.host && ftpPort(a) === ftpPort(b);
 
 /**
- * Throws when an FTP environment, as it would be stored, breaks a rule: plain FTP only when opted in and
- * never when protected, https public URL (insecure http only when explicitly allowed and never when
+ * Throws when an FTP environment, as it would be stored, breaks a rule: plain FTP only when opted in (protected
+ * or not, engine T120), https public URL (insecure http only when explicitly allowed and never when
  * protected), safe root, and a password reference that is the user's `op://` one or Navette's Keychain
  * item for exactly this user, host and port. `before`: the stored environment (an unchanged reference of
  * an unchanged host is kept, e.g. one the CLI set).
@@ -255,7 +264,15 @@ export class FtpEnvironments {
     if (snap.status !== 'succeeded' || job.result === undefined) throw this.testError(snap, job.id, site.id, draft.host, port, password);
     const r = job.result;
     const secret = connectionSecretOf(r.secret);
-    return { tls: r.tls, root: r.root, ...(secret ? { secret } : {}), jobId: job.id, ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
+    const securityWarnings = securityWarningsOf(r.securityWarnings);
+    return {
+      tls: r.tls,
+      root: r.root,
+      ...(secret ? { secret } : {}),
+      jobId: job.id,
+      ...(securityWarnings ? { securityWarnings } : {}),
+      ...(this.opts.kind === 'demo' ? { demo: true } : {}),
+    };
   }
 
   /**

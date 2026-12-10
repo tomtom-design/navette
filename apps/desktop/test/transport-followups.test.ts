@@ -257,8 +257,10 @@ describe('FTP_DATA_UNREACHABLE in plain words', () => {
   it('from core’s error: its details name the security (preview, sync, Activity, Test Connection)', () => {
     for (const security of ['ftps-explicit', 'plain'] as const) {
       const err = ser(ftpDataUnreachable('ftp.harbor.example', 50_123, security));
-      expect(ftpDataUnreachableDetailsOf(err)).toEqual({ host: 'ftp.harbor.example', port: 50_123, security });
-      const expected = ftpDataUnreachableProblem(security);
+      // Engine T120: under FTPS, core adds `hint: 'plain-ftp-possible'` (T121: the fix then suggests Plain FTP).
+      const hint = security === 'plain' ? undefined : ('plain-ftp-possible' as const);
+      expect(ftpDataUnreachableDetailsOf(err)).toEqual({ host: 'ftp.harbor.example', port: 50_123, security, ...(hint ? { hint } : {}) });
+      const expected = ftpDataUnreachableProblem(security, hint);
       expect(syncProblem(err.code, 'ftp', { details: err.details })).toEqual(expected);
       expect(syncProblem(err.code, 'sftp', { details: err.details })).toEqual(expected); // whatever host type the caller knows
       expect(ftpProblem(err.code, undefined, { details: err.details })).toEqual(expected);
@@ -657,7 +659,13 @@ describe('connection test errors keep every detail', () => {
   it('a job error carrying both keeps both too (rendererJobError)', () => {
     const err = ser(ftpDataUnreachable('ftp.harbor.example', 50_123, 'ftps-implicit'));
     const both = { ...err, details: { ...err.details, secret: { provider: 'keychain', value: 'ok' } } };
-    expect(rendererJobError(both as never, 'F', 'x').details).toEqual({ secret: { provider: 'keychain', value: 'ok' }, host: 'ftp.harbor.example', port: 50_123, security: 'ftps-implicit' });
+    expect(rendererJobError(both as never, 'F', 'x').details).toEqual({
+      secret: { provider: 'keychain', value: 'ok' },
+      host: 'ftp.harbor.example',
+      port: 50_123,
+      security: 'ftps-implicit',
+      hint: 'plain-ftp-possible', // engine T120 (T121)
+    });
     // Neither: no details.
     expect(rendererJobError({ code: 'FTP_AUTH_FAILED', message: 'm' } as never, 'F', 'x').details).toBeUndefined();
   });

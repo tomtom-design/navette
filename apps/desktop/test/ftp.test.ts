@@ -1,6 +1,6 @@
 /*
- * FTP environments (T54): form rules (FTPS by default, plain FTP only opted in and never protected, https
- * public URL, ports 21 / 990), the password never leaving main, Keychain items not orphaned, Test
+ * FTP environments (T54): form rules (FTPS by default, plain FTP only opted in, on a protected environment too
+ * since T121, https public URL, ports 21 / 990), the password never leaving main, Keychain items not orphaned, Test
  * Connection on the demo backend (TLS state, login, root), "Trust This Certificate…" behind its
  * confirmation flag with the fingerprint main saw (never one from the renderer), previews over FTP, error
  * mapping, and the real adapter over fakes (no connection, no `security`).
@@ -30,13 +30,14 @@ import {
   ftpPort,
   ftpProblem,
   ftpSecurityLabel,
+  plainFtpShown,
   shortDate,
   tlsReasonText,
 } from '../src/shared/ftp.js';
 import type { FtpDraft, FtpHost } from '../src/shared/ftp.js';
 import { isKeychainName } from '../src/shared/sftp.js';
 import { siteUrlOf, siteUrlPrefill } from '../src/shared/site-url.js';
-import { blockerText, bridgeLine, plainFtpLine, planWarnings, syncProblem } from '../src/shared/sync-view.js';
+import { blockerText, bridgeLine, planWarnings, syncProblem } from '../src/shared/sync-view.js';
 import { createTestService, siteInput } from './helpers.js';
 
 const PASSWORD = 'C0rrect-horse-lighthouse-9';
@@ -108,13 +109,14 @@ describe('shared FTP rules', () => {
     expect(ftpHostOf(undefined)).toBeUndefined();
   });
 
-  it('plain FTP only opted in and never protected; the SFTP rules for the rest', () => {
+  it('plain FTP only opted in, protected or not (T121); the SFTP rules for the rest', () => {
     const base = { host: HOST, user: 'keeper', root: '/public_html', publicUrl: 'https://lighthouse.example' };
     expect(ftpHostProblem(base, true)).toBeUndefined();
     expect(ftpHostProblem({ ...base, security: 'ftps-implicit' }, true)).toBeUndefined();
     expect(ftpHostProblem({ ...base, security: 'plain' }, false)).toMatch(/unencrypted: confirm it below, or choose FTPS/);
     expect(ftpHostProblem({ ...base, security: 'plain', allowInsecureFtp: true }, false)).toBeUndefined();
-    expect(ftpHostProblem({ ...base, security: 'plain', allowInsecureFtp: true }, true)).toMatch(/never allowed for a protected environment/);
+    expect(ftpHostProblem({ ...base, security: 'plain', allowInsecureFtp: true }, true)).toBeUndefined();
+    expect(ftpHostProblem({ ...base, security: 'plain' }, true)).toMatch(/unencrypted: confirm it below, or choose FTPS/);
     expect(ftpHostProblem({ ...base, publicUrl: 'http://lighthouse.example' }, false)).toMatch(/https:\/\/ public URL, or allow insecure HTTP/);
     expect(ftpHostProblem({ ...base, publicUrl: 'http://lighthouse.example', allowInsecureHttp: true }, true)).toMatch(/never allowed for a protected/);
     expect(ftpHostProblem({ ...base, root: '/srv/../etc' }, false)).toMatch(/“\.\.”/);
@@ -182,7 +184,7 @@ describe('FTP form validation (IPC + main)', () => {
     const t = await createTestService({ sites: sites() });
     const test = (d: FtpDraft) => t.service.environments.testFtp('site_acme', d);
     await rejectsWith(test(draft({ security: 'plain' })), 'FTP_INSECURE');
-    await rejectsWith(test(draft({ security: 'plain', allowInsecureFtp: true, protected: true })), 'FTP_INSECURE');
+    await rejectsWith(test(draft({ security: 'plain', protected: true })), 'FTP_INSECURE');
     await rejectsWith(test(draft({ publicUrl: 'http://lighthouse.example' })), 'FTP_INSECURE_HTTP');
     await rejectsWith(test(draft({ root: '/public_html/../../etc' })), 'FTP_UNSAFE_ROOT');
     expect((await test(draft({ security: 'plain', allowInsecureFtp: true }))).tls).toEqual({ security: 'plain', trust: 'none' });
@@ -201,8 +203,10 @@ describe('FTP form validation (IPC + main)', () => {
     expect(check(ftpEnv())).toBeUndefined();
     expect(check(ftpEnv({}, { security: 'plain' }))).toBe('FTP_INSECURE');
     expect(check(ftpEnv({}, { security: 'plain', allowInsecureFtp: true }))).toBeUndefined();
-    expect(check(ftpEnv({ name: 'production' }, { security: 'plain', allowInsecureFtp: true }))).toBe('FTP_INSECURE'); // protected by default
-    expect(check(ftpEnv({ protected: true }, { security: 'plain', allowInsecureFtp: true }))).toBe('FTP_INSECURE');
+    // T121: protected environments too, once opted in (production is protected by default).
+    expect(check(ftpEnv({ name: 'production' }, { security: 'plain', allowInsecureFtp: true }))).toBeUndefined();
+    expect(check(ftpEnv({ protected: true }, { security: 'plain', allowInsecureFtp: true }))).toBeUndefined();
+    expect(check(ftpEnv({ protected: true }, { security: 'plain' }))).toBe('FTP_INSECURE');
     expect(check(ftpEnv({}, { publicUrl: 'http://lighthouse.example' }))).toBe('FTP_INSECURE_HTTP');
     expect(check(ftpEnv({}, { root: '/a/../b' }))).toBe('FTP_UNSAFE_ROOT');
     // Navette's Keychain item for exactly this user, host and port (990 by default for implicit FTPS).
@@ -420,11 +424,11 @@ describe('stored FTP environments', () => {
     expect(JSON.stringify(await t.registry.listSites())).not.toContain(PASSWORD);
   });
 
-  it('refuses plain FTP on a protected environment, and Protection turned on over plain FTP', async () => {
+  it('plain FTP on a protected environment once opted in (T121), and Protection turned on over plain FTP', async () => {
     const t = await createTestService({ sites: sites([ftpEnv({}, { security: 'plain', allowInsecureFtp: true })]) });
-    await rejectsWith(t.service.sites.update('site_acme', { addEnvironments: [{ name: 'production', host: ftpHost({ security: 'plain', allowInsecureFtp: true }) }] }), 'FTP_INSECURE');
-    await rejectsWith(t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_ftp', patch: { protected: true } }] }), 'FTP_INSECURE');
-    expect((await t.registry.getSite('site_acme'))!.environments).toHaveLength(1);
+    await t.service.sites.update('site_acme', { addEnvironments: [{ name: 'production', host: ftpHost({ security: 'plain', allowInsecureFtp: true }) }] });
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_ftp', patch: { protected: true } }] });
+    expect((await t.registry.getSite('site_acme'))!.environments).toHaveLength(2);
   });
 
   it('previews: an untrusted certificate fails with its details and a trust id; after trusting, the bridge note and the plain-FTP line', async () => {
@@ -438,8 +442,9 @@ describe('stored FTP environments', () => {
     const plan = await t.service.sync.plan(req);
     expect(plan.transport.kind).toBe('ftp');
     expect(bridgeLine(plan)).toMatch(/temporary PHP file .* always deletes/);
-    expect(plainFtpLine(ftpEnv())).toBeUndefined();
-    expect(plainFtpLine(ftpEnv({}, { security: 'plain', allowInsecureFtp: true }))).toMatch(/^Plain FTP: the password and files travel unencrypted/);
+    // The red "FTP (not encrypted)" line (T121): core's securityWarnings where the plan has some, else the environment.
+    expect(plainFtpShown(plan, ftpEnv())).toBe(false);
+    expect(plainFtpShown(plan, ftpEnv({}, { security: 'plain', allowInsecureFtp: true }))).toBe(true);
   });
 });
 
@@ -553,7 +558,10 @@ describe('real adapter (fakes: no connection, no `security`)', () => {
     const host: FtpTestHost = { type: 'ftp', host: 'ftp.lighthouse.invalid', user: 'keeper', root: '/public_html', publicUrl: 'https://lighthouse.example' };
     await rejectsWith(real.test({ ...host, root: '/a/../etc' }, opts), 'FTP_UNSAFE_ROOT');
     await rejectsWith(real.test({ ...host, publicUrl: 'http://lighthouse.example' }, opts), 'FTP_INSECURE_HTTP');
-    await rejectsWith(real.test({ ...host, security: 'plain', allowInsecureFtp: true }, { ...opts, protected: true }), 'FTP_INSECURE');
+    // Engine T120: plain FTP needs the host's opt-in, protected or not; with it, a protected environment gets past the
+    // rules too (then fails here for want of a password: nothing is contacted).
+    await rejectsWith(real.test({ ...host, security: 'plain' }, { ...opts, protected: true }), 'FTP_INSECURE');
+    await rejectsWith(real.test({ ...host, security: 'plain', allowInsecureFtp: true }, { ...opts, protected: true }), 'SECRET_REF_INVALID');
     await rejectsWith(real.test(host, opts), 'SECRET_REF_INVALID');
   });
 });

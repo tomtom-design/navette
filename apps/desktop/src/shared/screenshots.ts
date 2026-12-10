@@ -185,6 +185,12 @@ export const SCREENSHOT_SCENES = [
   'sync-name-collision-actions',
   'sync-keep-newest',
   'sync-ignore-list',
+  // Plain FTP on a protected environment (T121, engine T120): an FTP staging being added on Studio Pivot, Protection
+  // on, then Plain FTP chosen: "Use plain FTP for this protected environment?" (Use Plain FTP / Cancel); then a push
+  // preview to Studio Pivot's protected plain-FTP environment (added by the scene, removed before any other scene),
+  // "FTP (not encrypted)" in red above its typed confirmation.
+  'env-ftp-plain-protected',
+  'sync-plain-ftp',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

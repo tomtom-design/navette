@@ -117,7 +117,7 @@ import { wantsWpeSuggestions } from '../../shared/wpe-suggest.js';
 import type { WpeSuggestStatus } from '../../shared/wpe-suggest.js';
 import { assertNoEnvironments, selectedImportItems, suggestedEnvironments } from './wpe-suggest.js';
 import { assertSftpEnvironment, navetteSftpAccounts, rendererJobError, SftpEnvironments, storedEnvironments } from './sftp.js';
-import { assertFtpEnvironment, FtpEnvironments, navetteFtpAccounts } from './ftp.js';
+import { assertFtpEnvironment, FtpEnvironments, navetteFtpAccounts, securityWarningsOf } from './ftp.js';
 import { jobLogsService, JobLogStore } from './job-logs.js';
 import { redactingRepoSecrets, repoUrlSecrets, templateView, TemplatesService, usableExtraPath } from './templates.js';
 import { formatCommandLine, TEMPLATE_JOB_KIND, templateSteps } from '../../shared/templates.js';
@@ -290,9 +290,15 @@ function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
             ...(d.conclusion !== undefined ? { conclusion: d.conclusion } : {}),
           },
         }
-      : { scope: { files: !!h.files, db: !!h.db }, ...skippedOf(h) }),
+      : { scope: { files: !!h.files, db: !!h.db }, ...skippedOf(h), ...securityWarningsOfEntry(h) }),
     ...(h.jobId ? { jobId: h.jobId } : {}),
   };
+}
+
+/** A pull or push over plain FTP (engine T120, failed ones too): core's warnings, for the row's red line (T121). */
+function securityWarningsOfEntry(h: SyncHistoryEntry): Pick<SyncHistoryItem, 'securityWarnings'> {
+  const securityWarnings = securityWarningsOf(h.securityWarnings);
+  return securityWarnings ? { securityWarnings } : {};
 }
 
 /**

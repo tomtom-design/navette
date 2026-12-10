@@ -52,6 +52,7 @@ import type { IgnoreEntryView } from '../../../shared/ignore-list.js';
 import { redactedBridgePath } from '../../../shared/sync-view.js';
 import type { SyncBackend, SyncPlanInput } from '../backends.js';
 import { demoFileChanges, demoTables, int, rng } from './fixtures.js';
+import { plainFtpWarnings } from './ftp.js';
 import type { DemoTable } from './fixtures.js';
 import { sleep } from './sleep.js';
 
@@ -169,7 +170,9 @@ export interface DemoSyncOptions {
 /**
  * Fake sync engine: returns core's SyncPlan / SyncResult / SyncHistoryEntry (built with core's own
  * filter, search-replace and DB-plan helpers) and streams rsync / WP-CLI-like output.
- * Never connects anywhere and writes no file of its own; history is kept in memory. Like core (T56), a
+ * Never connects anywhere and writes no file of its own; history is kept in memory. Like core (engine T120), a
+ * plain-FTP environment's plan, result and history entry (failed ones too) carry `securityWarnings`, and each plan
+ * and sync job logs PLAIN_FTP_WARNING once (WARN). Like core (T56), a
  * successful run stores its (fictional) remote home as the URL of an environment without one, in the
  * registry the service hands in, so the card can show "Read from the server". Never in the user's
  * real data dir (a demo launch on it must not put a fictional URL on a real environment).
@@ -277,7 +280,7 @@ export class DemoSync implements SyncBackend {
       const bridged = env.host.type === 'sftp' || env.host.type === 'ftp';
       if (bridged) ctx.info(`Connecting to ${endpoint}`);
       ctx.log('info', bridged ? `connect ${label} (demo)` : `ssh -o BatchMode=yes ${label} (demo)`, { stream: 'system' });
-      // Core's FtpTransport warns once per job on a plain FTP host.
+      // Core warns once per plan job on a plain FTP host (engine T120: also on a session already connected).
       if (env.host.type === 'ftp' && env.host.security === 'plain') ctx.warn(PLAIN_FTP_WARNING);
       await d(350);
       // Core deletes the bridges an earlier run left on this server at any successful connection (T108 item 6).
@@ -458,6 +461,9 @@ export class DemoSync implements SyncBackend {
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
     if (detectedPublicUrl) plan.detectedPublicUrl = detectedPublicUrl;
+    // Engine T120: push and pull, any environment; not repeated in `warnings`.
+    const { securityWarnings } = plainFtpWarnings(env.host);
+    if (securityWarnings) plan.securityWarnings = securityWarnings;
     const wpeApi = planWpeApi(direction, env, input.wpeApi?.client);
     if (wpeApi) plan.wpeApi = wpeApi;
     if (files) plan.files = files;
@@ -472,6 +478,9 @@ export class DemoSync implements SyncBackend {
   }
 
   async execute(plan: SyncPlan, ctx: JobContext): Promise<SyncResult & { demo: true }> {
+    // Engine T120: one WARN per sync job over plain FTP; the plan's securityWarnings go on the result and the history.
+    const securityWarnings = plan.securityWarnings;
+    if (securityWarnings) ctx.warn(PLAIN_FTP_WARNING);
     const registry = this.registries.get(plan.id);
     this.registries.delete(plan.id);
     // Like core: refused before any step, backup or flush, and no history entry.
@@ -499,6 +508,7 @@ export class DemoSync implements SyncBackend {
         ...(plan.db ? { db: { mode: plan.db.mode, tables: plan.db.tables.filter((t) => t.included).length } } : {}),
         backups: [],
         warnings: [],
+        ...(securityWarnings ? { securityWarnings } : {}),
         ...extra,
       };
       const list = this.historyBySite.get(plan.site.id) ?? [];
@@ -511,6 +521,7 @@ export class DemoSync implements SyncBackend {
       const scratch = registry && !isPathInside(registry.dataDir, this.realDataDir) ? registry : undefined;
       const stored = await storeEnvUrl(plan, scratch, ctx, result.warnings);
       if (stored) result.storedEnvUrl = stored;
+      if (securityWarnings) result.securityWarnings = securityWarnings;
       record('succeeded', { backups: result.backups, warnings: result.warnings, ...(result.skipped ? { skipped: result.skipped } : {}) });
       return result;
     } catch (err) {

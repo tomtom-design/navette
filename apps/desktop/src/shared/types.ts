@@ -12,6 +12,7 @@ import type {
   LocalImportPlan,
   RuntimeHealth,
   RuntimeSiteStatus,
+  SecurityWarning,
   SerializedError,
   Site,
   SshIdentitySettings,
@@ -307,6 +308,8 @@ export interface SyncHistoryItem {
    * showed, one group per reason, from core's structured `skipped` (T110), else the "Skipped …" warnings of older entries (T81, shared/sync-safety.ts). Absent: none.
    */
   skipped?: SkippedGroup[];
+  /** Core's (engine T120) on a pull or push over plain FTP, failed ones included: the row's red "FTP (not encrypted)" line (T121). */
+  securityWarnings?: SecurityWarning[];
   jobId?: string;
   /** `deploy`: a Navette git deploy (its `direction` stays 'push'); absent: a pull or push. */
   kind?: 'deploy';

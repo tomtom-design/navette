@@ -1,7 +1,7 @@
-import { CircleAlert, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
-import { certName, ftpProblem, PLAIN_FTP_WARNING, shortDate, tlsReasonText } from '../../../shared/ftp';
+import { certName, ftpProblem, hasPlainFtpWarning, PLAIN_FTP_LABEL, PLAIN_FTP_RISK, shortDate, tlsReasonText } from '../../../shared/ftp';
 import type { FtpCertificateDetails, FtpTestView } from '../../../shared/ftp';
 import type { SftpSecretMode } from '../../../shared/sftp';
 import { ApiError, api, errorMessage } from '../lib/api';
@@ -186,7 +186,7 @@ export function FtpTestResult({
         was written on the server.
       </Line>
       <SecretStatus secret={r.secret} />
-      {tls.trust === 'none' ? (
+      {tls.trust === 'none' || hasPlainFtpWarning(r) ? (
         <Line warn>
           <span data-ftp-tls="none">Not encrypted (plain FTP): the password and files travel in the clear.</span>
         </Line>
@@ -234,12 +234,18 @@ function Fingerprint({ value }: { value: string }) {
   );
 }
 
-/** The plain-FTP warning on a preview: one line, warning tone. */
+/**
+ * "FTP (not encrypted)" in red (T121): a preview, the typed confirmation of a push to a protected environment, a
+ * finished sync in Activity. Shown from core's `securityWarnings` where there are some, else from the environment
+ * (plainFtpShown).
+ */
 export function PlainFtpLine({ className }: { className?: string }) {
   return (
-    <div className={cx('flex items-center gap-2 rounded-[8px] bg-orange-soft/60 px-3 py-2 text-[12px]', className)} data-plain-ftp>
-      <CircleAlert className="size-3.5 shrink-0 text-orange" strokeWidth={2.2} />
-      <span className="min-w-0 flex-1">{PLAIN_FTP_WARNING}</span>
+    <div className={cx('flex items-center gap-2 rounded-[8px] bg-red-soft px-3 py-2 text-[12px]', className)} role="note" data-plain-ftp>
+      <ShieldOff className="size-3.5 shrink-0 text-red" strokeWidth={2.2} />
+      <span className="min-w-0 flex-1 text-fg">
+        <span className="font-semibold text-red">{PLAIN_FTP_LABEL}</span> {PLAIN_FTP_RISK}
+      </span>
     </div>
   );
 }

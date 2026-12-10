@@ -1,8 +1,9 @@
 /*
  * The Add / Edit Environment form (T100), pure (safe in every bundle): whether its draft differs from
  * the values the sheet opened with (closing it then asks "Discard changes?"), what a close request does
- * while a save is in flight (T117), which Test Connection result is still the form's (T117), and the port
- * a host type or FTPS switch leaves in the port field.
+ * while a save is in flight (T117), which Test Connection result is still the form's (T117), the port
+ * a host type or FTPS switch leaves in the port field, and when plain FTP on a protected environment asks
+ * first (T121).
  */
 import { ftpDefaultPort } from './ftp.js';
 import type { FtpSecurity } from './ftp.js';
@@ -100,4 +101,50 @@ export function portAfterSwitch(port: string, from: PortChoice, to: PortChoice):
   if (port !== '' && (previous === undefined || Number(port) !== previous)) return port;
   const next = defaultPortOf(to.type, to.security);
   return port === '' || next === undefined ? '' : String(next);
+}
+
+// ---------------------------------------------------------------------------
+// Plain FTP on a protected environment (T121, engine T120)
+// ---------------------------------------------------------------------------
+
+/** The fields plain FTP's opt-in depends on. `allowPlain`: the opt-in (`allowInsecureFtp` once saved). */
+export interface PlainFtpFields {
+  type: EnvHostType;
+  security: FtpSecurity;
+  port: string;
+  allowPlain: boolean;
+  protected: boolean;
+}
+
+export type PlainFtpChange = { security: FtpSecurity } | { protected: boolean } | { type: EnvHostType } | { allowPlain: boolean };
+
+const plainOnProtected = (f: PlainFtpFields) => f.type === 'ftp' && f.security === 'plain' && f.protected;
+
+/**
+ * The fields after a Security, Protection, host type or opt-in change, and `ask`: the fields as they were, when the
+ * change needs the confirmation (PLAIN_FTP_CONFIRM). "Use Plain FTP" then turns the opt-in on; Cancel puts `ask` back.
+ *  - It asks when plain FTP would go on a protected environment: Plain FTP chosen there, its opt-in ticked there,
+ *    Protection turned on with Plain FTP selected. While it asks, the opt-in is off (nothing can be saved).
+ *  - Switching away from plain FTP (another security, another host type) clears the opt-in, so coming back to it
+ *    on a protected environment asks again.
+ *  - A security or host type switch moves a default port along (portAfterSwitch).
+ */
+export function plainFtpChange(f: PlainFtpFields, change: PlainFtpChange): { next: PlainFtpFields; ask?: PlainFtpFields } {
+  if ('security' in change) {
+    if (change.security === f.security) return { next: f };
+    const next = { ...f, security: change.security, port: portAfterSwitch(f.port, f, { type: f.type, security: change.security }) };
+    if (change.security !== 'plain') return { next: { ...next, allowPlain: false } };
+    return plainOnProtected(next) ? { next: { ...next, allowPlain: false }, ask: f } : { next };
+  }
+  if ('type' in change) {
+    if (change.type === f.type) return { next: f };
+    const next = { ...f, type: change.type, port: portAfterSwitch(f.port, f, { type: change.type, security: f.security }) };
+    return { next: change.type === 'ftp' ? next : { ...next, allowPlain: false } };
+  }
+  if ('protected' in change) {
+    const next = { ...f, protected: change.protected };
+    return change.protected && !f.protected && plainOnProtected(next) ? { next: { ...next, allowPlain: false }, ask: f } : { next };
+  }
+  if (change.allowPlain && !f.allowPlain && plainOnProtected(f)) return { next: f, ask: f };
+  return { next: { ...f, allowPlain: change.allowPlain } };
 }

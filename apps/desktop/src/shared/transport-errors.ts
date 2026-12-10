@@ -1,7 +1,8 @@
 /*
  * T109 (CONTRACTS.md#ftp-real-host-followups): two transport errors of engine T108/T111 in plain words.
- *  - FTP_DATA_UNREACHABLE { host, port, security }: the login worked but no passive data connection opened
- *    (usually the host's firewall).
+ *  - FTP_DATA_UNREACHABLE { host, port, security, hint? }: the login worked but no passive data connection opened
+ *    (usually the host's firewall). Engine T120: under FTPS, `hint: 'plain-ftp-possible'` (T121: the fix then
+ *    suggests Plain FTP; nothing ever falls back to it by itself).
  *  - SYNC_STEP_TIMEOUT { step, seconds, endpoint }: a named plan/sync step hung past its own timeout, on any
  *    transport (SSH, WP Engine, SFTP, FTP). Since T111 a WP Engine backup point that never finishes is this
  *    code with step `wpe-backup-point` (older history entries and logs may still say WPE_BACKUP_TIMEOUT).
@@ -30,15 +31,26 @@ type ErrorLike = { code?: string | undefined; message?: string | undefined; deta
 // FTP_DATA_UNREACHABLE
 // ---------------------------------------------------------------------------
 
+/** Core's FTP_DATA_UNREACHABLE hint under FTPS (engine T120): another client may connect with plain FTP. */
+export const PLAIN_FTP_POSSIBLE = 'plain-ftp-possible' as const;
+
+/** T121: the sentence the hint adds to the fix. */
+export const FTP_PLAIN_POSSIBLE_HINT = 'If another FTP client only connects without encryption, choose Plain FTP.';
+
 export interface FtpDataUnreachableDetails {
   host: string;
   port: number;
   security: FtpSecurity;
+  /** Under FTPS only (engine T120). */
+  hint?: typeof PLAIN_FTP_POSSIBLE;
 }
 
 const SECURITIES: ReadonlySet<string> = new Set<FtpSecurity>(['ftps-explicit', 'ftps-implicit', 'plain']);
 
-/** Core's `{ host, port, security }` of an FTP_DATA_UNREACHABLE; undefined for any other error or bad details. */
+/**
+ * Core's `{ host, port, security, hint? }` of an FTP_DATA_UNREACHABLE; undefined for any other error or bad details.
+ * The hint is kept only as core sends it (under FTPS, its one value).
+ */
 export function ftpDataUnreachableDetailsOf(err: ErrorLike): FtpDataUnreachableDetails | undefined {
   if (err?.code !== FTP_DATA_UNREACHABLE) return undefined;
   const d = err.details;
@@ -48,18 +60,21 @@ export function ftpDataUnreachableDetailsOf(err: ErrorLike): FtpDataUnreachableD
   if (typeof host !== 'string' || !host || host.length > 255) return undefined;
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65_535) return undefined;
   if (typeof security !== 'string' || !SECURITIES.has(security)) return undefined;
-  return { host, port, security: security as FtpSecurity };
+  const hint = d?.hint === PLAIN_FTP_POSSIBLE && security !== 'plain' ? { hint: PLAIN_FTP_POSSIBLE } : {};
+  return { host, port, security: security as FtpSecurity, ...hint };
 }
 
 /**
  * FTP_DATA_UNREACHABLE in plain words. `security`: core's details, else the environment's (or the form's) choice;
- * plain FTP drops "encrypted", and an unknown one says only "FTP".
+ * plain FTP drops "encrypted", and an unknown one says only "FTP". `hint` (core's, under FTPS): Plain FTP suggested.
  */
-export function ftpDataUnreachableProblem(security: FtpSecurity | undefined): SftpProblem {
-  const over = security === 'ftps-explicit' || security === 'ftps-implicit' ? 'encrypted FTP' : 'FTP';
+export function ftpDataUnreachableProblem(security: FtpSecurity | undefined, hint?: string): SftpProblem {
+  const encrypted = security === 'ftps-explicit' || security === 'ftps-implicit';
+  const over = encrypted ? 'encrypted FTP' : 'FTP';
+  const plainPossible = encrypted && hint === PLAIN_FTP_POSSIBLE ? ` ${FTP_PLAIN_POSSIBLE_HINT}` : '';
   return {
     title: 'The server accepted the login but its transfer ports can’t be reached',
-    fix: `This is usually the host’s firewall: ask them to open the passive port range for ${over}, or to give you SFTP.`,
+    fix: `This is usually the host’s firewall: ask them to open the passive port range for ${over}, or to give you SFTP.${plainPossible}`,
     // Core's message says the same.
     replacesMessage: true,
   };
@@ -240,7 +255,7 @@ export function wpeBackupTimeoutProblem(): SftpProblem {
 
 /**
  * The details of these errors main passes on to the renderer (rendererJobError, the connection tests) and saves in job
- * logs, validated: `{ host, port, security }`, `{ step, seconds, endpoint, … }` or `{ importStarted, backup? }`;
+ * logs, validated: `{ host, port, security, hint? }`, `{ step, seconds, endpoint, … }` or `{ importStarted, backup? }`;
  * undefined for any other error.
  */
 export function transportErrorDetails(err: ErrorLike): FtpDataUnreachableDetails | StepTimeoutDetails | DbImportInterruptedDetails | undefined {

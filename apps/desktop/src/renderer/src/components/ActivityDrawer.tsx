@@ -1,7 +1,7 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, Ban, Check, CircleDashed, Copy, FileText, Inbox, Loader2, MinusCircle, X, XCircle } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { certificateDetailsOf } from '../../../shared/ftp';
+import { certificateDetailsOf, plainFtpShown } from '../../../shared/ftp';
 import { isListedSavedLog } from '../../../shared/job-logs';
 import type { JobLogHeader } from '../../../shared/job-logs';
 import { OP_ACCOUNT_REQUIRED, opAccountsOf } from '../../../shared/op-ref';
@@ -14,7 +14,7 @@ import { openJobLog } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { bytes, clockTime, duration, relativeTime } from '../lib/format';
 import { addJobEvents, isActive, isBackgroundJob, jobSummary, setState, toast, useStore } from '../lib/store';
-import { CertificateTrust } from './FtpParts';
+import { CertificateTrust, PlainFtpLine } from './FtpParts';
 import { EnvOpAccountChoice, HostKeyChanged, ProblemBox } from './SftpParts';
 import { hasProblemDetails, SkippedChanges, SyncProblemDetails } from './SyncSafetyParts';
 import { Button, cx, IconButton, Segmented } from './ui';
@@ -325,6 +325,8 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   const previewAgainDirection = job.status === 'failed' && isPlanOutOfDate(job.error?.code) ? syncDirectionOf(job.kind) : undefined;
   // A finished pull or push that left changes out because they were not what the preview showed (T81; core's structured list since T110).
   const skipped = useMemo(() => (job.status === 'succeeded' && job.kind.startsWith('sync.') && isSyncResult(job.result) ? syncSkippedGroups(job.result) : []), [job]);
+  // T121: a preview, pull or push over plain FTP: its result's securityWarnings, else the environment's settings.
+  const plainFtp = job.kind.startsWith('sync.') && plainFtpShown(job.result, env);
 
   return (
     <>
@@ -390,6 +392,7 @@ function JobDetail({ job }: { job: JobSnapshot }) {
         )
       )}
       {skipped.length > 0 && <SkippedChanges className="mx-4 mb-2 shrink-0" groups={skipped} />}
+      {plainFtp && <PlainFtpLine className="mx-4 mb-2 shrink-0" />}
       {steps.length > 0 && (
         <div className="flex shrink-0 flex-wrap gap-1.5 px-4 pb-2">
           {steps.map((s, i) => (

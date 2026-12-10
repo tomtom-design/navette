@@ -2,9 +2,9 @@ import { ChevronDown, ChevronRight, GitBranch, Lock, Plus, Trash2 } from 'lucide
 import { useEffect, useMemo, useState } from 'react';
 import { candidatesFor, codeDeployOf, codeDeployProblem, codeLabel, draftOf, sameCodeDeploy } from '../../../shared/deploy';
 import type { CodeDeployCandidate, CodeDeployDetection, CodeDeployDraft } from '../../../shared/deploy';
-import { envCloseAction, envFormDirty, portAfterSwitch, testRuns } from '../../../shared/env-form';
-import type { EnvFormDraft } from '../../../shared/env-form';
-import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem } from '../../../shared/ftp';
+import { envCloseAction, envFormDirty, plainFtpChange, testRuns } from '../../../shared/env-form';
+import type { EnvFormDraft, PlainFtpChange, PlainFtpFields } from '../../../shared/env-form';
+import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem, PLAIN_FTP_CONFIRM } from '../../../shared/ftp';
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
 import { testJobIdOf } from '../../../shared/job-logs';
 import { connectionSecretOf, OP_ACCOUNT_REQUIRED, opAccountsOf, withOpAccount } from '../../../shared/op-ref';
@@ -90,6 +90,8 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   /** FTP: FTPS (explicit) unless the environment says otherwise; plain FTP only with its explicit opt-in. */
   const [security, setSecurity] = useState<FtpSecurity>(savedFtp?.security ?? 'ftps-explicit');
   const [allowPlain, setAllowPlain] = useState(savedFtp?.security === 'plain' && savedFtp.allowInsecureFtp === true);
+  /** T121: "Use plain FTP for this protected environment?" is open; the fields its Cancel puts back. */
+  const [plainAsk, setPlainAsk] = useState<PlainFtpFields>();
   const [ftpOutcome, setFtpOutcome] = useState<FtpTestOutcome>({ kind: 'idle' });
   /** `ssh.identity` as set on the environment (undefined: the host type's default). */
   const [identity, setIdentity] = useState<SshIdentityMode | undefined>(h?.type === 'wpengine' || h?.type === 'ssh' ? h.ssh?.identity : undefined);
@@ -124,8 +126,8 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const insecureUrl = isInsecurePublicUrl(publicUrl);
   /** Insecure HTTP only for an unprotected environment whose public URL needs it (main enforces it too). */
   const insecureAllowed = !prot && insecureUrl && allowInsecure;
-  /** Plain FTP only opted in, for an unprotected environment (main enforces it too: FTP_INSECURE). */
-  const plainAllowed = security === 'plain' && allowPlain && !prot;
+  /** Plain FTP only opted in, protected or not (T121: a protected one confirms it first; main and core refuse it otherwise: FTP_INSECURE). */
+  const plainAllowed = security === 'plain' && allowPlain;
   const remoteProblems = useMemo(() => {
     if (type !== 'sftp' && type !== 'ftp') return [];
     const fields = { host, port: portNum, user, root, publicUrl, allowInsecureHttp: insecureAllowed };
@@ -180,8 +182,38 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const dirty = envFormDirty(initialDraft, formDraft);
   /** "Discard changes?" over the sheet (Escape, a click outside, Cancel or the close button on a dirty form). */
   const [discardPrompt, setDiscardPrompt] = useState(false);
+  /**
+   * Security, Protection, host type or the plain-FTP opt-in (T121): plain FTP on a protected environment opens
+   * "Use plain FTP…?" first (plainFtpChange); Use Plain FTP turns the opt-in on, Cancel puts the fields back.
+   */
+  const setPlainFields = (f: PlainFtpFields) => {
+    setType(f.type);
+    setSecurity(f.security);
+    setPort(f.port);
+    setAllowPlain(f.allowPlain);
+    setProt(f.protected);
+  };
+  const applyPlain = (change: PlainFtpChange) => {
+    const { next, ask } = plainFtpChange({ type, security, port, allowPlain, protected: prot }, change);
+    setPlainFields(next);
+    if (ask) setPlainAsk(ask);
+  };
+  const confirmPlain = () => {
+    setAllowPlain(true);
+    setPlainAsk(undefined);
+  };
+  const cancelPlain = () => {
+    if (plainAsk) setPlainFields(plainAsk);
+    setPlainAsk(undefined);
+  };
+
   /** Nothing while a save is in flight (T117): it closes the sheet itself, or shows its error. */
   const requestClose = () => {
+    // "Use plain FTP…?" open: Escape answers Cancel (SheetAlert's rule; a click outside never closes this sheet, T124).
+    if (plainAsk) {
+      cancelPlain();
+      return;
+    }
     const action = envCloseAction({ saving, discardPrompt, dirty });
     if (action === 'keep-editing') setDiscardPrompt(false);
     else if (action === 'ask') setDiscardPrompt(true);
@@ -317,17 +349,11 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
     }
   };
 
-  /** FTPS choice; a port left at the previous choice's default follows the new one (21 ↔ 990). */
-  const changeSecurity = (next: FtpSecurity) => {
-    setPort(portAfterSwitch(port, { type, security }, { type, security: next }));
-    setSecurity(next);
-  };
+  /** FTPS choice; a port left at the previous choice's default follows the new one (21 ↔ 990). Plain FTP: see applyPlain. */
+  const changeSecurity = (next: FtpSecurity) => applyPlain({ security: next });
 
   /** Host type; an empty port or one at the previous type's default follows the new type (a custom port stays). */
-  const changeType = (next: HostType) => {
-    setPort(portAfterSwitch(port, { type, security }, { type: next, security }));
-    setType(next);
-  };
+  const changeType = (next: HostType) => applyPlain({ type: next });
 
   const chooseRoot = (path: string) => {
     setRoot(path);
@@ -403,7 +429,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
           ...p,
           publicUrl,
           security,
-          // Plain FTP only with its opt-in, never protected (main and core refuse it too: FTP_INSECURE).
+          // Plain FTP only with its opt-in, confirmed on a protected environment (main and core refuse it otherwise: FTP_INSECURE).
           ...(plainAllowed ? { allowInsecureFtp: true } : {}),
           ...(insecureAllowed ? { allowInsecureHttp: true } : {}),
           secretRef: secretRef ?? '',
@@ -412,8 +438,8 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   };
 
   const save = async () => {
-    // Not while "Discard changes?" asks (a Discard would close the sheet while the save completes), nor twice.
-    if (problems.length || saving || discardPrompt) return;
+    // Not while "Discard changes?" or "Use plain FTP…?" asks (a Discard would close the sheet while the save completes), nor twice.
+    if (problems.length || saving || discardPrompt || plainAsk) return;
     setSaving(true);
     setError(undefined);
     const codeDeploy = codeOn ? codeDeployOf(code) : undefined;
@@ -476,7 +502,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
               onChange={(v) => {
                 setNameChoice(v);
                 setNameTouched(true);
-                if (!existing) setProt(v === 'production');
+                if (!existing) applyPlain({ protected: v === 'production' });
               }}
               options={[...NAMES.map((n) => ({ value: n, label: capitalize(n), disabled: taken.has(n) })), { value: 'custom', label: 'Other' }]}
             />
@@ -519,7 +545,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
                 setWpeRefs({ ...(fill.wpeSiteId ? { wpeSiteId: fill.wpeSiteId } : {}), ...(fill.wpeAccountId ? { wpeAccountId: fill.wpeAccountId } : {}) });
                 if (fill.name) {
                   setNameChoice(fill.name);
-                  if (!existing) setProt(fill.name === 'production');
+                  if (!existing) applyPlain({ protected: fill.name === 'production' });
                 }
                 if (fill.url) {
                   setUrl(fill.url.value);
@@ -551,32 +577,29 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
               </div>
             </FormRow>
             {type === 'ftp' && (
-              <FormRow label="Security" hint={securityHint(security, prot)}>
+              <FormRow label="Security" hint={securityHint(security)}>
                 <Segmented<FtpSecurity>
                   value={security}
                   onChange={changeSecurity}
                   options={[
                     { value: 'ftps-explicit', label: 'FTPS (TLS)' },
                     { value: 'ftps-implicit', label: 'FTPS implicit' },
-                    // Never for a protected environment (main refuses it too: FTP_INSECURE).
-                    { value: 'plain', label: 'Plain FTP — not encrypted', disabled: prot },
+                    // T121: a protected environment too, once confirmed ("Use plain FTP…?").
+                    { value: 'plain', label: 'Plain FTP — not encrypted' },
                   ]}
                 />
-                {security === 'plain' &&
-                  (prot ? (
-                    <div className="mt-2 text-[12px] text-red" data-ftp-plain="blocked">
-                      Plain FTP is never allowed for a protected environment: choose FTPS, or turn off Protection.
-                    </div>
-                  ) : (
-                    <div className="mt-2 rounded-[8px] bg-red-soft px-2.5 py-2" data-ftp-plain="opt-in">
-                      <Checkbox
-                        checked={allowPlain}
-                        onChange={setAllowPlain}
-                        label="Allow plain FTP for this environment"
-                        description="The password and every file travel unencrypted between this Mac and the server: anyone on the network path can read or change them. Only for a test server or a trusted network."
-                      />
-                    </div>
-                  ))}
+                {security === 'plain' && (
+                  <div className="mt-2 rounded-[8px] bg-red-soft px-2.5 py-2" data-ftp-plain="opt-in" data-ftp-plain-protected={prot ? '' : undefined}>
+                    <Checkbox
+                      checked={allowPlain}
+                      onChange={(on) => applyPlain({ allowPlain: on })}
+                      label="Allow plain FTP for this environment"
+                      description={`The password and every file travel unencrypted between this Mac and the server: anyone on the network path can read or change them. ${
+                        prot ? 'Only when the host offers neither FTPS nor SFTP.' : 'Only for a test server or a trusted network.'
+                      }`}
+                    />
+                  </div>
+                )}
               </FormRow>
             )}
             <FormRow label="User">
@@ -690,7 +713,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
         </FormRow>
         <FormRow label="Protection">
           <div className="flex items-center gap-2.5">
-            <Switch checked={prot} onChange={setProt} />
+            <Switch checked={prot} onChange={(on) => applyPlain({ protected: on })} />
             <span className="inline-flex items-center gap-1 text-[12.5px]">
               <Lock className="size-3 text-fg-2" strokeWidth={2.2} /> Ask for a typed confirmation before every push
             </span>
@@ -745,6 +768,16 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
           {existing ? 'Save' : 'Add Environment'}
         </Button>
       </SheetFooter>
+      {plainAsk && !discardPrompt && (
+        <SheetAlert
+          title={PLAIN_FTP_CONFIRM.title}
+          message={PLAIN_FTP_CONFIRM.message}
+          cancelLabel={PLAIN_FTP_CONFIRM.cancel}
+          confirmLabel={PLAIN_FTP_CONFIRM.confirm}
+          onCancel={cancelPlain}
+          onConfirm={confirmPlain}
+        />
+      )}
       {discardPrompt && !saving && (
         <SheetAlert
           title="Discard changes?"
@@ -896,11 +929,10 @@ function failedTest(err: unknown, problem: SftpProblem | undefined): SecretTestO
 }
 
 /** What the FTPS choice means (plain FTP has its own opt-in box). */
-function securityHint(security: FtpSecurity, prot: boolean): string | undefined {
+function securityHint(security: FtpSecurity): string | undefined {
   if (security === 'plain') return undefined;
   const how = security === 'ftps-implicit' ? 'Encrypted from the first byte, usually on port 990.' : 'Encrypted with TLS, usually on port 21.';
-  const trust = ' Its certificate must come from a trusted authority, or be one you trust after testing.';
-  return `${how}${trust}${prot ? ' Plain FTP is unavailable while Protection is on.' : ''}`;
+  return `${how} Its certificate must come from a trusted authority, or be one you trust after testing.`;
 }
 
 /** Which key the next connection uses, and whether that is the host type's default. */

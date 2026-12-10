@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Sheets that hold your work or typing no longer close when you click outside them: Pull and Push, New Site, Delete Site, Import from Local, Set Up, Deploy, Add and Edit Environment, Settings and the PHP, database and URL sheet close with their close button or Cancel. Sheets you only read, such as Release Notes, What's New and logs, still close with a click outside. Once Pull or Push is starting the site, building or showing a preview, or starting the run, Escape and Settings… leave it open too, and its close button says what closing does: the preview is dropped, while a site that's starting or a pull or push that has started keeps going in Activity.
+- Plain FTP can now be used for a protected environment too, for a host that offers no encrypted FTP. Choosing it there, or turning Protection on while it's selected, asks you to confirm first: the password and every file travel unencrypted, and anyone on the network path can read them. Pushes still ask for the typed confirmation and back up first. The environment's card, every preview, the typed confirmation, the finished sync and Recent Syncs then show FTP (not encrypted) in red, and every preview, sync and Test Connection over plain FTP says so in its log. When encrypted FTP logs in but its transfer ports can't be reached, the message also suggests choosing Plain FTP if another FTP client only connects without encryption. Navette never switches to plain FTP by itself.
 
 ## [0.1.7] - 2026-12-10
 

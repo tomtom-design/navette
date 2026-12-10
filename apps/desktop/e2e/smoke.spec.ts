@@ -440,7 +440,7 @@ test('SFTP environment: added with a Keychain password, connection tested, a cha
   await expect(main(page).getByText('files.ateliernord.example')).toHaveCount(0);
 });
 
-test('FTP environment: FTPS by default, connection tested, an untrusted certificate trusted, plain FTP opt-in only unprotected (demo)', async ({ page, navette }) => {
+test('FTP environment: FTPS by default, connection tested, an untrusted certificate trusted, plain FTP opted in, confirmed on a protected environment (demo, T121)', async ({ page, navette }) => {
   await openSite(page);
   await main(page).getByRole('button', { name: 'Add Environment' }).first().click();
   const sheet = page.getByRole('dialog', { name: 'Add environment' });
@@ -488,23 +488,48 @@ test('FTP environment: FTPS by default, connection tested, an untrusted certific
     });
   }
 
-  // Plain FTP: an explicit opt-in with its warning; unavailable once Protection is on.
+  // Plain FTP: an explicit opt-in with its warning.
   await sheet.getByRole('radio', { name: 'Plain FTP — not encrypted' }).click();
   const optIn = sheet.getByRole('checkbox', { name: /Allow plain FTP for this environment/ });
   await expect(sheet.locator('[data-ftp-plain="opt-in"]')).toContainText('The password and every file travel unencrypted');
   await expect(footer.getByRole('button', { name: 'Add Environment' })).toBeDisabled();
   await optIn.click();
   await expect(footer.getByRole('button', { name: 'Add Environment' })).toBeEnabled();
-  await sheet.getByRole('switch').last().click(); // Protection
-  await expect(sheet.locator('[data-ftp-plain="blocked"]')).toBeVisible();
-  await expect(sheet.getByRole('radio', { name: 'Plain FTP — not encrypted' })).toBeDisabled();
-  await expect(footer.getByRole('button', { name: 'Add Environment' })).toBeDisabled();
-  // Main refuses it too, whatever the form says.
+  // T121: Protection turned on over plain FTP asks first; Cancel leaves Protection off.
+  const protection = sheet.getByRole('switch').last();
+  const ask = sheet.getByRole('alertdialog', { name: 'Use plain FTP for this protected environment?' });
+  await protection.click();
+  await expect(ask).toContainText('The password and every file travel unencrypted. Anyone on the network path can read them.');
+  await ask.getByRole('button', { name: 'Cancel' }).click();
+  await expect(ask).toBeHidden();
+  await expect(protection).not.toBeChecked();
+  await expect(optIn).toBeChecked();
+  // Use Plain FTP: protected, plain FTP opted in, nothing left to fix.
+  await protection.click();
+  await ask.getByRole('button', { name: 'Use Plain FTP' }).click();
+  await expect(ask).toBeHidden();
+  await expect(protection).toBeChecked();
+  await expect(optIn).toBeChecked();
+  await expect(sheet.locator('[data-ftp-plain-protected]')).toBeVisible();
+  await expect(footer.getByRole('button', { name: 'Add Environment' })).toBeEnabled();
+  // Switching away from plain FTP clears the opt-in; choosing it again on the protected environment asks again, and
+  // Escape answers Cancel (back to FTPS). The FTPS hint no longer says plain FTP is unavailable.
+  await sheet.getByRole('radio', { name: 'FTPS (TLS)' }).click();
+  await expect(sheet.getByText(/Plain FTP is unavailable/)).toHaveCount(0);
+  await sheet.getByRole('radio', { name: 'Plain FTP — not encrypted' }).click();
+  await expect(ask).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(ask).toBeHidden();
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByRole('radio', { name: 'FTPS (TLS)' })).toBeChecked();
+  // Main: a protected plain-FTP test runs once opted in (core's warning on the result); never without the opt-in.
   const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
   const draft = { host: 'ftp.ateliernord.example', user: 'ateliernord', root: '/public_html', publicUrl: 'https://dev.ateliernord.example', security: 'plain', allowInsecureFtp: true, protected: true, secret: { kind: 'keychain' } };
-  await expect(bridge(page, 'environments.testFtp', [siteId, draft, { password: 'demo-only-password' }])).rejects.toThrow(/Plain FTP is never allowed for a protected environment/);
-  await sheet.getByRole('switch').last().click();
-  await sheet.getByRole('radio', { name: 'FTPS (TLS)' }).click();
+  await expect(bridge(page, 'environments.testFtp', [siteId, draft, { password: 'demo-only-password' }])).resolves.toMatchObject({ securityWarnings: [{ code: 'PLAIN_FTP' }] });
+  const { allowInsecureFtp: _optIn, ...withoutOptIn } = draft;
+  await expect(bridge(page, 'environments.testFtp', [siteId, withoutOptIn, { password: 'demo-only-password' }])).rejects.toThrow(/confirm it below, or choose FTPS/);
+  await protection.click(); // FTPS: no question
+  await expect(protection).not.toBeChecked();
 
   await footer.getByRole('button', { name: 'Add Environment' }).click();
   await expect(sheet).toBeHidden();

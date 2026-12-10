@@ -1338,6 +1338,36 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(450); // smooth scroll to the list
     return true;
   },
+  async 'env-ftp-plain-protected'() {
+    // T121: an FTP staging being added on Studio Pivot (nothing saved), Protection on, then Plain FTP chosen.
+    if (!(await ftpEnvScene())) return false;
+    const protection = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button[role="switch"]')].find((b) =>
+      b.parentElement?.textContent?.includes('typed confirmation before every push'),
+    );
+    if (!protection) return false;
+    if (protection.getAttribute('aria-checked') !== 'true') protection.click();
+    if (!(await waitFor(() => protection.getAttribute('aria-checked') === 'true'))) return false;
+    if (!clickIn('[role="radio"]', 'Plain FTP — not encrypted')) return false;
+    return waitFor(() => !!document.querySelector('[role="dialog"] [role="alertdialog"]') && !!document.querySelector('[role="dialog"] [data-ftp-plain-protected]'));
+  },
+  async 'sync-plain-ftp'() {
+    reset();
+    // T121 (engine T120): Studio Pivot's protected plain-FTP environment; the push preview's typed confirmation with
+    // "FTP (not encrypted)" in red right above it.
+    const site = await withShotPlainFtp();
+    const env = site?.environments.find((e) => e.name === SHOT_PLAIN_FTP.name && e.host.type === 'ftp');
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'push', envId: env.id, autoPreview: true });
+    return waitFor(
+      () =>
+        !!document.querySelector('[role="dialog"] [data-plan-ready]') &&
+        !!document.querySelector('[role="dialog"] [data-sheet-footer] [data-plain-ftp]') &&
+        !!document.querySelector('[role="dialog"] input[aria-label="Confirmation phrase"]'),
+      10_000,
+    );
+  },
 };
 
 /** T123: the demo's in-memory ignore list of a site, emptied (a scene re-run in the same pass starts clean). */
@@ -1361,6 +1391,46 @@ async function nameCollisionPull(clean = true): Promise<Site | undefined> {
   await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id, autoPreview: true });
   const until = '[role="dialog"] [data-sync-problem="SYNC_NAME_COLLISION"] [data-collision-actions]';
   return (await waitFor(() => !!document.querySelector(until), 10_000)) ? site : undefined;
+}
+
+/**
+ * T121: Studio Pivot's protected plain-FTP environment (sync-plain-ftp; an old host that only speaks plain FTP). Only
+ * that scene shows it: every other scene's prelude removes it (dropShotPlainFtp).
+ */
+const SHOT_PLAIN_FTP = {
+  name: 'legacy',
+  protected: true,
+  url: 'https://legacy.studiopivot.example',
+  host: {
+    type: 'ftp',
+    host: 'ftp.studiopivot.example',
+    user: 'pivotlegacy',
+    root: '/public_html',
+    security: 'plain',
+    allowInsecureFtp: true,
+    secretRef: 'op://Private/Studio Pivot FTP/password',
+    publicUrl: 'https://legacy.studiopivot.example',
+  },
+} as const satisfies Omit<Environment, 'id'>;
+
+/** Studio Pivot with its protected plain-FTP environment (added when missing), as the renderer has it. */
+async function withShotPlainFtp(): Promise<Site | undefined> {
+  const site = shotSite('sftp');
+  if (!site) return undefined;
+  if (!site.environments.some((e) => e.name === SHOT_PLAIN_FTP.name)) {
+    await api.sites.update(site.id, { addEnvironments: [{ ...SHOT_PLAIN_FTP, host: { ...SHOT_PLAIN_FTP.host } }] });
+    await refreshSites();
+  }
+  return shotSite('sftp');
+}
+
+/** Removes the environment sync-plain-ftp added to Studio Pivot (any other scene; nothing when absent). */
+async function dropShotPlainFtp(): Promise<void> {
+  const site = shotSite('sftp');
+  const env = site?.environments.find((e) => e.name === SHOT_PLAIN_FTP.name && e.host.type === 'ftp' && e.host.user === SHOT_PLAIN_FTP.host.user);
+  if (!site || !env) return;
+  await api.sites.update(site.id, { removeEnvironments: [env.id] });
+  await refreshSites();
 }
 
 /**
@@ -1602,6 +1672,8 @@ export function installScreenshotDriver(): void {
       if (getState().settings?.wpAdminAutoLogin === false) setState({ settings: await api.settings.update({ wpAdminAutoLogin: true }) });
       // T118: Studio Pivot's SFTP staging belongs to its own scene only.
       if (scene !== 'sync-delete-mismatch') await dropShotSftpStaging();
+      // T121: so does its protected plain-FTP environment.
+      if (scene !== 'sync-plain-ftp') await dropShotPlainFtp();
       ok = await run();
     } catch (err) {
       console.error(`[screenshots] scene ${scene} failed`, err);

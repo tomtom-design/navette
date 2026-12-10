@@ -1,7 +1,7 @@
 import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, FileWarning, GitBranch, Lock, MoreHorizontal, Rocket, Server, ShieldOff } from 'lucide-react';
 import { useState } from 'react';
 import { deployNoun } from '../../../shared/deploy';
-import { ftpDefaultPort, ftpHostOf, ftpSecurityLabel } from '../../../shared/ftp';
+import { ftpDefaultPort, ftpHostOf, ftpSecurityLabel, isPlainFtpEnv, PLAIN_FTP_RISK } from '../../../shared/ftp';
 import { isInferredSiteUrl, siteUrlOf, siteUrlSourceNote } from '../../../shared/site-url';
 import { bridgeLeftoversLine } from '../../../shared/sync-view';
 import type { Environment, EnvironmentHints, Site, SyncHistoryItem } from '../../../shared/types';
@@ -42,9 +42,9 @@ export function hostTypeLabel(env: Environment): string {
   return env.host.type === 'wpengine' ? 'WP Engine' : env.host.type === 'ssh' ? 'SSH' : 'SFTP';
 }
 
-/** Plain FTP: the card's host line in warning tone (the password and files travel unencrypted). */
+/** Plain FTP: the card's host line in red, "FTP (not encrypted)" (T121; the password and files travel unencrypted). */
 export function isPlainFtp(env: Environment): boolean {
-  return ftpHostOf(env.host)?.security === 'plain';
+  return isPlainFtpEnv(env);
 }
 
 export function hostDetail(env: Environment): string | undefined {
@@ -109,8 +109,8 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
 
       <div className="mt-2 px-3.5">
         <div
-          className={cx('flex items-center gap-1.5 text-[12px]', plainFtp ? 'text-orange' : 'text-fg-2')}
-          title={plainFtp ? 'Plain FTP: the password and files travel unencrypted' : undefined}
+          className={cx('flex items-center gap-1.5 text-[12px]', plainFtp ? 'text-red' : 'text-fg-2')}
+          title={plainFtp ? PLAIN_FTP_RISK : undefined}
           data-host-label={plainFtp ? 'plain-ftp' : undefined}
         >
           {plainFtp ? <ShieldOff className="size-3.5 shrink-0" strokeWidth={1.8} /> : <Server className="size-3.5 shrink-0" strokeWidth={1.8} />}

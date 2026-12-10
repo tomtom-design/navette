@@ -1,11 +1,12 @@
 /*
- * FTP environments (FTPS by default, plain FTP only as an explicit opt-in), as the UI and main see them
+ * FTP environments (FTPS by default, plain FTP only as an explicit opt-in: on a protected environment too since
+ * T121, after a confirmation), as the UI and main see them
  * (pure, no runtime imports beyond ./sftp: safe in every bundle). Contract: CONTRACTS.md "ftp-transport"
  * (keychain convention, TLS pins, error codes, connection test). Main validates authoritatively
  * (src/main/service/ftp.ts); these give the form its inline problems and turn FTP_* codes into a title
  * and a fix (BRIDGE_* / SECRET_* are worded as for SFTP).
  */
-import type { FtpHost, FtpSecurity, FtpTlsUntrustedReason, Host } from '@navette/core';
+import type { FtpHost, FtpSecurity, FtpTlsUntrustedReason, Host, SecurityWarning } from '@navette/core';
 import type { ConnectionSecret } from './op-ref.js';
 import { isKeychainPart, remoteCommonProblem, sftpHostProblem } from './sftp.js';
 import type { SftpHostFields, SftpProblem, SftpSecretMode } from './sftp.js';
@@ -51,7 +52,7 @@ export interface FtpDraft {
   root: string;
   publicUrl: string;
   security: FtpSecurity;
-  /** Required (true) with `security: 'plain'`; never for a protected environment. */
+  /** Required (true) with `security: 'plain'`, protected or not (T121: a protected one confirms it first). */
   allowInsecureFtp?: boolean;
   allowInsecureHttp?: boolean;
   /** The form's Protection value (drives the plain-FTP and insecure-http rules). */
@@ -87,6 +88,8 @@ export interface FtpTestView {
   secret?: ConnectionSecret;
   /** The test's `ftp.test` job (T112): its saved log, once main announces it, is the result's Show Log. */
   jobId?: string;
+  /** Core's (engine T120): `[{ code: 'PLAIN_FTP', … }]` for plain FTP, validated by main; absent otherwise. */
+  securityWarnings?: SecurityWarning[];
   demo?: boolean;
 }
 
@@ -157,10 +160,12 @@ export interface FtpHostFields extends SftpHostFields {
   allowInsecureFtp?: boolean | undefined;
 }
 
-/** The plain-FTP rule alone (undefined = fine): opted in explicitly, and never for a protected environment. */
-export function ftpSecurityProblem(h: Pick<FtpHostFields, 'security' | 'allowInsecureFtp'>, protectedEnv: boolean): string | undefined {
+/**
+ * The plain-FTP rule alone (undefined = fine): opted in explicitly, protected or not (engine T120; the form asks a
+ * protected environment's opt-in with PLAIN_FTP_CONFIRM).
+ */
+export function ftpSecurityProblem(h: Pick<FtpHostFields, 'security' | 'allowInsecureFtp'>): string | undefined {
   if (h.security !== 'plain') return undefined;
-  if (protectedEnv) return 'Plain FTP is never allowed for a protected environment: choose FTPS.';
   if (!h.allowInsecureFtp) return 'Plain FTP sends the password and files unencrypted: confirm it below, or choose FTPS.';
   return undefined;
 }
@@ -170,7 +175,7 @@ export function ftpSecurityProblem(h: Pick<FtpHostFields, 'security' | 'allowIns
  * (host, port, user, safe root, https public URL) plus the plain-FTP opt-in.
  */
 export function ftpHostProblem(h: FtpHostFields, protectedEnv: boolean): string | undefined {
-  return sftpHostProblem(h, protectedEnv) ?? ftpSecurityProblem(h, protectedEnv);
+  return sftpHostProblem(h, protectedEnv) ?? ftpSecurityProblem(h);
 }
 
 /** The first problem of the password choice: as for SFTP (Keychain-safe user and host, or a 1Password reference). */
@@ -183,13 +188,48 @@ export const isFtpKeychainSafe = (user: string, host: string): boolean => isKeyc
 // Display
 // ---------------------------------------------------------------------------
 
+/** Plain FTP, in red wherever an environment, a preview, a typed confirmation or a sync row shows it (T121). */
+export const PLAIN_FTP_LABEL = 'FTP (not encrypted)';
+
 /** "FTPS" or "FTP (not encrypted)": the environment card and sheets. */
 export function ftpSecurityLabel(security: FtpSecurity | undefined): string {
-  return security === 'plain' ? 'FTP (not encrypted)' : 'FTPS';
+  return security === 'plain' ? PLAIN_FTP_LABEL : 'FTPS';
 }
 
-/** The plain-FTP warning shown on previews and in the form. */
-export const PLAIN_FTP_WARNING = 'Plain FTP: the password and files travel unencrypted between this Mac and the server.';
+/** What plain FTP exposes: the confirmation's message and the red line's second half (T121). */
+export const PLAIN_FTP_RISK = 'The password and every file travel unencrypted. Anyone on the network path can read them.';
+
+/**
+ * The question before plain FTP goes on a protected environment (T121): choosing it there, ticking its opt-in
+ * there, or turning Protection on with it selected. Cancel (the default button) puts the fields back.
+ */
+export const PLAIN_FTP_CONFIRM = {
+  title: 'Use plain FTP for this protected environment?',
+  message: PLAIN_FTP_RISK,
+  confirm: 'Use Plain FTP',
+  cancel: 'Cancel',
+} as const;
+
+/** Core's `securityWarnings` (plan, result, history entry, connection test) name plain FTP (engine T120). */
+export function hasPlainFtpWarning(source: unknown): boolean {
+  if (typeof source !== 'object' || source === null) return false;
+  const list = (source as { securityWarnings?: unknown }).securityWarnings;
+  return Array.isArray(list) && list.some((w) => typeof w === 'object' && w !== null && (w as { code?: unknown }).code === 'PLAIN_FTP');
+}
+
+/** The environment's settings say plain FTP. */
+export function isPlainFtpEnv(env: { host: { type: string; security?: unknown } } | undefined): boolean {
+  return env?.host.type === 'ftp' && env.host.security === 'plain';
+}
+
+/**
+ * Whether to show the red "FTP (not encrypted)" line: core's `securityWarnings` on what is shown (a plan, a
+ * result, a history row) where it has some, else the environment's settings (a preview from an older core, a
+ * failed job without a result).
+ */
+export function plainFtpShown(source: unknown, env: { host: { type: string; security?: unknown } } | undefined): boolean {
+  return hasPlainFtpWarning(source) || isPlainFtpEnv(env);
+}
 
 /** The certificate's reason sentence (FTP_TLS_UNTRUSTED). */
 export function tlsReasonText(d: Pick<FtpCertificateDetails, 'reason' | 'host' | 'validTo' | 'validFrom'>): string {
@@ -247,9 +287,12 @@ export interface FtpProblemExtra {
  */
 export function ftpProblem(code: string | undefined, source?: SftpSecretMode, extra: FtpProblemExtra = {}): SftpProblem | undefined {
   switch (code) {
-    case FTP_DATA_UNREACHABLE:
-      // T109: the login worked, the passive data ports did not answer (plain FTP: no "encrypted").
-      return ftpDataUnreachableProblem(ftpDataUnreachableDetailsOf({ code, details: extra.details })?.security ?? extra.security);
+    case FTP_DATA_UNREACHABLE: {
+      // T109: the login worked, the passive data ports did not answer (plain FTP: no "encrypted"). T121: under FTPS,
+      // core's `hint` adds that Plain FTP may work.
+      const d = ftpDataUnreachableDetailsOf({ code, details: extra.details });
+      return ftpDataUnreachableProblem(d?.security ?? extra.security, d?.hint);
+    }
     case 'FTP_AUTH_FAILED':
       return { title: 'The FTP server refused the login', fix: 'Check the user and the password, then test again.' };
     case 'FTP_CONNECT_FAILED':
@@ -290,7 +333,7 @@ export function ftpProblem(code: string | undefined, source?: SftpSecretMode, ex
     case 'FTP_INSECURE':
       return {
         title: 'Plain FTP isn’t allowed here',
-        fix: 'Plain FTP sends the password and files unencrypted. Choose FTPS, or allow plain FTP explicitly for an environment that isn’t protected.',
+        fix: 'Plain FTP sends the password and files unencrypted. Choose FTPS, or allow plain FTP explicitly for this environment in its settings.',
       };
     case 'FTP_INSECURE_HTTP':
       return {

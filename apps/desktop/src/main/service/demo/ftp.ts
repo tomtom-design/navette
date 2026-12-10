@@ -11,7 +11,7 @@
  *    (`root.suggestedRoots`, T99); a root containing "account": in `<root>/public_html` and `<root>/www`;
  *  - after the login, the listing's data connection: `data-unreachable` / a host containing "firewalled" (T109):
  *    FTP_DATA_UNREACHABLE, plain FTP included (no passive data port answers; core's message and details
- *    `{ host, port, security }`); FTPS only, when NAVETTE_DEMO_FTP says so or the host
+ *    `{ host, port, security, hint? }`, the hint `plain-ftp-possible` under FTPS: engine T120); FTPS only, when NAVETTE_DEMO_FTP says so or the host
  *    names it: `session-reuse` / a host containing "noreuse": FTP_TLS_SESSION_REUSE (the server requires
  *    TLS session reuse the connection could not give, details `{ reply }`); `data-mismatch` / a host
  *    containing "intercepted": FTP_TLS_DATA_MISMATCH (the data connection presents another certificate
@@ -22,7 +22,9 @@
  *        trusts it (pinned), then `pinned`;
  *      `cert-changed`: the server presents a new self-signed certificate (for that host, until the demo is
  *        reset) while an older one is pinned: FTP_TLS_PIN_MISMATCH until the new one is trusted;
- *  - plain FTP: no TLS (trust `none`); refused for a protected environment (FTP_INSECURE), as core does;
+ *  - plain FTP: no TLS (trust `none`); as core since engine T120, refused without `allowInsecureFtp` (FTP_INSECURE,
+ *    core's message) and accepted with it, protected environments included: a test's result then carries core's
+ *    `securityWarnings` and its job one WARN line (PLAIN_FTP_WARNING);
  *  - a 1Password reference whose field is not a usual credential name (a typo such as `pasword`), or a
  *    Keychain item not saved in this session: SECRET_NOT_FOUND; no password and no reference: SECRET_REF_INVALID;
  *  - NAVETTE_DEMO_OP (demo/op.ts): several 1Password accounts signed in (SECRET_OP_ACCOUNT_REQUIRED, previews
@@ -34,8 +36,8 @@
  * log main saves (T112). Fictional listings; never the password.
  */
 import { createHash } from 'node:crypto';
-import { ftpDataUnreachable, NavetteError, parseSecretRef, SecretError } from '@navette/core';
-import type { ConnectionTestSecret, Environment, JobContext } from '@navette/core';
+import { checkFtpSecurity, ftpDataUnreachable, NavetteError, parseSecretRef, PLAIN_FTP_WARNING, SecretError } from '@navette/core';
+import type { ConnectionTestSecret, Environment, JobContext, SecurityWarning } from '@navette/core';
 import { ftpHostOf, ftpPort } from '../../../shared/ftp.js';
 import type { FtpSecurity } from '../../../shared/ftp.js';
 import type { FtpBackend } from '../backends.js';
@@ -77,6 +79,8 @@ export class DemoFtp implements FtpBackend {
     const log = (line: string): void => ctx?.info(line);
     ctx?.addSecret(opts.password);
     try {
+      // Core's rule (engine T120): plain FTP only with the host's opt-in, protected or not; then one WARN line.
+      if (checkFtpSecurity(host)) ctx?.warn(PLAIN_FTP_WARNING);
       return await this.run(host, opts, log);
     } catch (err) {
       // Core's last line (T99).
@@ -87,9 +91,7 @@ export class DemoFtp implements FtpBackend {
   }
 
   private async run(host: FtpTestHost, opts: FtpConnectionTestOptions, log: (line: string) => void): Promise<FtpConnectionTest> {
-    if (host.security === 'plain' && opts.protected) {
-      throw new NavetteError('FTP_INSECURE', 'Plain FTP is refused for a protected environment: use FTPS');
-    }
+    const warnings = plainFtpWarnings(host);
     await sleep(250 * this.speed, opts.signal);
     const secret: ConnectionTestSecret = opts.password ? { provider: 'typed', value: demoValueClass(opts.password) } : this.resolveSecret(host.secretRef);
     log(`Password: ${demoSecretLabel(secret)}`);
@@ -113,11 +115,11 @@ export class DemoFtp implements FtpBackend {
         log(demoMarkersLine(root, r.found, r.looksLikeWordPress));
         if (r.suggestedRoots) log(`WordPress found in ${r.suggestedRoots.join(', ')}`);
         else if (!r.looksLikeWordPress) log(`No usual WordPress folder (${DOCROOT_NAMES.join(', ')}) in ${root}`);
-        return { tls, root: r, secret };
+        return { tls, root: r, secret, ...warnings };
       };
       if (/missing/i.test(root)) {
         log(`${root} does not exist`);
-        return { tls, root: { path: root, exists: false, looksLikeWordPress: false, found: [] }, secret };
+        return { tls, root: { path: root, exists: false, looksLikeWordPress: false, found: [] }, secret, ...warnings };
       }
       if (/empty/i.test(root)) return inspected({ path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] }, 1);
       if (root === '/') return inspected({ path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/public_html'] }, 6);
@@ -147,16 +149,14 @@ export class DemoFtp implements FtpBackend {
   }
 
   /**
-   * The checks of a sync of a saved FTP environment (DemoSync's preflight): plain FTP refused when
-   * protected, and the same certificates and pins as Test Connection, so an untrusted or changed
-   * certificate blocks previews until it is trusted.
+   * The checks of a sync of a saved FTP environment (DemoSync's preflight): plain FTP refused without its opt-in
+   * (core's rule since engine T120, protected or not), and the same certificates and pins as Test Connection, so an
+   * untrusted or changed certificate blocks previews until it is trusted.
    */
   async preflight(env: Environment): Promise<void> {
     const h = ftpHostOf(env.host);
     if (!h) return;
-    if (h.security === 'plain' && (env.protected ?? env.name === 'production')) {
-      throw new NavetteError('FTP_INSECURE', `${env.name} is protected: plain FTP is refused, use FTPS`);
-    }
+    checkFtpSecurity(h);
     // Several 1Password accounts signed in (NAVETTE_DEMO_OP): a reference without ?account= fails like core's resolver.
     if (h.secretRef.startsWith('op://')) {
       const parsed = parseSecretRef(h.secretRef);
@@ -256,6 +256,14 @@ export class DemoFtp implements FtpBackend {
 }
 
 const SECURITY_LABEL: Record<FtpSecurity, string> = { 'ftps-explicit': 'FTPS explicit', 'ftps-implicit': 'FTPS implicit', plain: 'plain FTP' };
+
+/**
+ * Core's `securityWarnings` of a plain-FTP host (engine T120, plainFtpSecurityWarnings), as an object to spread
+ * onto a result: `{}` for FTPS. Shared with DemoSync (plans, results, history entries).
+ */
+export function plainFtpWarnings(host: { type: string; security?: FtpSecurity | undefined }): { securityWarnings?: SecurityWarning[] } {
+  return host.type === 'ftp' && host.security === 'plain' ? { securityWarnings: [{ code: 'PLAIN_FTP', message: PLAIN_FTP_WARNING }] } : {};
+}
 /** Core's usual docroots (its log line names them). */
 const DOCROOT_NAMES = ['public_html', 'www', 'htdocs', 'httpdocs', 'html', 'web'];
 

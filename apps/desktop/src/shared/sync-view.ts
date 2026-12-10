@@ -3,7 +3,7 @@
  */
 import type { DbTableInfo, Environment, EnvironmentPatch, FileChange, SyncDirection, SyncPlan, SyncResult } from '@navette/core';
 import { deployNoun } from './deploy.js';
-import { ftpProblem, PLAIN_FTP_WARNING } from './ftp.js';
+import { ftpProblem } from './ftp.js';
 import { NAVETTE_IGNORE_FILE } from './ignore-list.js';
 import { homeHostBlockerText, isDeletesRefused, sftpProblem } from './sftp.js';
 import type { SftpProblem } from './sftp.js';
@@ -52,7 +52,7 @@ export function planWarnings(plan: SyncPlan, publicUrl?: PublicUrlView): PlanWar
     if (folded(message)) continue;
     // Core's "Nothing to push: <env> already matches": the empty state's title already says it.
     if (empty && /^Nothing to (push|pull)\b/.test(message)) continue;
-    // Plain FTP: the sheet shows its own warning line (plainFtpLine).
+    // Plain FTP: the sheet shows its own red line (core's securityWarnings, T121: plainFtpShown in ./ftp.ts).
     if (/^Plain FTP\b/.test(message)) continue;
     // A source folder the server listed empty: the callout at the top of the preview (listedEmptyView, T81).
     if (isListedEmptyWarning(message)) continue;
@@ -282,10 +282,6 @@ export function bridgeLeftoversView(list: ReadonlyArray<{ path: string; recorded
 /** The environment card's line (T109): "2 leftover DB bridges on the server: removed at the next connection". */
 export function bridgeLeftoversLine(count: number): string {
   return `${count.toLocaleString('en-US')} leftover DB ${count === 1 ? 'bridge' : 'bridges'} on the server: removed at the next connection`;
-}
-
-export function plainFtpLine(env: { host: { type: string; security?: unknown } } | undefined): string | undefined {
-  return env?.host.type === 'ftp' && env.host.security === 'plain' ? PLAIN_FTP_WARNING : undefined;
 }
 
 export interface SyncProblem extends SftpProblem {

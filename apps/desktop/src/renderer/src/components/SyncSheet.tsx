@@ -41,7 +41,6 @@ import {
   planOutOfDateNote,
   planWarnings,
   bridgeLine,
-  plainFtpLine,
   publicUrlView,
   syncProblem,
   wpeApiLine,
@@ -56,7 +55,7 @@ import { localReadiness, StartThenPlan } from '../lib/start-then-plan';
 import type { StartThenPlanState } from '../lib/start-then-plan';
 import { activeJobForSite, getState, setState, useStore, waitForJob } from '../lib/store';
 import type { State } from '../lib/store';
-import { certificateDetailsOf } from '../../../shared/ftp';
+import { certificateDetailsOf, plainFtpShown } from '../../../shared/ftp';
 import { OP_ACCOUNT_REQUIRED, opAccountsOf } from '../../../shared/op-ref';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { runtimeProblemHint } from '../../../shared/runtime-problem';
@@ -380,6 +379,10 @@ export function SyncSheet({
   const blocked = !!ready?.blockers.length;
   // Core found nothing to do (T93): the preview says so and Push / Pull stays disabled.
   const empty = ready ? emptyPlanView(ready) : undefined;
+  // T121: "FTP (not encrypted)" in red, from the plan's securityWarnings, else the environment's settings. Above the
+  // typed confirmation of a push to a protected environment (where the phrase is typed), else in the preview.
+  const plainFtp = !!ready && plainFtpShown(ready, env);
+  const plainFtpAtPhrase = plainFtp && !!ready?.requiresConfirmation && !empty;
   const envs = site.environments;
   const starting = flow.phase === 'starting' || !!startJob;
 
@@ -642,7 +645,7 @@ export function SyncSheet({
           afterStart={flow.phase === 'planning' && flow.afterStart}
           siteId={siteId}
           siteName={site.name}
-          plainFtp={!!plainFtpLine(env)}
+          plainFtp={plainFtp && !plainFtpAtPhrase}
           error={error}
           staleNote={staleNote}
           ignoreList={{ ...ignoreList, disabled: running }}
@@ -660,6 +663,7 @@ export function SyncSheet({
       )}
 
       <SheetFooter
+        top={step !== 'configure' && flow.phase === 'ready' && plainFtpAtPhrase ? <PlainFtpLine /> : undefined}
         left={
           step === 'configure' ? (
             <span className="inline-flex items-center gap-1.5">
@@ -1051,7 +1055,7 @@ function PlanPreview({
   afterStart?: boolean;
   siteId: string;
   siteName: string;
-  /** The environment is plain FTP: the warning line. */
+  /** The environment is plain FTP: the red line (T121; at the typed confirmation instead when the push asks for one). */
   plainFtp: boolean;
   error?: string;
   /** This preview replaces one refused as out of date when run (T109): why, first thing. */
