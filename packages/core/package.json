@@ -1,6 +1,6 @@
 {
   "name": "@navette/core",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "private": true,
   "description": "Navette core: registry, jobs, exec, importers (pure Node, no Electron).",
   "license": "MIT",

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-10
+
 ### Added
 - Notifications: when a pull, push, deploy, set-up or new site finishes, or a site fails to start, while you're in another app, macOS shows a notification. Click it to open the site, and its log if something went wrong. Cancelled jobs stay quiet. Turn them off in Settings › General › Notifications.
 - Delete Site… in the Site menu, the site's right-click menu and the ⋯ menu of its header. Once you type the site's name, Navette exports its database into the site folder as `navette-final-<date>.sql.gz` and checks the export, removes its DDEV project with its containers and database volume, moves the site folder to the Trash, and removes the site from Navette with the passwords it kept for it in the Keychain. Backups and sync history stay. If a step fails before the Trash, the site stays as it is, and Local's folder and other sites' folders are never touched. If it stops after the DDEV project was removed (the Trash refused the folder, for example), Try Again finishes with the export it already made, without starting the site again, or you can Remove from Navette. A site Navette didn't set up (one still in Local, for example) gets Remove from Navette instead, which deletes nothing on disk.
@@ -151,7 +153,8 @@ This is Navette's first public release. Safety comes first: every push and pull 
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
 
-[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.6...HEAD
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/tomtom-design/navette/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/tomtom-design/navette/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/tomtom-design/navette/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/tomtom-design/navette/compare/v0.1.3...v0.1.4
