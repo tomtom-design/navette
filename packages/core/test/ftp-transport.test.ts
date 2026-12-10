@@ -11,7 +11,7 @@ import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, wr
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { FtpTransport, pinFtpTlsCertificate } from '../src/index.js';
+import { FtpTransport, pinFtpTlsCertificate, transportDataFile } from '../src/index.js';
 import type { Environment, FileTransferSpec, FilterRule, FtpHost, FtpSession, FtpTransportOptions } from '../src/index.js';
 import { createTestContext } from './helpers/fake-context.js';
 import { makeSelfSignedCert, startMiniFtpServer } from './helpers/mini-ftp-server.js';
@@ -290,8 +290,8 @@ describe.skipIf(!PHP_BIN)('FtpTransport bridge cleanup (fake FTP session + php -
     }
     expect(await host.extraFiles()).toEqual([]);
     expect(t.leftoverBridges).toEqual([]);
-    expect(await exists(path.join(home, '.navette', 'ftp_bridges.json'))).toBe(true);
-    expect(await exists(path.join(home, '.navette', 'sftp_bridges.json'))).toBe(false);
+    expect(await exists(transportDataFile('ftp_bridges.json', { home }))).toBe(true);
+    expect(await exists(transportDataFile('sftp_bridges.json', { home }))).toBe(false);
   });
 
   it('removes the bridge when the job is cancelled while it is deployed', async () => {
@@ -576,5 +576,59 @@ describe.skipIf(!PHP_BIN)('FtpTransport bridge cleanup: a refused DELE + MLST 55
     } finally {
       for (const n of await host.extraFiles()) await rm(path.join(host.docroot, n), { force: true });
     }
+  });
+});
+
+describe.skipIf(!PHP_BIN)('FtpTransport bridge cleanup: a leftover recorded under another scheme (T108 item 6)', () => {
+  let host: PhpHost;
+  let home: string;
+  let srv: MiniFtpServer;
+
+  beforeAll(async () => {
+    host = await startPhpHost();
+    home = await mkdtemp(path.join(tmpdir(), 'navette-ftp-bridge-rekey-'));
+    srv = await startMiniFtpServer({ root: path.dirname(host.docroot), user: 'ftpuser', password: PASSWORD, security: 'plain', mlsd: true, chmod: true });
+  });
+  afterAll(async () => {
+    await srv?.close();
+    await host?.stop();
+    if (home) await rm(home, { recursive: true, force: true });
+  });
+
+  it('a leftover recorded as ftpes://... is found and deleted on a plain FTP connection at the same host/port/user/root', async () => {
+    const journalFile = path.join(home, 'ftp_bridges.json');
+    const name = 'a'.repeat(32);
+    const stateFile = `.nvb-${'b'.repeat(32)}`;
+    // The leftover is really on the server already (left behind by an earlier, interrupted run).
+    await writeFile(path.join(host.docroot, `${name}.php`), '<?php // leftover DB bridge fixture\n');
+    await writeFile(path.join(host.docroot, stateFile), 'leftover state');
+    // Recorded under the pre-T108-item-6 label: explicit FTPS (the environment's security at the time).
+    // The environment was since switched to plain FTP at the same host, port, user and root.
+    await writeFile(
+      journalFile,
+      JSON.stringify({
+        version: 1,
+        endpoints: {
+          [`ftpes://ftpuser@127.0.0.1:${srv.port}/public_html`]: [
+            { path: `/public_html/${name}.php`, stateFile, expires: Math.floor(Date.now() / 1000) + 900, pid: process.pid, recordedAt: new Date().toISOString() },
+          ],
+        },
+      }),
+    );
+
+    const env: Environment = { id: 'env-ftp', name: 'staging', host: { ...plainHost(srv.port), publicUrl: host.url } };
+    const ctx = createTestContext();
+    const t = new FtpTransport(env, { home, bridgeJournalFile: journalFile, secretResolver: { resolve: () => Promise.resolve(PASSWORD) } });
+    try {
+      await t.connect(ctx);
+    } finally {
+      await t.close();
+    }
+    expect(await host.extraFiles()).toEqual([]); // the bridge and its state file are gone
+    expect(ctx.lines.join('\n')).toMatch(
+      new RegExp(`Deleted a DB bridge left behind by an earlier run on ftp://ftpuser@127\\.0\\.0\\.1:${srv.port}/public_html`),
+    );
+    const journal = JSON.parse(await readFile(journalFile, 'utf8')) as { endpoints: Record<string, unknown[]> };
+    expect(journal.endpoints).toEqual({});
   });
 });

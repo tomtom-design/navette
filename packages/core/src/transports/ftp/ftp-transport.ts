@@ -10,31 +10,32 @@
  * environment (FTP_INSECURE, before the password is even resolved), and every job using it logs one
  * warning line.
  */
-import { homedir } from 'node:os';
-import path from 'node:path';
 import { NavetteError } from '../../errors.js';
 import type { JobContext } from '../../jobs/index.js';
 import type { Environment, FtpHost } from '../../types/index.js';
 import type { FileTransferSpec } from '../types.js';
+import { legacyBridgeKeys } from '../shared/bridge-journal.js';
 import { BridgedTransport } from '../shared/bridged-transport.js';
 import type { BridgedTransportOptions, RemoteTree } from '../shared/bridged-transport.js';
-import { bridgeHomeHostBlocker, checkBridgePublicUrl, normalizeRemoteRoot } from '../shared/remote-checks.js';
+import { bridgeEndpointKey, bridgeHomeHostBlocker, checkBridgePublicUrl, normalizeRemoteRoot } from '../shared/remote-checks.js';
 import { errMessage } from '../shared/tree.js';
 import type { Manifest, TreeFs } from '../shared/tree.js';
-import { FtpSession } from './ftp-client.js';
+import { FtpSession, ftpUploadNeverStarted } from './ftp-client.js';
 import type { FtpConnectOptions } from './ftp-client.js';
 import type { FtpSecurity } from './ftp-tls.js';
 import { FtpMtimeRecord, FtpTreeFs } from './ftp-tree.js';
 
 export interface FtpTransportOptions extends BridgedTransportOptions {
-  /** Pinned TLS certificates (default `~/.navette/ftp_tls_pins.json`). */
+  /** Pinned TLS certificates (default `<data dir>/ftp_tls_pins.json`). */
   tlsPinsFile?: string;
-  /** Record of the bridges currently uploaded (default `~/.navette/ftp_bridges.json`). */
+  /** Record of the bridges currently uploaded (default `<data dir>/ftp_bridges.json`). */
   bridgeJournalFile?: string;
-  /** Modification times the server cannot keep (default `~/.navette/ftp_mtimes.json`, see ftp-tree.ts). */
+  /** Modification times the server cannot keep (default `<data dir>/ftp_mtimes.json`, see ftp-tree.ts). */
   mtimeRecordFile?: string;
   /** Inactivity timeout of the FTP connections (default 30 s). */
   timeoutMs?: number;
+  /** Connect timeout of each passive data connection (default FTP_DATA_CONNECT_TIMEOUT_MS, 15 s). */
+  dataConnectTimeoutMs?: number;
   /** Session factory (tests). */
   openSession?: (opts: FtpConnectOptions) => Promise<FtpSession>;
 }
@@ -60,6 +61,14 @@ export function ftpEndpointLabel(host: FtpHost): string {
   const scheme = security === 'plain' ? 'ftp' : security === 'ftps-implicit' ? 'ftps' : 'ftpes';
   const port = ftpPort(host);
   return `${scheme}://${host.user}@${host.host}${port !== ftpDefaultPort(security) ? `:${port}` : ''}${host.root}`;
+}
+
+/**
+ * The DB bridge journal's key for this host (bridgeEndpointKey: host + port + user + root, whatever the
+ * scheme): FTP, explicit FTPS and implicit FTPS at the same port share one key.
+ */
+export function ftpEndpointKey(host: FtpHost): string {
+  return bridgeEndpointKey({ host: host.host, port: ftpPort(host), user: host.user, root: host.root });
 }
 
 /** The remote root as used on the wire; FTP_UNSAFE_ROOT for a relative root or a `..` segment. */
@@ -135,11 +144,13 @@ export class FtpTransport extends BridgedTransport<FtpHost, FtpSession, FtpTrans
       protocol: { name: 'FTP', disconnectedCode: 'FTP_DISCONNECTED', insecureHttpCode: 'FTP_INSECURE_HTTP', journalFileName: 'ftp_bridges.json' },
       root: normalizeFtpRoot(host.root),
       label: ftpEndpointLabel(host),
+      bridgeKey: ftpEndpointKey(host),
+      legacyKeys: legacyBridgeKeys(host),
     });
   }
 
-  private dataFile(option: string | undefined, name: string): string {
-    return option ?? path.join(this.opts.home ?? homedir(), '.navette', name);
+  protected override usesDefaultDataFiles(): boolean {
+    return super.usesDefaultDataFiles() || this.opts.tlsPinsFile === undefined || this.opts.mtimeRecordFile === undefined;
   }
 
   private mtimes(): FtpMtimeRecord {
@@ -155,7 +166,7 @@ export class FtpTransport extends BridgedTransport<FtpHost, FtpSession, FtpTrans
     }
   }
 
-  protected openSession(password: string, ctx: JobContext | undefined, signal: AbortSignal): Promise<FtpSession> {
+  protected openSession(password: string, ctx: JobContext | undefined, signal: AbortSignal, onLogin: () => void): Promise<FtpSession> {
     const open = this.opts.openSession ?? ((o: FtpConnectOptions) => FtpSession.open(o));
     return open({
       host: this.host.host,
@@ -165,9 +176,17 @@ export class FtpTransport extends BridgedTransport<FtpHost, FtpSession, FtpTrans
       security: this.host.security ?? 'ftps-explicit',
       tlsPinsFile: this.dataFile(this.opts.tlsPinsFile, 'ftp_tls_pins.json'),
       ...(this.opts.timeoutMs !== undefined ? { timeoutMs: this.opts.timeoutMs } : {}),
+      ...(this.opts.dataConnectTimeoutMs !== undefined ? { dataConnectTimeoutMs: this.opts.dataConnectTimeoutMs } : {}),
       signal,
+      onLogin,
+      onActivity: () => this.activity(),
       ...(ctx ? { log: (m: string) => ctx.info(m) } : {}),
     });
+  }
+
+  /** An upload that never got a data connection (FTP_DATA_UNREACHABLE) sent no STOR: nothing was created. */
+  protected override uploadNeverStarted(err: unknown): boolean {
+    return ftpUploadNeverStarted(err);
   }
 
   protected remoteTree(session: () => FtpSession): RemoteTree {

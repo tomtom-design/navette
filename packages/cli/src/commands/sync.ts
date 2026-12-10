@@ -15,7 +15,7 @@ import type {
   Transport,
   TransportOptions,
 } from '@navette/core';
-import { registryFrom, verboseFrom } from '../context.js';
+import { dataDirFrom, registryFrom, verboseFrom } from '../context.js';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { printJobEvent } from '../job-runner.js';
@@ -121,7 +121,7 @@ async function runSyncCommand(
     local,
     dataDir: registry.dataDir,
     registry,
-    transportOptions: cliTransportOptions(io, syncCliDeps.transportOptions),
+    transportOptions: cliTransportOptions(io, syncCliDeps.transportOptions, dataDirFrom(cmd, io)),
     ...(syncCliDeps.transport ? { transport: syncCliDeps.transport(env) } : {}),
     ...(wpeApi ? { wpeApi } : {}),
   });

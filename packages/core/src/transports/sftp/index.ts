@@ -1,4 +1,4 @@
-export { SftpTransport, sftpEndpointLabel, sftpHomeHostBlocker } from './sftp-transport.js';
+export { SftpTransport, sftpEndpointKey, sftpEndpointLabel, sftpHomeHostBlocker } from './sftp-transport.js';
 export type { SftpTransportOptions } from './sftp-transport.js';
 export { forgetSftpHostKey, hostKeyFingerprint } from './sftp-client.js';
 export type { HostKeyErrorDetails, HostKeyPolicy, RemoteAttrs, RemoteStats, SftpConnectOptions, SftpHostKeyInfo } from './sftp-client.js';

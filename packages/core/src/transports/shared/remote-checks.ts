@@ -23,6 +23,19 @@ export function normalizeRemoteRoot(root: string, code: string): string {
   return normalized;
 }
 
+/**
+ * The DB bridge journal's key for a host (contract ftp-real-host-followups, "Leftover DB bridges"): host
+ * (lowercase) + port + user + root, whatever the scheme, so FTP, explicit FTPS and implicit FTPS at the
+ * same port share one key (pure; no trailing slash, `/` stays `/`). An IPv6 host is bracketed (`[::1]`,
+ * given with or without brackets), so the port stays apart; the user is kept as is (`name@domain` too).
+ */
+export function bridgeEndpointKey(parts: { host: string; port: number; user: string; root: string }): string {
+  const root = parts.root.replace(/\/+$/, '') || '/';
+  const bare = parts.host.toLowerCase().replace(/^\[(.*)\]$/, '$1');
+  const host = bare.includes(':') ? `[${bare}]` : bare;
+  return `${parts.user}@${host}:${parts.port}${root}`;
+}
+
 /** `root` + relative path (`''` = root). */
 export function remoteJoin(root: string, rel: string): string {
   if (rel === '') return root;

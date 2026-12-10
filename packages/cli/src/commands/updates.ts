@@ -1,7 +1,7 @@
 import type { Command } from 'commander';
 import { countUpdates, DdevRuntime, readUpdatesReport, UPDATES_JOB_KIND, updatesReport } from '@navette/core';
 import type { Environment, RuntimeProvider, Site, SiteRegistry, TransportOptions, UpdatesLocation, UpdatesRemote, UpdatesReport } from '@navette/core';
-import { registryFrom, verboseFrom } from '../context.js';
+import { dataDirFrom, registryFrom, verboseFrom } from '../context.js';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { runJob } from '../job-runner.js';
@@ -45,7 +45,7 @@ export function registerUpdatesCommand(program: Command, io: CliIO, deps: Update
         return;
       }
       const runtime = deps.runtime?.(registry) ?? new DdevRuntime({ listSites: () => registry.listSites() });
-      const transportOptions = cliTransportOptions(io, deps.transportOptions);
+      const transportOptions = cliTransportOptions(io, deps.transportOptions, dataDirFrom(cmd, io));
       const verbose = verboseFrom(cmd);
 
       const outcomes: SiteOutcome[] = [];

@@ -16,7 +16,9 @@
  * from the control connection's), FTP_TLS_PINS_INVALID, FTP_DISCONNECTED, FTP_LIST_UNSUPPORTED,
  * FTP_LIST_FAILED (a listing the server reported as successful but that failed or is incomplete: details
  * `{path, reply}`), FTP_TLS_SESSION_REUSE (a transfer refused with 425/522 after a data connection that did
- * not resume the control session: details `{reply}`); a missing path is an error with code ENOENT
+ * not resume the control session: details `{reply}`), FTP_DATA_UNREACHABLE (no passive data connection
+ * could be opened, EPSV then PASV, each within its own short timeout: details `{host, port, security}`; the
+ * session then fails its later transfers at once); a missing path is an error with code ENOENT
  * (isMissingError); other server refusals are FtpCommandError. The password is only sent by basic-ftp for
  * the login and never appears in an error (a server reply quoted in an error has it redacted).
  */
@@ -25,7 +27,7 @@ import { isIP } from 'node:net';
 import type { Socket } from 'node:net';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { connect as tlsConnect, TLSSocket } from 'node:tls';
+import nodeTls, { connect as tlsConnect, TLSSocket } from 'node:tls';
 import type { ConnectionOptions } from 'node:tls';
 import { Client, FTPError } from 'basic-ftp';
 import type { FTPContext, FTPResponse } from 'basic-ftp';
@@ -36,8 +38,8 @@ import { errMessage, tempNameFor } from '../shared/tree.js';
 import type { RemoteSession, RemoteStatsLike } from '../shared/bridged-transport.js';
 import { formatFtpTimeval, parseFtpListing, parseFtpTimeval, parseMlsdLine } from './ftp-list.js';
 import type { FtpListEntry, FtpListFormat } from './ftp-list.js';
-import { certificateInfo, checkFtpDataChannel, decideFtpTlsTrust, ftpTlsPin } from './ftp-tls.js';
-import type { FtpCertificateInfo, FtpSecurity, FtpTlsInfo, FtpTlsTrust } from './ftp-tls.js';
+import { certificateInfo, checkFtpDataChannel, decideFtpTlsTrust, ftpTlsPin, untrustedReason } from './ftp-tls.js';
+import type { FtpCertificateInfo, FtpSecurity, FtpTlsInfo, FtpTlsTrust, FtpTlsUntrustedReason } from './ftp-tls.js';
 import { offerLatestTlsSession, sessionReuseRefusal } from './ftp-tls-session.js';
 
 export interface FtpConnectOptions {
@@ -50,8 +52,17 @@ export interface FtpConnectOptions {
   tlsPinsFile: string;
   /** Inactivity timeout of the control and data connections (default 30 s). */
   timeoutMs?: number;
+  /**
+   * How long opening one passive data connection may take (default FTP_DATA_CONNECT_TIMEOUT_MS, never more
+   * than `timeoutMs`): EPSV then PASV are tried, so a blocked port range fails within twice this.
+   */
+  dataConnectTimeoutMs?: number;
   signal?: AbortSignal;
   log?: (message: string) => void;
+  /** Called once the TLS check is done, right before the login (the caller's `login` step starts). */
+  onLogin?: () => void;
+  /** Called whenever a command completes (a step timer counting inactivity restarts on it). */
+  onActivity?: () => void;
 }
 
 /** What the server announced (FEAT) and what Navette found out while using it. */
@@ -98,6 +109,89 @@ export class FtpPathMissingError extends Error {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+
+/** How long one passive data connection may take to open (EPSV, then PASV: twice at most). */
+export const FTP_DATA_CONNECT_TIMEOUT_MS = 15_000;
+
+/**
+ * FTP_DATA_UNREACHABLE (contract ftp-real-host-followups): the login worked, but no passive data connection
+ * could be opened (refused, or no answer in time), usually because a firewall blocks the passive port range.
+ * Details `{ host, port, security }`: the address and port last tried.
+ */
+export function ftpDataUnreachable(host: string, port: number, security: FtpSecurity, cause?: unknown): NavetteError {
+  const over = security === 'plain' ? 'FTP' : 'encrypted FTP';
+  return new NavetteError(
+    'FTP_DATA_UNREACHABLE',
+    `The server accepted the login but its transfer ports can't be reached over ${over}. This is usually the host's firewall: ask them to open the passive port range for FTPS, or use SFTP.`,
+    { ...(cause !== undefined ? { cause } : {}), details: { host, port, security } },
+  );
+}
+
+/** A passive data connection that could not be opened (refused, unreachable, no answer in time). */
+class DataConnectError extends Error {
+  constructor(
+    readonly host: string,
+    readonly port: number,
+    cause: Error,
+  ) {
+    super(`Cannot open the data connection to ${host}:${port}: ${cause.message}`, { cause });
+    this.name = 'DataConnectError';
+  }
+}
+
+/**
+ * Open the passive data connection to host:port: basic-ftp's connectForPassiveTransfer with a connect
+ * timeout of its own (a dropped SYN fails after `timeoutMs`, not after the system's minutes). Over FTPS the
+ * data connection offers the control connection's TLS session (ftp-tls-session.ts).
+ */
+function openPassiveData(ftp: FTPContext, host: string, port: number, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const raw = ftp._newSocket();
+    let settled = false;
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      raw.destroy();
+      reject(new DataConnectError(host, port, err));
+    };
+    const timer = setTimeout(() => {
+      fail(Object.assign(new Error(`connect ETIMEDOUT ${host}:${port} (no answer within ${timeoutMs} ms)`), { code: 'ETIMEDOUT' }));
+    }, timeoutMs);
+    raw.on('error', fail);
+    raw.connect({ port, host, ...(ftp.ipFamily !== undefined ? { family: ftp.ipFamily } : {}) }, () => {
+      if (settled) {
+        raw.destroy();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      raw.removeListener('error', fail);
+      if (ftp.closed) {
+        raw.destroy();
+        reject(new Error('FTP connection closed while a data connection was opened'));
+        return;
+      }
+      // nodeTls.connect (not a named import): looked up at call time, like basic-ftp does.
+      ftp.dataSocket = ftp.socket instanceof TLSSocket ? nodeTls.connect({ ...ftp.tlsOptions, socket: raw, session: ftp.socket.getSession() }) : raw;
+      resolve();
+    });
+  });
+}
+
+/** basic-ftp's transfer strategy type. */
+type TransferStrategy = Client['prepareTransfer'];
+
+/** FTP_DATA_UNREACHABLE errors of uploads whose STOR was never sent (see ftpUploadNeverStarted). */
+const uploadsNeverStarted = new WeakSet<Error>();
+
+/**
+ * True when `err` is an upload's FTP_DATA_UNREACHABLE: no data connection could be opened, so STOR was
+ * never sent and nothing was created on the server (no temp file, no bridge to remove).
+ */
+export function ftpUploadNeverStarted(err: unknown): boolean {
+  return err instanceof Error && uploadsNeverStarted.has(err);
+}
 /** Server answers meaning "this command is not implemented / not understood". */
 const NOT_IMPLEMENTED = new Set([500, 501, 502, 504]);
 
@@ -190,14 +284,93 @@ interface RawListing {
 /** basic-ftp's Client with raw listings (Navette parses them itself, strictly) and their final reply. */
 class RawListClient extends Client {
   private captured: string | undefined;
+  /** Set once no passive data connection could be opened: this session's later transfers fail at once. */
+  private unreachable: DataConnectError | undefined;
 
-  constructor(timeout: number) {
+  constructor(
+    timeout: number,
+    private readonly data: { connectTimeoutMs: number; security: FtpSecurity },
+  ) {
     super(timeout, { allowSeparateTransferHost: false });
     this.parseList = (text: string) => {
       this.captured = text;
       return [];
     };
+    this.prepareTransfer = this.firstWorkingPassiveMode();
   }
+
+  /**
+   * basic-ftp's strategy search (EPSV, then PASV, both on the control connection's address) with a short
+   * connect timeout per attempt, and no raw "None of the available transfer strategies work" error: when a
+   * data connection could not be opened, FTP_DATA_UNREACHABLE; otherwise the last refusal (EPSV/PASV not
+   * offered). The strategy that worked is kept for the session's later transfers, as basic-ftp does.
+   */
+  private firstWorkingPassiveMode(): TransferStrategy {
+    return async (ftp) => {
+      this.throwIfUnreachable();
+      let unreachable: DataConnectError | undefined;
+      let last: unknown;
+      for (const strategy of [this.epsv, this.pasv]) {
+        try {
+          const res = await strategy(ftp);
+          this.prepareTransfer = this.kept(strategy);
+          return res;
+        } catch (err) {
+          if (ftp.closed) throw err;
+          if (err instanceof DataConnectError) unreachable = err;
+          last = err;
+        }
+      }
+      if (unreachable) throw this.markUnreachable(unreachable);
+      throw last;
+    };
+  }
+
+  private kept(strategy: TransferStrategy): TransferStrategy {
+    return async (ftp) => {
+      this.throwIfUnreachable();
+      try {
+        return await strategy(ftp);
+      } catch (err) {
+        throw err instanceof DataConnectError ? this.markUnreachable(err) : err;
+      }
+    };
+  }
+
+  private markUnreachable(err: DataConnectError): NavetteError {
+    this.unreachable = err;
+    return ftpDataUnreachable(err.host, err.port, this.data.security, err.cause);
+  }
+
+  /** A fresh error each time (a caller may mark the one it got). */
+  private throwIfUnreachable(): void {
+    const u = this.unreachable;
+    if (u) throw ftpDataUnreachable(u.host, u.port, this.data.security, u.cause);
+  }
+
+  private async openData(ftp: FTPContext, port: number): Promise<void> {
+    const host = ftp.socket.remoteAddress;
+    if (host === undefined) throw new Error('The control connection is closed: no address for the data connection');
+    await openPassiveData(ftp, host, port, this.data.connectTimeoutMs);
+  }
+
+  /** EPSV: the port only, on the control connection's address. */
+  private readonly epsv: TransferStrategy = async (ftp) => {
+    const res = await ftp.request('EPSV');
+    const port = Number(/[|!]{3}(\d+)[|!]/.exec(res.message)?.[1]);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Cannot read the answer to EPSV: ${res.message.slice(0, 200)}`);
+    await this.openData(ftp, port);
+    return res;
+  };
+
+  /** PASV: its port, on the control connection's address (the address it advertises is ignored: no FTP bounce). */
+  private readonly pasv: TransferStrategy = async (ftp) => {
+    const res = await ftp.request('PASV');
+    const m = /(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)/.exec(res.message);
+    if (!m) throw new Error(`Cannot read the answer to PASV: ${res.message.slice(0, 200)}`);
+    await this.openData(ftp, (Number(m[5]) & 255) * 256 + (Number(m[6]) & 255));
+    return res;
+  };
 
   /**
    * Implicit TLS. basic-ftp creates the control TLS socket synchronously: its session tickets are captured
@@ -305,6 +478,8 @@ export class FtpSession implements RemoteSession {
     features: FtpFeatures,
     /** Removes the password from server replies quoted in errors. */
     private readonly redact: Redactor,
+    /** Called whenever a command completes (FtpConnectOptions.onActivity). */
+    private readonly onActivity?: () => void,
   ) {
     this.tls = tls;
     this.features = features;
@@ -335,7 +510,9 @@ export class FtpSession implements RemoteSession {
     }
     const tlsOn = opts.security !== 'plain';
     const pin = tlsOn ? await ftpTlsPin(opts.tlsPinsFile, opts.host, opts.port) : undefined;
-    const client = new RawListClient(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const dataConnectTimeoutMs = Math.min(opts.dataConnectTimeoutMs ?? FTP_DATA_CONNECT_TIMEOUT_MS, timeoutMs > 0 ? timeoutMs : Infinity);
+    const client = new RawListClient(timeoutMs, { connectTimeoutMs: dataConnectTimeoutMs, security: opts.security });
     client.ftp.verbose = false;
     const onAbort = (): void => client.close();
     opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -418,6 +595,7 @@ export class FtpSession implements RemoteSession {
       }
 
       // 4. Login.
+      opts.onLogin?.();
       try {
         await client.login(opts.username, opts.password);
       } catch (err) {
@@ -446,7 +624,7 @@ export class FtpSession implements RemoteSession {
           throw err;
         }
       }
-      const session = new FtpSession(client, endpoint, tls, features, createRedactor([opts.password]));
+      const session = new FtpSession(client, endpoint, tls, features, createRedactor([opts.password]), opts.onActivity);
       if (control) session.guardDataChannels(control);
       return session;
     } catch (err) {
@@ -576,6 +754,7 @@ export class FtpSession implements RemoteSession {
       throw this.translate(err, what);
     } finally {
       release();
+      this.onActivity?.();
     }
   }
 
@@ -612,6 +791,7 @@ export class FtpSession implements RemoteSession {
       for (const e of entries) {
         if (e.kind !== 'file') continue;
         const t = await this.mdtmUnlocked(dir === '/' ? `/${e.name}` : `${dir}/${e.name}`);
+        this.onActivity?.(); // one MDTM per file: a long listing is still progressing
         if (t !== undefined) {
           e.mtime = t;
           e.precise = true;
@@ -1113,6 +1293,10 @@ export class FtpSession implements RemoteSession {
       } finally {
         this.releaseDataGate();
       }
+    }).catch((err: unknown) => {
+      // No data connection: STOR was never sent, so nothing was created at `p`.
+      if ((err as { code?: unknown } | undefined)?.code === 'FTP_DATA_UNREACHABLE' && err instanceof Error) uploadsNeverStarted.add(err);
+      throw err;
     });
     if (sourceError !== undefined) throw sourceError instanceof Error ? sourceError : new Error(errMessage(sourceError));
     if (signal?.aborted) throw abortError(signal);
@@ -1178,6 +1362,8 @@ export class FtpSession implements RemoteSession {
     } catch (err) {
       // `p` missing: the temp file is one of the two versions the error names.
       if (renameLeftTargetMissing(err)) renamed = true;
+      // The upload never started: there is no temp file to remove.
+      if (ftpUploadNeverStarted(err)) renamed = true;
       throw err;
     } finally {
       if (!renamed && this.alive) await this.unlinkMaybe(tmp).catch(() => undefined);
@@ -1189,5 +1375,87 @@ export class FtpSession implements RemoteSession {
     this.dead = true;
     this.client.close();
     await Promise.resolve();
+  }
+}
+
+/** What `navette ftp trust` shows before pinning (inspectFtpCertificate). */
+export interface FtpCertificateInspection {
+  host: string;
+  port: number;
+  security: 'ftps-explicit' | 'ftps-implicit';
+  cert: FtpCertificateInfo;
+  /** Valid through the system CAs, host name included (nothing to pin). */
+  authorized: boolean;
+  /** Why it is not trusted through the system CAs (when `authorized` is false). */
+  reason?: FtpTlsUntrustedReason;
+  /** Negotiated TLS version (`TLSv1.3`...). */
+  protocol?: string;
+}
+
+/**
+ * Connect TLS-only (AUTH TLS, or implicit TLS) and read the server's certificate, without logging in (no
+ * USER, no PASS), then disconnect. Throws FTP_CONNECT_FAILED, FTP_TLS_UNSUPPORTED (plain FTP, AUTH TLS
+ * refused, handshake failure) or FTP_TLS_UNTRUSTED (no certificate).
+ */
+export async function inspectFtpCertificate(opts: {
+  host: string;
+  port: number;
+  security: FtpSecurity;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<FtpCertificateInspection> {
+  const endpoint = `${opts.host}:${opts.port}`;
+  const security = opts.security;
+  if (security === 'plain') throw new NavetteError('FTP_TLS_UNSUPPORTED', `${endpoint} uses plain FTP: there is no certificate to trust`);
+  if (opts.signal?.aborted) throw abortError(opts.signal);
+  const client = new Client(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  client.ftp.verbose = false;
+  const onAbort = (): void => client.close();
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
+  const tlsOptions: ConnectionOptions = { host: opts.host, rejectUnauthorized: false, ...(isIP(opts.host) === 0 ? { servername: opts.host } : {}) };
+  try {
+    try {
+      if (security === 'ftps-implicit') await client.connectImplicitTLS(opts.host, opts.port, tlsOptions);
+      else await client.connect(opts.host, opts.port);
+    } catch (err) {
+      if (opts.signal?.aborted) throw abortError(opts.signal);
+      if (security === 'ftps-implicit' && isTlsFailure(err)) {
+        throw new NavetteError('FTP_TLS_UNSUPPORTED', `${endpoint}: implicit TLS handshake failed (${errMessage(err)}): is this port really implicit FTPS?`, { cause: err });
+      }
+      throw new NavetteError('FTP_CONNECT_FAILED', `Cannot connect to ${endpoint}: ${errMessage(err)}`, { cause: err });
+    }
+    if (security === 'ftps-explicit') {
+      try {
+        await client.useTLS(tlsOptions);
+      } catch (err) {
+        if (opts.signal?.aborted) throw abortError(opts.signal);
+        if (err instanceof FTPError) {
+          throw new NavetteError('FTP_TLS_UNSUPPORTED', `${endpoint} refused AUTH TLS (${err.code} ${err.message.trim()}): the server does not offer explicit FTPS`, { cause: err });
+        }
+        throw new NavetteError('FTP_TLS_UNSUPPORTED', `${endpoint}: TLS handshake failed (${errMessage(err)})`, { cause: err });
+      }
+    }
+    const sock = client.ftp.socket;
+    if (!(sock instanceof TLSSocket)) throw new NavetteError('FTP_TLS_UNSUPPORTED', `${endpoint}: the control connection is not encrypted`);
+    const cert = certificateInfo(sock.getPeerCertificate());
+    if (!cert) {
+      throw new NavetteError('FTP_TLS_UNTRUSTED', `${endpoint}: the server presented no certificate`, {
+        details: { host: opts.host, port: opts.port, fingerprint256: '', subject: '', issuer: '', validFrom: '', validTo: '', reason: 'untrusted-ca' },
+      });
+    }
+    const authorized = sock.authorized;
+    const protocol = sock.getProtocol();
+    return {
+      host: opts.host,
+      port: opts.port,
+      security,
+      cert,
+      authorized,
+      ...(authorized ? {} : { reason: untrustedReason(authorizationCode(sock.authorizationError)) }),
+      ...(protocol ? { protocol } : {}),
+    };
+  } finally {
+    opts.signal?.removeEventListener('abort', onAbort);
+    client.close();
   }
 }

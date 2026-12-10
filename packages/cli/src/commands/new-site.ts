@@ -23,7 +23,7 @@ import type {
   TemplateStepResult,
   TransportOptions,
 } from '@navette/core';
-import { registryFrom, verboseFrom } from '../context.js';
+import { dataDirFrom, registryFrom, verboseFrom } from '../context.js';
 import type { CliIO } from '../io.js';
 import { JobFailedError, runJob } from '../job-runner.js';
 import { cliTransportOptions } from './ssh.js';
@@ -146,7 +146,7 @@ export function registerNewSiteCommands(program: Command, io: CliIO): void {
           runtime,
           registry,
           sitesRoot,
-          transportOptions: cliTransportOptions(io, newSiteCliDeps.transportOptions),
+          transportOptions: cliTransportOptions(io, newSiteCliDeps.transportOptions, dataDirFrom(cmd, io)),
           ...newSiteCliDeps.create,
         }),
         verboseFrom(cmd),

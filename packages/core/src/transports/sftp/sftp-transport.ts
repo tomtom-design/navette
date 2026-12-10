@@ -5,23 +5,23 @@
  * (shared/bridged-transport.ts), shared with FtpTransport. This class opens the SFTP session (ssh2, host
  * keys pinned on first use in a Navette-owned file) and provides the remote tree (RemoteTreeFs).
  */
-import { homedir } from 'node:os';
-import path from 'node:path';
 import { NavetteError } from '../../errors.js';
 import type { JobContext } from '../../jobs/index.js';
 import type { Environment, SftpHost } from '../../types/index.js';
+import { legacyBridgeKeys } from '../shared/bridge-journal.js';
 import { BridgedTransport } from '../shared/bridged-transport.js';
 import type { BridgedTransportOptions, RemoteTree } from '../shared/bridged-transport.js';
-import { bridgeHomeHostBlocker, checkBridgePublicUrl, normalizeRemoteRoot } from '../shared/remote-checks.js';
+import { bridgeEndpointKey, bridgeHomeHostBlocker, checkBridgePublicUrl, normalizeRemoteRoot } from '../shared/remote-checks.js';
+import { errMessage } from '../shared/tree.js';
 import { RemoteTreeFs, SftpSession } from './sftp-client.js';
 import type { HostKeyPolicy, SftpConnectOptions } from './sftp-client.js';
 
 export { isLoopbackHost } from '../shared/remote-checks.js';
 
 export interface SftpTransportOptions extends BridgedTransportOptions {
-  /** Pinned host keys (default `~/.navette/sftp_known_hosts.json`). */
+  /** Pinned host keys (default `<data dir>/sftp_known_hosts.json`). */
   knownHostsFile?: string;
-  /** Record of the bridges currently uploaded (default `~/.navette/sftp_bridges.json`). */
+  /** Record of the bridges currently uploaded (default `<data dir>/sftp_bridges.json`). */
   bridgeJournalFile?: string;
   /** `tofu` (default) pins a host key on first use; `strict` refuses unknown hosts. */
   hostKeyPolicy?: HostKeyPolicy;
@@ -63,13 +63,26 @@ export function sftpEndpointLabel(host: SftpHost): string {
   return `sftp://${host.user}@${host.host}${host.port && host.port !== 22 ? `:${host.port}` : ''}${host.root}`;
 }
 
+/**
+ * The DB bridge journal's key for this host (bridgeEndpointKey: host + port + user + root). SFTP has one
+ * scheme, so this changes nothing in practice; it only drops the old `sftp://` label as the storage key.
+ */
+export function sftpEndpointKey(host: SftpHost): string {
+  return bridgeEndpointKey({ host: host.host, port: host.port ?? 22, user: host.user, root: host.root });
+}
+
 function sftpHostOf(env: Environment): SftpHost {
   if (env.host.type !== 'sftp') throw new NavetteError('TRANSPORT_UNSUPPORTED', `Environment "${env.name}" is not an SFTP host`);
   return env.host;
 }
 
+/** Budget of the fresh connection that removes the temp files an interrupted transfer left. */
+const TEMP_CLEANUP_TIMEOUT_MS = 60_000;
+
 export class SftpTransport extends BridgedTransport<SftpHost, SftpSession, SftpTransportOptions> {
   readonly kind = 'sftp' as const;
+  /** Temp files a write could not remove on its own connection (removed in afterTransfer). */
+  private readonly tempLeftovers = new Set<string>();
 
   constructor(env: Environment, opts: SftpTransportOptions = {}) {
     const host = sftpHostOf(env);
@@ -77,14 +90,20 @@ export class SftpTransport extends BridgedTransport<SftpHost, SftpSession, SftpT
       protocol: { name: 'SFTP', disconnectedCode: 'SFTP_DISCONNECTED', insecureHttpCode: 'SFTP_INSECURE_HTTP', journalFileName: 'sftp_bridges.json' },
       root: normalizeSftpRoot(host.root),
       label: sftpEndpointLabel(host),
+      bridgeKey: sftpEndpointKey(host),
+      legacyKeys: legacyBridgeKeys(host),
     });
   }
 
-  private knownHostsFile(): string {
-    return this.opts.knownHostsFile ?? path.join(this.opts.home ?? homedir(), '.navette', 'sftp_known_hosts.json');
+  protected override usesDefaultDataFiles(): boolean {
+    return super.usesDefaultDataFiles() || this.opts.knownHostsFile === undefined;
   }
 
-  protected openSession(password: string, ctx: JobContext | undefined, signal: AbortSignal): Promise<SftpSession> {
+  private knownHostsFile(): string {
+    return this.dataFile(this.opts.knownHostsFile, 'sftp_known_hosts.json');
+  }
+
+  protected openSession(password: string, ctx: JobContext | undefined, signal: AbortSignal, onLogin: () => void): Promise<SftpSession> {
     const open = this.opts.openSession ?? ((o: SftpConnectOptions) => SftpSession.open(o));
     return open({
       host: this.host.host,
@@ -94,11 +113,41 @@ export class SftpTransport extends BridgedTransport<SftpHost, SftpSession, SftpT
       knownHostsFile: this.knownHostsFile(),
       ...(this.opts.hostKeyPolicy ? { hostKeyPolicy: this.opts.hostKeyPolicy } : {}),
       signal,
+      onLogin,
       ...(ctx ? { log: (m: string) => ctx.info(m) } : {}),
     });
   }
 
   protected remoteTree(session: () => SftpSession): RemoteTree {
-    return new RemoteTreeFs(session, this.root, this.label);
+    return new RemoteTreeFs(session, this.root, this.label, { onTempLeft: (tmp) => this.tempLeftovers.add(tmp) });
+  }
+
+  /**
+   * After every transfer: the temp files a write could not remove (its connection lost, e.g. closed by a
+   * step timeout) are removed over a live or fresh connection; one that still cannot be is reported.
+   * Never throws.
+   */
+  protected override async afterTransfer(ctx: JobContext): Promise<void> {
+    if (this.tempLeftovers.size === 0) return;
+    let session: SftpSession | undefined;
+    try {
+      session = await this.remote(undefined, AbortSignal.timeout(TEMP_CLEANUP_TIMEOUT_MS));
+    } catch (err) {
+      ctx.warn(`Could not reconnect to ${this.label} to remove ${this.tempLeftovers.size} partial temp file(s) (${errMessage(err)}): ${this.leftoverList()}`);
+      return;
+    }
+    for (const tmp of [...this.tempLeftovers]) {
+      try {
+        await session.unlinkMaybe(tmp);
+        this.tempLeftovers.delete(tmp);
+      } catch (err) {
+        ctx.warn(`Could not remove the partial temp file ${tmp} on ${this.label} (${errMessage(err)}): delete it manually`);
+      }
+    }
+    if (this.tempLeftovers.size === 0) ctx.info(`Removed the partial temp file(s) of the interrupted transfer on ${this.label}`);
+  }
+
+  private leftoverList(): string {
+    return `delete ${[...this.tempLeftovers].join(', ')} manually (hidden files, never executed by the web server)`;
   }
 }

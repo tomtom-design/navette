@@ -52,6 +52,14 @@ function stepTimeoutMs(budgetMs: number): number {
   return Math.max(1_000, Math.floor(budgetMs / 3));
 }
 
+/**
+ * Connect timeout of each passive data connection: a fifth of the budget (at least 1 s), so that a data
+ * port range nobody answers on (EPSV, then PASV) is FTP_DATA_UNREACHABLE well within the budget.
+ */
+function dataConnectTimeoutMs(budgetMs: number): number {
+  return Math.max(1_000, Math.floor(budgetMs / 5));
+}
+
 function secretLabel(secret: ConnectionTestSecret): string {
   const source =
     secret.provider === 'typed' ? 'typed in the form' : secret.provider === 'keychain' ? 'from the Keychain' : `from 1Password${secret.account ? ` (account ${secret.account})` : ''}`;
@@ -86,7 +94,8 @@ function refused(endpoint: string, p: string, err: unknown, what: 'list' | 'show
  *
  * Errors: FTP_TLS_UNTRUSTED / FTP_TLS_PIN_MISMATCH (details per the contract), FTP_TLS_DATA_MISMATCH (never
  * pinnable), FTP_TLS_UNSUPPORTED, FTP_TLS_PINS_INVALID, FTP_AUTH_FAILED, FTP_CONNECT_FAILED (also on
- * timeout and abort), FTP_LIST_UNSUPPORTED, FTP_LIST_FAILED (also a refusal other than a per-path 550 while
+ * timeout and abort), FTP_DATA_UNREACHABLE (no passive data connection could be opened for the listing:
+ * details `{ host, port, security }`), FTP_LIST_UNSUPPORTED, FTP_LIST_FAILED (also a refusal other than a per-path 550 while
  * listing or looking at the root and its markers: details `{ path, reply }` with the server's reply); once
  * the password is known they carry `details.secret` (the result's `secret`). A missing root is a result
  * (`exists: false`). The password never appears in an error, in the result or in the log.
@@ -123,6 +132,7 @@ export async function testFtpConnection(host: FtpTestHost, opts: FtpConnectionTe
           security,
           tlsPinsFile: o.tlsPinsFile,
           timeoutMs: stepTimeoutMs(timeoutMs),
+          dataConnectTimeoutMs: dataConnectTimeoutMs(timeoutMs),
           signal: budgetSignal,
           log, // the certificate check, once the TLS handshake is done
         });

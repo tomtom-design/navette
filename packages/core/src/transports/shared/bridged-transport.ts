@@ -16,12 +16,28 @@
  * actually used except for loopback hosts, or when the host sets `allowInsecureHttp` (never for a
  * protected environment).
  *
+ * Every step has its own named timeout (step-timeout.ts: connect, login, list, upload-bridge, call-bridge,
+ * remove-bridge, transfer, db-export, db-import): SYNC_STEP_TIMEOUT says which one hung, and the timeout
+ * closes the connection or aborts the request the step was using. The steps log to the job (a plan's too).
+ * After an abort or a timeout, the bridge is removed over a fresh connection with its own budget (the
+ * interrupted operation may still hold the old one); a bridge that still cannot be removed stays recorded.
+ *
+ * Files kept locally (bridge records, and the subclasses' pins and FTP modification times) default to
+ * Navette's data dir: `dataDir`, else the default one (NAVETTE_DATA_DIR, else Application Support), the
+ * same for the app and the CLI; migrated once from `~/.navette` (data-dir.ts, homeMigrationTarget).
+ *
+ * The bridge journal is keyed by `bridgeKey` (host + port + user + root, whatever the scheme: contract
+ * ftp-real-host-followups), not by the display `label`, so a leftover recorded under one scheme (FTPS) is
+ * still cleaned up on a later connection under another (plain FTP) at the same host, port, user and root.
+ * Records under the old label keys are found too (`legacyKeys`, bridge-journal.ts). The sweep of those
+ * leftovers at connect is best effort: when it times out, the connection is opened again and the sweep is
+ * tried at the next connection (the records are kept).
+ *
  * Subclasses (SftpTransport, FtpTransport) open the session (host key / TLS checks, login) and provide
  * the remote tree; error codes carry their protocol prefix (`SFTP_DISCONNECTED`, `FTP_INSECURE_HTTP`...).
  */
 import { createReadStream } from 'node:fs';
 import { mkdir, rm, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import type { TransformCallback } from 'node:stream';
@@ -52,8 +68,12 @@ import type { BridgeFile } from './bridge.js';
 import { BridgeJournal, processAlive } from './bridge-journal.js';
 import type { BridgeJournalEntry } from './bridge-journal.js';
 import { bridgeStateFileName } from './bridge-php.js';
+import { homeMigrationTarget, migrateTransportFilesFromHome, transportDataFile } from './data-dir.js';
+import type { TransportDataFileName } from './data-dir.js';
 import { checkBridgePublicUrl, publicUrlRelation, remoteJoin } from './remote-checks.js';
 import { frameStatements, sqlChunks } from './sql-split.js';
+import { reportsFileAside, STEP_SETTLE_MS, StepTimer, SYNC_STEP_TIMEOUTS_MS } from './step-timeout.js';
+import type { SyncStepName } from './step-timeout.js';
 import { assertNoNameCollisions, localNameRules, nameFold } from './local-names.js';
 import type { LocalNameRules } from './local-names.js';
 import { applyDiff, countChanges, diffTrees, errMessage, isMissingError, LocalTreeFs, restrictDiff, tempNameFor, walkTree } from './tree.js';
@@ -97,9 +117,25 @@ export interface BridgedHost {
 }
 
 export interface BridgedTransportOptions {
-  /** Base for default paths (`~/.navette/...`). */
+  /**
+   * The user's home (tests): where `~/.navette` (the migration's source) is, and, without `dataDir`, the
+   * default data dir `<home>/Library/Application Support/Navette` (NAVETTE_DATA_DIR is then not read).
+   */
   home?: string;
-  /** Record of the bridges currently uploaded (default `~/.navette/<protocol>_bridges.json`). */
+  /**
+   * Navette's data dir: default location of the transport files (bridge records, pins, known hosts, FTP
+   * modification times). Default: the default data dir (NAVETTE_DATA_DIR, else Application Support), as
+   * the app and the CLI resolve it. Explicit per-file options still win.
+   */
+  dataDir?: string;
+  /**
+   * Copy, once, the transport files of `~/.navette` that the data dir does not have (default true). Without
+   * `dataDir`, only into the user's own default data dir (NAVETTE_DATA_DIR unset): homeMigrationTarget.
+   */
+  migrateFromHome?: boolean;
+  /** Per-step timeouts in ms (default SYNC_STEP_TIMEOUTS_MS; 0: none). */
+  stepTimeoutsMs?: Partial<Record<SyncStepName, number>>;
+  /** Record of the bridges currently uploaded (default `<data dir>/<protocol>_bridges.json`). */
   bridgeJournalFile?: string;
   /**
    * Resolves `secretRef` (default: the process-wide resolver: 1Password / Keychain). `evict` is called
@@ -132,8 +168,8 @@ export interface BridgedProtocol {
   disconnectedCode: string;
   /** Code of the public URL rule (`SFTP_INSECURE_HTTP`). */
   insecureHttpCode: string;
-  /** Default bridge record under `~/.navette/` (`sftp_bridges.json`). */
-  journalFileName: string;
+  /** Default bridge record file name (`sftp_bridges.json`). */
+  journalFileName: TransportDataFileName;
 }
 
 interface DeployedBridge {
@@ -159,6 +195,7 @@ interface ProbeAnswer {
 }
 
 const CLEANUP_TIMEOUT_MS = 60_000;
+/** The bridge's own cleanup request: at most this, and half the removal budget. */
 const CLEANUP_REQUEST_TIMEOUT_MS = 20_000;
 const LOG_LIMIT = 200;
 /** Rounding of the Date header and of the bridge's time(), plus the 2 s skew dead band. */
@@ -189,9 +226,19 @@ function abortError(signal: AbortSignal): Error {
   return reason instanceof Error ? reason : new NavetteError('CANCELLED', 'Cancelled');
 }
 
+/** The operation was cancelled or a step timed out: the session it used may be stuck. */
+function interrupted(err: unknown, signal: AbortSignal | undefined): boolean {
+  const code = (err as { code?: unknown } | undefined)?.code;
+  return signal?.aborted === true || code === 'SYNC_STEP_TIMEOUT' || code === 'CANCELLED';
+}
+
 export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSession, O extends BridgedTransportOptions> implements Transport {
   abstract readonly kind: 'sftp' | 'ftp';
   readonly label: string;
+  /** The bridge journal's key for this host (bridgeEndpointKey: host + port + user + root, scheme-independent). */
+  private readonly bridgeKey: string;
+  /** The exact pre-T108 journal keys of this host (legacyBridgeKeys), folded into `bridgeKey` when found. */
+  private readonly legacyKeys: readonly string[];
   readonly host: H;
   readonly root: string;
   protected readonly opts: O;
@@ -209,21 +256,34 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
   /** The public URL's www alias the bridge is reached through instead of the public URL (setBridgeUrl). */
   private bridgeUrlOverride: string | undefined;
   private swept = false;
+  private migrated = false;
   /** Bridges currently on the remote (removed in `finally`; `close()` retries any leftover). */
   private readonly live = new Map<string, DeployedBridge>();
+  /** Step timers running now (activity() restarts those that count inactivity). */
+  private readonly timers = new Set<StepTimer>();
 
-  protected constructor(env: Environment, host: H, opts: O, init: { protocol: BridgedProtocol; root: string; label: string }) {
+  protected constructor(
+    env: Environment,
+    host: H,
+    opts: O,
+    init: { protocol: BridgedProtocol; root: string; label: string; bridgeKey: string; legacyKeys?: readonly string[] },
+  ) {
     this.host = host;
     this.root = init.root;
     this.label = init.label;
+    this.bridgeKey = init.bridgeKey;
+    this.legacyKeys = init.legacyKeys ?? [];
     this.opts = opts;
     this.protocol = init.protocol;
     this.protectedEnv = isEnvironmentProtected(env);
     this.envName = env.name;
   }
 
-  /** Open an authenticated session (host key / certificate checks included). */
-  protected abstract openSession(password: string, ctx: JobContext | undefined, signal: AbortSignal): Promise<S>;
+  /**
+   * Open an authenticated session (host key / certificate checks included). `onLogin` is called when the
+   * login starts (the `login` step then replaces `connect`); `signal` aborts the attempt (closes it).
+   */
+  protected abstract openSession(password: string, ctx: JobContext | undefined, signal: AbortSignal, onLogin: () => void): Promise<S>;
 
   /** The remote tree over the live session (`session()` throws once the session is lost). */
   protected abstract remoteTree(session: () => S): RemoteTree;
@@ -259,8 +319,72 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     return this.opts.concurrency;
   }
 
+  /**
+   * An upload error meaning nothing reached the server (FTP: no data connection, so STOR was never sent):
+   * a bridge whose upload failed that way has nothing to remove.
+   */
+  protected uploadNeverStarted(_err: unknown): boolean {
+    return false;
+  }
+
+  /** A transport file: `explicit`, else under the data dir (the default one without `dataDir`). */
+  protected dataFile(explicit: string | undefined, name: TransportDataFileName): string {
+    return explicit ?? transportDataFile(name, { dataDir: this.opts.dataDir, home: this.opts.home });
+  }
+
+  /** True when one of this transport's files is at its default location (no explicit path for it). */
+  protected usesDefaultDataFiles(): boolean {
+    return this.opts.bridgeJournalFile === undefined;
+  }
+
+  /** The timeout of a step, in ms (0: none). */
+  protected stepMs(step: SyncStepName): number {
+    return this.opts.stepTimeoutsMs?.[step] ?? SYNC_STEP_TIMEOUTS_MS[step];
+  }
+
+  /**
+   * Run `fn` with a step timer (step-timeout.ts) under `parent`; `onTimeout` closes what the step was using
+   * (its session), so that a command stuck on it fails too.
+   */
+  protected async stepped<T>(parent: AbortSignal | undefined, fn: (timer: StepTimer) => Promise<T>, onTimeout?: () => void): Promise<T> {
+    const timer = new StepTimer(this.label, parent, onTimeout);
+    this.timers.add(timer);
+    try {
+      return await fn(timer);
+    } finally {
+      timer.dispose();
+      this.timers.delete(timer);
+    }
+  }
+
+  /** The connection made progress (a command answered): restarts the steps that count inactivity. */
+  protected activity(): void {
+    for (const t of this.timers) t.touch();
+  }
+
+  /** Close a session a step timed out on: its stuck command fails, and the next use reconnects. */
+  private kill(session: S | undefined): void {
+    session?.end().catch(() => undefined);
+  }
+
   private journal(): BridgeJournal {
-    return new BridgeJournal(this.opts.bridgeJournalFile ?? path.join(this.opts.home ?? homedir(), '.navette', this.protocol.journalFileName));
+    return new BridgeJournal(this.dataFile(this.opts.bridgeJournalFile, this.protocol.journalFileName));
+  }
+
+  /** Once per transport: the migration of the transport files from `~/.navette` to the data dir. Never throws. */
+  private async prepareDataDir(ctx: JobContext | undefined): Promise<void> {
+    if (this.migrated) return;
+    this.migrated = true;
+    const dataDir = homeMigrationTarget({
+      dataDir: this.opts.dataDir,
+      home: this.opts.home,
+      migrateFromHome: this.opts.migrateFromHome,
+      usesDefaultFiles: this.usesDefaultDataFiles(),
+    });
+    if (!dataDir) return;
+    const res = await migrateTransportFilesFromHome(dataDir, { home: this.opts.home });
+    for (const name of res.copied) ctx?.info(`Copied ~/.navette/${name} to ${dataDir}`);
+    for (const e of res.errors) ctx?.warn(`Could not move Navette's transport files from ~/.navette to ${dataDir} (${e}): tried again next time`);
   }
 
   // -------------------------------------------------------------------------
@@ -277,34 +401,28 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     if (this.session?.alive) return this.session;
     this.connecting ??= (async () => {
       this.beforeConnect(ctx);
+      await this.prepareDataDir(ctx);
       const resolver = this.opts.secretResolver ?? defaultSecretResolver;
       this.password ??= await resolver.resolve(this.host.secretRef, ctx ? { ctx } : {});
-      ctx?.addSecret(this.password);
+      const password = this.password;
+      ctx?.addSecret(password);
       const first = this.session === undefined;
       ctx?.info(`${first ? 'Connecting to' : 'Reconnecting to'} ${this.label}`);
-      let session: S;
-      try {
-        session = await this.openSession(this.password, ctx, signal);
-      } catch (err) {
-        if (isLoginRefused(err)) {
-          // The value may be stale (or from the wrong 1Password account): resolve it again next time.
-          this.password = undefined;
-          resolver.evict?.(this.host.secretRef);
-        }
-        throw err;
-      }
-      const st = await session.stat(this.root).catch((err: unknown) => {
-        if (isMissingError(err)) return undefined;
-        throw err;
-      });
-      if (!st?.isDirectory()) {
-        await session.end();
-        throw new NavetteError('REMOTE_ROOT_MISSING', `Remote root ${this.root} does not exist on ${this.label}`);
-      }
+      let session = await this.openChecked(password, ctx, signal);
       this.session = session;
       if (!this.swept) {
         this.swept = true;
-        await this.sweepLeftoverBridges(session, ctx);
+        const outcome = await this.sweepWithinBudget(session, ctx, signal);
+        if (outcome !== undefined) {
+          // Best effort, never fatal: the records are kept, and the next connection tries again.
+          this.swept = false;
+          ctx?.warn(`Removing the DB bridges left behind by an earlier run on ${this.label} ${outcome}: they stay recorded and are removed at the next connection`);
+          if (!session.alive) {
+            ctx?.info(`Reconnecting to ${this.label}`);
+            session = await this.openChecked(password, ctx, signal);
+            this.session = session;
+          }
+        }
       }
       return session;
     })();
@@ -313,6 +431,68 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     } finally {
       this.connecting = undefined;
     }
+  }
+
+  /** Open a session (connect and login steps) and check the remote root (list step); closed on failure. */
+  private async openChecked(password: string, ctx: JobContext | undefined, signal: AbortSignal): Promise<S> {
+    const session = await this.stepped(signal, async (timer) => {
+      timer.enter('connect', this.stepMs('connect'));
+      try {
+        const login = (): void => timer.enter('login', this.stepMs('login'));
+        return await timer.race(this.openSession(password, ctx, timer.signal, login), (late) => this.kill(late));
+      } catch (err) {
+        if (isLoginRefused(err)) {
+          // The value may be stale (or from the wrong 1Password account): resolve it again next time.
+          this.password = undefined;
+          (this.opts.secretResolver ?? defaultSecretResolver).evict?.(this.host.secretRef);
+        }
+        throw err;
+      }
+    });
+    try {
+      await this.stepped(
+        signal,
+        async (timer) => {
+          timer.enter('list', this.stepMs('list'));
+          const st = await timer.race(
+            session.stat(this.root).catch((err: unknown) => {
+              if (isMissingError(err)) return undefined;
+              throw err;
+            }),
+          );
+          if (!st?.isDirectory()) throw new NavetteError('REMOTE_ROOT_MISSING', `Remote root ${this.root} does not exist on ${this.label}`);
+        },
+        () => this.kill(session),
+      );
+    } catch (err) {
+      await session.end().catch(() => undefined);
+      throw err;
+    }
+    return session;
+  }
+
+  /**
+   * The leftover sweep at connect, within the `remove-bridge` budget (a timeout closes `session`): undefined
+   * when done, else what stopped it ('timed out', or the connection lost). A cancel is rethrown.
+   */
+  private async sweepWithinBudget(session: S, ctx: JobContext | undefined, signal: AbortSignal): Promise<string | undefined> {
+    let expired = false;
+    try {
+      await this.stepped(
+        signal,
+        async (timer) => {
+          timer.enter('remove-bridge', this.stepMs('remove-bridge'));
+          await timer.race(this.sweepLeftoverBridges(session, ctx));
+          expired = timer.signal.aborted;
+        },
+        () => this.kill(session),
+      );
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return (err as { code?: unknown }).code === 'SYNC_STEP_TIMEOUT' ? 'timed out' : `failed (${errMessage(err)})`;
+    }
+    if (expired && !signal.aborted) return 'timed out';
+    return session.alive ? undefined : 'stopped: the connection was lost';
   }
 
   private tree(): RemoteTree {
@@ -347,12 +527,25 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     if (!st?.isDirectory()) throw new NavetteError('SYNC_LOCAL_MISSING', `Local docroot ${spec.localRoot} does not exist`);
     const fold = nameFold(this.opts.localNameRules ?? (await localNameRules(spec.localRoot)));
     const { from, to } = this.sides(spec);
-    const [a, b] = await Promise.all([
-      walkTree(from, spec.filters, { signal: ctx.signal }),
-      walkTree(to, spec.filters, { signal: ctx.signal }),
-    ]);
-    for (const w of [...a.warnings, ...b.warnings]) ctx.warn(w);
-    await this.adjustManifests(spec, a.manifest, b.manifest, ctx, { from, to });
+    ctx.info(`Listing files on ${this.label}`);
+    const [a, b] = await this.stepped(
+      ctx.signal,
+      (timer) => {
+        // Counts inactivity: every directory listed (or command answered) restarts it.
+        timer.enter('list', this.stepMs('list'));
+        const walk = { signal: timer.signal, onDir: () => timer.touch() };
+        return timer.race(
+          (async () => {
+            const both = await Promise.all([walkTree(from, spec.filters, walk), walkTree(to, spec.filters, walk)]);
+            for (const w of [...both[0].warnings, ...both[1].warnings]) ctx.warn(w);
+            await this.adjustManifests(spec, both[0].manifest, both[1].manifest, ctx, { from, to });
+            return both;
+          })(),
+        );
+      },
+      () => this.kill(this.session),
+    );
+    ctx.info(`Listed ${(spec.direction === 'pull' ? a : b).manifest.size} entries on ${this.label}`);
     if (fold) {
       const [remoteSide, localSide] = spec.direction === 'pull' ? [a.manifest, b.manifest] : [b.manifest, a.manifest];
       assertNoNameCollisions(
@@ -394,25 +587,46 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     const concurrency = this.fileConcurrency();
     let res: FileTransferResult;
     try {
-      res = await applyDiff(diff, src, from, to, {
-        signal: ctx.signal,
-        ...(concurrency !== undefined ? { concurrency } : {}),
-        onProgress: (bytes) => {
-          const t = Date.now();
-          if (t - lastEmit > 250) {
-            lastEmit = t;
-            ctx.progress(bytes, opts.totalBytes, { unit: 'bytes' });
-          }
+      // Counts inactivity: every byte or change restarts it, so a transfer that keeps moving is never cut.
+      // After a timeout, the recovery over a fresh connection (a file put back, temp files removed) gets its
+      // own budget before the step gives up on it, and its report is never dropped (StepTimer.race).
+      res = await this.stepped(
+        ctx.signal,
+        (timer) => {
+          timer.enter('transfer', this.stepMs('transfer'));
+          return timer.race(
+            applyDiff(diff, src, from, to, {
+              signal: timer.signal,
+              ...(concurrency !== undefined ? { concurrency } : {}),
+              onProgress: (bytes) => {
+                timer.touch();
+                const t = Date.now();
+                if (t - lastEmit > 250) {
+                  lastEmit = t;
+                  ctx.progress(bytes, opts.totalBytes, { unit: 'bytes' });
+                }
+              },
+              onChange: (c: FileChange) => {
+                timer.touch();
+                if (c.kind === 'dir') return;
+                total++;
+                if (logged < LOG_LIMIT) {
+                  logged++;
+                  ctx.info(`${c.action === 'delete' ? 'deleted' : c.action === 'add' ? 'added' : 'updated'} ${c.path}`);
+                }
+              },
+            }),
+            undefined,
+            {
+              settleMs: CLEANUP_TIMEOUT_MS + STEP_SETTLE_MS,
+              onLateError: (err) => {
+                if (reportsFileAside(err)) ctx.warn(`After the transfer timed out: ${errMessage(err)}`);
+              },
+            },
+          );
         },
-        onChange: (c: FileChange) => {
-          if (c.kind === 'dir') return;
-          total++;
-          if (logged < LOG_LIMIT) {
-            logged++;
-            ctx.info(`${c.action === 'delete' ? 'deleted' : c.action === 'add' ? 'added' : 'updated'} ${c.path}`);
-          }
-        },
-      });
+        () => this.kill(this.session),
+      );
     } finally {
       await this.afterTransfer(ctx);
     }
@@ -434,31 +648,45 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     await mkdir(destDir, { recursive: true, mode: 0o700 });
     const remote = this.tree();
     const local = new LocalTreeFs(destDir);
-    for (const rel of files) {
-      ctx.throwIfCancelled();
-      const st = await session.lstatMaybe(remote.abs(rel));
-      if (!st) {
-        missing.push(rel);
-        continue;
-      }
-      const parts = rel.split('/');
-      if (parts.length > 1) await mkdir(path.join(destDir, ...parts.slice(0, -1)), { recursive: true, mode: 0o700 });
-      try {
-        if (st.isSymbolicLink()) await local.symlink(rel, await session.readlink(remote.abs(rel)));
-        else if (st.isFile()) await local.writeAtomic(rel, remote.read(rel, ctx.signal), { mode: st.mode & 0o7777, mtime: st.mtime }, ctx.signal, () => undefined);
-      } catch (err) {
-        if (ctx.signal.aborted) throw err;
-        // Gone between the check and the copy: nothing to back up (and nothing the push may overwrite).
-        if (isMissingError(err) && (err as { side?: string }).side !== 'dest') {
-          missing.push(rel);
-          continue;
-        }
-        throw new NavetteError('SYNC_BACKUP_FAILED', `Could not back up ${rel} from ${this.label} (${errMessage(err)}): stopped before changing anything`, {
-          cause: err,
-          details: { path: rel },
-        });
-      }
-    }
+    // A `transfer` step: counts inactivity (each byte and each file restarts it).
+    await this.stepped(
+      ctx.signal,
+      (timer) => {
+        timer.enter('transfer', this.stepMs('transfer'));
+        const signal = timer.signal;
+        return timer.race(
+          (async () => {
+            for (const rel of files) {
+              ctx.throwIfCancelled();
+              timer.touch();
+              const st = await session.lstatMaybe(remote.abs(rel));
+              if (!st) {
+                missing.push(rel);
+                continue;
+              }
+              const parts = rel.split('/');
+              if (parts.length > 1) await mkdir(path.join(destDir, ...parts.slice(0, -1)), { recursive: true, mode: 0o700 });
+              try {
+                if (st.isSymbolicLink()) await local.symlink(rel, await session.readlink(remote.abs(rel)));
+                else if (st.isFile()) await local.writeAtomic(rel, remote.read(rel, signal), { mode: st.mode & 0o7777, mtime: st.mtime }, signal, () => timer.touch());
+              } catch (err) {
+                if (signal.aborted) throw err;
+                // Gone between the check and the copy: nothing to back up (and nothing the push may overwrite).
+                if (isMissingError(err) && (err as { side?: string }).side !== 'dest') {
+                  missing.push(rel);
+                  continue;
+                }
+                throw new NavetteError('SYNC_BACKUP_FAILED', `Could not back up ${rel} from ${this.label} (${errMessage(err)}): stopped before changing anything`, {
+                  cause: err,
+                  details: { path: rel },
+                });
+              }
+            }
+          })(),
+        );
+      },
+      () => this.kill(session),
+    );
     if (missing.length > 0) ctx.info(`${missing.length} file(s) to back up no longer exist on ${this.label}`);
     return { warnings: [], missing };
   }
@@ -540,7 +768,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     const journal = this.journal();
     let entries: BridgeJournalEntry[];
     try {
-      entries = await journal.list(this.label);
+      entries = await journal.list(this.bridgeKey, this.legacyKeys);
     } catch (err) {
       ctx?.debug(`Could not read the DB bridge record ${journal.file}: ${errMessage(err)}`);
       return;
@@ -552,7 +780,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       // temp name it was uploaded under.
       const tempOk = e.tempFile === undefined || (TEMP_FILE_RE.test(e.tempFile) && e.tempFile.startsWith(`.${name.replace('.php', '_php')}.`));
       if (e.path !== remoteJoin(this.root, name) || !BRIDGE_FILE_RE.test(name) || !STATE_FILE_RE.test(e.stateFile) || !tempOk) {
-        await journal.remove(this.label, e.path).catch(() => undefined);
+        await journal.remove(this.bridgeKey, e.path).catch(() => undefined);
         continue;
       }
       if (liveInProcess.has(`${this.label}|${e.path}`)) continue;
@@ -564,7 +792,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
         // A refused delete of the temp leftover keeps the record (tried again at the next connection).
         const tempGone = e.tempFile === undefined || (await session.unlinkMaybe(remoteJoin(this.root, e.tempFile)).then(() => true, () => false));
         if (tempGone && (await this.bridgeGone(session, e.path))) {
-          await journal.remove(this.label, e.path);
+          await journal.remove(this.bridgeKey, e.path);
           ctx?.warn(`Deleted a DB bridge left behind by an earlier run on ${this.label} (${this.redactedPath(e)})`);
         } else {
           ctx?.error(`A DB bridge left behind by an earlier run is still on ${this.label} (${this.redactedPath(e)}): delete it manually`);
@@ -614,30 +842,61 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       // a record of everything to delete at the next connection.
       const journal = this.journal();
       await journal
-        .add(this.label, { path: remotePath, stateFile, tempFile, expires: file.expires, pid: process.pid, recordedAt: new Date().toISOString() })
+        .add(this.bridgeKey, { path: remotePath, stateFile, tempFile, expires: file.expires, pid: process.pid, recordedAt: new Date().toISOString() })
         .catch((err: unknown) => ctx.warn(`Could not record the DB bridge in ${journal.file} (${errMessage(err)}): a leftover would not be cleaned up automatically`));
       // 0600 first (PHP running as the login user, as on most shared hosts); 0644 when PHP runs as another
       // user and cannot read it. Decided once per transport with the first ping.
-      await session.writeFileAtomic(remotePath, Buffer.from(file.source), this.bridgeMode ?? 0o600, { temp: tempPath });
+      ctx.info(`Uploading the DB bridge to ${this.label}`);
+      await this.stepped(
+        signal,
+        (timer) => {
+          timer.enter('upload-bridge', this.stepMs('upload-bridge'));
+          return timer.race(session.writeFileAtomic(remotePath, Buffer.from(file.source), this.bridgeMode ?? 0o600, { temp: tempPath }));
+        },
+        () => this.kill(session),
+      );
       deployed.tempPath = undefined; // renamed into place
-      ctx.debug(`DB bridge uploaded (${file.fileName.slice(0, 4)}…, expires ${new Date(file.expires * 1000).toISOString()})`);
-      let res = await client.request('ping', { signal });
-      let mode = this.bridgeMode ?? 0o600;
-      if (this.bridgeMode === undefined && !res.headers.get('x-navette-bridge') && (res.status === 403 || res.status === 500)) {
-        await res.body?.cancel().catch(() => undefined);
-        await session.setstat(remotePath, { mode: 0o644 });
-        res = await client.request('ping', { signal });
-        mode = 0o644;
-      }
-      await readBridgeJson(res, client.redactedUrl());
-      this.checkBridgeClock(res, file);
-      this.bridgeMode = mode;
+      ctx.info(`DB bridge uploaded (${file.fileName.slice(0, 4)}…, expires ${new Date(file.expires * 1000).toISOString()})`);
+      await this.bridgeCall(signal, ctx, 'ping', async (s) => {
+        let res = await client.request('ping', { signal: s });
+        let mode = this.bridgeMode ?? 0o600;
+        if (this.bridgeMode === undefined && !res.headers.get('x-navette-bridge') && (res.status === 403 || res.status === 500)) {
+          await res.body?.cancel().catch(() => undefined);
+          await session.setstat(remotePath, { mode: 0o644 });
+          res = await client.request('ping', { signal: s });
+          mode = 0o644;
+        }
+        await readBridgeJson(res, client.redactedUrl());
+        this.checkBridgeClock(res, file);
+        this.bridgeMode = mode;
+      });
       await this.opts.onBridgeDeployed?.(remotePath);
       return deployed;
     } catch (err) {
-      await this.removeBridge(deployed, ctx);
+      if (deployed.tempPath !== undefined && this.uploadNeverStarted(err)) {
+        // Nothing reached the server (FTP: no data connection, STOR never sent): nothing to remove or record.
+        this.live.delete(remotePath);
+        liveInProcess.delete(`${this.label}|${remotePath}`);
+        await this.journal()
+          .remove(this.bridgeKey, remotePath)
+          .catch(() => undefined);
+      } else {
+        await this.removeBridge(deployed, ctx, { fresh: interrupted(err, signal) });
+      }
       throw err;
     }
+  }
+
+  /**
+   * One exchange with the DB bridge, as a `call-bridge` step: `fn` gets the request signal (`parent`, the
+   * step's timeout and the overall request limit), which aborts the fetch on timeout.
+   */
+  private bridgeCall<T>(parent: AbortSignal | undefined, ctx: JobContext | undefined, action: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    ctx?.info(`Calling the DB bridge: ${action}`);
+    return this.stepped(parent, (timer) => {
+      timer.enter('call-bridge', this.stepMs('call-bridge'));
+      return timer.race(fn(this.requestSignal(timer.signal)));
+    });
   }
 
   /**
@@ -646,19 +905,57 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
    * its answer counts only when it reports `deleted: true`. The file protocol then verifies and unlinks
    * whatever is left (reconnecting if needed).
    */
-  private async removeBridge(b: DeployedBridge, ctx: JobContext | undefined): Promise<void> {
-    const signal = AbortSignal.timeout(CLEANUP_TIMEOUT_MS);
+  private async removeBridge(b: DeployedBridge, ctx: JobContext | undefined, opts: { fresh?: boolean } = {}): Promise<void> {
+    const budgetMs = this.stepMs('remove-bridge');
+    if (opts.fresh) ctx?.info('Removing the DB bridge over a new connection');
+    let outcome: { removed: boolean; lastErr: unknown };
+    try {
+      // Its own budget (never the interrupted operation's), the whole removal included.
+      outcome = await this.stepped(
+        undefined,
+        async (timer) => {
+          timer.enter('remove-bridge', budgetMs);
+          const o = await timer.race(this.deleteBridge(b, ctx, timer.signal, budgetMs, opts.fresh === true));
+          // Out of budget: say so rather than how the cut-short attempt ended.
+          return !o.removed && timer.signal.aborted ? { removed: false, lastErr: timer.signal.reason as unknown } : o;
+        },
+        () => this.kill(this.session),
+      );
+    } catch (err) {
+      outcome = { removed: false, lastErr: err };
+    }
+    liveInProcess.delete(`${this.label}|${b.remotePath}`);
+    if (outcome.removed) {
+      this.live.delete(b.remotePath);
+      await this.journal()
+        .remove(this.bridgeKey, b.remotePath)
+        .catch(() => undefined);
+      ctx?.info('DB bridge removed');
+    } else {
+      ctx?.error(
+        `Could not delete the DB bridge ${this.redactedPath(b)} on ${this.label} (${errMessage(outcome.lastErr)}): Navette deletes it at the next connection to this environment; it refuses all requests after ${new Date(b.file.expires * 1000).toISOString()}.`,
+      );
+    }
+  }
+
+  /**
+   * removeBridge's work, within its budget (`signal`). `fresh`: the current session is closed first, so the
+   * removal never waits behind a command of the interrupted operation. Never throws.
+   */
+  private async deleteBridge(b: DeployedBridge, ctx: JobContext | undefined, signal: AbortSignal, budgetMs: number, fresh: boolean): Promise<{ removed: boolean; lastErr: unknown }> {
     let removed = false;
     let cleanedByRequest = false;
     let seenPresent = false;
     let lastErr: unknown;
+    if (fresh) await this.session?.end().catch(() => undefined);
     // In the common case a final request already made the bridge delete itself (state included).
     const present = await this.remote(undefined, signal)
       .then(async (s) => !(await this.bridgeGone(s, b.remotePath)))
       .catch(() => true);
     if (present) {
+      const requestMs = budgetMs > 0 ? Math.min(CLEANUP_REQUEST_TIMEOUT_MS, Math.floor(budgetMs / 2)) : CLEANUP_REQUEST_TIMEOUT_MS;
       try {
-        const res = await b.client.request('cleanup', { final: true, signal: AbortSignal.any([signal, AbortSignal.timeout(CLEANUP_REQUEST_TIMEOUT_MS)]) });
+        const res = await b.client.request('cleanup', { final: true, signal: AbortSignal.any([signal, AbortSignal.timeout(requestMs)]) });
         const answer = await readBridgeJson<{ deleted?: unknown }>(res, b.client.redactedUrl());
         if (answer.deleted === true) cleanedByRequest = true;
         else {
@@ -699,27 +996,23 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     // File protocol unusable, but the bridge confirmed (deleted: true) that its file is gone (and no temp
     // upload of it may be left).
     if (!removed && cleanedByRequest && !seenPresent && b.tempPath === undefined) removed = true;
-    liveInProcess.delete(`${this.label}|${b.remotePath}`);
-    if (removed) {
-      this.live.delete(b.remotePath);
-      await this.journal()
-        .remove(this.label, b.remotePath)
-        .catch(() => undefined);
-      ctx?.debug('DB bridge removed');
-    } else {
-      ctx?.error(
-        `Could not delete the DB bridge ${this.redactedPath(b)} on ${this.label} (${errMessage(lastErr)}): Navette deletes it at the next connection to this environment; it refuses all requests after ${new Date(b.file.expires * 1000).toISOString()}.`,
-      );
-    }
+    return { removed, lastErr };
   }
 
-  /** Run `fn` with a freshly deployed bridge, removed afterwards whatever happens. */
+  /**
+   * Run `fn` with a freshly deployed bridge, removed afterwards whatever happens (over a fresh connection
+   * after a cancel or a timeout).
+   */
   private async withBridge<T>(ctx: JobContext, fn: (b: DeployedBridge) => Promise<T>): Promise<T> {
     const b = await this.deployBridge(ctx, ctx.signal);
+    let fresh = false;
     try {
       return await fn(b);
+    } catch (err) {
+      fresh = interrupted(err, ctx.signal);
+      throw err;
     } finally {
-      await this.removeBridge(b, ctx);
+      await this.removeBridge(b, ctx, { fresh });
     }
   }
 
@@ -736,7 +1029,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     if (this.info && !opts.refresh) return this.info;
     const p = await this.withBridge(ctx, async (b) => {
       try {
-        return await b.client.json<ProbeAnswer & { ok: true }>('probe', { final: true, signal: this.requestSignal(ctx.signal) });
+        return await this.bridgeCall(ctx.signal, ctx, 'probe', (signal) => b.client.json<ProbeAnswer & { ok: true }>('probe', { final: true, signal }));
       } catch (err) {
         if (err instanceof BridgeError && err.bridgeCode === 'NOT_WORDPRESS') {
           throw new NavetteError('REMOTE_NOT_WORDPRESS', `${this.label}: ${err.message}`, { cause: err });
@@ -767,7 +1060,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
 
   async dbTables(ctx: JobContext): Promise<DbTableInfo[]> {
     const res = await this.withBridge(ctx, (b) =>
-      b.client.json<{ tables: Array<{ name: string; bytes: number }> }>('tables', { final: true, signal: this.requestSignal(ctx.signal) }),
+      this.bridgeCall(ctx.signal, ctx, 'tables', (signal) => b.client.json<{ tables: Array<{ name: string; bytes: number }> }>('tables', { final: true, signal })),
     );
     return res.tables.filter((t) => typeof t.name === 'string').map((t) => ({ name: t.name, bytes: Number(t.bytes) || 0 }));
   }
@@ -778,51 +1071,65 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     if (opts.tables?.length) params.tables = opts.tables;
     if (opts.excludeTables?.length) params.exclude = opts.excludeTables;
     ctx.info('Streaming remote database export through the DB bridge');
-    await this.withBridge(ctx, async (b) => {
-      const res = await b.client.request('export', {
-        body: Buffer.from(JSON.stringify(params)),
-        final: true,
-        signal: this.requestSignal(ctx.signal),
-      });
-      if (!res.ok || !res.body || !res.headers.get('x-navette-bridge') || res.headers.get('content-type')?.startsWith('application/json')) {
-        await assertBridgeResponse(res, b.client.redactedUrl());
-        throw new NavetteError('DB_EXPORT_FAILED', 'The DB bridge returned no dump');
-      }
-      const gzip = res.headers.get('x-navette-encoding') === 'gzip';
-      const sink = createDumpSink(destFile, { inputGzip: false, outputGzip: true });
-      const tail = new TailCapture();
-      let received = 0;
-      let lastEmit = 0;
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion -- needed where the DOM lib types fetch (desktop compiles core from source)
-      const body = Readable.fromWeb(res.body as unknown as WebReadableStream<Uint8Array>);
-      body.on('data', (c: Buffer) => {
-        received += c.length;
-        const t = Date.now();
-        if (t - lastEmit > 500) {
-          lastEmit = t;
-          ctx.progress(received, undefined, { unit: 'bytes' });
-        }
-      });
-      const stages: NodeJS.ReadWriteStream[] = gzip ? [createGunzip(), tail] : [tail];
-      try {
-        await Promise.all([(pipeline as (...s: unknown[]) => Promise<void>)(body, ...stages, sink.input), sink.done]);
-      } catch (err) {
-        sink.input.destroy();
-        await sink.done.catch(() => undefined);
-        await rm(destFile, { force: true });
-        if (ctx.signal.aborted) throw abortError(ctx.signal);
-        throw new NavetteError('DB_EXPORT_FAILED', `Remote database export failed: ${errMessage(err)}`, { cause: err });
-      }
-      if (!sink.sanitizer.complete) {
-        await rm(destFile, { force: true });
-        const failure = /-- NAVETTE EXPORT FAILED: ([^\n]*)/.exec(tail.text)?.[1];
-        throw new NavetteError(
-          'DB_EXPORT_INCOMPLETE',
-          `Remote database export is incomplete${failure ? ` (${failure})` : ' (no "Dump completed" trailer: PHP time or memory limit?)'}`,
-        );
-      }
-      ctx.info(`Remote database exported (${formatBytes(sink.sanitizer.bytes)} of SQL)`);
+    // A `db-export` step: counts inactivity (every byte of the dump restarts it).
+    await this.withBridge(ctx, (b) =>
+      this.stepped(ctx.signal, (timer) => {
+        timer.enter('db-export', this.stepMs('db-export'));
+        return timer.race(this.streamExport(b, destFile, params, ctx, timer));
+      }),
+    );
+  }
+
+  private async streamExport(b: DeployedBridge, destFile: string, params: { tables?: string[]; exclude?: string[] }, ctx: JobContext, timer: StepTimer): Promise<void> {
+    const res = await b.client.request('export', {
+      body: Buffer.from(JSON.stringify(params)),
+      final: true,
+      signal: this.requestSignal(timer.signal),
     });
+    if (!res.ok || !res.body || !res.headers.get('x-navette-bridge') || res.headers.get('content-type')?.startsWith('application/json')) {
+      await assertBridgeResponse(res, b.client.redactedUrl());
+      throw new NavetteError('DB_EXPORT_FAILED', 'The DB bridge returned no dump');
+    }
+    const gzip = res.headers.get('x-navette-encoding') === 'gzip';
+    const sink = createDumpSink(destFile, { inputGzip: false, outputGzip: true });
+    const tail = new TailCapture();
+    let received = 0;
+    let lastEmit = 0;
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion -- needed where the DOM lib types fetch (desktop compiles core from source)
+    const body = Readable.fromWeb(res.body as unknown as WebReadableStream<Uint8Array>);
+    // A timed-out (or cancelled) export stops reading at once, whatever the response stream does.
+    const stop = (): void => void body.destroy(abortError(timer.signal));
+    if (timer.signal.aborted) stop();
+    else timer.signal.addEventListener('abort', stop, { once: true });
+    body.once('close', () => timer.signal.removeEventListener('abort', stop));
+    body.on('data', (c: Buffer) => {
+      timer.touch();
+      received += c.length;
+      const t = Date.now();
+      if (t - lastEmit > 500) {
+        lastEmit = t;
+        ctx.progress(received, undefined, { unit: 'bytes' });
+      }
+    });
+    const stages: NodeJS.ReadWriteStream[] = gzip ? [createGunzip(), tail] : [tail];
+    try {
+      await Promise.all([(pipeline as (...s: unknown[]) => Promise<void>)(body, ...stages, sink.input), sink.done]);
+    } catch (err) {
+      sink.input.destroy();
+      await sink.done.catch(() => undefined);
+      await rm(destFile, { force: true });
+      if (timer.signal.aborted) throw abortError(timer.signal);
+      throw new NavetteError('DB_EXPORT_FAILED', `Remote database export failed: ${errMessage(err)}`, { cause: err });
+    }
+    if (!sink.sanitizer.complete) {
+      await rm(destFile, { force: true });
+      const failure = /-- NAVETTE EXPORT FAILED: ([^\n]*)/.exec(tail.text)?.[1];
+      throw new NavetteError(
+        'DB_EXPORT_INCOMPLETE',
+        `Remote database export is incomplete${failure ? ` (${failure})` : ' (no "Dump completed" trailer: PHP time or memory limit?)'}`,
+      );
+    }
+    ctx.info(`Remote database exported (${formatBytes(sink.sanitizer.bytes)} of SQL)`);
   }
 
   async dbImport(srcFile: string, ctx: JobContext): Promise<void> {
@@ -855,6 +1162,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     let started = false;
     let statements = 0;
     let sent = 0;
+    let fresh = false;
     try {
       const it = chunks()[Symbol.asyncIterator]();
       let next = await it.next();
@@ -876,29 +1184,41 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
           b = await this.deployBridge(ctx, AbortSignal.timeout(CLEANUP_TIMEOUT_MS));
           ctx.debug('Moved the import to a fresh DB bridge');
         }
-        const res = await b.client.request('import', {
-          body: chunk.body,
-          encoding: 'gzip',
-          final: after.done === true,
-          signal: this.requestSignal(undefined),
+        const bridge = b;
+        // One `db-import` step per request: it shows no progress while the server runs it.
+        await this.stepped(undefined, (timer) => {
+          timer.enter('db-import', this.stepMs('db-import'));
+          return timer.race(
+            (async () => {
+              const res = await bridge.client.request('import', {
+                body: chunk.body,
+                encoding: 'gzip',
+                final: after.done === true,
+                signal: this.requestSignal(timer.signal),
+              });
+              try {
+                await readBridgeJson(res, bridge.client.redactedUrl());
+              } catch (err) {
+                if (res.status === 413) {
+                  throw new NavetteError('BRIDGE_BODY_TOO_LARGE', 'The web server refused an import request as too large: lower the import chunk size', { cause: err });
+                }
+                throw new NavetteError('DB_IMPORT_FAILED', `Remote database import failed after ${statements} statement(s): ${errMessage(err)}`, { cause: err });
+              }
+            })(),
+          );
         });
-        try {
-          await readBridgeJson(res, b.client.redactedUrl());
-        } catch (err) {
-          if (res.status === 413) {
-            throw new NavetteError('BRIDGE_BODY_TOO_LARGE', 'The web server refused an import request as too large: lower the import chunk size', { cause: err });
-          }
-          throw new NavetteError('DB_IMPORT_FAILED', `Remote database import failed after ${statements} statement(s): ${errMessage(err)}`, { cause: err });
-        }
         statements += chunk.statements;
         sent += chunk.body.length;
         ctx.progress(Math.min(input.bytesRead, total), total, { unit: 'bytes' });
         next = after;
       }
       ctx.info(`Remote database imported (${statements} statements, ${formatBytes(sent)} sent)`);
+    } catch (err) {
+      fresh = interrupted(err, ctx.signal);
+      throw err;
     } finally {
       input.destroy();
-      await this.removeBridge(b, ctx);
+      await this.removeBridge(b, ctx, { fresh });
     }
   }
 
@@ -906,7 +1226,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     const warnings: string[] = [];
     try {
       const res = await this.withBridge(ctx, (b) =>
-        b.client.json<{ flushed?: boolean; persistent?: boolean; reason?: string }>('flush', { final: true, signal: this.requestSignal(undefined) }),
+        this.bridgeCall(undefined, ctx, 'flush', (signal) => b.client.json<{ flushed?: boolean; persistent?: boolean; reason?: string }>('flush', { final: true, signal })),
       );
       if (res.reason) warnings.push(`Object cache not flushed: ${res.reason}`);
       else if (res.persistent && !res.flushed) warnings.push('Persistent object cache flush reported a failure (wp_cache_flush)');

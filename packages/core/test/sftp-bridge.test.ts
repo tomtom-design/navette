@@ -21,6 +21,7 @@ import {
   renderBridgePhp,
   SftpTransport,
   signBridgeRequest,
+  transportDataFile,
 } from '../src/index.js';
 import type { BridgeFile, Environment, SftpHost, SftpSession, SftpTransportOptions } from '../src/index.js';
 import { createTestContext } from './helpers/fake-context.js';
@@ -451,7 +452,9 @@ describe.skipIf(!PHP_BIN)('SftpTransport bridge cleanup (fake SFTP + php -S)', (
   });
 
   const LABEL = 'sftp://u@127.0.0.1:1/public_html';
-  const journalFile = (): string => path.join(home, '.navette', 'sftp_bridges.json');
+  // Storage key (bridgeEndpointKey: host + port + user + root), not the display label above.
+  const KEY = 'u@127.0.0.1:1/public_html';
+  const journalFile = (): string => transportDataFile('sftp_bridges.json', { home });
   const journal = async (): Promise<Record<string, unknown[]>> =>
     (JSON.parse(await readFile(journalFile(), 'utf8')) as { endpoints: Record<string, unknown[]> }).endpoints;
 
@@ -469,7 +472,7 @@ describe.skipIf(!PHP_BIN)('SftpTransport bridge cleanup (fake SFTP + php -S)', (
     const log = ctx.lines.join('\n');
     expect(log).toMatch(/Could not delete the DB bridge \/public_html\/[a-z2-7]{4}…\.php .*next connection/);
     expect(log).not.toContain(path.basename(leftovers[0]!));
-    expect((await journal())[LABEL]).toEqual([
+    expect((await journal())[KEY]).toEqual([
       expect.objectContaining({ path: leftovers[0], stateFile: expect.stringMatching(/^\.nvb-[a-f0-9]{32}$/), pid: process.pid }),
     ]);
     expect(await host.extraFiles()).toEqual([path.basename(leftovers[0]!)]);
@@ -522,6 +525,26 @@ describe.skipIf(!PHP_BIN)('SftpTransport bridge cleanup (fake SFTP + php -S)', (
     expect(await host.extraFiles()).toEqual([]);
     expect(t.leftoverBridges).toEqual([]);
     expect(await journal()).toEqual({});
+  });
+
+  it('a leftover recorded under an old label no parser can read (IPv6 host, @ in the user name) is deleted at the next connection', async () => {
+    const v6: Environment = { ...env, host: { ...(env.host as SftpHost), host: '::1', user: 'deploy@example.test' } };
+    const name = `${'d'.repeat(32)}.php`;
+    await writeFile(path.join(host.docroot, name), '<?php // leftover\n');
+    const file = path.join(home, 'v6-bridges.json');
+    const e = { path: `/public_html/${name}`, stateFile: `.nvb-${'e'.repeat(32)}`, expires: 1, pid: process.pid, recordedAt: '' };
+    // The pre-T108 key: sftpEndpointLabel of that host (port 1), unbracketed.
+    await writeFile(file, JSON.stringify({ version: 1, endpoints: { 'sftp://deploy@example.test@::1:1/public_html': [e] } }));
+    const t = new SftpTransport(v6, { home, bridgeJournalFile: file, secretResolver: { resolve: () => Promise.resolve('x') }, openSession: () => Promise.resolve(host.session()) });
+    const ctx = createTestContext();
+    try {
+      await t.connect(ctx);
+    } finally {
+      await t.close();
+    }
+    expect(await host.extraFiles()).toEqual([]);
+    expect(ctx.lines.join('\n')).toMatch(/Deleted a DB bridge left behind by an earlier run/);
+    expect((JSON.parse(await readFile(file, 'utf8')) as { endpoints: object }).endpoints).toEqual({});
   });
 
   it('a tampered bridge record never deletes anything but bridges', async () => {

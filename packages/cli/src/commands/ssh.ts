@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import type { Command } from 'commander';
 import { navetteSshConfigPath, sshIdentityStatus, tildify } from '@navette/core';
 import type { SshIdentitySettings, SshIdentityStatusOptions, TransportOptions } from '@navette/core';
+import type { CliDataDir } from '../context.js';
 import type { CliIO } from '../io.js';
 
 /** Overridable dependencies (tests: a temp home, a fake ssh-keygen). */
@@ -18,9 +19,14 @@ export function sshIdentityFromEnv(env: NodeJS.ProcessEnv): SshIdentitySettings 
   return out;
 }
 
-/** Transport options for CLI syncs: injected options (tests) + the identity settings from the environment. */
-export function cliTransportOptions(io: CliIO, base: TransportOptions = {}): TransportOptions {
+/**
+ * Transport options for CLI syncs: injected options (tests) + the identity settings from the environment +
+ * Navette's data dir for the SFTP/FTP transport files (migrated from ~/.navette only when it is the default
+ * data dir: neither `--data-dir` nor `$NAVETTE_DATA_DIR`).
+ */
+export function cliTransportOptions(io: CliIO, base: TransportOptions = {}, data?: CliDataDir): TransportOptions {
   return {
+    ...(data ? { dataDir: data.dataDir, migrateFromHome: data.isDefault } : {}),
     ...base,
     ssh: {
       ...base.ssh,

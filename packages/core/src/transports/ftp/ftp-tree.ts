@@ -9,8 +9,8 @@
  *   - push: after the upload the remote mtime is set to the local one (MFMT, or vsftpd's `MDTM <time>`),
  *     checked once per session by reading it back;
  *   - when the server can neither set an mtime nor list it exactly, the mtime record (FtpMtimeRecord,
- *     `~/.navette/ftp_mtimes.json`) keeps, per uploaded file, its size and the mtime the server lists
- *     right after the upload, with the local mtime it stands for. A later listing that still shows that
+ *     `ftp_mtimes.json` in Navette's data dir) keeps, per uploaded file, its size and the mtime the
+ *     server lists right after the upload, with the local mtime it stands for. A later listing that still shows that
  *     size and listed mtime is read as the local mtime; any other value means the file changed on the
  *     server, and the record is dropped (the quick check then compares the real values).
  */

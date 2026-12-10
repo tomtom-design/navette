@@ -117,10 +117,13 @@ export interface MiniFtpOptions {
    */
   lateDataTls?: boolean;
   /**
-   * Answer a command in place of the server: a reply line (e.g. `553 File exists`), or `CLOSE` to drop the
-   * control connection; undefined lets the server handle it. `renameFrom` is the pending RNFR path.
+   * Answer a command in place of the server: a reply line (e.g. `553 File exists`), `CLOSE` to drop the
+   * control connection, or `HANG` to never answer it (the connection stays open); undefined lets the server
+   * handle it. `renameFrom` is the pending RNFR path.
    */
   override?: (verb: string, arg: string, state: { renameFrom: string | undefined }) => string | undefined;
+  /** RETR sends the file in `chunk`-byte pieces, `delayMs` apart (a slow but steadily progressing download). */
+  slowRetr?: { chunk: number; delayMs: number };
   /**
    * The server runs the command, then drops the control connection instead of sending its final reply
    * (the reply lost on the way back: a STOR whose file is written, an RNTO that renamed).
@@ -157,6 +160,8 @@ export interface MiniFtpServer {
   readonly dataBytesReceived: number;
   /** With requireSessionReuse: whether each TLS data connection resumed a session, as the server saw it. */
   readonly dataSessionsReused: boolean[];
+  /** Control connections accepted so far, and those still open (a client that gave up closes its own). */
+  readonly controlConnections: { total: number; open: number };
   close(): Promise<void>;
 }
 
@@ -198,6 +203,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
   const commands: string[] = [];
   let dataBytesReceived = 0;
   const dataSessionsReused: boolean[] = [];
+  const controlConnections = { total: 0, open: 0 };
   // Session reuse needs every TLS context to accept the others' tickets: same ticket keys and session id context.
   const resumable = opts.requireSessionReuse !== undefined ? { ticketKeys: randomBytes(48), sessionIdContext: 'navette-mini-ftp' } : {};
   const sockets = new Set<Socket>();
@@ -255,11 +261,19 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
       sockets.add(secure);
       return secure;
     };
-    const sendData = async (data: Buffer | string, final = '226 Transfer complete'): Promise<void> => {
+    const sendData = async (data: Buffer | string, final = '226 Transfer complete', slow?: { chunk: number; delayMs: number }): Promise<void> => {
       const raw = await takeData();
       if (reuseRefused(raw)) return;
       reply('150 Opening data connection');
       const ds = afterPreliminary(raw);
+      if (slow) {
+        const buf = Buffer.from(data);
+        for (let at = 0; at < buf.length - slow.chunk && !ds.destroyed; at += slow.chunk) {
+          ds.write(buf.subarray(at, at + slow.chunk));
+          await new Promise((r) => setTimeout(r, slow.delayMs));
+        }
+        data = buf.subarray(Math.max(0, buf.length - (buf.length % slow.chunk || slow.chunk)));
+      }
       await new Promise<void>((resolve) => {
         ds.once('close', () => resolve());
         ds.end(data, () => resolve());
@@ -289,6 +303,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
       const needAuth = !['USER', 'PASS', 'AUTH', 'FEAT', 'QUIT', 'PBSZ', 'PROT', 'OPTS', 'SYST'].includes(verb);
       if (needAuth && !authed) return reply('530 Please login');
       const forced = opts.override?.(verb, arg, { renameFrom });
+      if (forced === 'HANG') return;
       if (forced !== undefined) {
         if (verb === 'RNTO') renameFrom = undefined;
         if (['RETR', 'STOR', 'LIST', 'MLSD', 'NLST'].includes(verb)) await takeData().then((d) => d.destroy()).catch(() => undefined);
@@ -443,7 +458,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
               await takeData().then((d) => d.destroy()).catch(() => undefined);
               return reply('550 Failed to open file');
             }
-            return sendData(await readFile(p));
+            return sendData(await readFile(p), undefined, opts.slowRetr);
           }
           case 'STOR': {
             const raw = await takeData();
@@ -524,6 +539,9 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
     }
 
     sockets.add(initial);
+    controlConnections.total++;
+    controlConnections.open++;
+    initial.once('close', () => controlConnections.open--);
     initial.on('error', () => undefined);
     sock.on('data', onData);
     reply('220 mini-ftp ready');
@@ -542,6 +560,7 @@ export async function startMiniFtpServer(opts: MiniFtpOptions): Promise<MiniFtpS
       return dataBytesReceived;
     },
     dataSessionsReused,
+    controlConnections,
     async close() {
       for (const s of sockets) s.destroy();
       for (const s of servers) s.close();

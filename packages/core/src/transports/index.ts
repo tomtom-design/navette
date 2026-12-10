@@ -17,6 +17,28 @@ export interface TransportOptions {
   ssh?: SshTransportOptions;
   sftp?: SftpTransportOptions;
   ftp?: FtpTransportOptions;
+  /**
+   * Navette's data dir: default location of the SFTP/FTP transport files (`ftp_tls_pins.json`,
+   * `ftp_bridges.json`, `ftp_mtimes.json`, `sftp_bridges.json`, `sftp_known_hosts.json`). Default: the
+   * default data dir (NAVETTE_DATA_DIR, else `~/Library/Application Support/Navette`), so the app and the
+   * CLI share them. Explicit per-file options (and `sftp.dataDir` / `ftp.dataDir`) still win.
+   */
+  dataDir?: string;
+  /**
+   * Copy, once, the files of `~/.navette` that the data dir does not have (0600, never overwrites; default
+   * true). Without `dataDir`, only into the user's own default data dir (NAVETTE_DATA_DIR unset).
+   */
+  migrateFromHome?: boolean;
+}
+
+/** The data dir options merged under a protocol's own (which win). */
+function withDataDir<T extends { dataDir?: string; migrateFromHome?: boolean }>(own: T | undefined, opts: TransportOptions): T | undefined {
+  if (opts.dataDir === undefined && opts.migrateFromHome === undefined) return own;
+  return {
+    ...(opts.dataDir !== undefined ? { dataDir: opts.dataDir } : {}),
+    ...(opts.migrateFromHome !== undefined ? { migrateFromHome: opts.migrateFromHome } : {}),
+    ...own,
+  } as T;
 }
 
 /** Transport for an environment's host type. */
@@ -26,8 +48,8 @@ export function createTransport(env: Environment, opts: TransportOptions = {}): 
     case 'ssh':
       return new SshTransport(env, opts.ssh);
     case 'sftp':
-      return new SftpTransport(env, opts.sftp);
+      return new SftpTransport(env, withDataDir(opts.sftp, opts));
     case 'ftp':
-      return new FtpTransport(env, opts.ftp);
+      return new FtpTransport(env, withDataDir(opts.ftp, opts));
   }
 }

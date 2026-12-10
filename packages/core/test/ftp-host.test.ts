@@ -9,6 +9,7 @@ import {
   checkFtpSecurity,
   createTransport,
   ftpDefaultPort,
+  ftpEndpointKey,
   ftpEndpointLabel,
   ftpKeychainRef,
   FtpHostSchema,
@@ -83,6 +84,17 @@ describe('ftpKeychainRef / ftpEndpointLabel', () => {
     expect(ftpEndpointLabel({ ...base, security: 'ftps-implicit', port: 21 })).toBe('ftps://deploy@ftp.example.test:21/public_html');
     expect(ftpEndpointLabel({ ...base, security: 'plain', allowInsecureFtp: true })).toBe('ftp://deploy@ftp.example.test/public_html');
   });
+
+  it('ftpEndpointKey: host + port + user + root, the same for every security at the same port (T108 item 6)', () => {
+    const KEY = 'deploy@ftp.example.test:21/public_html';
+    expect(ftpEndpointKey(base)).toBe(KEY); // ftpes-explicit, default port
+    expect(ftpEndpointKey({ ...base, security: 'plain', allowInsecureFtp: true })).toBe(KEY); // same key: plain shares the port
+    expect(ftpEndpointKey({ ...base, security: 'ftps-implicit', port: 21 })).toBe(KEY); // implicit FTPS pinned to 21: still shares it
+    // Implicit FTPS defaults to another port: a different key.
+    expect(ftpEndpointKey({ ...base, security: 'ftps-implicit' })).toBe('deploy@ftp.example.test:990/public_html');
+    // Host is lower-cased; a trailing slash on the root is stripped.
+    expect(ftpEndpointKey({ ...base, host: 'FTP.Example.TEST', root: '/public_html/' })).toBe(KEY);
+  });
 });
 
 describe('root and public URL rules', () => {
@@ -138,7 +150,7 @@ describe('plain FTP', () => {
       end: () => Promise.resolve(),
     } as unknown as FtpSession;
     const openSession = vi.fn(() => Promise.resolve(fakeSession));
-    const t = new FtpTransport(envOf(), { secretResolver: { resolve: () => Promise.resolve('pw') }, openSession, bridgeJournalFile: '/nonexistent/navette-test/ftp_bridges.json' });
+    const t = new FtpTransport(envOf(), { secretResolver: { resolve: () => Promise.resolve('pw') }, openSession, bridgeJournalFile: '/nonexistent/navette-test/ftp_bridges.json', migrateFromHome: false });
     const job1 = createTestContext();
     await t.connect(job1);
     await t.connect(job1);

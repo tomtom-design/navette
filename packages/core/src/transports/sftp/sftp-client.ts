@@ -52,6 +52,8 @@ export interface SftpConnectOptions {
   readyTimeoutMs?: number;
   signal?: AbortSignal;
   log?: (message: string) => void;
+  /** Called once the key exchange is done, when the login starts. */
+  onLogin?: () => void;
 }
 
 const KnownHostsSchema = z.object({
@@ -208,6 +210,7 @@ export class SftpSession {
         }
       });
       conn.on('close', () => fail(new NavetteError('SFTP_CONNECT_FAILED', `Connection to ${endpoint} closed during the handshake`)));
+      conn.once('handshake', () => opts.onLogin?.());
       conn.connect({
         host: opts.host,
         port: opts.port,
@@ -430,10 +433,15 @@ const WRITE_DEPTH = 16;
 export class RemoteTreeFs implements TreeFs {
   readonly label: string;
 
+  /**
+   * `opts.onTempLeft`: a temp file a failed write could not remove (its session lost, e.g. closed by a
+   * step timeout): the transport removes it over a fresh connection (SftpTransport.afterTransfer).
+   */
   constructor(
     private readonly session: () => SftpSession,
     readonly root: string,
     label = 'remote',
+    private readonly opts: { onTempLeft?: (tmp: string) => void } = {},
   ) {
     this.label = label;
   }
@@ -535,10 +543,23 @@ export class RemoteTreeFs implements TreeFs {
       renamed = true;
     } finally {
       await Promise.allSettled(inflight);
-      if (!closed) await s.close(handle).catch(() => undefined);
-      if (!renamed) await s.unlinkMaybe(tmp).catch(() => undefined);
+      if (!closed && s.alive) await s.close(handle).catch(() => undefined);
+      if (!renamed) await this.removeTemp(s, tmp);
     }
     return warnings;
+  }
+
+  /** Never throws: a temp file its own session cannot remove (lost) is handed to `onTempLeft`. */
+  private async removeTemp(s: SftpSession, tmp: string): Promise<void> {
+    if (s.alive) {
+      try {
+        await s.unlinkMaybe(tmp);
+        return;
+      } catch {
+        if (s.alive) return; // refused on a live session: as before, best effort
+      }
+    }
+    this.opts.onTempLeft?.(tmp);
   }
 
   async mkdir(rel: string, mode: number): Promise<void> {

@@ -2,6 +2,7 @@ export {
   checkFtpPublicUrl,
   checkFtpSecurity,
   ftpDefaultPort,
+  ftpEndpointKey,
   ftpEndpointLabel,
   ftpHomeHostBlocker,
   ftpPort,
@@ -10,8 +11,16 @@ export {
   PLAIN_FTP_WARNING,
 } from './ftp-transport.js';
 export type { FtpTransportOptions } from './ftp-transport.js';
-export { FtpCommandError, FtpPathMissingError, FtpSession } from './ftp-client.js';
-export type { FtpConnectOptions, FtpFeatures } from './ftp-client.js';
+export {
+  FTP_DATA_CONNECT_TIMEOUT_MS,
+  FtpCommandError,
+  FtpPathMissingError,
+  FtpSession,
+  ftpDataUnreachable,
+  ftpUploadNeverStarted,
+  inspectFtpCertificate,
+} from './ftp-client.js';
+export type { FtpCertificateInspection, FtpConnectOptions, FtpFeatures } from './ftp-client.js';
 export {
   checkFtpDataChannel,
   decideFtpTlsTrust,

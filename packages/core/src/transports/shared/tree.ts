@@ -17,6 +17,7 @@ import path from 'node:path';
 import { NavetteError } from '../../errors.js';
 import type { FileAction, FileChange, FileChangeCounts, FilterRule, PlannedFileChanges, SkippedFileChange } from '../types.js';
 import { compileFilters } from './filter.js';
+import { markOwnError, reportsFileAside } from './step-timeout.js';
 
 export type EntryKind = 'file' | 'dir' | 'symlink' | 'other';
 
@@ -108,6 +109,8 @@ export interface WalkOptions {
   signal?: AbortSignal;
   /** Directories listed in parallel (default 8). */
   concurrency?: number;
+  /** Called after each directory is listed (progress). */
+  onDir?: (dir: string) => void;
 }
 
 /** Recursive listing with rsync filter semantics: excluded entries are skipped, excluded dirs not descended. */
@@ -123,6 +126,7 @@ export async function walkTree(fs: TreeFs, rules: readonly FilterRule[], opts: W
     let entries: ListedEntry[];
     try {
       entries = await fs.list(dir);
+      opts.onDir?.(dir);
     } catch (err) {
       // A directory that vanished (or became unreadable) mid-walk is skipped like rsync does (exit 23/24).
       if (dir !== '' && isMissingError(err)) {
@@ -474,12 +478,15 @@ export async function applyDiff(diff: TreeDiff, src: Manifest, from: TreeFs, to:
   }
 
   // Files: a small worker pool; the first error stops the others (they finish their current file and
-  // clean up its temp file) before it is rethrown.
+  // clean up its temp file) before it is rethrown. That first error is the transfer's own failure, even
+  // when the signal aborts (a step timeout) while the others wind down. Once stopped, a failure that
+  // reports a destination file left aside (reportsFileAside) is what is thrown: it must reach the user.
   const queue = diff.files.filter((f) => !skipped.has(f.path));
   const stop = new AbortController();
   const onAbort = (): void => stop.abort(opts.signal.reason);
   opts.signal.addEventListener('abort', onAbort, { once: true });
   let firstError: unknown;
+  let asideError: unknown;
   const worker = async (): Promise<void> => {
     for (;;) {
       if (stop.signal.aborted) return;
@@ -505,8 +512,11 @@ export async function applyDiff(diff: TreeDiff, src: Manifest, from: TreeFs, to:
           warnings.push(`${f.path} vanished from ${from.label} during the transfer`);
           continue;
         }
-        if (firstError === undefined) firstError = err;
-        stop.abort(err);
+        if (reportsFileAside(err)) asideError ??= err;
+        if (!stop.signal.aborted) {
+          firstError = err;
+          stop.abort(err);
+        }
         return;
       }
     }
@@ -516,8 +526,12 @@ export async function applyDiff(diff: TreeDiff, src: Manifest, from: TreeFs, to:
   } finally {
     opts.signal.removeEventListener('abort', onAbort);
   }
+  if (asideError !== undefined) throw asideError as Error; // reportsFileAside: a NavetteError with details
+  if (firstError !== undefined) {
+    const own = firstError instanceof Error ? firstError : new Error(errMessage(firstError));
+    throw opts.signal.aborted ? markOwnError(own) : own;
+  }
   if (opts.signal.aborted) throw abortError(opts.signal);
-  if (firstError !== undefined) throw firstError instanceof Error ? firstError : new Error(errMessage(firstError));
 
   for (const l of diff.symlinks) {
     check();
