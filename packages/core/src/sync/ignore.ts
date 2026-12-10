@@ -266,8 +266,10 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
 
 /**
  * A docroot-relative path (a trailing `/` = a folder) as add/remove take it, else IGNORE_PATH_INVALID:
- * empty, absolute, a `..` / `.` / empty segment, a newline or control character, or a wildcard (`* ? [ \`:
- * patterns are edited in the file itself).
+ * empty, absolute, a `..` / `.` / empty segment, a newline or control character, a wildcard (`* ? [ \`:
+ * patterns are edited in the file itself), or a path whose line (ignoreLine) would not read back as the
+ * same path (trailing whitespace other than an ASCII space, e.g. U+00A0: the parser drops it, so the line
+ * would exclude another path).
  */
 function assertIgnorePath(relPath: string): { path: string; bare: string } {
   const invalid = (why: string): NavetteError =>
@@ -280,6 +282,9 @@ function assertIgnorePath(relPath: string): { path: string; bare: string } {
   if (/[*?[\\]/.test(relPath)) throw invalid(`it holds a wildcard (* ? [ \\): edit ${NAVETTE_IGNORE_FILE} itself for patterns`);
   const bare = relPath.endsWith('/') ? relPath.slice(0, -1) : relPath;
   if (bare.split('/').some((s) => s === '' || s === '.' || s === '..')) throw invalid('it holds an empty, "." or ".." part');
+  if (anchoredLiteralPath(ignoreLine(relPath)) !== relPath) {
+    throw invalid(`it ends with a whitespace character that a line of ${NAVETTE_IGNORE_FILE} cannot hold (only spaces can be kept)`);
+  }
   return { path: relPath, bare };
 }
 
@@ -303,14 +308,18 @@ async function writeIgnoreFile(site: Pick<Site, 'docroot'>, file: string, text: 
 /**
  * Adds the anchored line `/<relPath>` to the site's `.navette-ignore` (created when absent, written
  * atomically, nothing else in it changes). `added: false` when an equivalent rule is already there: the
- * same anchored path, or for a folder (`a/b/`) the same path without the slash (which also covers it).
+ * same anchored path, or for a folder (`a/b/`) the same path without the slash (which also covers it),
+ * and no include (`!`) line after the last such rule (gitignore: the last match wins, so any later include
+ * could re-include the path; the line is then appended, after it).
  */
 export async function addNavetteIgnorePath(site: Pick<Site, 'docroot'>, relPath: string): Promise<{ added: boolean; line: string }> {
   const { path: p, bare } = assertIgnorePath(relPath);
   const line = ignoreLine(p);
   const file = ignoreFileOf(site);
   const text = (await readText(file)) ?? '';
-  const covered = entriesOf(text).some((e) => e.path === p || (p.endsWith('/') && e.path === bare));
+  const entries = entriesOf(text);
+  const last = entries.findLast((e) => e.path === p || (p.endsWith('/') && e.path === bare));
+  const covered = last !== undefined && !entries.some((e) => e.line > last.line && gitignoreLineToRule(e.text)?.type === 'include');
   if (covered) return { added: false, line };
   await writeIgnoreFile(site, file, `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}${line}\n`);
   return { added: true, line };

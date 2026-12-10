@@ -1,8 +1,9 @@
 /*
  * T122 (contract sync-name-collisions): remote names that are one file on this Mac's case/normalization-
- * insensitive disk (`Report.pdf` / `report.pdf`). The groups and their folders, the keep-newest choice, the
- * structured SYNC_NAME_COLLISION, and the SSH pull's folding of an rsync plan under keep-newest
- * (foldPullChanges) and push refusal (assertPushNameRules). Fictional names only.
+ * insensitive disk (`Report.pdf` / `report.pdf`). The groups (and their kind, T126) and their folders, the
+ * other spellings of an excluded name (T126), the keep-newest choice, the structured SYNC_NAME_COLLISION,
+ * and the SSH pull's folding of an rsync plan under keep-newest (foldPullChanges) and push refusal
+ * (assertPushNameRules). Fictional names only.
  */
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -11,18 +12,21 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { buildFilesFromArgs, NavetteError } from '../src/index.js';
-import type { FileChange, RsyncInfo } from '../src/index.js';
+import type { FileChange, NameCollisionGroup, RsyncInfo } from '../src/index.js';
 import {
   COLLISION_FOLDERS_MAX,
   assertNoNameCollisions,
   collisionFolders,
+  collisionGroups,
   collisionsResolvable,
+  excludedSpellings,
   keepNewest,
   nameCollisionError,
   nameCollisions,
   nameFold,
   utf8Order,
 } from '../src/transports/shared/local-names.js';
+import { leaveOut, LocalTreeFs, walkTree } from '../src/transports/shared/tree.js';
 import type { Manifest, TreeEntry } from '../src/transports/shared/tree.js';
 import { assertPushNameRules, foldPullChanges, RemotePathsReader, remotePathsPhp } from '../src/transports/ssh/planned.js';
 
@@ -33,6 +37,8 @@ const file = (mtime = 1): TreeEntry => ({ kind: 'file', size: 1, mtime, mode: 0o
 const dir = (): TreeEntry => ({ kind: 'dir', size: 0, mtime: 1, mode: 0o755 });
 const manifest = (entries: Record<string, TreeEntry>): Manifest => new Map(Object.entries(entries));
 const FORMS = 'wp-content/uploads/forms';
+/** A group of files (kind `files`). */
+const files = (...paths: string[]): NameCollisionGroup => ({ paths, kind: 'files' });
 
 describe('nameCollisions and collisionFolders', () => {
   it('groups are sorted in UTF-8 byte order (members and groups), not UTF-16 order', () => {
@@ -48,33 +54,113 @@ describe('nameCollisions and collisionFolders', () => {
     expect(wide > emoji).toBe(true);
   });
 
-  it('every folder holding a group: its parent and each ancestor with the groups at or below it, the docroot excluded', () => {
+  it('every folder holding a group of files: its parent and each ancestor with the groups at or below it, never a top-level folder (T126)', () => {
     const groups = [
-      [`${FORMS}/2024/Report.pdf`, `${FORMS}/2024/report.pdf`],
-      [`${FORMS}/2024/CV.pdf`, `${FORMS}/2024/cv.pdf`],
-      [`${FORMS}/Notes.txt`, `${FORMS}/notes.txt`],
-      ['wp-content/themes/Logo.png', 'wp-content/themes/logo.png'],
-      ['Readme.txt', 'readme.txt'],
+      files(`${FORMS}/2024/Report.pdf`, `${FORMS}/2024/report.pdf`),
+      files(`${FORMS}/2024/CV.pdf`, `${FORMS}/2024/cv.pdf`),
+      files(`${FORMS}/Notes.txt`, `${FORMS}/notes.txt`),
+      files('wp-content/themes/Logo.png', 'wp-content/themes/logo.png'),
+      files('wp-content/Readme.txt', 'wp-content/readme.txt'),
+      files('Readme.txt', 'readme.txt'),
     ];
     expect(collisionFolders(groups)).toEqual([
-      { path: 'wp-content', groups: 4 },
       { path: 'wp-content/themes', groups: 1 },
       { path: 'wp-content/uploads', groups: 3 },
       { path: FORMS, groups: 3 },
       { path: `${FORMS}/2024`, groups: 2 },
     ]);
-    expect(collisionFolders([['Readme.txt', 'readme.txt']])).toEqual([]);
+    expect(collisionFolders([files('Readme.txt', 'readme.txt')])).toEqual([]);
+    expect(collisionFolders([files('wp-content/Readme.txt', 'wp-content/readme.txt')])).toEqual([]);
+  });
+
+  it('T126: groups holding a folder add no folder (the colliding folder itself is what to leave out, never its parent)', () => {
+    const groups: NameCollisionGroup[] = [
+      { paths: ['wp-content/Plugins', 'wp-content/plugins'], kind: 'folders' },
+      { paths: [`${FORMS}/Docs`, `${FORMS}/docs`], kind: 'mixed' },
+      files(`${FORMS}/CV.pdf`, `${FORMS}/cv.pdf`),
+    ];
+    expect(collisionFolders(groups)).toEqual([
+      { path: 'wp-content/uploads', groups: 1 },
+      { path: FORMS, groups: 1 },
+    ]);
+    expect(collisionFolders(groups.slice(0, 2))).toEqual([]);
+  });
+
+  it('T126: every group carries its kind: files (no member is a folder), folders (every member is) or mixed', () => {
+    const man = manifest({
+      'a/Report.pdf': file(),
+      'a/report.pdf': file(),
+      'b/Link': { ...file(), kind: 'symlink' },
+      'b/link': file(),
+      Docs: dir(),
+      docs: dir(),
+      DOCS: dir(),
+      'c/Notes': dir(),
+      'c/notes': file(),
+    });
+    expect(collisionGroups(nameCollisions(man, fold), man)).toEqual([
+      { paths: ['DOCS', 'Docs', 'docs'], kind: 'folders' },
+      { paths: ['a/Report.pdf', 'a/report.pdf'], kind: 'files' },
+      { paths: ['b/Link', 'b/link'], kind: 'files' },
+      { paths: ['c/Notes', 'c/notes'], kind: 'mixed' },
+    ]);
   });
 
   it(`is capped at ${COLLISION_FOLDERS_MAX} folders, the shallowest kept, sorted by path`, () => {
-    const groups = Array.from({ length: 150 }, (_, i) => [`up/f${String(i).padStart(3, '0')}/deep/A.txt`, `up/f${String(i).padStart(3, '0')}/deep/a.txt`]);
+    const groups = Array.from({ length: 150 }, (_, i) => files(`up/f${String(i).padStart(3, '0')}/deep/A.txt`, `up/f${String(i).padStart(3, '0')}/deep/a.txt`));
     const folders = collisionFolders(groups);
     expect(folders).toHaveLength(COLLISION_FOLDERS_MAX);
-    expect(folders[0]).toEqual({ path: 'up', groups: 150 });
-    // depth 1 (1) + depth 2 (150) first, then 49 of the depth-3 folders.
+    expect(folders[0]).toEqual({ path: 'up/f000', groups: 1 });
+    // depth 2 (150) first (the top-level `up` is never listed), then 50 of the depth-3 folders.
     expect(folders.filter((f) => f.path.split('/').length === 2)).toHaveLength(150);
-    expect(folders.filter((f) => f.path.split('/').length === 3)).toHaveLength(49);
+    expect(folders.filter((f) => f.path.split('/').length === 3)).toHaveLength(50);
     expect(folders.map((f) => f.path)).toEqual(folders.map((f) => f.path).sort(utf8Order));
+  });
+});
+
+describe('T126: the other spellings of an excluded name', () => {
+  it('walkTree reports what the rules excluded, topmost only (an excluded folder is not descended)', async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), 'navette-excluded-')));
+    try {
+      await mkdir(path.join(root, 'Docs/sub'), { recursive: true });
+      await mkdir(path.join(root, 'up'), { recursive: true });
+      await writeFile(path.join(root, 'Docs/sub/a'), 'a');
+      await writeFile(path.join(root, 'up/CV.pdf'), 'cv');
+      await writeFile(path.join(root, 'up/keep.txt'), 'k');
+      const { manifest, excluded } = await walkTree(new LocalTreeFs(root), [
+        { type: 'exclude', pattern: '/Docs/' },
+        { type: 'exclude', pattern: 'CV.pdf' },
+      ]);
+      expect([...manifest.keys()].sort()).toEqual(['up', 'up/keep.txt']);
+      expect(excluded.sort((a, b) => utf8Order(a.path, b.path))).toEqual([
+        { path: 'Docs', kind: 'dir' },
+        { path: 'up/CV.pdf', kind: 'file' },
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('excludedSpellings: the topmost entries of either side that fold to an excluded path, with what they fold to', () => {
+    const remote = manifest({ docs: dir(), 'docs/a': file(), 'docs/sub': dir(), 'docs/sub/x.LOG': file(), 'up/cv.pdf': file(), 'up/other.txt': file(), up: dir() });
+    const local = manifest({ DOCS: dir(), 'DOCS/b': file(), up: dir(), 'up/Cv.PDF': file(), Notes: file() });
+    const excluded = [
+      { path: 'Docs', kind: 'dir' as const },
+      { path: 'docs/sub/x.log', kind: 'file' as const },
+      { path: 'up/CV.pdf', kind: 'file' as const },
+      { path: 'notes', kind: 'dir' as const },
+    ];
+    expect(excludedSpellings(excluded, [remote, local], fold)).toEqual([
+      { path: 'DOCS', shown: 'DOCS/', excluded: 'Docs/' },
+      { path: 'Notes', shown: 'Notes', excluded: 'notes/' },
+      { path: 'docs', shown: 'docs/', excluded: 'Docs/' },
+      { path: 'up/Cv.PDF', shown: 'up/Cv.PDF', excluded: 'up/CV.pdf' },
+      { path: 'up/cv.pdf', shown: 'up/cv.pdf', excluded: 'up/CV.pdf' },
+    ]);
+    expect(excludedSpellings([], [remote, local], fold)).toEqual([]);
+    leaveOut(excludedSpellings(excluded, [remote, local], fold).map((o) => o.path), remote, local);
+    expect([...remote.keys()].sort()).toEqual(['up', 'up/other.txt']);
+    expect([...local.keys()].sort()).toEqual(['up']);
   });
 });
 
@@ -93,8 +179,8 @@ describe('keep-newest', () => {
     ];
     const r = keepNewest(groups, (p) => mtimes.get(p)!);
     expect(r.groups).toEqual([
-      { paths: groups[0], kept: `${FORMS}/CV.pdf` },
-      { paths: groups[1], kept: `${FORMS}/Report.pdf` },
+      { paths: groups[0], kind: 'files', kept: `${FORMS}/CV.pdf` },
+      { paths: groups[1], kind: 'files', kept: `${FORMS}/Report.pdf` },
     ]);
     expect([...r.leftOut]).toEqual([
       [`${FORMS}/cV.pdf`, { kept: `${FORMS}/CV.pdf`, sameTime: true }],
@@ -116,14 +202,14 @@ describe('keep-newest', () => {
 
 describe('SYNC_NAME_COLLISION details', () => {
   it('carries paths (old readers), groups without kept, folders and resolvable; the message says nothing changed and how to resolve', () => {
-    const err = nameCollisionError([{ label: 'deploy@fake.test:/srv/site', groups: [[`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`]] }], true);
+    const man = manifest({ [`${FORMS}/Report.pdf`]: file(), [`${FORMS}/report.pdf`]: file() });
+    const err = nameCollisionError([{ label: 'deploy@fake.test:/srv/site', groups: [[`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`]], manifest: man }], true);
     expect(err).toBeInstanceOf(NavetteError);
     expect(err.code).toBe('SYNC_NAME_COLLISION');
     expect(err.details).toEqual({
       paths: [[`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`]],
-      groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`] }],
+      groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kind: 'files' }],
       folders: [
-        { path: 'wp-content', groups: 1 },
         { path: 'wp-content/uploads', groups: 1 },
         { path: FORMS, groups: 1 },
       ],
@@ -136,13 +222,21 @@ describe('SYNC_NAME_COLLISION details', () => {
     expect(err.message).toMatch(/exclude the folder/i);
     expect(err.message).toMatch(/Report\.pdf \/ .*report\.pdf/);
 
-    const refused = nameCollisionError([{ label: 'r', groups: [['Docs', 'docs']] }], false);
-    expect(refused.details).toMatchObject({ resolvable: false, groups: [{ paths: ['Docs', 'docs'] }], folders: [] });
+    const refused = nameCollisionError(
+      [{ label: 'r', groups: [['wp-content/Docs', 'wp-content/docs']], manifest: manifest({ 'wp-content/Docs': dir(), 'wp-content/docs': dir() }) }],
+      false,
+    );
+    expect(refused.details).toEqual({
+      paths: [['wp-content/Docs', 'wp-content/docs']],
+      groups: [{ paths: ['wp-content/Docs', 'wp-content/docs'], kind: 'folders' }],
+      folders: [],
+      resolvable: false,
+    });
     expect(refused.message).not.toMatch(/keep the newest/i);
   });
 
   it('assertNoNameCollisions: the structured details, resolvable only when asked', () => {
-    const man = manifest({ 'a/Report.pdf': file(), 'a/report.pdf': file() });
+    const man = manifest({ 'x/a/Report.pdf': file(), 'x/a/report.pdf': file() });
     const caught = (opts?: { resolvable?: boolean }): unknown => {
       try {
         assertNoNameCollisions([{ manifest: man, label: 'r' }], fold, opts);
@@ -151,8 +245,8 @@ describe('SYNC_NAME_COLLISION details', () => {
       }
       return undefined;
     };
-    expect(caught()).toMatchObject({ code: 'SYNC_NAME_COLLISION', details: { resolvable: false, folders: [{ path: 'a', groups: 1 }] } });
-    expect(caught({ resolvable: true })).toMatchObject({ details: { resolvable: true, groups: [{ paths: ['a/Report.pdf', 'a/report.pdf'] }] } });
+    expect(caught()).toMatchObject({ code: 'SYNC_NAME_COLLISION', details: { resolvable: false, folders: [{ path: 'x/a', groups: 1 }] } });
+    expect(caught({ resolvable: true })).toMatchObject({ details: { resolvable: true, groups: [{ paths: ['x/a/Report.pdf', 'x/a/report.pdf'], kind: 'files' }] } });
   });
 });
 
@@ -165,7 +259,7 @@ describe('SSH pull under keep-newest (foldPullChanges)', () => {
   it('refuse (the default): SYNC_NAME_COLLISION, resolvable since every group holds only files', async () => {
     await expect(foldPullChanges([], remote, fold, same, 'deploy@fake.test:/r')).rejects.toMatchObject({
       code: 'SYNC_NAME_COLLISION',
-      details: { paths: [[`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`]], groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`] }], resolvable: true },
+      details: { paths: [[`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`]], groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kind: 'files' }], resolvable: true },
     });
   });
 
@@ -186,9 +280,8 @@ describe('SSH pull under keep-newest (foldPullChanges)', () => {
     expect(out.changes.map((c) => `${c.action} ${c.path}`)).toEqual([`update ${FORMS}/REPORT.pdf`, `add ${FORMS}/other.txt`, `delete ${FORMS}/stale.txt`]);
     expect([...out.sourceOf]).toEqual([[`${FORMS}/REPORT.pdf`, `${FORMS}/Report.pdf`]]);
     expect(out.nameCollisions).toEqual({
-      groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kept: `${FORMS}/Report.pdf` }],
+      groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kind: 'files', kept: `${FORMS}/Report.pdf` }],
       folders: [
-        { path: 'wp-content', groups: 1 },
         { path: 'wp-content/uploads', groups: 1 },
         { path: FORMS, groups: 1 },
       ],
@@ -221,7 +314,20 @@ describe('SSH pull under keep-newest (foldPullChanges)', () => {
     const withDirs = entries([...remote.map((e) => e.path), 'Docs/', 'docs/']);
     await expect(
       foldPullChanges([], withDirs, fold, same, 'r', { collisions: 'keep-newest', mtimes: mtimes({ [`${FORMS}/Report.pdf`]: 2, [`${FORMS}/report.pdf`]: 1 }) }),
-    ).rejects.toMatchObject({ code: 'SYNC_NAME_COLLISION', details: { resolvable: false, groups: [{ paths: ['Docs', 'docs'] }, { paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`] }] } });
+    ).rejects.toMatchObject({
+      code: 'SYNC_NAME_COLLISION',
+      details: {
+        resolvable: false,
+        groups: [
+          { paths: ['Docs', 'docs'], kind: 'folders' },
+          { paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kind: 'files' },
+        ],
+        folders: [
+          { path: 'wp-content/uploads', groups: 1 },
+          { path: FORMS, groups: 1 },
+        ],
+      },
+    });
   });
 
   it('keep-newest: a member that is no longer a file when its time is read makes the comparison stale', async () => {
@@ -245,9 +351,8 @@ describe('SSH push name rules', () => {
       code: 'SYNC_NAME_COLLISION',
       details: {
         paths: [[`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`]],
-        groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`] }],
+        groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kind: 'files' }],
         folders: [
-          { path: 'wp-content', groups: 1 },
           { path: 'wp-content/uploads', groups: 1 },
           { path: FORMS, groups: 1 },
         ],

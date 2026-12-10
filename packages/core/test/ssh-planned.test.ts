@@ -248,7 +248,10 @@ describe('(9) push name rules on an insensitive local disk', () => {
             ['Img', 'img'],
             ['Logo.png', 'logo.png'],
           ],
-          groups: [{ paths: ['Img', 'img'] }, { paths: ['Logo.png', 'logo.png'] }],
+          groups: [
+            { paths: ['Img', 'img'], kind: 'folders' },
+            { paths: ['Logo.png', 'logo.png'], kind: 'files' },
+          ],
           folders: [],
           resolvable: false,
         },

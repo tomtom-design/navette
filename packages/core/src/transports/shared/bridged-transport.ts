@@ -78,9 +78,9 @@ import { checkBridgePublicUrl, publicUrlRelation, remoteJoin } from './remote-ch
 import { frameStatements, sqlChunks } from './sql-split.js';
 import { reportsFileAside, STEP_SETTLE_MS, StepTimer, SYNC_STEP_TIMEOUTS_MS } from './step-timeout.js';
 import type { SyncStepName } from './step-timeout.js';
-import { collisionFolders, collisionsResolvable, keepNewest, localNameRules, nameCollisionError, nameCollisions, nameFold, plannedResolution } from './local-names.js';
+import { collisionFolders, collisionsResolvable, excludedSpellings, keepNewest, localNameRules, nameCollisionError, nameCollisions, nameFold, plannedResolution } from './local-names.js';
 import type { LocalNameRules } from './local-names.js';
-import { applyDiff, countChanges, diffTrees, errMessage, isMissingError, LocalTreeFs, restrictDiff, tempNameFor, walkTree } from './tree.js';
+import { applyDiff, countChanges, diffTrees, errMessage, isMissingError, leaveOut, LocalTreeFs, restrictDiff, tempNameFor, walkTree } from './tree.js';
 import type { Manifest, TreeFs } from './tree.js';
 
 /** File attributes of a remote path (lstat semantics for lstatMaybe). */
@@ -551,6 +551,10 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
    * docroot). Names the local disk would merge refuse here (SYNC_NAME_COLLISION), before any write, for
    * plans and transfers alike; `resolvable` when it is a pull whose groups are all remote files.
    *
+   * A pull onto a name-insensitive disk first leaves out, on both sides, every other spelling of a path the
+   * rules excluded and everything below it (excludedSpellings, T126; one WARN each): never added, updated
+   * or deleted, so remote `docs/a` next to an excluded `Docs/` never lands in the local `Docs/a`.
+   *
    * A `keep-newest` pull (spec.collisions, T122) resolves such groups instead: each keeps its newest remote
    * file (the listing's times), or with `planned` (a planned apply: the plan's groups) the plan's `kept`,
    * and the other members are removed from the source manifest: never compared, transferred or counted, and
@@ -593,6 +597,11 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       () => this.kill(this.session),
     );
     ctx.info(`Listed ${(spec.direction === 'pull' ? a : b).manifest.size} entries on ${this.label}`);
+    if (fold && spec.direction === 'pull') {
+      const others = excludedSpellings([...a.excluded, ...b.excluded], [a.manifest, b.manifest], fold);
+      leaveOut(others.map((o) => o.path), a.manifest, b.manifest);
+      for (const o of others) ctx.warn(`${o.shown} is the same name on this Mac as the excluded ${o.excluded}: left out`);
+    }
     const out = { src: a.manifest, dst: b.manifest, from, to, fold };
     const stale = (): NavetteError =>
       new NavetteError('SYNC_PLAN_STALE', `The names that are one file on this Mac changed on ${this.label} since the preview: nothing was changed, preview again`);
@@ -612,8 +621,8 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     if (!resolvable || spec.collisions !== 'keep-newest') {
       throw nameCollisionError(
         [
-          { label: this.label, groups: remoteGroups },
-          { label: 'The local site', groups: localGroups },
+          { label: this.label, groups: remoteGroups, manifest: remoteSide },
+          { label: 'The local site', groups: localGroups, manifest: localSide },
         ],
         resolvable,
       );
@@ -627,7 +636,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       remoteSide.delete(p);
     }
     const sameTime = [...resolution.leftOut].filter(([, l]) => l.sameTime).map(([p]) => p);
-    return { ...out, collisions: { nameCollisions: { groups: resolution.groups, folders: collisionFolders(remoteGroups), sameTime }, skipped } };
+    return { ...out, collisions: { nameCollisions: { groups: resolution.groups, folders: collisionFolders(resolution.groups), sameTime }, skipped } };
   }
 
   async planFiles(spec: FileTransferSpec, ctx: JobContext): Promise<FileChangeSet> {

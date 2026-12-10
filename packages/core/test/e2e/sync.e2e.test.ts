@@ -422,20 +422,19 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
     );
     const pair = [`${up}/Report.pdf`, `${up}/report.pdf`];
     const folders = [
-      { path: 'wp-content', groups: 1 },
       { path: 'wp-content/uploads', groups: 1 },
       { path: up, groups: 1 },
     ];
 
     await expect(planSync(request(envSsh, 'pull', { files: { paths: [up] } }), deps(envSsh), ctx)).rejects.toMatchObject({
       code: 'SYNC_NAME_COLLISION',
-      details: { paths: [pair], groups: [{ paths: pair }], folders, resolvable: true },
+      details: { paths: [pair], groups: [{ paths: pair, kind: 'files' }], folders, resolvable: true },
     });
     expect(existsSync(ldir)).toBe(false);
 
     const plan = await planSync(request(envSsh, 'pull', { files: { paths: [up], collisions: 'keep-newest' } }), deps(envSsh), ctx);
     const leftOut = { path: `${up}/report.pdf`, action: 'add', kind: 'file', reason: 'name-collision', kept: `${up}/Report.pdf` };
-    expect(plan.files!.nameCollisions).toEqual({ groups: [{ paths: pair, kept: `${up}/Report.pdf` }], folders });
+    expect(plan.files!.nameCollisions).toEqual({ groups: [{ paths: pair, kind: 'files', kept: `${up}/Report.pdf` }], folders });
     expect(plan.files!.skipped).toEqual([leftOut]);
     const planned = plan.files!.entries.map((e) => `${e.action} ${e.path}`);
     expect(planned).toEqual(expect.arrayContaining([`add ${up}/Report.pdf`, `add ${up}/plain.txt`]));

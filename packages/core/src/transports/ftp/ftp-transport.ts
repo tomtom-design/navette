@@ -19,7 +19,7 @@ import { legacyBridgeKeys } from '../shared/bridge-journal.js';
 import { BridgedTransport } from '../shared/bridged-transport.js';
 import type { BridgedTransportOptions, RemoteTree } from '../shared/bridged-transport.js';
 import { bridgeEndpointKey, bridgeHomeHostBlocker, checkBridgePublicUrl, normalizeRemoteRoot } from '../shared/remote-checks.js';
-import { errMessage } from '../shared/tree.js';
+import { errMessage, leaveOut } from '../shared/tree.js';
 import type { Manifest, TreeFs } from '../shared/tree.js';
 import { FtpSession, ftpUploadNeverStarted } from './ftp-client.js';
 import type { FtpConnectOptions } from './ftp-client.js';
@@ -125,16 +125,6 @@ function underUnseenDotName(p: string, listedSide: Manifest): boolean {
     if (parts[i]!.startsWith('.') && !listedSide.has(parts.slice(0, i + 1).join('/'))) return true;
   }
   return false;
-}
-
-/** Remove each path and everything under it from both manifests (nothing there is compared or touched). */
-function leaveOut(paths: readonly string[], src: Manifest, dst: Manifest): void {
-  for (const p of paths) {
-    for (const m of [src, dst]) {
-      m.delete(p);
-      for (const k of [...m.keys()]) if (k.startsWith(`${p}/`)) m.delete(k);
-    }
-  }
 }
 
 /** The first few paths, for a warning. */

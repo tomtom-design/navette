@@ -593,7 +593,7 @@ export async function foldPullChanges(
   let resolved: CollisionResolution | undefined;
   if (groups.length > 0) {
     const resolvable = collisionsResolvable(groups, manifest);
-    if (opts.collisions !== 'keep-newest' || !resolvable || !opts.mtimes) throw nameCollisionError([{ label, groups }], resolvable);
+    if (opts.collisions !== 'keep-newest' || !resolvable || !opts.mtimes) throw nameCollisionError([{ label, groups, manifest }], resolvable);
     const members = groups.flat();
     const times = await opts.mtimes(members);
     const changed = members.find((p) => times.get(p) === undefined);
@@ -631,7 +631,7 @@ export async function foldPullChanges(
     kept,
   }));
   const sameTime = [...resolved.leftOut].filter(([, l]) => l.sameTime).map(([p]) => p);
-  return { changes: out, sourceOf, nameCollisions: { groups: resolved.groups, folders: collisionFolders(groups), sameTime }, skipped };
+  return { changes: out, sourceOf, nameCollisions: { groups: resolved.groups, folders: collisionFolders(resolved.groups), sameTime }, skipped };
 }
 
 // ---------------------------------------------------------------------------

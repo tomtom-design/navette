@@ -46,7 +46,6 @@ const collisions = (kept = 'Report.pdf', other = 'report.pdf'): Partial<FileChan
   nameCollisions: {
     groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kept: `${FORMS}/${kept}` }],
     folders: [
-      { path: 'wp-content', groups: 1 },
       { path: 'wp-content/uploads', groups: 1 },
       { path: FORMS, groups: 1 },
     ],
@@ -102,7 +101,6 @@ describe('plan', () => {
     expect(plan.files!.nameCollisions).toEqual({
       groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kept: `${FORMS}/Report.pdf` }],
       folders: [
-        { path: 'wp-content', groups: 1 },
         { path: 'wp-content/uploads', groups: 1 },
         { path: FORMS, groups: 1 },
       ],

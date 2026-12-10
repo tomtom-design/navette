@@ -4,7 +4,8 @@
  *   - the apply only deletes or overwrites what the previewed plan has (`allowed`), the rest is skipped
  *     and reported;
  *   - a case/normalization-insensitive local disk: names that map to the same local file are one file
- *     (updated in place), and two server names that the local disk would merge refuse the sync;
+ *     (updated in place), and two server names that the local disk would merge refuse the sync; on a pull,
+ *     a name the rules exclude also keeps its other spellings out, on both sides (T126);
  *   - a backup download that fails aborts (SYNC_BACKUP_FAILED, naming the file);
  *   - a pull with delete reports the remote folders listed empty whose local files it deletes.
  */
@@ -12,8 +13,8 @@ import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { FtpTransport, SftpTransport } from '../src/index.js';
-import type { Environment, FileChange, FileTransferSpec, FtpTransportOptions, SftpTransportOptions } from '../src/index.js';
+import { FtpTransport, pathSelectionRules, SftpTransport } from '../src/index.js';
+import type { Environment, FileChange, FileTransferSpec, FilterRule, FtpTransportOptions, SftpTransportOptions } from '../src/index.js';
 import { createTestContext } from './helpers/fake-context.js';
 import { fakeSftpSession } from './helpers/fake-sftp.js';
 import type { FakeSftpHooks } from './helpers/fake-sftp.js';
@@ -257,9 +258,8 @@ describe.each<Kind>(['sftp', 'ftp'])('%s: names that are one file on this Mac, k
       code: 'SYNC_NAME_COLLISION',
       details: {
         paths: [group.paths],
-        groups: [{ paths: group.paths }],
+        groups: [{ paths: group.paths, kind: 'files' }],
         folders: [
-          { path: 'wp-content', groups: 1 },
           { path: 'wp-content/uploads', groups: 1 },
           { path: FORMS, groups: 1 },
         ],
@@ -280,7 +280,7 @@ describe.each<Kind>(['sftp', 'ftp'])('%s: names that are one file on this Mac, k
     expect(files(plan)).toEqual([`add ${FORMS}/Report.pdf`, `add ${FORMS}/other.txt`]);
     expect(plan.counts.add).toBe(2);
     expect(plan.bytes).toBe('newer report'.length + 1);
-    expect(plan.nameCollisions).toMatchObject({ groups: [group], folders: [{ path: 'wp-content', groups: 1 }, { path: 'wp-content/uploads', groups: 1 }, { path: FORMS, groups: 1 }] });
+    expect(plan.nameCollisions).toMatchObject({ groups: [{ ...group, kind: 'files' }], folders: [{ path: 'wp-content/uploads', groups: 1 }, { path: FORMS, groups: 1 }] });
     expect(plan.skipped).toEqual([{ path: `${FORMS}/report.pdf`, action: 'add', kind: 'file', reason: 'name-collision', kept: `${FORMS}/Report.pdf` }]);
 
     const res = await t.transferFiles(keepNewest('pull', true), createTestContext(), { allowed: allowedOf(plan.changes), nameCollisions: plan.nameCollisions!.groups });
@@ -308,7 +308,7 @@ describe.each<Kind>(['sftp', 'ftp'])('%s: names that are one file on this Mac, k
     const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
     await expect(t.planFiles(keepNewest('pull', false), createTestContext())).rejects.toMatchObject({
       code: 'SYNC_NAME_COLLISION',
-      details: { resolvable: false, groups: [{ paths: ['Docs', 'docs'] }, { paths: group.paths }] },
+      details: { resolvable: false, groups: [{ paths: ['Docs', 'docs'], kind: 'folders' }, { paths: group.paths, kind: 'files' }], folders: [{ path: 'wp-content/uploads', groups: 1 }, { path: FORMS, groups: 1 }] },
     });
   });
 
@@ -321,6 +321,93 @@ describe.each<Kind>(['sftp', 'ftp'])('%s: names that are one file on this Mac, k
       t.transferFiles(keepNewest('pull', false), createTestContext(), { allowed: allowedOf(plan.changes), nameCollisions: plan.nameCollisions!.groups }),
     ).rejects.toMatchObject({ code: 'SYNC_PLAN_STALE' });
     expect(await readdir(local)).toEqual([]);
+  });
+});
+
+describe.each<Kind>(['sftp', 'ftp'])('%s: an excluded name keeps its other spellings out on this Mac (T126)', (kind) => {
+  // The fake remote is on this Mac's disk too: `docs.alias` is listed as `docs`, `cv.pdf.alias` as `cv.pdf`.
+  const hooks: FakeSftpHooks = { listName: (_dir, name) => (name.endsWith('.alias') ? name.slice(0, -'.alias'.length) : name) };
+  const pull = (filters: FilterRule[]): FileTransferSpec => ({ ...spec('pull', true), filters });
+  const leftOut = (ctx: { lines: string[] }): string[] =>
+    ctx.lines.filter((l) => l.startsWith('[warn] ') && l.includes('same name on this Mac as the excluded')).map((l) => l.slice('[warn] '.length));
+  const DOCS_OUT = 'docs/ is the same name on this Mac as the excluded Docs/: left out';
+
+  it('a folder: remote Docs/ excluded, remote docs/ is neither added nor updated, the local Docs/ untouched (planned and unplanned apply)', async () => {
+    await put(remote(''), { 'Docs/a': 'remote Docs a', 'docs.alias/a': 'remote docs a', 'docs.alias/b': 'remote docs b', 'keep.txt': 'k' });
+    await put(local, { 'Docs/a': 'local a', 'Docs/old': 'local old' });
+    const filters: FilterRule[] = [{ type: 'exclude', pattern: '/Docs/' }];
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const ctx = createTestContext();
+    const plan = await t.planFiles(pull(filters), ctx);
+    expect(changesOf(plan)).toEqual(['add keep.txt']);
+    expect(leftOut(ctx)).toEqual([DOCS_OUT]);
+
+    const apply = createTestContext();
+    await t.transferFiles(pull(filters), apply, { allowed: allowedOf(plan.changes) });
+    expect(leftOut(apply)).toEqual([DOCS_OUT]);
+    await t.transferFiles(pull(filters), createTestContext());
+    expect(await names(local)).toEqual(['Docs', 'keep.txt']);
+    expect(await names(localPath('Docs'))).toEqual(['a', 'old']);
+    expect(await readFile(localPath('Docs/a'), 'utf8')).toBe('local a');
+  });
+
+  it('the excluded spelling only on this Mac: remote docs/ never lands in the local Docs/', async () => {
+    await put(remote(''), { 'docs/a': 'remote a' });
+    await put(local, { 'Docs/a': 'local a' });
+    const filters: FilterRule[] = [{ type: 'exclude', pattern: '/Docs/' }];
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const ctx = createTestContext();
+    expect(changesOf(await t.planFiles(pull(filters), ctx))).toEqual([]);
+    expect(leftOut(ctx)).toEqual([DOCS_OUT]);
+    await t.transferFiles(pull(filters), createTestContext());
+    expect(await readFile(localPath('Docs/a'), 'utf8')).toBe('local a');
+  });
+
+  it('one WARN per spelling, whichever side holds it; everything below it is left out on both sides', async () => {
+    await put(remote(''), { 'Docs/a': 'remote Docs a', 'docs.alias/sub/a': 'remote docs a' });
+    await put(local, { 'docs/sub/a': 'local a', 'docs/sub/stale': 'local stale' });
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const ctx = createTestContext();
+    const plan = await t.planFiles(pull([{ type: 'exclude', pattern: '/Docs/' }]), ctx);
+    expect(changesOf(plan)).toEqual([]);
+    expect(leftOut(ctx)).toEqual([DOCS_OUT]);
+  });
+
+  it('a file: remote CV.pdf excluded, remote cv.pdf does not replace the local CV.pdf', async () => {
+    await put(remote('uploads'), { 'CV.pdf': 'remote CV', 'cv.pdf.alias': 'remote cv', 'other.txt': 'o' });
+    await put(local, { 'uploads/CV.pdf': 'local CV' });
+    const filters: FilterRule[] = [{ type: 'exclude', pattern: '/uploads/CV.pdf' }];
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const ctx = createTestContext();
+    const plan = await t.planFiles(pull(filters), ctx);
+    expect(changesOf(plan)).toEqual(['add uploads/other.txt']);
+    expect(leftOut(ctx)).toEqual(['uploads/cv.pdf is the same name on this Mac as the excluded uploads/CV.pdf: left out']);
+    await t.transferFiles(pull(filters), createTestContext(), { allowed: allowedOf(plan.changes) });
+    await t.transferFiles(pull(filters), createTestContext());
+    expect(await names(localPath('uploads'))).toEqual(['CV.pdf', 'other.txt']);
+    expect(await readFile(localPath('uploads/CV.pdf'), 'utf8')).toBe('local CV');
+  });
+
+  it('path selection: the selected up/docs/ is left out when this Mac holds that folder as up/Docs/ (which the selection excludes)', async () => {
+    await put(remote(''), { 'up/Docs/a': 'remote Docs a', 'up/docs.alias/a': 'remote docs a' });
+    await put(local, { 'up/Docs/a': 'local a' });
+    const filters = pathSelectionRules(['up/docs']);
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const ctx = createTestContext();
+    const plan = await t.planFiles(pull(filters), ctx);
+    expect(changesOf(plan)).toEqual([]);
+    expect(leftOut(ctx)).toEqual(['up/docs/ is the same name on this Mac as the excluded up/Docs/: left out']);
+    await t.transferFiles(pull(filters), createTestContext());
+    expect(await names(localPath('up/Docs'))).toEqual(['a']);
+    expect(await readFile(localPath('up/Docs/a'), 'utf8')).toBe('local a');
+  });
+
+  it('names compared byte for byte (no folding): nothing is left out, docs/ is another name', async () => {
+    await put(remote(''), { 'Docs/a': 'remote Docs a', 'docs.alias/a': 'remote docs a' });
+    const t = await transport(kind, hooks, { localNameRules: { caseInsensitive: false, normalizationInsensitive: false } });
+    const ctx = createTestContext();
+    expect(changesOf(await t.planFiles(pull([{ type: 'exclude', pattern: '/Docs/' }]), ctx))).toEqual(['add docs/', 'add docs/a']);
+    expect(leftOut(ctx)).toEqual([]);
   });
 });
 

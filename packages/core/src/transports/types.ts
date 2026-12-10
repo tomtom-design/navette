@@ -42,11 +42,20 @@ export type NameCollisionMode = 'refuse' | 'keep-newest';
 export interface NameCollisionGroup {
   /** Source spelling, docroot-relative, sorted in UTF-8 byte order. */
   paths: string[];
+  /**
+   * What the members are (T126): `files` (none is a folder: files, symlinks), `folders` (every one is) or
+   * `mixed`. Set by core on every group (error details and plan); optional only for older readers. A group
+   * holding a folder is resolved by leaving out the colliding folder itself (a member), never its parent.
+   */
+  kind?: 'files' | 'folders' | 'mixed';
   /** `keep-newest` only: the member kept (the newest; a tie goes to the first path). */
   kept?: string;
 }
 
-/** A folder holding collision groups (the groups' parents and each ancestor; never the docroot). */
+/**
+ * A folder holding groups of files (`kind: 'files'`): each such group's parent and every ancestor, never
+ * the docroot nor a top-level folder (a path without `/`, e.g. `wp-content`).
+ */
 export interface CollisionFolder {
   /** Docroot-relative folder, never `''`. */
   path: string;

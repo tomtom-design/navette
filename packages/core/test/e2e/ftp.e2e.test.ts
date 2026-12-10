@@ -10,12 +10,13 @@
  */
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  addNavetteIgnorePath,
   executeSync,
   FtpSession,
   FtpTransport,
@@ -24,6 +25,7 @@ import {
   PLAIN_FTP_WARNING,
   planSync,
   readSyncHistory,
+  removeNavetteIgnorePath,
   serializeError,
   SiteSchema,
   testFtpConnection,
@@ -335,20 +337,19 @@ describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)
     );
     const pair = [`${up}/Report.pdf`, `${up}/report.pdf`];
     const folders = [
-      { path: 'wp-content', groups: 1 },
       { path: 'wp-content/uploads', groups: 1 },
       { path: up, groups: 1 },
     ];
 
     await expect(planSync(request(env, 'pull', { files: { paths: [up] } }), deps(env), ctx)).rejects.toMatchObject({
       code: 'SYNC_NAME_COLLISION',
-      details: { paths: [pair], groups: [{ paths: pair }], folders, resolvable: true },
+      details: { paths: [pair], groups: [{ paths: pair, kind: 'files' }], folders, resolvable: true },
     });
     expect(existsSync(ldir)).toBe(false);
 
     const plan = await planSync(request(env, 'pull', { files: { paths: [up], collisions: 'keep-newest' } }), deps(env), ctx);
     const leftOut = { path: `${up}/report.pdf`, action: 'add', kind: 'file', reason: 'name-collision', kept: `${up}/Report.pdf` };
-    expect(plan.files!.nameCollisions).toEqual({ groups: [{ paths: pair, kept: `${up}/Report.pdf` }], folders });
+    expect(plan.files!.nameCollisions).toEqual({ groups: [{ paths: pair, kind: 'files', kept: `${up}/Report.pdf` }], folders });
     expect(plan.files!.skipped).toEqual([leftOut]);
     const planned = plan.files!.entries.map((e) => `${e.action} ${e.path}`);
     expect(planned).toEqual(expect.arrayContaining([`add ${up}/Report.pdf`, `add ${up}/plain.txt`]));
@@ -364,6 +365,39 @@ describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)
 
     await remote(`rm -rf ${rdir}`);
     await rm(ldir, { recursive: true, force: true });
+  });
+
+  it('T126: two remote folders that are one on this Mac refuse (kind folders, no parent folder); ignoring one spelling leaves the other out and the local folder untouched', async () => {
+    const ctx = createTestContext();
+    const up = 'wp-content/uploads/t126';
+    const rdir = `${REMOTE_DOCROOT}/${up}`;
+    const ldir = path.join(docroot, up);
+    const ignoreFile = path.join(docroot, '.navette-ignore');
+    const hadIgnoreFile = existsSync(ignoreFile);
+    await rm(ldir, { recursive: true, force: true });
+    await remote(`mkdir -p ${rdir}/Docs ${rdir}/docs && echo remote-Docs > ${rdir}/Docs/a.txt && echo remote-docs > ${rdir}/docs/a.txt && echo plain > ${rdir}/plain.txt`);
+    await mkdir(path.join(ldir, 'Docs'), { recursive: true });
+    await writeFile(path.join(ldir, 'Docs/a.txt'), 'local a\n');
+    try {
+      await expect(planSync(request(env, 'pull', { files: { paths: [up] } }), deps(env), ctx)).rejects.toMatchObject({
+        code: 'SYNC_NAME_COLLISION',
+        details: { groups: [{ paths: [`${up}/Docs`, `${up}/docs`], kind: 'folders' }], folders: [], resolvable: false },
+      });
+      expect(await addNavetteIgnorePath({ docroot }, `${up}/Docs/`)).toMatchObject({ added: true });
+      const plan = await planSync(request(env, 'pull', { files: { paths: [up], delete: true } }), deps(env), ctx);
+      expect(plan.files!.entries.filter((e) => e.kind !== 'dir').map((e) => `${e.action} ${e.path}`)).toEqual([`add ${up}/plain.txt`]);
+      expect(ctx.lines).toContain(`[warn] ${up}/docs/ is the same name on this Mac as the excluded ${up}/Docs/: left out`);
+      await executeSync(plan, ctx, deps(env));
+      expect((await readdir(ldir)).sort()).toEqual(['Docs', 'plain.txt']);
+      expect(await readdir(path.join(ldir, 'Docs'))).toEqual(['a.txt']);
+      expect(await readFile(path.join(ldir, 'Docs/a.txt'), 'utf8')).toBe('local a\n');
+      expect(await remoteLeftovers()).toEqual([]);
+    } finally {
+      if (hadIgnoreFile) await removeNavetteIgnorePath({ docroot }, `${up}/Docs/`);
+      else await rm(ignoreFile, { force: true });
+      await remote(`rm -rf ${rdir}`);
+      await rm(ldir, { recursive: true, force: true });
+    }
   });
 
   it('cancelling while the DB bridge is deployed removes the bridge', async () => {

@@ -113,10 +113,25 @@ export interface WalkOptions {
   onDir?: (dir: string) => void;
 }
 
-/** Recursive listing with rsync filter semantics: excluded entries are skipped, excluded dirs not descended. */
-export async function walkTree(fs: TreeFs, rules: readonly FilterRule[], opts: WalkOptions = {}): Promise<{ manifest: Manifest; warnings: string[] }> {
+/** An entry the filter rules excluded while walking (nothing below it was listed). */
+export interface ExcludedEntry {
+  path: string;
+  kind: EntryKind;
+}
+
+/**
+ * Recursive listing with rsync filter semantics: excluded entries are skipped, excluded dirs not descended.
+ * `excluded` lists what the rules left out (the topmost entries only), e.g. to keep another spelling of an
+ * excluded name out on a name-insensitive local disk (see BridgedTransport).
+ */
+export async function walkTree(
+  fs: TreeFs,
+  rules: readonly FilterRule[],
+  opts: WalkOptions = {},
+): Promise<{ manifest: Manifest; excluded: ExcludedEntry[]; warnings: string[] }> {
   const matcher = compileFilters(rules);
   const manifest: Manifest = new Map();
+  const excluded: ExcludedEntry[] = [];
   const warnings: string[] = [];
   const queue: string[] = [''];
   const concurrency = Math.max(1, opts.concurrency ?? 8);
@@ -142,7 +157,10 @@ export async function walkTree(fs: TreeFs, rules: readonly FilterRule[], opts: W
       }
       const rel = dir ? `${dir}/${e.name}` : e.name;
       const isDir = e.kind === 'dir';
-      if (matcher.excluded(rel, isDir)) continue;
+      if (matcher.excluded(rel, isDir)) {
+        excluded.push({ path: rel, kind: e.kind });
+        continue;
+      }
       const entry: TreeEntry = { kind: e.kind, size: e.kind === 'file' ? e.size : 0, mtime: e.mtime, mode: e.mode };
       if (e.kind === 'symlink') {
         try {
@@ -183,7 +201,23 @@ export async function walkTree(fs: TreeFs, rules: readonly FilterRule[], opts: W
     };
     pump();
   });
-  return { manifest, warnings };
+  return { manifest, excluded, warnings };
+}
+
+/** Remove each path and everything under it from the manifests (nothing there is compared or touched). */
+export function leaveOut(paths: Iterable<string>, ...manifests: Manifest[]): void {
+  const out = new Set(paths);
+  if (out.size === 0) return;
+  for (const m of manifests) {
+    for (const k of [...m.keys()]) {
+      for (let q = k; q !== ''; q = parentOf(q)) {
+        if (out.has(q)) {
+          m.delete(k);
+          break;
+        }
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

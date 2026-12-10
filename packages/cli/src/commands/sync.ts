@@ -1,6 +1,7 @@
+import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
-import { DdevRuntime, formatBytes, Job, readSyncHistory, SyncSession } from '@navette/core';
+import { DdevRuntime, formatBytes, Job, NAVETTE_IGNORE_FILE, readSyncHistory, SyncSession } from '@navette/core';
 import type {
   Environment,
   JobContext,
@@ -142,7 +143,7 @@ async function runSyncCommand(
   try {
     let plan = await runSyncJob(io, `${direction}.plan`, `Plan ${direction} ${site.slug} ${env.name}`, (ctx) => session.plan(request, ctx), verbose).catch(
       (err: unknown) => {
-        throw withCollisionHints(err, site.slug, direction);
+        throw withCollisionHints(err, site, direction);
       },
     );
     printPlan(plan, io, opts.json);
@@ -169,7 +170,7 @@ async function runSyncCommand(
       if (!(choice.files && choice.db)) {
         const sub = buildRequest(site, env, direction, choice, opts);
         plan = await runSyncJob(io, `${direction}.plan`, `Plan ${direction}`, (ctx) => session.plan(sub, ctx), verbose).catch((err: unknown) => {
-          throw withCollisionHints(err, site.slug, direction);
+          throw withCollisionHints(err, site, direction);
         });
         if (plan.blockers.length > 0) throw new Error(`sync blocked: ${plan.blockers.join('; ')}`);
         if (isEmpty(plan)) {
@@ -285,31 +286,58 @@ async function runSyncJob<R>(io: CliIO, kind: string, title: string, task: (ctx:
   }
 }
 
-/** Most folders a refused pull suggests ignoring. */
+/** Most paths a refused pull suggests ignoring. */
 const HINT_FOLDERS = 5;
 
+/** `s` as one POSIX shell word: as is when it holds only `[A-Za-z0-9_./-]`, else in single quotes. */
+export function shellQuote(s: string): string {
+  return /^[A-Za-z0-9_./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** The `.navette-ignore` line that excludes `relPath` literally: `/<relPath>`, `* ? [ \` escaped with a backslash. */
+function literalIgnoreLine(relPath: string): string {
+  return `/${relPath.replace(/[\\*?[]/g, (c) => `\\${c}`).replace(/ +$/, (s) => '\\ '.repeat(s.length))}`;
+}
+
 /**
- * SYNC_NAME_COLLISION (contract sync-name-collisions): the error with the CLI's ways out appended, the
- * pull flag when keep-newest can resolve it, and `navette ignore` for the folders holding the groups.
- * Any other error as is.
+ * SYNC_NAME_COLLISION (contract sync-name-collisions, T126): the error with the CLI's ways out appended:
+ * the pull flag when keep-newest can resolve it, and what to leave out with `navette ignore` (paths
+ * shell-quoted). For a group of files, its folder, never a top-level one such as `wp-content` (nor the
+ * docroot); for a group holding a folder (`kind` `folders` or `mixed`), each colliding member itself,
+ * never its parent. A path holding `* ? [ \` (which `navette ignore` refuses) gets the line to add to the
+ * site's .navette-ignore by hand instead. Any other error as is.
  */
-function withCollisionHints(err: unknown, slug: string, direction: SyncDirection): unknown {
+function withCollisionHints(err: unknown, site: Pick<Site, 'slug' | 'docroot'>, direction: SyncDirection): unknown {
   const e = err as { code?: unknown; details?: { groups?: unknown; resolvable?: unknown } };
   if (!(err instanceof Error) || e.code !== 'SYNC_NAME_COLLISION') return err;
-  const groups = Array.isArray(e.details?.groups) ? (e.details.groups as Array<{ paths?: unknown }>) : [];
-  const folders = [
-    ...new Set(
-      groups.flatMap((g) => {
-        const first = Array.isArray(g.paths) && typeof g.paths[0] === 'string' ? g.paths[0] : '';
-        const i = first.lastIndexOf('/');
-        return i > 0 ? [first.slice(0, i)] : [];
-      }),
-    ),
-  ];
+  const groups = Array.isArray(e.details?.groups) ? (e.details.groups as Array<{ paths?: unknown; kind?: unknown }>) : [];
+  // What to leave out: `folder` (the folder holding a group of files) or `member` (a colliding name itself).
+  const targets = new Map<string, 'folder' | 'member'>();
+  for (const g of groups) {
+    const paths = Array.isArray(g.paths) ? g.paths.filter((p): p is string => typeof p === 'string' && p !== '') : [];
+    if (g.kind === 'folders' || g.kind === 'mixed') {
+      // `mixed`: which member is the folder is not said, so no folder slash (the line matches either).
+      for (const p of paths) {
+        const target = g.kind === 'folders' ? `${p}/` : p;
+        if (!targets.has(target)) targets.set(target, 'member');
+      }
+      continue;
+    }
+    const first = paths[0] ?? '';
+    const parent = first.slice(0, Math.max(0, first.lastIndexOf('/')));
+    if (parent.includes('/') && !targets.has(`${parent}/`)) targets.set(`${parent}/`, 'folder');
+  }
+  const ignoreFile = path.join(site.docroot, NAVETTE_IGNORE_FILE);
   const hints: string[] = [];
   if (direction === 'pull' && e.details?.resolvable === true) hints.push('  To keep the newest of each: pull again with --collisions keep-newest');
-  for (const f of folders.slice(0, HINT_FOLDERS)) hints.push(`  To exclude the folder: navette ignore ${slug} add ${f}/`);
-  if (folders.length > HINT_FOLDERS) hints.push(`  (and ${folders.length - HINT_FOLDERS} more folder(s))`);
+  const listed = [...targets];
+  for (const [p, what] of listed.slice(0, HINT_FOLDERS)) {
+    const how = what === 'folder' ? 'To exclude the folder' : 'To leave it out';
+    hints.push(
+      /[*?[\\]/.test(p) ? `  ${how}: add the line ${literalIgnoreLine(p)} to ${ignoreFile}` : `  ${how}: navette ignore ${shellQuote(site.slug)} add ${shellQuote(p)}`,
+    );
+  }
+  if (listed.length > HINT_FOLDERS) hints.push(`  (and ${listed.length - HINT_FOLDERS} more)`);
   if (hints.length === 0) return err;
   const out: Error & { code?: unknown; details?: unknown } = new Error(`${err.message}\n${hints.join('\n')}`);
   out.name = err.name;

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NavetteError, SiteRegistry } from '@navette/core';
+import { compileFilters, NavetteError, parseIgnoreFile, SiteRegistry } from '@navette/core';
 import type { Site } from '@navette/core';
 import { runCli } from '../src/program.js';
 import { syncCliDeps } from '../src/commands/sync.js';
@@ -215,6 +215,57 @@ describe('navette pull/push', () => {
     expect(io.stderr()).toContain('Nothing changed on either side');
     expect(io.stderr()).toContain('pull again with --collisions keep-newest');
     expect(io.stderr()).toContain(`navette ignore acme add ${FORMS}/`);
+  });
+
+  /** A pull refused with these groups (SYNC_NAME_COLLISION): what the CLI prints. */
+  const refusedWith = async (groups: Array<{ paths: string[]; kind: 'files' | 'folders' | 'mixed' }>, resolvable = false): Promise<string> => {
+    vi.spyOn(transport, 'planFiles').mockRejectedValueOnce(
+      new NavetteError('SYNC_NAME_COLLISION', 'Names differ only by case (one file on this Mac). Nothing changed on either side.', {
+        details: { paths: groups.map((g) => g.paths), groups, folders: [], resolvable },
+      }),
+    );
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--dry-run'], io)).toBe(1);
+    return io.stderr();
+  };
+
+  it('T126: folder hints for groups of files are shell-quoted, never a top-level folder; a folder with * ? [ \\ gets a line to add by hand', async () => {
+    const out = await refusedWith(
+      [
+        { paths: ['wp-content/uploads/Client Files/CV.pdf', 'wp-content/uploads/Client Files/cv.pdf'], kind: 'files' },
+        { paths: ["wp-content/uploads/Bob's/A.txt", "wp-content/uploads/Bob's/a.txt"], kind: 'files' },
+        { paths: ['wp-content/uploads/photos [2020]/A.jpg', 'wp-content/uploads/photos [2020]/a.jpg'], kind: 'files' },
+        { paths: ['wp-content/Readme.txt', 'wp-content/readme.txt'], kind: 'files' },
+        { paths: ['Readme.txt', 'readme.txt'], kind: 'files' },
+      ],
+      true,
+    );
+    expect(out).toContain("To exclude the folder: navette ignore acme add 'wp-content/uploads/Client Files/'");
+    expect(out).toContain(`To exclude the folder: navette ignore acme add 'wp-content/uploads/Bob'\\''s/'`);
+    const docroot = site.docroot;
+    expect(out).toContain(`To exclude the folder: add the line /wp-content/uploads/photos \\[2020]/ to ${path.join(docroot, '.navette-ignore')}`);
+    expect(out).not.toMatch(/ignore acme add .*photos/);
+    // never a top-level folder (wp-content), nor the docroot
+    expect(out).not.toMatch(/add '?wp-content\/'?(\s|$)/);
+    expect(out.match(/To exclude the folder/g)).toHaveLength(3);
+    // the by-hand line excludes that folder, literally
+    const rules = parseIgnoreFile('/wp-content/uploads/photos \\[2020]/\n');
+    expect(compileFilters(rules).excluded('wp-content/uploads/photos [2020]', true)).toBe(true);
+    expect(compileFilters(rules).excluded('wp-content/uploads/photos 2', true)).toBe(false);
+  });
+
+  it('T126: a group of folders (or mixed) offers leaving out each colliding folder itself, never its parent', async () => {
+    const out = await refusedWith([
+      { paths: ['wp-content/Plugins', 'wp-content/plugins'], kind: 'folders' },
+      { paths: ['wp-content/uploads/Docs', 'wp-content/uploads/docs'], kind: 'mixed' },
+    ]);
+    expect(out).toContain('To leave it out: navette ignore acme add wp-content/Plugins/');
+    expect(out).toContain('To leave it out: navette ignore acme add wp-content/plugins/');
+    expect(out).toContain('To leave it out: navette ignore acme add wp-content/uploads/Docs');
+    expect(out).toContain('To leave it out: navette ignore acme add wp-content/uploads/docs');
+    expect(out).not.toMatch(/add wp-content\/(\s|$)/);
+    expect(out).not.toMatch(/add wp-content\/uploads\/(\s|$)/);
+    expect(out).not.toContain('--collisions keep-newest');
   });
 
   it('unknown environment lists the known ones', async () => {

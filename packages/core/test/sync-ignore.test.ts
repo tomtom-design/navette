@@ -274,4 +274,44 @@ describe('.navette-ignore API (T122, contract sync-name-collisions)', () => {
       expect(await readdir(docroot)).toEqual([]);
     });
   });
+
+  it('T126: IGNORE_PATH_INVALID when the written line would not read back as the same path (trailing whitespace other than a space)', async () => {
+    await withDocroot(async (docroot) => {
+      for (const ws of [' ', '　', ' ', '﻿']) {
+        for (const bad of [`wp-content/uploads/report${ws}`, `wp-content/uploads/report ${ws}`]) {
+          await expect(addNavetteIgnorePath({ docroot }, bad), JSON.stringify(bad)).rejects.toMatchObject({ code: 'IGNORE_PATH_INVALID', details: { path: bad } });
+          await expect(removeNavetteIgnorePath({ docroot }, bad), JSON.stringify(bad)).rejects.toMatchObject({ code: 'IGNORE_PATH_INVALID' });
+        }
+      }
+      expect(await readdir(docroot)).toEqual([]);
+      // what does read back is accepted: trailing ASCII spaces (escaped), other whitespace inside a name or before the folder slash
+      for (const ok of ['wp-content/uploads/report  ', 'wp-content/uploads/re port', 'wp-content/uploads/report /', 'wp-content/uploads/report  ']) {
+        const { line } = await addNavetteIgnorePath({ docroot }, ok);
+        const entry = (await readNavetteIgnore({ docroot })).entries.find((e) => e.text === line);
+        expect(entry?.path, JSON.stringify(ok)).toBe(ok);
+      }
+    });
+  });
+
+  it('T126: add appends (added: true) when a later include line could re-include the path, else it is already there', async () => {
+    await withDocroot(async (docroot) => {
+      const file = path.join(docroot, '.navette-ignore');
+      await writeFile(file, '/wp-content/uploads/dup/\n# hand-written\n!/wp-content/uploads/dup/\n');
+      expect(await addNavetteIgnorePath({ docroot }, 'wp-content/uploads/dup/')).toEqual({ added: true, line: '/wp-content/uploads/dup/' });
+      expect(await readFile(file, 'utf8')).toBe('/wp-content/uploads/dup/\n# hand-written\n!/wp-content/uploads/dup/\n/wp-content/uploads/dup/\n');
+      // the appended line is now the last match: already there
+      expect(await addNavetteIgnorePath({ docroot }, 'wp-content/uploads/dup/')).toMatchObject({ added: false });
+      // a broader include after the exclude (here a pattern) also counts
+      await writeFile(file, 'wp-content/uploads/dup\n!wp-content/uploads/**\n');
+      expect(await addNavetteIgnorePath({ docroot }, 'wp-content/uploads/dup/')).toMatchObject({ added: true });
+      expect(await readFile(file, 'utf8')).toBe('wp-content/uploads/dup\n!wp-content/uploads/**\n/wp-content/uploads/dup/\n');
+      // an include BEFORE the exclude does not
+      await writeFile(file, '!/wp-content/uploads/dup/\n/wp-content/uploads/dup/\n');
+      expect(await addNavetteIgnorePath({ docroot }, 'wp-content/uploads/dup/')).toMatchObject({ added: false });
+      // remove drops every matching exclude line, the include stays
+      await writeFile(file, '/wp-content/uploads/dup/\n!/wp-content/uploads/dup/\n/wp-content/uploads/dup/\n');
+      expect(await removeNavetteIgnorePath({ docroot }, 'wp-content/uploads/dup/')).toEqual({ removed: true });
+      expect(await readFile(file, 'utf8')).toBe('!/wp-content/uploads/dup/\n');
+    });
+  });
 });

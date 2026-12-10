@@ -10,6 +10,7 @@
  * then deleted), and names on one side that fold to the same key refuse the sync (SYNC_NAME_COLLISION,
  * nameCollisionError), unless a pull asks `keep-newest` (contract sync-name-collisions) and every such
  * group holds only files: each group then keeps its newest file (keepNewest) and the others are left out.
+ * A pull also leaves out every other spelling of a path the sync's rules exclude (excludedSpellings, T126).
  *
  * Folding (documented choice): NFC when the disk is normalization-insensitive, then `toLowerCase()` (and
  * NFC again) when it is case-insensitive. It is close to, not identical with, APFS's own case folding: a
@@ -24,7 +25,7 @@ import { lstat, open, readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
 import type { CollisionFolder, NameCollisionGroup } from '../types.js';
-import type { Manifest } from './tree.js';
+import type { EntryKind, ExcludedEntry, Manifest } from './tree.js';
 
 export interface LocalNameRules {
   /** `A` and `a` are the same name. */
@@ -196,18 +197,74 @@ export function nameCollisions(manifest: Manifest, fold: (p: string) => string):
   return out.sort((a, b) => utf8Order(a[0]!, b[0]!));
 }
 
+/** What the members of a group are (NameCollisionGroup.kind). */
+export type NameCollisionKind = NonNullable<NameCollisionGroup['kind']>;
+
+/** `files` when no member is a folder of `manifest` (files, symlinks), `folders` when every one is, else `mixed`. */
+export function collisionKind(paths: readonly string[], manifest: Manifest): NameCollisionKind {
+  const dirs = paths.filter((p) => manifest.get(p)?.kind === 'dir').length;
+  return dirs === 0 ? 'files' : dirs === paths.length ? 'folders' : 'mixed';
+}
+
+/** The groups of nameCollisions as NameCollisionGroup (`paths` and `kind`, from `manifest`). */
+export function collisionGroups(groups: ReadonlyArray<readonly string[]>, manifest: Manifest): NameCollisionGroup[] {
+  return groups.map((g) => ({ paths: [...g], kind: collisionKind(g, manifest) }));
+}
+
+/**
+ * A pull onto a name-insensitive disk (T126, contract sync-name-collisions): the entries of `manifests` that
+ * are the same name on this Mac as a path the sync's rules excluded (`excluded`, from both walks: ignore
+ * files, default excludes, path selection), i.e. another spelling of it (or the same name, as another kind
+ * of entry than the rule matched). Only the topmost such entries, sorted by path (UTF-8 byte order), each
+ * shown with a trailing `/` for a folder and with the excluded path it folds to. Left out with everything
+ * below them, they are never added, updated or deleted: otherwise remote `docs/a` next to an excluded `Docs/`
+ * would be an "add" that lands in the local `Docs/a`, with no backup.
+ */
+export function excludedSpellings(
+  excluded: readonly ExcludedEntry[],
+  manifests: readonly Manifest[],
+  fold: (p: string) => string,
+): Array<{ path: string; shown: string; excluded: string }> {
+  if (excluded.length === 0) return [];
+  const shown = (p: string, kind: EntryKind | undefined): string => (kind === 'dir' ? `${p}/` : p);
+  const byKey = new Map<string, string>();
+  for (const e of [...excluded].sort((x, y) => utf8Order(x.path, y.path))) {
+    const k = fold(e.path);
+    if (!byKey.has(k)) byKey.set(k, shown(e.path, e.kind));
+  }
+  const found = new Map<string, { shown: string; excluded: string }>();
+  for (const m of manifests) {
+    for (const [p, e] of m) {
+      if (found.has(p)) continue;
+      const ex = byKey.get(fold(p));
+      if (ex !== undefined) found.set(p, { shown: shown(p, e.kind), excluded: ex });
+    }
+  }
+  const below = (p: string): boolean => {
+    for (let q = parentOf(p); q !== ''; q = parentOf(q)) if (found.has(q)) return true;
+    return false;
+  };
+  return [...found.keys()]
+    .filter((p) => !below(p))
+    .sort(utf8Order)
+    .map((p) => ({ path: p, ...found.get(p)! }));
+}
+
 /** Most folders listed for collision groups (CollisionFolder; the shallowest are kept). */
 export const COLLISION_FOLDERS_MAX = 200;
 
 /**
- * The folders holding collision groups: each group's parent and every ancestor (the docroot excluded),
- * with the number of groups at or below it, sorted by path (UTF-8 byte order). At most
- * COLLISION_FOLDERS_MAX: the shallowest are kept.
+ * The folders holding groups of files (`kind: 'files'`; a group holding a folder is resolved by leaving out
+ * that folder, never its parent): each group's parent and every ancestor, with the number of groups at or
+ * below it, sorted by path (UTF-8 byte order). Neither the docroot nor a top-level folder (no `/`, e.g.
+ * `wp-content`: leaving it out would skip almost the whole site). At most COLLISION_FOLDERS_MAX: the
+ * shallowest are kept.
  */
-export function collisionFolders(groups: ReadonlyArray<readonly string[]>): CollisionFolder[] {
+export function collisionFolders(groups: ReadonlyArray<Pick<NameCollisionGroup, 'paths' | 'kind'>>): CollisionFolder[] {
   const counts = new Map<string, number>();
   for (const g of groups) {
-    for (let q = parentOf(g[0] ?? ''); q !== ''; q = parentOf(q)) counts.set(q, (counts.get(q) ?? 0) + 1);
+    if (g.kind !== 'files') continue;
+    for (let q = parentOf(g.paths[0] ?? ''); q.includes('/'); q = parentOf(q)) counts.set(q, (counts.get(q) ?? 0) + 1);
   }
   const depth = (p: string): number => p.split('/').length;
   return [...counts]
@@ -230,15 +287,15 @@ export interface CollisionResolution {
 }
 
 /**
- * `keep-newest`: each group (members sorted in UTF-8 byte order) keeps the member with the newest
- * `mtimeOf`; a tie goes to the first path.
+ * `keep-newest`: each group (members sorted in UTF-8 byte order, all files: collisionsResolvable) keeps the
+ * member with the newest `mtimeOf`; a tie goes to the first path.
  */
 export function keepNewest(groups: ReadonlyArray<readonly string[]>, mtimeOf: (p: string) => number): CollisionResolution {
   const out: CollisionResolution = { groups: [], leftOut: new Map() };
   for (const g of groups) {
     let kept = g[0]!;
     for (const p of g) if (mtimeOf(p) > mtimeOf(kept)) kept = p;
-    out.groups.push({ paths: [...g], kept });
+    out.groups.push({ paths: [...g], kind: 'files', kept });
     for (const p of g) if (p !== kept) out.leftOut.set(p, { kept, sameTime: mtimeOf(p) === mtimeOf(kept) });
   }
   return out;
@@ -262,7 +319,7 @@ export function plannedResolution(groups: ReadonlyArray<readonly string[]>, plan
   for (const g of groups) {
     const kept = byMembers.get(JSON.stringify(g));
     if (kept === undefined || !g.includes(kept)) return undefined;
-    out.groups.push({ paths: [...g], kept });
+    out.groups.push({ paths: [...g], kind: 'files', kept });
     for (const p of g) if (p !== kept) out.leftOut.set(p, { kept, sameTime: false });
   }
   return out;
@@ -271,13 +328,15 @@ export function plannedResolution(groups: ReadonlyArray<readonly string[]>, plan
 const SHOWN = 10;
 
 /**
- * SYNC_NAME_COLLISION for the groups found on each side (`label` names the side in the message). Details:
- * `paths` (the groups' members, for older readers), `groups` (no `kept`), `folders` (collisionFolders) and
+ * SYNC_NAME_COLLISION for the groups found on each side (`label` names the side in the message, `manifest`
+ * is the side's listing, for each group's kind). Details: `paths` (the groups' members, for older readers),
+ * `groups` (with `kind`, no `kept`), `folders` (collisionFolders: from groups of files only) and
  * `resolvable` (a pull where every group holds only files: `keep-newest` would resolve it).
  */
-export function nameCollisionError(sides: ReadonlyArray<{ label: string; groups: string[][] }>, resolvable: boolean): NavetteError {
+export function nameCollisionError(sides: ReadonlyArray<{ label: string; groups: string[][]; manifest: Manifest }>, resolvable: boolean): NavetteError {
   const found = sides.filter((s) => s.groups.length > 0);
   const paths = found.flatMap((s) => s.groups);
+  const groups = found.flatMap((s) => collisionGroups(s.groups, s.manifest));
   const where = found.map((s) => s.label).join(' and ');
   const listed = paths
     .slice(0, SHOWN)
@@ -289,7 +348,7 @@ export function nameCollisionError(sides: ReadonlyArray<{ label: string; groups:
   return new NavetteError(
     'SYNC_NAME_COLLISION',
     `${where} has ${paths.length} set(s) of names that differ only by case or accent: ${listed}${paths.length > SHOWN ? '; ...' : ''}. Each set is one file on this Mac, so nothing changed on either side. ${fix}`,
-    { details: { paths, groups: paths.map((g) => ({ paths: g })), folders: collisionFolders(paths), resolvable } },
+    { details: { paths, groups, folders: collisionFolders(groups), resolvable } },
   );
 }
 
@@ -298,7 +357,7 @@ export function nameCollisionError(sides: ReadonlyArray<{ label: string; groups:
  * names the local disk would store as one file; `labels` name the sides for the message.
  */
 export function assertNoNameCollisions(sides: Array<{ manifest: Manifest; label: string }>, fold: (p: string) => string, opts: { resolvable?: boolean } = {}): void {
-  const found = sides.map((s) => ({ label: s.label, groups: nameCollisions(s.manifest, fold) })).filter((s) => s.groups.length > 0);
+  const found = sides.map((s) => ({ label: s.label, groups: nameCollisions(s.manifest, fold), manifest: s.manifest })).filter((s) => s.groups.length > 0);
   if (found.length === 0) return;
   throw nameCollisionError(found, opts.resolvable === true);
 }
