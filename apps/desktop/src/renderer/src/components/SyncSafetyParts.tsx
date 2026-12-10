@@ -9,10 +9,11 @@
 import type { NameCollisionGroup } from '@navette/core';
 import { AlertOctagon, AlertTriangle, ChevronDown, ChevronRight } from 'lucide-react';
 import { useState } from 'react';
-import { collisionGroupView, keptCollisionsView, SKIPPED_SHOWN, skippedList } from '../../../shared/sync-safety';
+import { ignoreErrorText, ignorePathProblem, topLevelIgnoreWarning } from '../../../shared/ignore-list';
+import { collisionGroupView, keptCollisionsView, SAME_TIME_NOTE, SKIPPED_SHOWN, skippedList } from '../../../shared/sync-safety';
 import type { ListedEmptyView, SkippedGroup, SkippedItem, SkipOption } from '../../../shared/sync-safety';
 import type { SyncProblem } from '../../../shared/sync-view';
-import { api, errorMessage } from '../lib/api';
+import { api } from '../lib/api';
 import { count } from '../lib/format';
 import { Button, cx } from './ui';
 
@@ -81,7 +82,7 @@ export function NameCollisionList({ groups }: { groups: string[][] }) {
  * only: `onKeepNewest` previews again with collisions keep-newest) and Skip a Folder…, which lists the folders holding
  * groups of files and the colliding folders themselves (shared/sync-safety.ts skipOptions) and adds the chosen one to
  * the site's ignore list (`onSkipped`: the sheet previews again). Nothing on the server changes either way. The options
- * come from core's details (the error's or the plan's), never typed.
+ * come from core's details (the error's or the plan's), never typed. `hint` (T127): the folders that can't be listed.
  */
 export function NameCollisionActions({
   siteId,
@@ -90,6 +91,7 @@ export function NameCollisionActions({
   disabled,
   onKeepNewest,
   onSkipped,
+  hint,
   className,
 }: {
   siteId: string;
@@ -99,10 +101,12 @@ export function NameCollisionActions({
   disabled?: boolean;
   onKeepNewest?: () => void;
   onSkipped: () => void;
+  /** T127: why some folders are not listed (shared/sync-safety.ts unusableSkipHint). */
+  hint?: string | undefined;
   className?: string;
 }) {
   const [choosing, setChoosing] = useState(false);
-  if (!(resolvable && onKeepNewest) && options.length === 0) return null;
+  if (!(resolvable && onKeepNewest) && options.length === 0 && !hint) return null;
   return (
     <div className={cx('mt-2', className)} data-collision-actions>
       <div className="flex flex-wrap items-center gap-2">
@@ -111,7 +115,7 @@ export function NameCollisionActions({
             size="sm"
             disabled={disabled}
             onClick={onKeepNewest}
-            title="Preview again: the newest file of each set is pulled, the others are left out and listed. Nothing on the server changes."
+            title="Preview again: the newest file of each set is pulled (same time: the first by name), the others are left out and listed. Nothing on the server changes."
             data-keep-newest
           >
             Keep the Newest of Each
@@ -130,7 +134,12 @@ export function NameCollisionActions({
           </Button>
         )}
       </div>
-      {choosing && (
+      {hint && (
+        <div className="mt-1.5 text-[11.5px] leading-snug text-fg-2" data-skip-folder-hint>
+          {hint}
+        </div>
+      )}
+      {choosing && options.length > 0 && (
         <SkipFolderChooser
           siteId={siteId}
           options={options}
@@ -146,7 +155,11 @@ export function NameCollisionActions({
   );
 }
 
-/** Skip a Folder…: one of the options (by path), then "Always Skip This Folder for This Site". */
+/**
+ * Skip a Folder…: one of the options, then "Always Skip This Folder for This Site". The pick is kept by its label (T127):
+ * the options are rebuilt on every render of the sheet, so the radio stays checked, and a pick the current options no
+ * longer hold saves nothing. A set at the top of the site folder (`topLevel`) says what it costs and needs a confirmation.
+ */
 function SkipFolderChooser({
   siteId,
   options,
@@ -160,22 +173,39 @@ function SkipFolderChooser({
   onCancel: () => void;
   onSkipped: () => void;
 }) {
-  const [picked, setPicked] = useState<SkipOption>();
+  const [pickedLabel, setPickedLabel] = useState<string>();
+  /** The top-level pick whose cost the user confirmed (by label). */
+  const [confirmedTop, setConfirmedTop] = useState<string>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
+  const picked = options.find((o) => o.label === pickedLabel);
+  const topConfirmed = !!picked?.topLevel && confirmedTop === picked.label;
+  const ready = !!picked && (!picked.topLevel || topConfirmed);
+  const pick = (label: string) => {
+    setPickedLabel(label);
+    setError(undefined);
+  };
   const save = async () => {
-    if (!picked || saving) return;
+    if (!picked || !ready || saving) return;
+    // Never sent when core would refuse it (skipOptions lists none such): said in plain words, nothing written.
+    const problem = picked.rules.map((r) => ignorePathProblem(r)).find(Boolean);
+    if (problem) {
+      setError(problem);
+      return;
+    }
     setSaving(true);
     setError(undefined);
     let added = 0;
+    let current = '';
     try {
-      // Relative paths only: main checks each is inside the site, core writes the line.
+      // Relative paths only: main checks each is inside the site (and that a top-level one was confirmed), core writes the line.
       for (const rule of picked.rules) {
-        await api.sync.ignoreAdd(siteId, rule);
+        current = rule;
+        await api.sync.ignoreAdd(siteId, rule, picked.topLevel ? { topLevel: true } : undefined);
         added += 1;
       }
     } catch (err) {
-      setError(errorMessage(err));
+      setError(ignoreErrorText(err, current));
       setSaving(false);
       // Part of a colliding folder's names were added: the list changed, so the sheet previews again.
       if (added > 0) onSkipped();
@@ -197,9 +227,9 @@ function SkipFolderChooser({
             <input
               type="radio"
               name={`skip-folder-${siteId}`}
-              checked={picked === o}
+              checked={o.label === pickedLabel}
               disabled={disabled || saving}
-              onChange={() => setPicked(o)}
+              onChange={() => pick(o.label)}
               className="mt-[2px] size-3.5 shrink-0 accent-[var(--accent)]"
             />
             <span className="selectable min-w-0 flex-1 font-mono text-[11.5px] leading-[17px] text-fg [overflow-wrap:anywhere]">{o.label}</span>
@@ -207,6 +237,25 @@ function SkipFolderChooser({
           </label>
         ))}
       </div>
+      {picked?.topLevel && (
+        // T127: a colliding folder at the top of the site (WP-Content / wp-content): every later pull and push would leave all of it out.
+        <div className="mt-1.5 rounded-[6px] bg-yellow-soft px-2.5 py-1.5 text-[11.5px] leading-snug" data-skip-folder-top-level>
+          <div className="flex items-start gap-1.5 text-fg">
+            <AlertTriangle className="mt-px size-3.5 shrink-0 text-yellow" strokeWidth={2.2} />
+            <span>{topLevelIgnoreWarning(picked.label, true)}</span>
+          </div>
+          <label className="mt-1 flex cursor-default items-center gap-1.5 pl-5 text-fg">
+            <input
+              type="checkbox"
+              checked={topConfirmed}
+              disabled={disabled || saving}
+              onChange={(ev) => setConfirmedTop(ev.target.checked ? picked.label : undefined)}
+              className="size-3.5 shrink-0 accent-[var(--accent)]"
+            />
+            Leave it out of every pull and push anyway
+          </label>
+        </div>
+      )}
       {error && (
         <div className="selectable mt-1 text-[11.5px] break-words text-red" role="alert" data-skip-folder-error>
           {error}
@@ -216,7 +265,7 @@ function SkipFolderChooser({
         <Button size="sm" onClick={onCancel} disabled={saving}>
           Cancel
         </Button>
-        <Button size="sm" variant="primary" disabled={!picked || disabled} loading={saving} onClick={() => void save()} data-skip-folder-save>
+        <Button size="sm" variant="primary" disabled={!ready || disabled} loading={saving} onClick={() => void save()} data-skip-folder-save>
           Always Skip This Folder for This Site
         </Button>
       </div>
@@ -229,10 +278,11 @@ const KEPT_SHOWN = 6;
 
 /**
  * A keep-newest preview's groups (T123): per set, its folder, the file kept and the ones left out, in full (long names
- * wrap, never cut). A set whose names look the same says its accents are encoded differently.
+ * wrap, never cut). A set whose names look the same says its accents are encoded differently; one whose files have the
+ * same time says the first by name was kept (T127: `sameTime`, from core's tie lines, sameTimeLeftOut).
  */
-export function KeptCollisionList({ groups }: { groups: readonly NameCollisionGroup[] }) {
-  const views = keptCollisionsView(groups);
+export function KeptCollisionList({ groups, sameTime }: { groups: readonly NameCollisionGroup[]; sameTime?: ReadonlySet<string> }) {
+  const views = keptCollisionsView(groups, sameTime);
   const [all, setAll] = useState(false);
   const shown = all ? views : views.slice(0, KEPT_SHOWN);
   return (
@@ -245,6 +295,11 @@ export function KeptCollisionList({ groups }: { groups: readonly NameCollisionGr
             <KeptRow key={name} label="Left out" name={name} />
           ))}
           {v.encodingOnly && <div className="mt-0.5 pl-[62px] text-[11px] text-fg-2">Same letters: only the accents are encoded differently.</div>}
+          {v.sameTime && (
+            <div className="mt-0.5 pl-[62px] text-[11px] text-fg-2" data-collision-same-time>
+              {SAME_TIME_NOTE}
+            </div>
+          )}
         </div>
       ))}
       {views.length > shown.length && (

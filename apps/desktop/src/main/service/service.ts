@@ -85,7 +85,7 @@ import type { FolderContext } from './delete-site.js';
 import type { ChooseFile } from './connections.js';
 import { bridgeLeftoversView, isSyncResult } from '../../shared/sync-view.js';
 import { syncSkippedGroups } from '../../shared/sync-safety.js';
-import { ignorePathProblem } from '../../shared/ignore-list.js';
+import { IGNORE_TOP_LEVEL, ignorePathProblem, isTopLevelIgnorePath, topLevelIgnoreProblem } from '../../shared/ignore-list.js';
 import type { IgnoreEntryView, IgnoreListView } from '../../shared/ignore-list.js';
 import { activeSiteJobs, runtimeToggle } from '../../shared/site-jobs.js';
 import type { RuntimeToggle } from '../../shared/site-jobs.js';
@@ -1360,11 +1360,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       get: async (id) => shown(await requireSite(id)),
       update: async (id, patch: SiteUpdate) => {
         const site = await requireSite(id);
-        // SFTP and FTP hosts: https public URL, safe root, plain FTP only opted in and unprotected, a password
-        // reference main can vouch for (before anything is written).
+        // SFTP and FTP hosts: https public URL, safe root, plain FTP only opted in (protected: confirmed for this
+        // server, T127), a password reference main can vouch for (before anything is written).
         for (const { env, before } of storedEnvironments(site, patch)) {
           assertSftpEnvironment(env, before);
-          assertFtpEnvironment(env, before);
+          assertFtpEnvironment(env, before, { plainFtpConfirmed: patch.plainFtpConfirmed === true });
         }
         const sitesBefore = await registry.listSites();
         const keychainBefore = { sftp: navetteSftpAccounts(sitesBefore), ftp: navetteFtpAccounts(sitesBefore) };
@@ -1994,8 +1994,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         return ignoreView(await backend.ignoreList(site));
       },
 
-      ignoreAdd: async (siteId, relPath) => {
+      ignoreAdd: async (siteId, relPath, opts) => {
         const { site, backend } = await ignoreTarget(siteId, relPath);
+        // T127: a top-level path (wp-content/) leaves out all of it from every later pull and push: only once confirmed.
+        if (isTopLevelIgnorePath(relPath) && opts?.topLevel !== true) {
+          throw new NavetteError(IGNORE_TOP_LEVEL, topLevelIgnoreProblem(relPath), { details: { path: relPath } });
+        }
         const { added, line } = await backend.ignoreAdd(site, relPath);
         return { added, line, list: ignoreView(await backend.ignoreList(site)) };
       },

@@ -76,7 +76,8 @@ export const DEMO_SYNC_HOME_ENV = 'NAVETTE_DEMO_SYNC_HOME';
  *    anything is changed, unless a pull asks `files.collisions: 'keep-newest'`: then each group keeps its newest file,
  *    the others are left out (plan `files.nameCollisions` and `files.skipped`, "Left out …" warnings; the run's
  *    `skipped`, reason `name-collision`). Fictional uploads (Logo.png / logo.png, a Gravity Forms folder's CV.pdf /
- *    cv.pdf and a name whose accent is encoded two ways) are files; a Themes-only preview finds a folder pair
+ *    cv.pdf, whose files have the same time so CV.pdf is kept as the first by name with core's tie warning (T127),
+ *    and a name whose accent is encoded two ways) are files; a Themes-only preview finds a folder pair
  *    (Fonts / fonts) that keep-newest can't resolve, and a push always refuses. Each group carries core's `kind`, and
  *    `folders` come from groups of files only, never a top-level folder (engine T126). Groups under a path of the
  *    site's ignore list (the demo keeps it in memory: ignoreList / ignoreAdd / ignoreRemove) are not found; on an
@@ -372,7 +373,9 @@ export class DemoSync implements SyncBackend {
         const resolved = collisions ? keepNewestOf(collisions) : undefined;
         if (resolved) {
           for (const c of resolved.kept) if (!changes.some((x) => x.path === c.path)) changes.push(c);
-          warnings.push(...resolved.skipped.map((x) => `Left out ${x.path}: same name as ${x.kept ?? 'another file'} on this Mac, which is newer`));
+          // Core's line, word for word (engine.ts leftOutWarnings): a tie says the kept file comes first by name.
+          const which = (p: string) => (resolved.sameTime.has(p) ? 'which has the same time and comes first by name' : 'which is newer');
+          warnings.push(...resolved.skipped.map((x) => `Left out ${x.path}: same name as ${x.kept ?? 'another file'} on this Mac, ${which(x.path)}`));
         }
         // A remote folder listed empty: every local file under it would be deleted (core warns in the preview).
         const listedEmpty = scenario === 'listed-empty' && direction === 'pull' && req.delete === true ? demoListedEmpty(paths) : undefined;
@@ -769,8 +772,10 @@ function demoPathsIn(selected: readonly string[], candidates: readonly string[],
 export interface DemoCollision {
   paths: string[];
   kind: 'file' | 'dir';
-  /** The newest member (kept by keep-newest). */
+  /** The newest member (kept by keep-newest); with `sameTime`, the first in UTF-8 byte order, as core. */
   newest: string;
+  /** T127: its files have the same time (a server restored from a backup): core keeps the first by name. */
+  sameTime?: true;
   /** What a member would have been here: an update when this Mac has the name, else an add. */
   action: 'add' | 'update';
   bytes: number;
@@ -793,7 +798,8 @@ export function demoCollisionCandidates(site: Site, selected: readonly string[])
   const nfc = 'Lettre-pr\u00e9sentation.pdf';
   const all: DemoCollision[] = [
     { paths: ['wp-content/uploads/2025/03/Logo.png', 'wp-content/uploads/2025/03/logo.png'], kind: 'file', newest: 'wp-content/uploads/2025/03/logo.png', action: 'update', bytes: 52_904 },
-    { paths: [`${DEMO_GF}/CV.pdf`, `${DEMO_GF}/cv.pdf`], kind: 'file', newest: `${DEMO_GF}/CV.pdf`, action: 'add', bytes: 184_320 },
+    // Same time on the server (T127): CV.pdf is kept as the first by name, not as the newest.
+    { paths: [`${DEMO_GF}/CV.pdf`, `${DEMO_GF}/cv.pdf`], kind: 'file', newest: `${DEMO_GF}/CV.pdf`, sameTime: true, action: 'add', bytes: 184_320 },
     { paths: [`${DEMO_GF}/${nfd}`, `${DEMO_GF}/${nfc}`], kind: 'file', newest: `${DEMO_GF}/${nfc}`, action: 'add', bytes: 96_256 },
   ];
   const themesOnly = selected.length > 0 && selected.every((p) => p === 'wp-content/themes' || p.startsWith('wp-content/themes/'));
@@ -860,12 +866,16 @@ export function demoCollisionFolders(groups: ReadonlyArray<Pick<NameCollisionGro
 /** Core's `kind` of a demo group (local-names.ts collisionKind): the demo's groups are all files or all folders. */
 const kindOf = (c: DemoCollision): 'files' | 'folders' => (c.kind === 'file' ? 'files' : 'folders');
 
-/** keep-newest: each group keeps its newest file; the others are left out (reason `name-collision`, with the kept one). */
-function keepNewestOf(groups: readonly DemoCollision[]): { groups: NameCollisionGroup[]; kept: FileChange[]; skipped: SkippedFileChange[] } {
+/**
+ * keep-newest: each group keeps its newest file; the others are left out (reason `name-collision`, with the kept one).
+ * `sameTime`: the left-out paths of a tie (core's plan warning says it kept the first by name).
+ */
+function keepNewestOf(groups: readonly DemoCollision[]): { groups: NameCollisionGroup[]; kept: FileChange[]; skipped: SkippedFileChange[]; sameTime: Set<string> } {
   return {
     groups: groups.map((g) => ({ paths: g.paths, kind: 'files' as const, kept: g.newest })),
     kept: groups.map((g) => ({ path: g.newest, action: g.action, kind: 'file', bytes: g.bytes })),
     skipped: groups.flatMap((g) => g.paths.filter((p) => p !== g.newest).map((path): SkippedFileChange => ({ path, action: g.action, kind: 'file', reason: 'name-collision', kept: g.newest }))),
+    sameTime: new Set(groups.flatMap((g) => (g.sameTime ? g.paths.filter((p) => p !== g.newest) : []))),
   };
 }
 

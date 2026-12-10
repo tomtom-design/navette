@@ -46,7 +46,7 @@ import {
   wpeApiLine,
 } from '../../../shared/sync-view';
 import type { EmptyPlanView, PublicUrlView, WarningLevel } from '../../../shared/sync-view';
-import { listedEmptyView, skipOptions } from '../../../shared/sync-safety';
+import { KEEP_NEWEST_NOTE, keptCollisionsSummary, keptCollisionsView, listedEmptyView, sameTimeLeftOut, skipOptions, unusableSkipHint, unusableSkipOptions } from '../../../shared/sync-safety';
 import { openActivity, openSetup } from '../lib/actions';
 import { OUTSIDE_CLICK_CLOSES, syncSheetClose } from '../lib/sheet-dismiss';
 import { api, ApiError, errorMessage } from '../lib/api';
@@ -189,13 +189,14 @@ export function SyncSheet({
       ),
   );
   // Closing the sheet stops waiting, and a preview being built in main (T125); a start already queued keeps running
-  // (it shows in Activity).
+  // (it shows in Activity). Once closed, no preview starts any more (T127: flowCtl.close, and preview() below).
   const sheetOpen = useRef(true);
   useEffect(() => {
     sheetOpen.current = true;
+    flowCtl.open();
     return () => {
       sheetOpen.current = false;
-      flowCtl.cancel();
+      flowCtl.close();
     };
   }, [flowCtl]);
 
@@ -278,8 +279,9 @@ export function SyncSheet({
     return r;
   };
 
-  /** Build the preview; with `start`, start the local site first (only ever on a click). */
+  /** Build the preview; with `start`, start the local site first (only ever on a click). Never once the sheet closed (T127). */
   const preview = async (start = false, opts: PreviewOptions = {}) => {
+    if (!sheetOpen.current) return;
     const r = request(opts);
     if (!r || !canPreview) return;
     setError(undefined);
@@ -308,8 +310,10 @@ export function SyncSheet({
     } catch (err) {
       executedPlan.current = undefined;
       setRunning(false);
-      // Out of date (expired, gone, or stale for core: URL, backup point, file list): nothing ran, so preview again.
+      // Out of date (expired, gone, or stale for core: URL, backup point, file list): nothing ran, so preview again,
+      // unless the sheet closed meanwhile (T127: no preview nobody could stop or discard; closing stops one under way).
       if (err instanceof ApiError && isPlanOutOfDate(err.code) && request() && canPreview) {
+        if (!sheetOpen.current) return;
         const note = planOutOfDateNote(err.code, err.message);
         await preview();
         if (sheetOpen.current) setStaleNote(note);
@@ -627,6 +631,7 @@ export function SyncSheet({
                   <NameCollisionActions
                     siteId={siteId}
                     options={planProblem.skipOptions ?? []}
+                    hint={planProblem.skipHint}
                     resolvable={direction === 'pull' && planProblem.resolvable === true && withFiles}
                     onKeepNewest={() => void previewKeepingNewest()}
                     onSkipped={() => void previewAfterIgnoreChange()}
@@ -1099,7 +1104,7 @@ function PlanPreview({
   }
 
   const empty = emptyPlanView(plan);
-  if (empty) return <EmptyPlan plan={plan} view={empty} error={error} staleNote={staleNote} publicUrl={publicUrl} ignoreList={ignoreList} />;
+  if (empty) return <EmptyPlan plan={plan} view={empty} plainFtp={plainFtp} error={error} staleNote={staleNote} publicUrl={publicUrl} ignoreList={ignoreList} />;
 
   const f = plan.files;
   const totals = f ? fileTotals(f) : undefined;
@@ -1112,8 +1117,13 @@ function PlanPreview({
   const code = codeDeployedView(plan);
   // The server listed a source folder as empty (T81): local files would be deleted, first thing in the preview.
   const listedEmpty = listedEmptyView(plan);
-  // T123: a keep-newest pull's sets (files only) can still be skipped by folder.
-  const keptSkipOptions = f?.nameCollisions ? skipOptions({ groups: f.nameCollisions.groups.map((g) => g.paths), folderGroups: [], folders: f.nameCollisions.folders }) : [];
+  // T123: a keep-newest pull's sets (files only) can still be skipped by folder (T127: never a folder core can't write).
+  const keptSkipSource = f?.nameCollisions ? { groups: f.nameCollisions.groups.map((g) => g.paths), folderGroups: [], folders: f.nameCollisions.folders } : undefined;
+  const keptSkipOptions = keptSkipSource ? skipOptions(keptSkipSource) : [];
+  const keptSkipHint = keptSkipSource ? unusableSkipHint(unusableSkipOptions(keptSkipSource)) : undefined;
+  // T127: the sets core kept by name order (same time), from its tie lines; never presented as the newest.
+  const sameTime = sameTimeLeftOut(plan.warnings);
+  const sameTimeSets = f?.nameCollisions ? keptCollisionsView(f.nameCollisions.groups, sameTime).filter((v) => v.sameTime).length : 0;
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready={plan.id}>
       {staleNote && <Banner level="info" message={staleNote} className="mb-3" data-plan-stale />}
@@ -1177,13 +1187,12 @@ function PlanPreview({
 
       {f?.nameCollisions && f.nameCollisions.groups.length > 0 && (
         // T123: a keep-newest pull: per set, the file kept and the ones left out; Skip a Folder… is still there.
-        <Section title="Same name on this Mac" right={`${plural(f.nameCollisions.groups.length, 'set')} · newest of each kept`}>
+        <Section title="Same name on this Mac" right={keptCollisionsSummary(f.nameCollisions.groups.length, sameTimeSets)}>
           <div className="border-b border-sep px-3.5 py-2 text-[12px] leading-snug text-fg-2" data-keep-newest-note>
-            These names differ only by upper/lower case or accents, so each set is one file on this Mac. The pull keeps the newest of each and leaves the
-            others out. Nothing on the server changes.
+            {KEEP_NEWEST_NOTE}
           </div>
-          <KeptCollisionList groups={f.nameCollisions.groups} />
-          {keptSkipOptions.length > 0 && (
+          <KeptCollisionList groups={f.nameCollisions.groups} sameTime={sameTime} />
+          {(keptSkipOptions.length > 0 || keptSkipHint) && (
             <div className="border-t border-sep px-3.5 pt-0.5 pb-2">
               <NameCollisionActions
                 siteId={siteId}
@@ -1191,6 +1200,7 @@ function PlanPreview({
                 resolvable={false}
                 disabled={ignoreList.disabled}
                 onSkipped={onSkippedFolder}
+                hint={keptSkipHint}
               />
             </div>
           )}
@@ -1379,6 +1389,7 @@ function UrlCell({ label, url, ...data }: { label: string; url: string; [data: `
 function EmptyPlan({
   plan,
   view,
+  plainFtp,
   error,
   staleNote,
   publicUrl,
@@ -1386,6 +1397,8 @@ function EmptyPlan({
 }: {
   plan: SyncPlan;
   view: EmptyPlanView;
+  /** T127: plain FTP: the red line here too (the preview connected and sent the password unencrypted). */
+  plainFtp: boolean;
   error?: string | undefined;
   staleNote?: string | undefined;
   publicUrl: PublicUrlNoticeProps;
@@ -1396,6 +1409,7 @@ function EmptyPlan({
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready={plan.id} data-plan-empty={plan.direction}>
       {staleNote && <Banner level="info" message={staleNote} className="mb-3" data-plan-stale />}
       <PlanNotices plan={plan} publicUrl={publicUrl} />
+      {plainFtp && <PlainFtpLine className="mb-3" />}
 
       <div className="flex flex-col items-center px-6 pt-5 pb-1 text-center" role="status">
         <div className="mb-3 flex size-11 items-center justify-center rounded-[12px] bg-green-soft text-green">

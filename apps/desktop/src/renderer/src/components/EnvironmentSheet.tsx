@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, GitBranch, Lock, Plus, Trash2 } from 'lucide
 import { useEffect, useMemo, useState } from 'react';
 import { candidatesFor, codeDeployOf, codeDeployProblem, codeLabel, draftOf, sameCodeDeploy } from '../../../shared/deploy';
 import type { CodeDeployCandidate, CodeDeployDetection, CodeDeployDraft } from '../../../shared/deploy';
-import { envCloseAction, envFormDirty, plainFtpChange, testRuns } from '../../../shared/env-form';
+import { envCloseAction, envFormDirty, ftpPlaceKey, PLAIN_FTP_ANY_PLACE, plainFtpChange, plainFtpConfirmation, savedPlainFtpPlace, testRuns } from '../../../shared/env-form';
 import type { EnvFormDraft, PlainFtpChange, PlainFtpFields } from '../../../shared/env-form';
 import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem, PLAIN_FTP_CONFIRM } from '../../../shared/ftp';
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
@@ -29,6 +29,8 @@ import { Button, Checkbox, CloseButton, Segmented, Sheet, SheetAlert, SheetFoote
 import { WpeInstallFinder } from './WpeInstallFinder';
 
 type HostType = Host['type'];
+/** T127: what Save or Test Connection does once "Use plain FTP…?" is confirmed for another server. */
+type PlainThen = { action: 'save' } | { action: 'test'; trusted?: string | undefined };
 type SshOptions = NonNullable<Extract<Host, { type: 'ssh' }>['ssh']>;
 const NAMES = ['production', 'staging', 'development'] as const;
 const INSTALL_RE = /^[a-z][a-z0-9]{2,13}$/;
@@ -92,6 +94,14 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const [allowPlain, setAllowPlain] = useState(savedFtp?.security === 'plain' && savedFtp.allowInsecureFtp === true);
   /** T121: "Use plain FTP for this protected environment?" is open; the fields its Cancel puts back. */
   const [plainAsk, setPlainAsk] = useState<PlainFtpFields>();
+  /**
+   * T127: the server (host, user, port) "Use Plain FTP" confirmed in this sheet; PLAIN_FTP_ANY_PLACE when host or user
+   * was still empty (it then holds for the server the first Save or Test Connection names).
+   */
+  const [confirmedPlace, setConfirmedPlace] = useState<string>();
+  /** T127: the Save or Test Connection that asked "Use plain FTP…?" again (another server): run once confirmed. */
+  const [plainThen, setPlainThen] = useState<PlainThen>();
+  const [plainResume, setPlainResume] = useState<{ then: PlainThen }>();
   const [ftpOutcome, setFtpOutcome] = useState<FtpTestOutcome>({ kind: 'idle' });
   /** `ssh.identity` as set on the environment (undefined: the host type's default). */
   const [identity, setIdentity] = useState<SshIdentityMode | undefined>(h?.type === 'wpengine' || h?.type === 'ssh' ? h.ssh?.identity : undefined);
@@ -128,6 +138,13 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const insecureAllowed = !prot && insecureUrl && allowInsecure;
   /** Plain FTP only opted in, protected or not (T121: a protected one confirms it first; main and core refuse it otherwise: FTP_INSECURE). */
   const plainAllowed = security === 'plain' && allowPlain;
+  /** T127: the server the form names, and whether its protected plain-FTP opt-in is confirmed for it (else Save and Test ask again). */
+  const place = ftpPlaceKey({ user, host, port: effectivePort });
+  const plainConfirmation = plainFtpConfirmation(
+    { type, security, port, allowPlain, protected: prot },
+    place,
+    { saved: savedPlainFtpPlace(existing), confirmed: confirmedPlace },
+  );
   const remoteProblems = useMemo(() => {
     if (type !== 'sftp' && type !== 'ftp') return [];
     const fields = { host, port: portNum, user, root, publicUrl, allowInsecureHttp: insecureAllowed };
@@ -201,11 +218,32 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const confirmPlain = () => {
     setAllowPlain(true);
     setPlainAsk(undefined);
+    // T127: the confirmation holds for this server only (for the one host and user will name, while either is empty).
+    setConfirmedPlace(host && user ? place : PLAIN_FTP_ANY_PLACE);
+    if (plainThen) setPlainResume({ then: plainThen });
+    setPlainThen(undefined);
   };
   const cancelPlain = () => {
     if (plainAsk) setPlainFields(plainAsk);
     setPlainAsk(undefined);
+    setPlainThen(undefined);
   };
+  /**
+   * T127, before Save and Test Connection: plain FTP opted in on a protected environment for a server other than the one
+   * it was confirmed for asks "Use plain FTP…?" again (true: asked, `then` runs once confirmed; Cancel changes nothing).
+   * Otherwise a confirmation made before host and user were filled in now holds for this server.
+   */
+  const askPlainAgain = (then: PlainThen): boolean => {
+    if (plainConfirmation === 'ask') {
+      setPlainAsk({ type, security, port, allowPlain, protected: prot });
+      setPlainThen(then);
+      return true;
+    }
+    if (confirmedPlace === PLAIN_FTP_ANY_PLACE) setConfirmedPlace(place);
+    return false;
+  };
+  /** Sent with Save and Test Connection when this sheet confirmed plain FTP for this server (main refuses it otherwise, T127). */
+  const plainFtpConfirmed = plainConfirmation === 'confirmed' ? { plainFtpConfirmed: true as const } : {};
 
   /** Nothing while a save is in flight (T117): it closes the sheet itself, or shows its error. */
   const requestClose = () => {
@@ -231,6 +269,13 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
     if (retest > 0) void (type === 'ftp' ? testFtp() : testSftp());
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per "Use This Folder", after the stale-result reset above
   }, [retest]);
+  // T127: "Use Plain FTP" answered for another server: the Save or Test Connection that asked runs, with the confirmation.
+  useEffect(() => {
+    if (!plainResume) return;
+    if (plainResume.then.action === 'save') void save();
+    else void testFtp(plainResume.then.trusted);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per confirmation, with the state it set
+  }, [plainResume]);
 
   // Read-only scan of the site's git checkouts (main): offers a detected GitHub Action deploy.
   useEffect(() => {
@@ -326,6 +371,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   /** `trusted`: the fingerprint just pinned ("Trust This Certificate…"), to notice yet another certificate. */
   const testFtp = async (trusted?: string) => {
     if (remoteProblems.length) return;
+    if (askPlainAgain({ action: 'test', trusted })) return;
     const typed = secretMode === 'keychain' && !!password;
     const run = runs.start();
     setFtpOutcome({ kind: 'testing', source: secretMode, typed });
@@ -333,6 +379,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
       const result = await api.environments.testFtp(site.id, ftpDraft(), {
         ...(typed ? { password } : {}),
         ...(existing ? { envId: existing.id } : {}),
+        ...plainFtpConfirmed,
       });
       if (!runs.isLatest(run)) return; // the fields changed meanwhile: this result is not theirs
       setFtpOutcome({ kind: 'ok', result, user, host, port: effectivePort, ...(trusted ? { trusted } : {}) });
@@ -440,6 +487,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const save = async () => {
     // Not while "Discard changes?" or "Use plain FTP…?" asks (a Discard would close the sheet while the save completes), nor twice.
     if (problems.length || saving || discardPrompt || plainAsk) return;
+    if (askPlainAgain({ action: 'save' })) return;
     setSaving(true);
     setError(undefined);
     const codeDeploy = codeOn ? codeDeployOf(code) : undefined;
@@ -455,9 +503,12 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
         // `codeDeploy: undefined` clears a previous value (the registry merges patches). The URL is sent only
         // when it changed (`url: undefined` clears it): resent as is, a URL a sync stored would lose its source.
         const { url: _url, ...rest } = env;
-        await api.sites.update(site.id, { updateEnvironments: [{ id: existing.id, patch: { ...rest, ...siteUrlPatch(existing.url, url, initialUrl), codeDeploy } }] });
+        await api.sites.update(site.id, {
+          updateEnvironments: [{ id: existing.id, patch: { ...rest, ...siteUrlPatch(existing.url, url, initialUrl), codeDeploy } }],
+          ...plainFtpConfirmed,
+        });
       } else {
-        await api.sites.update(site.id, { addEnvironments: [env] });
+        await api.sites.update(site.id, { addEnvironments: [env], ...plainFtpConfirmed });
       }
       toast({ kind: 'success', title: existing ? `${capitalize(name)} updated` : `${capitalize(name)} added` }, 2200);
       close();

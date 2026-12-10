@@ -19,6 +19,8 @@ import { DEFAULT_SETTINGS, SettingsStore } from '../src/main/service/settings.js
 import { createTestService, siteInput, wpeEnv } from './helpers.js';
 
 const T0 = Date.UTC(2026, 11, 9, 14, 0, 0);
+/** vi.waitFor under load (T127: the default second flaked with other builds and e2e runs). */
+const WAIT = { timeout: 15_000, interval: 20 };
 const HOME = '/Users/someone';
 
 const SITE: NotifiedSite = {
@@ -311,8 +313,15 @@ describe('JobNotifier, focus and the background recorder (T71)', () => {
     try {
       const focus = new FocusTracker({ focused: false, now: () => 0 });
       const port = notificationPort({ background: true, real: { show: vi.fn() }, focus });
+      // T127: the notifier reads the setting and the site after the job ended (slow under load): the test waits on
+      // what it decided and recorded, never on a timer.
+      const decided: boolean[] = [];
       const notifier = new JobNotifier({
-        enabled: async () => (await t.service.settings.get()).notifyBackgroundJobs,
+        enabled: async () => {
+          const on = (await t.service.settings.get()).notifyBackgroundJobs;
+          decided.push(on);
+          return on;
+        },
         site: (id) => t.registry.getSite(id),
         unfocusedSince: () => focus.unfocusedSince(),
         port,
@@ -322,16 +331,18 @@ describe('JobNotifier, focus and the background recorder (T71)', () => {
       const pull = async () => {
         const plan = await t.service.sync.plan({ siteId: 'site_acme', envId: 'env_stg', direction: 'pull', files: { paths: ['wp-content'] } });
         const snap = await t.service.sync.execute(plan.id);
-        await vi.waitFor(async () => expect((await t.service.jobs.list()).find((j) => j.id === snap.id)?.status).toBe('succeeded'));
-        await new Promise((r) => setTimeout(r, 20));
+        await vi.waitFor(async () => expect((await t.service.jobs.list()).find((j) => j.id === snap.id)?.status).toBe('succeeded'), WAIT);
         return snap.id;
       };
       const id = await pull();
+      await vi.waitFor(() => expect(port.script!.recorded).toHaveLength(1), WAIT);
       expect(port.script!.recorded).toEqual([
         { jobId: id, siteId: 'site_acme', outcome: 'succeeded', title: 'Acme', body: expect.stringMatching(/^Pulled staging into Local in (under a second|\d+ s)\.$/), openLog: false },
       ]);
       await t.service.settings.update({ notifyBackgroundJobs: false });
       await pull();
+      // Off: the notifier has decided for this job too (the setting read as off), and recorded nothing more.
+      await vi.waitFor(() => expect(decided).toEqual([true, false]), WAIT);
       expect(port.script!.recorded).toHaveLength(1);
     } finally {
       await t.service.dispose();

@@ -29,7 +29,7 @@ import type { IpcResult, NavetteService } from '../shared/types.js';
 import { SettingsPatchSchema } from './service/settings.js';
 import { NotificationEmailSchema, WpeKeychainInputSchema, WpeRefsInputSchema } from './service/wpe.js';
 import { RELEASE_TAG_VERSION_RE } from './service/shell.js';
-import { FtpDraftSchema, FtpPasswordInputSchema, FtpTestOptionsSchema, FtpTrustOptionsSchema, FtpTrustTargetSchema } from './service/ftp.js';
+import { FtpDraftSchema, FtpPasswordInputSchema, FtpTestOptionsSchema, FtpTrustOptionsSchema, FtpTrustTargetSchema, PlainFtpConfirmedSchema } from './service/ftp.js';
 import { NewSiteTemplateChoiceSchema, TemplateDraftSchema } from './service/templates.js';
 import { SftpDraftSchema, SftpPasswordInputSchema, SftpTestOptionsSchema, SftpTrustOptionsSchema, SftpTrustTargetSchema } from './service/sftp.js';
 
@@ -47,6 +47,8 @@ export const SiteUpdateSchema = z
     removeEnvironments: z.array(IdSchema).max(50).optional(),
     updateEnvironments: z.array(z.object({ id: IdSchema, patch: EnvironmentPatchSchema }).strict()).max(50).optional(),
     addEnvironments: z.array(EnvironmentInputSchema).max(50).optional(),
+    // T127: "Use Plain FTP" answered for the server of the protected plain-FTP environment this update writes.
+    plainFtpConfirmed: PlainFtpConfirmedSchema,
   })
   .strict();
 
@@ -322,7 +324,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sync.discard': id,
   // T123: a site's ignore list (.navette-ignore): the site id, and a relative path (never absolute); main finds the file.
   'sync.ignoreList': id,
-  'sync.ignoreAdd': z.tuple([IdSchema, IgnorePathSchema]),
+  // T127: a top-level path (wp-content/) only with the user's confirmation { topLevel: true }; main refuses it otherwise.
+  'sync.ignoreAdd': z.tuple([IdSchema, IgnorePathSchema, z.object({ topLevel: z.literal(true).optional() }).strict().optional()]),
   'sync.ignoreRemove': z.tuple([IdSchema, IgnorePathSchema]),
   // T125: a preview id the sheet sent with sync.plan; main cancels only the plan job (or drops the plan) of that preview.
   'sync.cancelPlan': id,

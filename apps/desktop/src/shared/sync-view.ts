@@ -8,7 +8,19 @@ import { NAVETTE_IGNORE_FILE } from './ignore-list.js';
 import { homeHostBlockerText, isDeletesRefused, sftpProblem } from './sftp.js';
 import type { SftpProblem } from './sftp.js';
 import type { BridgeLeftoversView } from './types.js';
-import { backupFailedPath, isLeftOutWarning, isListedEmptyWarning, nameCollisionDetails, skippedCount, skipOptions, SYNC_BACKUP_FAILED, SYNC_NAME_COLLISION, syncSkippedGroups } from './sync-safety.js';
+import {
+  backupFailedPath,
+  isLeftOutWarning,
+  isListedEmptyWarning,
+  nameCollisionDetails,
+  skippedCount,
+  skipOptions,
+  SYNC_BACKUP_FAILED,
+  SYNC_NAME_COLLISION,
+  syncSkippedGroups,
+  unusableSkipHint,
+  unusableSkipOptions,
+} from './sync-safety.js';
 import type { SkipOption } from './sync-safety.js';
 import { DB_IMPORT_FAILED, dbImportInterruptedProblem, stepTimeoutProblem, SYNC_STEP_TIMEOUT, WPE_BACKUP_TIMEOUT, wpeBackupTimeoutProblem } from './transport-errors.js';
 
@@ -291,6 +303,8 @@ export interface SyncProblem extends SftpProblem {
   collisions?: string[][];
   /** SYNC_NAME_COLLISION (T123): what the sheet's Skip a Folder… lists (folders of file groups, a folder group's names). */
   skipOptions?: SkipOption[];
+  /** SYNC_NAME_COLLISION (T127): the folders Skip a Folder… can't list (a name core can't write), in plain words. */
+  skipHint?: string;
   /** SYNC_NAME_COLLISION (T123): a pull of files only, which Keep the Newest of Each resolves. */
   resolvable?: true;
   /** SYNC_BACKUP_FAILED: the file that could not be backed up (core's `details.path`), shown under the fix. */
@@ -378,6 +392,8 @@ export const NAME_COLLISION_CAUSE = 'These names differ only by upper/lower case
 function nameCollisionProblem(context: SyncProblemContext): SyncProblem {
   const d = nameCollisionDetails({ code: SYNC_NAME_COLLISION, details: context.details });
   const resolvable = d?.resolvable === true;
+  // T127: folders whose name core can't write are not offered; the sheet says which, and how to skip them.
+  const skipHint = d ? unusableSkipHint(unusableSkipOptions(d)) : undefined;
   const what = resolvable
     ? 'Keep the newest of each, or skip their folder for this site: either way, nothing on the server changes.'
     : 'Skip their folder for this site (nothing on the server changes), or rename one of each set on the server, then preview again.';
@@ -386,6 +402,7 @@ function nameCollisionProblem(context: SyncProblemContext): SyncProblem {
     fix: `${NAME_COLLISION_CAUSE} Nothing was changed. ${what}`,
     ...(d ? { collisions: d.groups } : {}),
     ...(d && skipOptions(d).length ? { skipOptions: skipOptions(d) } : {}),
+    ...(skipHint ? { skipHint } : {}),
     ...(resolvable ? { resolvable: true as const } : {}),
   };
 }

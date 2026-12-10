@@ -180,7 +180,8 @@ export const SCREENSHOT_SCENES = [
   'sync-import-interrupted',
   // Name collisions on pull (T123, engine T122; NAVETTE_DEMO_SYNC=name-collision on Studio Pivot's SFTP server): the
   // red panel with Keep the Newest of Each and Skip a Folder… (its chooser open, the Gravity Forms folder picked);
-  // the keep-newest preview (per set, the file kept and the ones left out, in full); then the site's ignore list
+  // the keep-newest preview (per set, the file kept and the ones left out, in full; T127: CV.pdf / cv.pdf have the same
+  // time, so that set says the first by name is kept and core's line stays among the warnings); then the site's ignore list
   // (Gravity Forms skipped by the scene) open under "Always excluded" in a keep-newest preview.
   'sync-name-collision-actions',
   'sync-keep-newest',

@@ -1418,7 +1418,8 @@ async function withShotPlainFtp(): Promise<Site | undefined> {
   const site = shotSite('sftp');
   if (!site) return undefined;
   if (!site.environments.some((e) => e.name === SHOT_PLAIN_FTP.name)) {
-    await api.sites.update(site.id, { addEnvironments: [{ ...SHOT_PLAIN_FTP, host: { ...SHOT_PLAIN_FTP.host } }] });
+    // A new protected plain-FTP environment: confirmed for its server, as the sheet's "Use Plain FTP" does (T127).
+    await api.sites.update(site.id, { addEnvironments: [{ ...SHOT_PLAIN_FTP, host: { ...SHOT_PLAIN_FTP.host } }], plainFtpConfirmed: true });
     await refreshSites();
   }
   return shotSite('sftp');

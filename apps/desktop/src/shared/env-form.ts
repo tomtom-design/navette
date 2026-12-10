@@ -3,12 +3,12 @@
  * the values the sheet opened with (closing it then asks "Discard changes?"), what a close request does
  * while a save is in flight (T117), which Test Connection result is still the form's (T117), the port
  * a host type or FTPS switch leaves in the port field, and when plain FTP on a protected environment asks
- * first (T121).
+ * first (T121), again for another server (T127).
  */
-import { ftpDefaultPort } from './ftp.js';
+import { ftpDefaultPort, ftpHostOf, ftpPort } from './ftp.js';
 import type { FtpSecurity } from './ftp.js';
 import { sameValue } from './same-value.js';
-import type { Host } from './types.js';
+import type { Environment, Host } from './types.js';
 
 export type EnvHostType = Host['type'];
 
@@ -147,4 +147,44 @@ export function plainFtpChange(f: PlainFtpFields, change: PlainFtpChange): { nex
   }
   if (change.allowPlain && !f.allowPlain && plainOnProtected(f)) return { next: f, ask: f };
   return { next: { ...f, allowPlain: change.allowPlain } };
+}
+
+// ---------------------------------------------------------------------------
+// The server a protected environment's plain-FTP opt-in was confirmed for (T127)
+// ---------------------------------------------------------------------------
+
+/** The server plain FTP's opt-in holds for: host, user and the port connected to. */
+export interface FtpPlace {
+  user: string;
+  host: string;
+  port: number;
+}
+
+export function ftpPlaceKey(p: FtpPlace): string {
+  return `${p.user}@${p.host}:${p.port}`;
+}
+
+/** "Use Plain FTP" answered before host and user were filled in: it holds for the server they then name. */
+export const PLAIN_FTP_ANY_PLACE = '*';
+
+/** The server a saved protected plain-FTP environment, opted in, was confirmed for (undefined otherwise). */
+export function savedPlainFtpPlace(env: Pick<Environment, 'name' | 'protected' | 'host'> | undefined): string | undefined {
+  const h = ftpHostOf(env?.host);
+  if (!env || !h || h.security !== 'plain' || h.allowInsecureFtp !== true || !(env.protected ?? env.name === 'production')) return undefined;
+  return ftpPlaceKey({ user: h.user, host: h.host, port: ftpPort(h) });
+}
+
+/**
+ * What Save and Test Connection do about a protected environment's plain-FTP opt-in (T127): it holds for the server
+ * (host, user, port connected to) it was confirmed for, the saved one (`saved`, savedPlainFtpPlace) or the one "Use
+ * Plain FTP" confirmed in this sheet (`confirmed`; PLAIN_FTP_ANY_PLACE before host and user were filled in).
+ *  - `none`: not plain FTP opted in on a protected environment, or the saved server: nothing to confirm.
+ *  - `confirmed`: confirmed in this sheet for this server: main gets `plainFtpConfirmed: true`.
+ *  - `ask`: another server (host, user or port changed), or never confirmed: "Use plain FTP for this protected
+ *    environment?" first; main refuses without the flag (FTP_INSECURE).
+ */
+export function plainFtpConfirmation(f: PlainFtpFields, place: string, o: { saved?: string | undefined; confirmed?: string | undefined }): 'none' | 'confirmed' | 'ask' {
+  if (!plainOnProtected(f) || !f.allowPlain) return 'none';
+  if (o.confirmed === place || o.confirmed === PLAIN_FTP_ANY_PLACE) return 'confirmed';
+  return o.saved === place ? 'none' : 'ask';
 }

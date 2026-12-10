@@ -12,6 +12,8 @@
  * sends the id main issued, never a host nor a fingerprint), and only with the explicit confirmation flag.
  * Plain FTP: only with `allowInsecureFtp` (FTP_INSECURE without it), protected environments included since engine
  * T120 (T121: the form confirms it first); a test's result then carries core's `securityWarnings`, validated here.
+ * T127: on a protected environment the opt-in holds for the server (host, user, port connected to) it was confirmed
+ * for: a save or test for another one, a new environment or Protection turned on carries `plainFtpConfirmed: true`.
  */
 import path from 'node:path';
 import { createRedactor, FtpSecuritySchema, IdSchema, isEnvironmentProtected, isSecretRef, NavetteError, newId, SecurityWarningSchema } from '@navette/core';
@@ -99,7 +101,10 @@ export const FtpDraftSchema = z
     }
   });
 
-export const FtpTestOptionsSchema = z.object({ password: SftpPasswordSchema.optional(), envId: IdSchema.optional() }).strict();
+/** `plainFtpConfirmed` (T127): "Use Plain FTP" answered for this server (plainFtpUnconfirmed); `true` or absent. */
+export const PlainFtpConfirmedSchema = z.literal(true).optional();
+
+export const FtpTestOptionsSchema = z.object({ password: SftpPasswordSchema.optional(), envId: IdSchema.optional(), plainFtpConfirmed: PlainFtpConfirmedSchema }).strict();
 
 /** The Keychain account is `<user>@<host>:<port>` (the port connected to): both parts within core's Keychain charset. */
 export const FtpPasswordInputSchema = z
@@ -143,17 +148,37 @@ type Place = Pick<FtpHost, 'user' | 'host' | 'port' | 'security'>;
 const samePlace = (a: Place, b: Place) => a.user === b.user && a.host === b.host && ftpPort(a) === ftpPort(b);
 
 /**
- * Throws when an FTP environment, as it would be stored, breaks a rule: plain FTP only when opted in (protected
- * or not, engine T120), https public URL (insecure http only when explicitly allowed and never when
- * protected), safe root, and a password reference that is the user's `op://` one or Navette's Keychain
- * item for exactly this user, host and port. `before`: the stored environment (an unchanged reference of
- * an unchanged host is kept, e.g. one the CLI set).
+ * T127: why plain FTP on a protected environment still needs "Use Plain FTP" for this server (undefined = it doesn't).
+ * The opt-in holds for the server (host, user, port connected to) it was confirmed for: `before`, the stored
+ * environment, protected plain FTP opted in at the same place. Another host, user or port, a new environment,
+ * plain FTP newly chosen or Protection turned on: the request must carry `plainFtpConfirmed: true`.
  */
-export function assertFtpEnvironment(env: Pick<Environment, 'name' | 'protected' | 'host'>, before?: Environment): void {
+export function plainFtpUnconfirmed(h: Place, protectedEnv: boolean, before?: Environment): string | undefined {
+  if (h.security !== 'plain' || !protectedEnv) return undefined;
+  const prev = ftpHostOf(before?.host);
+  const optedIn = !!before && !!prev && prev.security === 'plain' && prev.allowInsecureFtp === true && isEnvironmentProtected(before);
+  if (optedIn && samePlace(prev, h)) return undefined;
+  return optedIn
+    ? 'The host, user or port changed: confirm plain FTP again for this server (Use Plain FTP).'
+    : 'Confirm plain FTP for this protected environment first (Use Plain FTP).';
+}
+
+/**
+ * Throws when an FTP environment, as it would be stored, breaks a rule: plain FTP only when opted in (protected
+ * or not, engine T120; protected: confirmed for this server, T127), https public URL (insecure http only when
+ * explicitly allowed and never when protected), safe root, and a password reference that is the user's `op://`
+ * one or Navette's Keychain item for exactly this user, host and port. `before`: the stored environment (an
+ * unchanged reference of an unchanged host is kept, e.g. one the CLI set; so is a protected opt-in of an
+ * unchanged server). `plainFtpConfirmed`: the request's flag (sites.update).
+ */
+export function assertFtpEnvironment(env: Pick<Environment, 'name' | 'protected' | 'host'>, before?: Environment, o: { plainFtpConfirmed?: boolean } = {}): void {
   const h = ftpHostOf(env.host);
   if (!h) return;
-  const rule = ftpRuleError(h, isEnvironmentProtected(env as Environment));
+  const protectedEnv = isEnvironmentProtected(env as Environment);
+  const rule = ftpRuleError(h, protectedEnv);
   if (rule) throw rule;
+  const unconfirmed = o.plainFtpConfirmed ? undefined : plainFtpUnconfirmed(h, protectedEnv, before);
+  if (unconfirmed) throw new NavetteError('FTP_INSECURE', unconfirmed);
   const ref = h.secretRef;
   if (ref.startsWith('op://')) {
     if (!isSecretRef(ref)) throw new NavetteError('FTP_ENV_INVALID', 'The password reference must be a 1Password secret reference (op://vault/item/field).');
@@ -226,6 +251,9 @@ export class FtpEnvironments {
     if (rule) throw rule;
     const env = o.envId ? site.environments.find((e) => e.id === o.envId) : undefined;
     if (o.envId && !env) throw new NavetteError('ENV_NOT_FOUND', `${site.name} has no environment "${o.envId}"`);
+    // T127: plain FTP on a protected environment, for a server other than the saved one: confirmed first.
+    const unconfirmed = o.plainFtpConfirmed ? undefined : plainFtpUnconfirmed({ ...draft, port }, draft.protected, env);
+    if (unconfirmed) throw new NavetteError('FTP_INSECURE', unconfirmed);
     const secretRef = o.password ? undefined : this.secretRefFor(draft, env);
     const host: FtpTestHost = {
       type: 'ftp',

@@ -581,10 +581,14 @@ test('FTP environment: FTPS by default, connection tested, an untrusted certific
   await expect(ask).toBeHidden();
   await expect(sheet).toBeVisible();
   await expect(sheet.getByRole('radio', { name: 'FTPS (TLS)' })).toBeChecked();
-  // Main: a protected plain-FTP test runs once opted in (core's warning on the result); never without the opt-in.
+  // Main: a protected plain-FTP test runs once opted in and confirmed for this server (core's warning on the result,
+  // T127: plainFtpConfirmed); never without the opt-in, nor without the confirmation.
   const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
   const draft = { host: 'ftp.ateliernord.example', user: 'ateliernord', root: '/public_html', publicUrl: 'https://dev.ateliernord.example', security: 'plain', allowInsecureFtp: true, protected: true, secret: { kind: 'keychain' } };
-  await expect(bridge(page, 'environments.testFtp', [siteId, draft, { password: 'demo-only-password' }])).resolves.toMatchObject({ securityWarnings: [{ code: 'PLAIN_FTP' }] });
+  await expect(bridge(page, 'environments.testFtp', [siteId, draft, { password: 'demo-only-password', plainFtpConfirmed: true }])).resolves.toMatchObject({
+    securityWarnings: [{ code: 'PLAIN_FTP' }],
+  });
+  await expect(bridge(page, 'environments.testFtp', [siteId, draft, { password: 'demo-only-password' }])).rejects.toThrow(/Confirm plain FTP for this protected environment first/);
   const { allowInsecureFtp: _optIn, ...withoutOptIn } = draft;
   await expect(bridge(page, 'environments.testFtp', [siteId, withoutOptIn, { password: 'demo-only-password' }])).rejects.toThrow(/confirm it below, or choose FTPS/);
   await protection.click(); // FTPS: no question
@@ -604,6 +608,112 @@ test('FTP environment: FTPS by default, connection tested, an untrusted certific
   await edit.getByRole('button', { name: 'Remove', exact: true }).click();
   await expect(edit).toBeHidden();
   await expect(main(page).getByText('ftp.ateliernord.example')).toHaveCount(0);
+});
+
+/** T127: Atelier Nord's protected plain-FTP environment (an old host that only speaks plain FTP), added through main. */
+const LEGACY_FTP = {
+  type: 'ftp',
+  host: 'ftp.legacy.ateliernord.example',
+  user: 'ateliernord',
+  root: '/public_html',
+  security: 'plain',
+  allowInsecureFtp: true,
+  secretRef: 'op://Private/Atelier Nord FTP/password',
+  publicUrl: 'https://legacy.ateliernord.example',
+};
+
+/** Adds it (confirmed for its server, as the sheet's "Use Plain FTP" does); resolves with the site and environment ids. */
+async function addLegacyFtp(page: Page): Promise<{ siteId: string; envId: string }> {
+  const sites = await bridge<Array<{ id: string; name: string }>>(page, 'sites.list', []);
+  const siteId = sites.find((s) => s.name === SITE)!.id;
+  const env = { name: 'legacy', protected: true, url: 'https://legacy.ateliernord.example', host: LEGACY_FTP };
+  // Main: never without the confirmation (T127).
+  await expect(bridge(page, 'sites.update', [siteId, { addEnvironments: [env] }])).rejects.toThrow(/Confirm plain FTP for this protected environment first/);
+  const site = await bridge<{ environments: Array<{ id: string; name: string }> }>(page, 'sites.update', [siteId, { addEnvironments: [env], plainFtpConfirmed: true }]);
+  return { siteId, envId: site.environments.find((e) => e.name === 'legacy')!.id };
+}
+
+test('Edit Environment: a protected plain-FTP opt-in asks again for another host, user or port, before Test Connection and Save (demo, T127)', async ({ page }) => {
+  await openSite(page);
+  const { siteId, envId } = await addLegacyFtp(page);
+  try {
+    await main(page).getByRole('button', { name: 'Edit environment' }).last().click();
+    const edit = page.getByRole('dialog', { name: 'Edit environment' });
+    await expect(edit.getByText('Edit Legacy', { exact: true })).toBeVisible();
+    const ask = edit.getByRole('alertdialog', { name: 'Use plain FTP for this protected environment?' });
+    const testButton = edit.getByRole('button', { name: 'Test Connection' });
+    const ok = edit.locator('[data-ftp-test="ok"]');
+    // The saved server: tested without a question.
+    await testButton.click();
+    await expect(ok).toBeVisible();
+    await expect(ask).toBeHidden();
+    // Another host: Test Connection asks first; Cancel tests nothing and leaves the form as it was.
+    await edit.getByRole('textbox', { name: 'Host name' }).fill('ftp.new.ateliernord.example');
+    await testButton.click();
+    await expect(ask).toContainText('The password and every file travel unencrypted. Anyone on the network path can read them.');
+    await ask.getByRole('button', { name: 'Cancel' }).click();
+    await expect(ask).toBeHidden();
+    await expect(ok).toHaveCount(0);
+    await expect(edit.getByRole('checkbox', { name: /Allow plain FTP for this environment/ })).toBeChecked();
+    await expect(edit.getByRole('textbox', { name: 'Host name' })).toHaveValue('ftp.new.ateliernord.example');
+    // Use Plain FTP: the test runs, for this server; testing it again does not ask.
+    await testButton.click();
+    await ask.getByRole('button', { name: 'Use Plain FTP' }).click();
+    await expect(ask).toBeHidden();
+    await expect(ok).toBeVisible();
+    await testButton.click();
+    await expect(ok).toBeVisible();
+    await expect(ask).toBeHidden();
+    // Another port: Save asks again; Use Plain FTP saves it.
+    await edit.getByRole('textbox', { name: 'Port' }).fill('2121');
+    await edit.locator('[data-sheet-footer]').getByRole('button', { name: 'Save' }).click();
+    await expect(ask).toBeVisible();
+    await ask.getByRole('button', { name: 'Use Plain FTP' }).click();
+    await expect(edit).toBeHidden();
+    const saved = await bridge<{ environments: Array<{ id: string; host: { host: string; port?: number; security?: string; allowInsecureFtp?: boolean } }> }>(page, 'sites.get', [siteId]);
+    expect(saved.environments.find((e) => e.id === envId)!.host).toMatchObject({ host: 'ftp.new.ateliernord.example', port: 2121, security: 'plain', allowInsecureFtp: true });
+    // The saved server again: an edit that keeps it saves without a question; another user asks again.
+    await main(page).getByRole('button', { name: 'Edit environment' }).last().click();
+    await edit.getByRole('textbox', { name: 'WordPress root' }).fill('/www');
+    await edit.getByRole('textbox', { name: 'User' }).fill('legacy');
+    await edit.locator('[data-sheet-footer]').getByRole('button', { name: 'Save' }).click();
+    await expect(ask).toBeVisible();
+    await ask.getByRole('button', { name: 'Cancel' }).click();
+    await expect(ask).toBeHidden();
+    await edit.getByRole('textbox', { name: 'User' }).fill('ateliernord');
+    await edit.locator('[data-sheet-footer]').getByRole('button', { name: 'Save' }).click();
+    await expect(edit).toBeHidden();
+    const kept = await bridge<{ environments: Array<{ id: string; host: { user: string; root: string } }> }>(page, 'sites.get', [siteId]);
+    expect(kept.environments.find((e) => e.id === envId)!.host).toMatchObject({ user: 'ateliernord', root: '/www' });
+  } finally {
+    await bridge(page, 'sites.update', [siteId, { removeEnvironments: [envId] }]);
+  }
+});
+
+test('plain FTP: the red FTP (not encrypted) line also on a preview that finds nothing to do (demo, T127)', async ({ page }) => {
+  await openSite(page);
+  await ensureRuntime(page, 'running');
+  const { siteId, envId } = await addLegacyFtp(page);
+  try {
+    await toolbar(page, 'Push').click();
+    const sheet = page.getByRole('dialog', { name: `Push ${SITE}` });
+    await sheet.getByRole('button', { name: /^Legacy/ }).click();
+    // Files only, in a folder where the demo site has no change (as T93's empty preview).
+    const db = sheet.getByRole('checkbox', { name: 'Database' });
+    await db.click();
+    await expect(db).toHaveAttribute('aria-checked', 'false');
+    await sheet.getByRole('radio', { name: 'Custom paths…' }).check();
+    await sheet.getByPlaceholder(/my-theme/).fill('wp-content/mu-plugins');
+    await sheet.getByRole('button', { name: 'Preview Push' }).click();
+    const empty = sheet.locator('[data-plan-empty="push"]');
+    await expect(empty.getByText('Nothing to push: legacy already matches for wp-content/mu-plugins', { exact: true })).toBeVisible();
+    await expect(empty.locator('[data-plain-ftp]')).toHaveText('FTP (not encrypted) The password and every file travel unencrypted. Anyone on the network path can read them.');
+    await expect(sheet.locator('[data-plain-ftp]')).toHaveCount(1);
+    await sheet.getByRole('button', { name: 'Close' }).first().click();
+    await expect(sheet).toBeHidden();
+  } finally {
+    await bridge(page, 'sites.update', [siteId, { removeEnvironments: [envId] }]);
+  }
 });
 
 test('Edit Environment: trusting a certificate keeps the sheet and its edits; unsaved edits are never closed silently (demo, T100)', async ({ page, navette }) => {
@@ -943,6 +1053,26 @@ test('name collisions: Keep the Newest of Each lists kept and left out, the run 
     await expect(sheet.locator('[data-keep-newest-note]')).toContainText('Nothing on the server changes.');
     // "Left out …" lines are in that section, not in the warnings.
     await expect(sheet.getByText(/^Left out .+ on this Mac, which is newer$/)).toHaveCount(0);
+    // T127: CV.pdf / cv.pdf have the same time: kept by name, never called the newest; core's line stays visible.
+    await expect(sheet.locator('[data-keep-newest-note]')).toContainText('The pull keeps the newest of each (same time: the first by name)');
+    await expect(sheet.getByText('3 sets · newest of each kept (same time: the first by name)')).toBeVisible();
+    await expect(kept.locator('[data-collision-same-time]')).toHaveCount(1);
+    await expect(kept.locator('[data-collision-group]').nth(1).locator('[data-collision-same-time]')).toHaveText('Same time on the server: the first by name is kept.');
+    await expect(sheet.getByText(`Left out ${GF}/cv.pdf: same name as ${GF}/CV.pdf on this Mac, which has the same time and comes first by name`)).toBeVisible();
+
+    // T127: Skip a Folder… keeps its pick when the sheet re-renders (here: "Skipped for this site" opened and closed).
+    const keptActions = sheet.locator('[data-collision-actions]');
+    await keptActions.getByRole('button', { name: 'Skip a Folder…' }).click();
+    const keptChooser = keptActions.locator('[data-skip-folder-chooser]');
+    const gfRadio = keptChooser.getByRole('radio', { name: /^wp-content\/uploads\/gravity_forms\/ / });
+    await gfRadio.check();
+    const skipped = sheet.locator('[data-ignore-list]').getByRole('button', { name: /^Skipped for this site/ });
+    await skipped.click();
+    await skipped.click();
+    await expect(gfRadio).toBeChecked();
+    await expect(keptChooser.getByRole('button', { name: 'Always Skip This Folder for This Site' })).toBeEnabled();
+    await keptChooser.getByRole('button', { name: 'Cancel' }).click();
+    await expect(keptChooser).toBeHidden();
 
     // The run: the left-out files in Recent Syncs, each with the file kept instead.
     await sheet.getByRole('button', { name: 'Pull from Staging' }).click();
@@ -979,6 +1109,19 @@ test('name collisions: Keep the Newest of Each lists kept and left out, the run 
     await field.fill('*.log');
     await list.getByRole('button', { name: 'Add', exact: true }).click();
     await expect(list.locator('[data-ignore-error]')).toContainText('Wildcards (* ? [ \\) can’t be added here');
+    // T127: a path at the top of the site folder needs a second click, under what it costs.
+    await field.fill('backups/');
+    await list.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(list.locator('[data-ignore-top-level]')).toHaveText(
+      'backups/ is at the top of the site folder: every later pull and push of this site leaves it out, with everything in it.',
+    );
+    await expect(list.locator('[data-ignore-entry]')).toHaveCount(1);
+    await list.getByRole('button', { name: 'Add Anyway', exact: true }).click();
+    await expect(list.locator('[data-ignore-entry="backups/"]')).toHaveCount(1);
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+    await list.getByRole('button', { name: 'Remove backups/' }).click();
+    await expect(list.locator('[data-ignore-entry]')).toHaveCount(1);
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
     await field.fill('wp-content/cache/');
     await list.getByRole('button', { name: 'Add', exact: true }).click();
     await expect(list.locator('[data-ignore-entry]')).toHaveCount(2);
@@ -993,7 +1136,122 @@ test('name collisions: Keep the Newest of Each lists kept and left out, the run 
     await expect(sheet.locator('[data-ignore-list]')).toContainText('Skipped for this site: nothing yet');
   } finally {
     await scenario(undefined);
-    for (const p of ['wp-content/uploads/gravity_forms/', 'wp-content/cache/']) await bridge(page, 'sync.ignoreRemove', [siteId, p]).catch(() => undefined);
+    for (const p of ['wp-content/uploads/gravity_forms/', 'wp-content/cache/', 'backups/']) await bridge(page, 'sync.ignoreRemove', [siteId, p]).catch(() => undefined);
+  }
+  await resetUi(page);
+});
+
+test('Skip a Folder… (T127): a colliding top-level folder warns and needs a confirmation, which main checks; a folder name core can’t write is not offered', async ({ page, navette }) => {
+  await ensureRuntime(page, 'running');
+  const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  const problem = sheet.getByRole('alert').filter({ hasText: 'Some names would overwrite each other on this Mac' });
+  // A server with a stray WP-Content/ next to wp-content/, and a set of files in a folder whose name holds "[": core's
+  // details as it sends them (the preview is answered in main: webContents.ipc wins over ipcMain).
+  const odd = 'wp-content/uploads/gallery[old]';
+  const details = {
+    paths: [['WP-Content', 'wp-content'], [`${odd}/Photo.jpg`, `${odd}/photo.jpg`]],
+    groups: [
+      { paths: ['WP-Content', 'wp-content'], kind: 'folders' },
+      { paths: [`${odd}/Photo.jpg`, `${odd}/photo.jpg`], kind: 'files' },
+    ],
+    folders: [
+      { path: 'wp-content/uploads', groups: 1 },
+      { path: odd, groups: 1 },
+    ],
+    resolvable: false,
+  };
+  await navette.app.evaluate(({ BrowserWindow }, d) => {
+    BrowserWindow.getAllWindows()[0]!.webContents.ipc.handle('navette:sync.plan', () => ({
+      ok: false,
+      error: { name: 'NavetteError', code: 'SYNC_NAME_COLLISION', message: 'e2e: names that differ only by case', details: d },
+    }));
+  }, details);
+  try {
+    await toolbar(page, 'Pull').click();
+    await sheet.getByRole('button', { name: /^Staging/ }).click();
+    await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+    await expect(problem).toBeVisible();
+    // The folder whose name core refuses is not offered: the sheet says why and what to do instead.
+    await expect(problem.locator('[data-skip-folder-hint]')).toHaveText(
+      `Not listed: ${odd}/, whose name Navette can’t add to .navette-ignore (it holds * ? [ \\ or ends with a special space). To skip it, edit .navette-ignore in the site folder.`,
+    );
+    await problem.getByRole('button', { name: 'Skip a Folder…' }).click();
+    const chooser = sheet.locator('[data-skip-folder-chooser]');
+    await expect(chooser.locator('[data-skip-folder-option]')).toHaveCount(2);
+    await expect(chooser.locator(`[data-skip-folder-option="${odd}/"]`)).toHaveCount(0);
+    await expect(chooser.locator('[data-skip-folder-option="wp-content/uploads/"]')).toHaveCount(1);
+    // The top-level pair: what it costs, and a confirmation before the button works.
+    await chooser.getByRole('radio', { name: /^WP-Content \/ wp-content/ }).check();
+    const warning = chooser.locator('[data-skip-folder-top-level]');
+    await expect(warning).toContainText(
+      'WP-Content / wp-content is at the top of the site folder: every later pull and push of this site leaves it out, with everything in it. Renaming or removing the stray folder on the server is better.',
+    );
+    const save = chooser.getByRole('button', { name: 'Always Skip This Folder for This Site' });
+    await expect(save).toBeDisabled();
+    // Main refuses a top-level path sent without that confirmation, in plain words.
+    await expect(bridge(page, 'sync.ignoreAdd', [siteId, 'wp-content/'])).rejects.toThrow(
+      'sync.ignoreAdd: wp-content/ is at the top of the site folder: every later pull and push of this site would leave it out, with everything in it. Navette adds it only once you confirm that.',
+    );
+    expect(await bridge(page, 'sync.ignoreList', [siteId])).toMatchObject({ entries: [] });
+    // Another pick and back: the confirmation belongs to that pick.
+    await chooser.getByRole('radio', { name: /^wp-content\/uploads\/ / }).check();
+    await expect(warning).toHaveCount(0);
+    await expect(save).toBeEnabled();
+    await chooser.getByRole('radio', { name: /^WP-Content \/ wp-content/ }).check();
+    await warning.getByRole('checkbox', { name: 'Leave it out of every pull and push anyway' }).check();
+    await expect(save).toBeEnabled();
+    await save.click();
+    await expect(chooser).toBeHidden();
+    expect(await bridge(page, 'sync.ignoreList', [siteId])).toMatchObject({
+      entries: [
+        { line: 1, text: '/WP-Content/', path: 'WP-Content/' },
+        { line: 2, text: '/wp-content/', path: 'wp-content/' },
+      ],
+    });
+  } finally {
+    await navette.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.webContents.ipc.removeHandler('navette:sync.plan'));
+    for (const p of ['WP-Content/', 'wp-content/']) await bridge(page, 'sync.ignoreRemove', [siteId, p]).catch(() => undefined);
+  }
+  expect(await bridge(page, 'sync.ignoreList', [siteId])).toMatchObject({ entries: [] });
+  await resetUi(page);
+});
+
+test('an out-of-date run answered after the sheet closed builds no new preview (demo, T127)', async ({ page, navette }) => {
+  await ensureRuntime(page, 'running');
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  type Job = { id: string; kind: string };
+  const previews = async () => (await bridge<Job[]>(page, 'jobs.list', [])).filter((j) => j.kind === 'sync.plan').map((j) => j.id);
+  await toolbar(page, 'Pull').click();
+  await sheet.getByRole('button', { name: /^Staging/ }).click();
+  await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+  await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+  const before = await previews();
+  // Main answers the run only when the test says so: the preview had expired, nothing ran.
+  await navette.app.evaluate(({ BrowserWindow }) => {
+    const g = globalThis as { __e2eExecuteAnswer?: () => void };
+    BrowserWindow.getAllWindows()[0]!.webContents.ipc.handle(
+      'navette:sync.execute',
+      () =>
+        new Promise((resolve) => {
+          g.__e2eExecuteAnswer = () => resolve({ ok: false, error: { name: 'NavetteError', code: 'PLAN_EXPIRED', message: 'This preview expired: preview again' } });
+        }),
+    );
+  });
+  try {
+    await sheet.getByRole('button', { name: 'Pull from Staging' }).click();
+    await expect.poll(() => navette.app.evaluate(() => typeof (globalThis as { __e2eExecuteAnswer?: unknown }).__e2eExecuteAnswer)).toBe('function');
+    // X while main has not answered yet ("Close. The pull keeps running in Activity."), then main refuses the run.
+    await sheet.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(sheet).toBeHidden();
+    await navette.app.evaluate(() => (globalThis as { __e2eExecuteAnswer?: () => void }).__e2eExecuteAnswer?.());
+    await page.waitForTimeout(1_500); // the answer reached the closed sheet: it starts nothing
+    expect(await previews()).toEqual(before);
+  } finally {
+    await navette.app.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows()[0]?.webContents.ipc.removeHandler('navette:sync.execute');
+      delete (globalThis as { __e2eExecuteAnswer?: unknown }).__e2eExecuteAnswer;
+    });
   }
   await resetUi(page);
 });

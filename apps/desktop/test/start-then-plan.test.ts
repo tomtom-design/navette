@@ -330,6 +330,35 @@ describe('stoppablePlan: a preview being built is stopped in main', () => {
     await run;
   });
 
+  it('T127: once the sheet closed, no preview starts (an out-of-date run’s automatic re-preview), no site start either', async () => {
+    const h = stopHarness();
+    h.flow.close(); // the sheet unmounts while sync.execute is answered PLAN_EXPIRED / SYNC_PLAN_STALE
+    expect(await h.flow.preview(h.build)).toEqual({ phase: 'idle' });
+    const stopped = stopHarness('stopped');
+    stopped.flow.close();
+    await stopped.flow.startAndPlan(stopped.build);
+    expect([...h.requests, ...stopped.requests]).toEqual([]);
+    expect(stopped.calls).toEqual([]);
+    expect([...h.phases(), ...stopped.phases()]).toEqual([]);
+    // Open again (React StrictMode runs the sheet's mount effect twice): previews build as before.
+    h.flow.open();
+    const pending = h.flow.preview(h.build);
+    expect(h.requests).toEqual(['preview_1']);
+    h.answers[0]!.resolve(PLAN);
+    expect(await pending).toEqual({ phase: 'ready', plan: PLAN });
+  });
+
+  it('T127: a re-preview that started before the sheet closed is stopped in main by the close, once', async () => {
+    const h = stopHarness();
+    const pending = h.flow.preview(h.build);
+    h.flow.close();
+    h.flow.close();
+    expect(h.stops).toEqual(['preview_1']);
+    h.answers[0]!.reject(new NavetteError('CANCELLED', 'Cancelled by user'));
+    await pending;
+    expect(h.phases()).toEqual(['planning']);
+  });
+
   it('a stop main refuses is swallowed (the sheet is gone; nothing to show)', async () => {
     const h = harness('running');
     const build = stoppablePlan<Plan>(

@@ -177,8 +177,9 @@ The demo engines read these from main's `process.env` on each call, so a test fl
   Logo.png / logo.png, a Gravity Forms folder's CV.pdf / cv.pdf and a name whose accent is encoded two ways;
   SYNC_NAME_COLLISION with core's `groups` (each with `kind`), `folders` (never a top-level one) and `resolvable`, so
   the sheet's red panel offers `[data-keep-newest]` and `[data-skip-folder]`; a pull with `collisions: 'keep-newest'`
-  previews the newest of each, the others in `files.skipped` and `[data-kept-collisions]`, and its run lists them as
-  left out in Activity and Recent Syncs; a Themes-only scope finds a Fonts / fonts folder pair keep-newest can't
+  previews the newest of each, the others in `files.skipped` and `[data-kept-collisions]` (T127: CV.pdf / cv.pdf have
+  the same time, so core's tie line stays among the warnings and that set shows `[data-collision-same-time]`), and its
+  run lists them as left out in Activity and Recent Syncs; a Themes-only scope finds a Fonts / fonts folder pair keep-newest can't
   resolve, a push always refuses). The demo keeps each site's ignore list (`sync.ignoreList/ignoreAdd/ignoreRemove`,
   the sheet's "Skipped for this site" under "Always excluded", `[data-ignore-list]`) in memory, honoured by every demo
   preview whatever the scenario and emptied by the demo reset; never a `.navette-ignore` file.

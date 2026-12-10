@@ -66,6 +66,8 @@ export interface FtpTestOptions {
   password?: string;
   /** The environment being edited: its saved Keychain item is used when host, user and port are unchanged. */
   envId?: string;
+  /** T127: "Use Plain FTP" answered for this server (a protected plain-FTP draft other than the saved server needs it). */
+  plainFtpConfirmed?: true;
 }
 
 /** Core's FtpConnectionTest (read-only on the remote; nothing is pinned by a test). */

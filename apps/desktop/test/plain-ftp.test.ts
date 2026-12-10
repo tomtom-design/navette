@@ -9,15 +9,18 @@
  *    there are some, else from the environment's settings.
  *  - FTP_DATA_UNREACHABLE under FTPS with `details.hint: 'plain-ftp-possible'`: the fix suggests Plain FTP.
  *  - Demo parity: the demo backends give the same warnings, WARN lines and hint as core.
+ *  - T127: a protected environment's opt-in holds for the server (host, user, port) it was confirmed for: the form asks
+ *    again before Save and Test Connection for another one, and main refuses it without `plainFtpConfirmed`.
  */
 import { rm } from 'node:fs/promises';
 import { ftpDataUnreachable, PLAIN_FTP_WARNING as CORE_PLAIN_FTP_WARNING, serializeError } from '@navette/core';
 import type { Environment, FtpHost, JobContext, SyncResult } from '@navette/core';
 import { afterEach, describe, expect, it } from 'vitest';
+import { dispatch } from '../src/main/ipc.js';
 import { DemoFtp } from '../src/main/service/demo/ftp.js';
 import { assertFtpEnvironment, securityWarningsOf } from '../src/main/service/ftp.js';
 import { rendererJobError } from '../src/main/service/sftp.js';
-import { plainFtpChange } from '../src/shared/env-form.js';
+import { ftpPlaceKey, PLAIN_FTP_ANY_PLACE, plainFtpChange, plainFtpConfirmation, savedPlainFtpPlace } from '../src/shared/env-form.js';
 import type { PlainFtpFields } from '../src/shared/env-form.js';
 import { ftpHostProblem, ftpProblem, hasPlainFtpWarning, PLAIN_FTP_CONFIRM, PLAIN_FTP_LABEL, plainFtpShown } from '../src/shared/ftp.js';
 import type { FtpDraft } from '../src/shared/ftp.js';
@@ -132,14 +135,15 @@ describe('plain FTP needs its opt-in, protected or not', () => {
     expect(ftpHostProblem({ ...base, security: 'plain' }, true)).toMatch(/unencrypted: confirm it below, or choose FTPS/);
     // Protection is unchanged otherwise: never insecure HTTP.
     expect(ftpHostProblem({ ...base, ...PLAIN, publicUrl: 'http://lighthouse.example', allowInsecureHttp: true }, true)).toMatch(/never allowed for a protected/);
-    expect(() => assertFtpEnvironment(PROD)).not.toThrow();
+    expect(() => assertFtpEnvironment(PROD, undefined, { plainFtpConfirmed: true })).not.toThrow(); // T127: confirmed for this server
+    expect(() => assertFtpEnvironment(PROD, PROD)).not.toThrow(); // T127: the stored server, unchanged
     expect(() => assertFtpEnvironment({ ...PROD, host: ftpHost({ security: 'plain' }) })).toThrow(expect.objectContaining({ code: 'FTP_INSECURE' }) as Error);
   });
 
-  it('sites.update stores it, and Protection may be turned on over plain FTP', async () => {
+  it('sites.update stores it, and Protection may be turned on over plain FTP (T127: confirmed for the server)', async () => {
     const t = await service([{ ...STAGING, host: ftpHost(PLAIN) }]);
-    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { protected: true } }] });
-    await t.service.sites.update('site_acme', { addEnvironments: [{ name: 'production', host: ftpHost({ ...PLAIN, root: '/prod' }) }] });
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { protected: true } }], plainFtpConfirmed: true });
+    await t.service.sites.update('site_acme', { addEnvironments: [{ name: 'production', host: ftpHost({ ...PLAIN, root: '/prod' }) }], plainFtpConfirmed: true });
     const envs = (await t.registry.getSite('site_acme'))!.environments;
     expect(envs.map((e) => [e.name, e.protected ?? null, e.host.type === 'ftp' && e.host.security])).toEqual([
       ['staging', true, 'plain'],
@@ -152,7 +156,7 @@ describe('plain FTP needs its opt-in, protected or not', () => {
 
   it('Test Connection of a protected plain-FTP draft: connected, with core’s warning (demo); never without the opt-in', async () => {
     const t = await service();
-    const r = await t.service.environments.testFtp('site_acme', draft({ ...PLAIN, protected: true }));
+    const r = await t.service.environments.testFtp('site_acme', draft({ ...PLAIN, protected: true }), { plainFtpConfirmed: true });
     expect(r.tls).toEqual({ security: 'plain', trust: 'none' });
     expect(r.securityWarnings).toEqual(WARNING);
     expect(hasPlainFtpWarning(r)).toBe(true);
@@ -295,6 +299,106 @@ describe('demo FTP: plain FTP protected once opted in, as core', () => {
     const demo = new DemoFtp({ speed: 0, env: {} });
     await expect(demo.preflight(PROD)).resolves.toBeUndefined();
     await expect(demo.preflight({ ...PROD, host: ftpHost({ security: 'plain' }) })).rejects.toMatchObject({ code: 'FTP_INSECURE' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T127: the protected opt-in holds for the server it was confirmed for
+// ---------------------------------------------------------------------------
+
+describe('T127: a protected plain-FTP opt-in holds for the server it was confirmed for (host, user, port)', () => {
+  const fields = (extra: Partial<PlainFtpFields> = {}): PlainFtpFields => ({ type: 'ftp', security: 'plain', port: '', allowPlain: true, protected: true, ...extra });
+  const A = ftpPlaceKey({ user: 'keeper', host: HOST, port: 21 });
+  const B = ftpPlaceKey({ user: 'keeper', host: 'ftp.new-lighthouse.example', port: 21 });
+
+  it('the form: the saved server needs nothing; another host, user or port asks first; a confirmation here holds for its server', () => {
+    expect(A).toBe(`keeper@${HOST}:21`);
+    expect(ftpPlaceKey({ user: 'other', host: HOST, port: 21 })).not.toBe(A);
+    expect(ftpPlaceKey({ user: 'keeper', host: HOST, port: 2121 })).not.toBe(A);
+    // Saved protected plain FTP, opted in, for A: unchanged → nothing to confirm; another server → asks.
+    expect(plainFtpConfirmation(fields(), A, { saved: A })).toBe('none');
+    expect(plainFtpConfirmation(fields(), B, { saved: A })).toBe('ask');
+    // "Use Plain FTP" in this sheet for B: main gets the flag; back on the saved server, nothing to confirm either way.
+    expect(plainFtpConfirmation(fields(), B, { saved: A, confirmed: B })).toBe('confirmed');
+    expect(plainFtpConfirmation(fields(), A, { saved: A, confirmed: B })).toBe('none');
+    // A new environment: only a confirmation for this server, never a saved one.
+    expect(plainFtpConfirmation(fields(), A, {})).toBe('ask');
+    expect(plainFtpConfirmation(fields(), A, { confirmed: A })).toBe('confirmed');
+    // Confirmed before host and user were filled in: holds for the server they then name (the form's order).
+    expect(plainFtpConfirmation(fields(), A, { confirmed: PLAIN_FTP_ANY_PLACE })).toBe('confirmed');
+    // Not plain FTP on a protected environment, or not opted in (the form's problem blocks Save and Test then): nothing.
+    expect(plainFtpConfirmation(fields({ protected: false }), B, { saved: A })).toBe('none');
+    expect(plainFtpConfirmation(fields({ security: 'ftps-explicit', allowPlain: false }), B, { saved: A })).toBe('none');
+    expect(plainFtpConfirmation(fields({ allowPlain: false }), B, { saved: A })).toBe('none');
+    expect(plainFtpConfirmation(fields({ type: 'sftp' }), B, { saved: A })).toBe('none');
+  });
+
+  it('the saved server: only a protected plain-FTP environment, opted in (production is protected by default)', () => {
+    expect(savedPlainFtpPlace(PROD)).toBe(A);
+    expect(savedPlainFtpPlace({ ...PROD, host: ftpHost({ ...PLAIN, port: 2121 }) })).toBe(`keeper@${HOST}:2121`);
+    expect(savedPlainFtpPlace({ ...PROD, protected: false })).toBeUndefined();
+    expect(savedPlainFtpPlace({ ...STAGING, host: ftpHost(PLAIN) })).toBeUndefined();
+    expect(savedPlainFtpPlace({ ...STAGING, protected: true, host: ftpHost(PLAIN) })).toBe(A);
+    expect(savedPlainFtpPlace({ ...PROD, host: ftpHost({ security: 'plain' }) })).toBeUndefined();
+    expect(savedPlainFtpPlace({ ...PROD, host: ftpHost() })).toBeUndefined();
+    expect(savedPlainFtpPlace(undefined)).toBeUndefined();
+  });
+
+  it('main, sites.update: another host, user or port, a new environment or Protection turned on need plainFtpConfirmed', async () => {
+    const t = await service([PROD, STAGING]);
+    const update = (patch: Partial<Environment>, plainFtpConfirmed?: true) =>
+      t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_prod', patch }], ...(plainFtpConfirmed ? { plainFtpConfirmed } : {}) });
+    // The reviewer's scenario: the same opt-in, another server, no confirmation: refused, in plain words, nothing written.
+    for (const host of [ftpHost({ ...PLAIN, host: 'ftp.new-lighthouse.example' }), ftpHost({ ...PLAIN, user: 'other' }), ftpHost({ ...PLAIN, port: 2121 })]) {
+      await expect(update({ host })).rejects.toMatchObject({
+        code: 'FTP_INSECURE',
+        message: 'The host, user or port changed: confirm plain FTP again for this server (Use Plain FTP).',
+      });
+    }
+    expect((await t.registry.getSite('site_acme'))!.environments.find((e) => e.id === 'env_prod')!.host).toEqual(PROD.host);
+    // The same server (the effective port: 21 written out is still 21) needs nothing; another one with the flag is saved.
+    await update({ host: ftpHost({ ...PLAIN, root: '/www', port: 21 }) });
+    await update({ host: ftpHost({ ...PLAIN, host: 'ftp.new-lighthouse.example' }) }, true);
+    expect((await t.registry.getSite('site_acme'))!.environments.find((e) => e.id === 'env_prod')!.host).toMatchObject({ host: 'ftp.new-lighthouse.example' });
+    // A new protected plain-FTP environment, or Protection turned on over plain FTP: never confirmed for it yet.
+    const added = { name: 'preprod', protected: true, host: ftpHost({ ...PLAIN, root: '/pre' }) };
+    await expect(t.service.sites.update('site_acme', { addEnvironments: [added] })).rejects.toMatchObject({
+      code: 'FTP_INSECURE',
+      message: 'Confirm plain FTP for this protected environment first (Use Plain FTP).',
+    });
+    await t.service.sites.update('site_acme', { addEnvironments: [added], plainFtpConfirmed: true });
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { host: ftpHost({ ...PLAIN, root: '/staging' }) } }] }); // unprotected: the box is enough
+    await expect(t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { protected: true } }] })).rejects.toMatchObject({ code: 'FTP_INSECURE' });
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { protected: true } }], plainFtpConfirmed: true });
+    // FTPS, or edits that leave the server as it is (the public URL, the Site URL): nothing to confirm.
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_stg', patch: { url: 'https://stg.lighthouse.example' } }] });
+    await t.service.sites.update('site_acme', { addEnvironments: [{ name: 'other', protected: true, host: ftpHost({ root: '/other', port: 2121 }) }] });
+  });
+
+  it('main, Test Connection: the same rule (the saved environment by envId, else plainFtpConfirmed)', async () => {
+    const t = await service([PROD]);
+    const plainDraft = draft({ ...PLAIN, protected: true });
+    // The saved server, by envId: nothing to confirm. Another one, or a new environment: the flag first.
+    expect((await t.service.environments.testFtp('site_acme', plainDraft, { envId: 'env_prod' })).securityWarnings).toEqual(WARNING);
+    await expect(t.service.environments.testFtp('site_acme', { ...plainDraft, host: 'ftp.new-lighthouse.example' }, { envId: 'env_prod' })).rejects.toMatchObject({
+      code: 'FTP_INSECURE',
+      message: 'The host, user or port changed: confirm plain FTP again for this server (Use Plain FTP).',
+    });
+    await expect(t.service.environments.testFtp('site_acme', plainDraft)).rejects.toMatchObject({ code: 'FTP_INSECURE' });
+    expect((await t.service.environments.testFtp('site_acme', { ...plainDraft, host: 'ftp.new-lighthouse.example' }, { envId: 'env_prod', plainFtpConfirmed: true })).tls.trust).toBe('none');
+    expect((await t.service.environments.testFtp('site_acme', plainDraft, { plainFtpConfirmed: true })).tls.trust).toBe('none');
+    // Unprotected: the opt-in box is enough.
+    expect((await t.service.environments.testFtp('site_acme', draft(PLAIN))).tls.trust).toBe('none');
+  });
+
+  it('IPC: the flag is `true` or absent, nothing else', async () => {
+    const t = await service([PROD]);
+    const invalid = (r: { ok: boolean; error?: { code?: string } }) => expect(r).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    invalid(await dispatch(t.service, 'sites.update', ['site_acme', { plainFtpConfirmed: false }]));
+    invalid(await dispatch(t.service, 'sites.update', ['site_acme', { plainFtpConfirmed: 'yes' }]));
+    invalid(await dispatch(t.service, 'environments.testFtp', ['site_acme', draft(), { plainFtpConfirmed: false }]));
+    expect(await dispatch(t.service, 'sites.update', ['site_acme', { name: 'Acme', plainFtpConfirmed: true }])).toMatchObject({ ok: true });
+    expect(await dispatch(t.service, 'environments.testFtp', ['site_acme', draft({ ...PLAIN, protected: true }), { plainFtpConfirmed: true }])).toMatchObject({ ok: true });
   });
 });
 

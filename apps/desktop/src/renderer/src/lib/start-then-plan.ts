@@ -11,6 +11,8 @@
  *
  * cancel() (the sheet closes), reset() (Back, another direction) and a new preview stop waiting and abort the signal
  * handed to the plan function: a preview still being built is stopped in main (stoppablePlan, T125). A start is not.
+ * close() (the sheet unmounts) does the same and then refuses any later preview or start until open() (T127: the
+ * automatic re-preview of an out-of-date run, answered after the sheet closed, must not build a plan nobody can stop).
  *
  * Pure: every effect is injected (no React, no IPC), so it runs in vitest's node environment.
  */
@@ -130,6 +132,8 @@ export class StartThenPlan<P> {
   /** Bumped by every new action and by cancel(): late results of an older run are dropped. */
   private generation = 0;
   private abort: AbortController | undefined;
+  /** The sheet is gone (close): nothing new starts until open(). */
+  private closed = false;
 
   constructor(
     private readonly deps: StartThenPlanDeps,
@@ -145,6 +149,7 @@ export class StartThenPlan<P> {
    * aborts once this preview is no longer wanted (cancel, reset, another preview).
    */
   async preview(plan: PlanFn<P>): Promise<StartThenPlanState<P>> {
+    if (this.closed) return this.state;
     const gen = this.begin();
     if (this.readiness() === 'needs-start') {
       return this.set(gen, { phase: 'needs-start', cause: 'stopped' });
@@ -154,6 +159,7 @@ export class StartThenPlan<P> {
 
   /** Start the site (or join a start in progress), wait for it, then build the preview. */
   async startAndPlan(plan: PlanFn<P>): Promise<StartThenPlanState<P>> {
+    if (this.closed) return this.state;
     const gen = this.begin();
     const signal = this.abort!.signal;
     this.set(gen, { phase: 'starting' });
@@ -187,6 +193,20 @@ export class StartThenPlan<P> {
     this.generation++;
     this.abort?.abort();
     this.abort = undefined;
+  }
+
+  /**
+   * T127: the sheet unmounted: cancel(), then preview() and startAndPlan() build and start nothing until open(). A call
+   * that lands after the close (the re-preview of a run main refused as out of date) can't leave a plan job behind.
+   */
+  close(): void {
+    this.closed = true;
+    this.cancel();
+  }
+
+  /** The sheet is (again) mounted: React StrictMode runs its unmount and mount effects twice in development. */
+  open(): void {
+    this.closed = false;
   }
 
   private async plan(gen: number, plan: PlanFn<P>, afterStart: boolean): Promise<StartThenPlanState<P>> {

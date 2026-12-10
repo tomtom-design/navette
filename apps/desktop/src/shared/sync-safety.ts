@@ -6,9 +6,10 @@
  * (core's structured `skipped` list since T110, CONTRACTS.md#sync-skipped-structured; the "Skipped …" result and
  * history warnings of older entries), and the preview's "remote folder listed empty" warning (local files would be
  * deleted).
- * Pure, type-only imports: shared by main, the renderer and the tests.
+ * Pure (type-only imports, and ./ignore-list's pure checks): shared by main, the renderer and the tests.
  */
 import type { CollisionFolder, NameCollisionGroup, SkippedFileChange, SyncPlan } from '@navette/core';
+import { ignorePathProblem, isTopLevelIgnorePath, NAVETTE_IGNORE_FILE } from './ignore-list.js';
 
 /**
  * Core: names on one side that this Mac's disk stores as one file; nothing was changed. Details (T122): `paths`
@@ -130,25 +131,59 @@ export interface SkipOption {
   rules: string[];
   /** "all 3 sets", "2 of 3 sets", "the folder itself", "the folder and the file". */
   note: string;
+  /**
+   * T127: a colliding set at the top of the site folder (`WP-Content / wp-content`): every later pull and push would
+   * leave it out with everything in it. The chooser warns and asks for a confirmation, sent to main as `topLevel`.
+   */
+  topLevel?: true;
 }
 
-/**
- * What Skip a Folder… offers (T123 over engine T126, CONTRACTS.md#sync-name-collisions): each folder holding groups of
- * files (core's `folders`; a top-level folder such as wp-content is never offered, even by an older core), then each
- * group holding a folder, as its own names (every spelling), never its parent.
- */
-export function skipOptions(d: Pick<NameCollisionDetails, 'groups' | 'folderGroups' | 'folders'>): SkipOption[] {
+type SkipSource = Pick<NameCollisionDetails, 'groups' | 'folderGroups' | 'folders'>;
+
+/** Every option the details give, usable or not (skipOptions keeps those core can write). */
+function allSkipOptions(d: SkipSource): SkipOption[] {
   const filesTotal = d.groups.length - d.folderGroups.length;
   const folders = d.folders
     .filter((f) => f.path.includes('/'))
     .map((f): SkipOption => ({ label: `${f.path}/`, rules: [`${f.path}/`], note: folderSetsText(f, filesTotal) }));
   const own = d.folderGroups.map((g): SkipOption => {
     const v = collisionGroupView(g.paths);
+    // Core groups names of one folder: all at the top, or none.
+    const top = g.paths.every((p) => isTopLevelIgnorePath(p)) ? { topLevel: true as const } : {};
     return g.kind === 'folders'
-      ? { label: `${v.folder}${v.text}`, rules: g.paths.map((p) => `${p}/`), note: 'the folder itself' }
-      : { label: `${v.folder}${v.text}`, rules: [...g.paths], note: 'the folder and the file' };
+      ? { label: `${v.folder}${v.text}`, rules: g.paths.map((p) => `${p}/`), note: 'the folder itself', ...top }
+      : { label: `${v.folder}${v.text}`, rules: [...g.paths], note: 'the folder and the file', ...top };
   });
   return [...folders, ...own];
+}
+
+/** An option core would refuse (IGNORE_PATH_INVALID: a name holding `* ? [ \`, or ending with a special space). */
+const unusable = (o: SkipOption) => o.rules.some((r) => ignorePathProblem(r) !== undefined);
+
+/**
+ * What Skip a Folder… offers (T123 over engine T126, CONTRACTS.md#sync-name-collisions): each folder holding groups of
+ * files (core's `folders`; a top-level folder such as wp-content is never offered for those, even by an older core),
+ * then each group holding a folder, as its own names (every spelling), never its parent; such a group at the top of
+ * the site folder is marked `topLevel` (T127). Never an option core would refuse to write (T127: unusableSkipOptions).
+ */
+export function skipOptions(d: SkipSource): SkipOption[] {
+  return allSkipOptions(d).filter((o) => !unusable(o));
+}
+
+/** T127: the options left out of skipOptions because core can't write them (their labels). */
+export function unusableSkipOptions(d: SkipSource): string[] {
+  return allSkipOptions(d)
+    .filter(unusable)
+    .map((o) => o.label);
+}
+
+/** T127: the line under Skip a Folder… when some folders could not be listed; undefined when none. */
+export function unusableSkipHint(labels: readonly string[]): string | undefined {
+  if (labels.length === 0) return undefined;
+  if (labels.length === 1) {
+    return `Not listed: ${labels[0]}, whose name Navette can’t add to ${NAVETTE_IGNORE_FILE} (it holds * ? [ \\ or ends with a special space). To skip it, edit ${NAVETTE_IGNORE_FILE} in the site folder.`;
+  }
+  return `Not listed: ${labels.length.toLocaleString('en-US')} folders whose names Navette can’t add to ${NAVETTE_IGNORE_FILE} (they hold * ? [ \\ or end with a special space). To skip one, edit ${NAVETTE_IGNORE_FILE} in the site folder.`;
 }
 
 /** One group as the list shows it: the folder its names share ('' at the root), then the names ("Logo.png / logo.png"). */
@@ -188,17 +223,43 @@ export interface KeptCollisionView {
   /** The full paths: kept first, then the left-out ones. */
   paths: string[];
   encodingOnly?: true;
+  /** T127: its files have the same time: core kept the first by name (UTF-8 byte order), not a newer one. */
+  sameTime?: true;
 }
 
-/** A plan's `files.nameCollisions` groups as the preview lists them; groups without a kept file are left out. */
-export function keptCollisionsView(groups: readonly NameCollisionGroup[] | undefined): KeptCollisionView[] {
+/**
+ * A plan's `files.nameCollisions` groups as the preview lists them; groups without a kept file are left out.
+ * `sameTime`: the left-out paths core kept another file for by name order (sameTimeLeftOut).
+ */
+export function keptCollisionsView(groups: readonly NameCollisionGroup[] | undefined, sameTime: ReadonlySet<string> = new Set()): KeptCollisionView[] {
   return (groups ?? []).flatMap((g): KeptCollisionView[] => {
     if (!g.kept || !g.paths.includes(g.kept) || g.paths.length < 2) return [];
     const v = collisionGroupView(g.paths);
     const name = (p: string) => p.slice(v.folder.length);
     const others = g.paths.filter((p) => p !== g.kept);
-    return [{ folder: v.folder, kept: name(g.kept), leftOut: others.map(name), paths: [g.kept, ...others], ...(v.encodingOnly ? { encodingOnly: true as const } : {}) }];
+    return [
+      {
+        folder: v.folder,
+        kept: name(g.kept),
+        leftOut: others.map(name),
+        paths: [g.kept, ...others],
+        ...(v.encodingOnly ? { encodingOnly: true as const } : {}),
+        ...(others.some((p) => sameTime.has(p)) ? { sameTime: true as const } : {}),
+      },
+    ];
   });
+}
+
+/** T127: what a keep-newest pull does with each set, as the preview says it (a tie is kept by name, not by age). */
+export const KEEP_NEWEST_NOTE =
+  'These names differ only by upper/lower case or accents, so each set is one file on this Mac. The pull keeps the newest of each (same time: the first by name) and leaves the others out. Nothing on the server changes.';
+
+/** T127: under a set whose files have the same time. */
+export const SAME_TIME_NOTE = 'Same time on the server: the first by name is kept.';
+
+/** The preview section's line: "3 sets · newest of each kept", and the tie rule once a set is a tie (T127). */
+export function keptCollisionsSummary(sets: number, sameTimeSets: number): string {
+  return `${n(sets, 'set', 'sets')} · newest of each kept${sameTimeSets > 0 ? ' (same time: the first by name)' : ''}`;
 }
 
 /** How many of the groups a folder holds, in words: "all 3 sets", "2 of 3 sets", "1 set" (when there is one). */
@@ -327,7 +388,7 @@ function titleOf(reason: SkippedReason, count: number): Pick<SkippedGroup, 'titl
     case 'name-collision':
       return {
         title: `${n(count, 'file', 'files')} left out (same name as a kept file on this Mac)`,
-        hint: 'Their names differ only by upper/lower case or accents, so each is one file on this Mac: the newest of each was kept. Nothing on the server changed.',
+        hint: 'Their names differ only by upper/lower case or accents, so each is one file on this Mac: the newest of each was kept (same time: the first by name). Nothing on the server changed.',
       };
     case 'unchanged':
       return { title: `${n(count, 'update', 'updates')} skipped (already up to date)` };
@@ -430,12 +491,25 @@ export function skippedList(g: SkippedGroup, shown: number = SKIPPED_SHOWN): { i
   return { items, more: Math.max(0, g.count - items.length) };
 }
 
+/** Core's tie line (engine T122): the kept file has the same time, so core kept the first by name. */
+const SAME_TIME_LEFT_OUT = /^Left out (.+): same name as .+ on this Mac, which has the same time and comes first by name$/s;
+
 /**
- * Core's plan warning for each file a keep-newest pull leaves out ("Left out <path>: same name as <kept> on this
- * Mac, which is newer"), and its "…and N more" after 50: the preview lists them in its own section (T123).
+ * Core's plan warning for each file a keep-newest pull leaves out because the kept one is newer ("Left out <path>:
+ * same name as <kept> on this Mac, which is newer"), and its "…and N more" after 50: the preview lists them in its own
+ * section (T123). A tie ("…which has the same time and comes first by name") is not one: it stays among the
+ * warnings, so a pick by name order is never shown as the newest (T127).
  */
 export function isLeftOutWarning(message: string): boolean {
-  return /^Left out .+: same name as .+ on this Mac, which /s.test(message) || /^…and \d+ more$/.test(message);
+  return /^Left out .+: same name as .+ on this Mac, which is newer$/s.test(message) || /^…and \d+ more$/.test(message);
+}
+
+/**
+ * T127: the left-out paths core kept another file for by name order, from its tie lines (core sends no structured
+ * flag; its first 50 "Left out …" lines only). The preview marks their sets.
+ */
+export function sameTimeLeftOut(warnings: readonly string[]): Set<string> {
+  return new Set(warnings.flatMap((w) => SAME_TIME_LEFT_OUT.exec(w)?.[1] ?? []));
 }
 
 // ---------------------------------------------------------------------------

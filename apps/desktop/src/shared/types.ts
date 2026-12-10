@@ -25,7 +25,7 @@ import type { BrowserChoices, SiteBrowserSetting } from './browsers.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { DeleteSiteOptions, DeleteSitePlanView } from './delete-site.js';
 import type { HostToolsView } from './host-tools.js';
-import type { IgnoreAddResult, IgnoreListView, IgnoreRemoveResult } from './ignore-list.js';
+import type { IgnoreAddOptions, IgnoreAddResult, IgnoreListView, IgnoreRemoveResult } from './ignore-list.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { WhatsNewOffer } from './release-notes.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
@@ -246,6 +246,12 @@ export interface SiteUpdate {
   removeEnvironments?: string[];
   updateEnvironments?: Array<{ id: string; patch: EnvironmentPatch }>;
   addEnvironments?: EnvironmentInput[];
+  /**
+   * T127: "Use Plain FTP" was answered for the server of the protected plain-FTP environment this update writes.
+   * Main refuses (FTP_INSECURE) a protected plain-FTP environment for a server its stored one wasn't confirmed for
+   * (another host, user or port, a new environment, Protection turned on) without it.
+   */
+  plainFtpConfirmed?: true;
 }
 
 /** DB bridges left on an SFTP/FTP server (T109, core's pendingBridgeLeftovers): the environment card's line. */
@@ -680,8 +686,10 @@ export interface NavetteService {
     /**
      * Add a docroot-relative path (a trailing `/` = a folder: what Skip a Folder… sends), as the anchored line
      * `/<path>`. Main checks it is a relative path inside the site; core refuses patterns (IGNORE_PATH_INVALID).
+     * T127: a path at the top of the site folder (isTopLevelIgnorePath) only with `{ topLevel: true }`, sent once the
+     * user confirmed that every later pull and push leaves it out; else IGNORE_TOP_LEVEL.
      */
-    ignoreAdd(siteId: string, relPath: string): Promise<IgnoreAddResult>;
+    ignoreAdd(siteId: string, relPath: string, opts?: IgnoreAddOptions): Promise<IgnoreAddResult>;
     /** Remove the lines whose rule is that anchored path (with or without the folder slash); comments are kept. */
     ignoreRemove(siteId: string, relPath: string): Promise<IgnoreRemoveResult>;
     /**

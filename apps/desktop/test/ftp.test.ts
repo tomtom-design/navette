@@ -192,9 +192,9 @@ describe('FTP form validation (IPC + main)', () => {
   });
 
   it('stored FTP environments: plain FTP, https and the password reference are checked before anything is written', () => {
-    const check = (env: Environment, before?: Environment) => {
+    const check = (env: Environment, before?: Environment, plainFtpConfirmed?: boolean) => {
       try {
-        assertFtpEnvironment(env, before);
+        assertFtpEnvironment(env, before, { plainFtpConfirmed });
         return undefined;
       } catch (err) {
         return (err as NavetteError).code;
@@ -203,9 +203,10 @@ describe('FTP form validation (IPC + main)', () => {
     expect(check(ftpEnv())).toBeUndefined();
     expect(check(ftpEnv({}, { security: 'plain' }))).toBe('FTP_INSECURE');
     expect(check(ftpEnv({}, { security: 'plain', allowInsecureFtp: true }))).toBeUndefined();
-    // T121: protected environments too, once opted in (production is protected by default).
-    expect(check(ftpEnv({ name: 'production' }, { security: 'plain', allowInsecureFtp: true }))).toBeUndefined();
-    expect(check(ftpEnv({ protected: true }, { security: 'plain', allowInsecureFtp: true }))).toBeUndefined();
+    // T121: protected environments too, once opted in (production is protected by default) and, T127, confirmed for this server.
+    expect(check(ftpEnv({ name: 'production' }, { security: 'plain', allowInsecureFtp: true }), undefined, true)).toBeUndefined();
+    expect(check(ftpEnv({ protected: true }, { security: 'plain', allowInsecureFtp: true }), undefined, true)).toBeUndefined();
+    expect(check(ftpEnv({ protected: true }, { security: 'plain', allowInsecureFtp: true }))).toBe('FTP_INSECURE');
     expect(check(ftpEnv({ protected: true }, { security: 'plain' }))).toBe('FTP_INSECURE');
     expect(check(ftpEnv({}, { publicUrl: 'http://lighthouse.example' }))).toBe('FTP_INSECURE_HTTP');
     expect(check(ftpEnv({}, { root: '/a/../b' }))).toBe('FTP_UNSAFE_ROOT');
@@ -424,10 +425,10 @@ describe('stored FTP environments', () => {
     expect(JSON.stringify(await t.registry.listSites())).not.toContain(PASSWORD);
   });
 
-  it('plain FTP on a protected environment once opted in (T121), and Protection turned on over plain FTP', async () => {
+  it('plain FTP on a protected environment once opted in (T121) and confirmed (T127), and Protection turned on over plain FTP', async () => {
     const t = await createTestService({ sites: sites([ftpEnv({}, { security: 'plain', allowInsecureFtp: true })]) });
-    await t.service.sites.update('site_acme', { addEnvironments: [{ name: 'production', host: ftpHost({ security: 'plain', allowInsecureFtp: true }) }] });
-    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_ftp', patch: { protected: true } }] });
+    await t.service.sites.update('site_acme', { addEnvironments: [{ name: 'production', host: ftpHost({ security: 'plain', allowInsecureFtp: true }) }], plainFtpConfirmed: true });
+    await t.service.sites.update('site_acme', { updateEnvironments: [{ id: 'env_ftp', patch: { protected: true } }], plainFtpConfirmed: true });
     expect((await t.registry.getSite('site_acme'))!.environments).toHaveLength(2);
   });
 

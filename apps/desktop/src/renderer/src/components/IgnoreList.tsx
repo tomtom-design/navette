@@ -2,11 +2,12 @@
  * A site's ignore list in the sync sheet (T123, engine T122): the `.navette-ignore` paths every pull and push of the
  * site leaves out, under the preview's "Always excluded" line. Listed (patterns too, read-only: they are edited in the
  * file), with Remove on each path and a field to add one. A change previews again (`onChanged`). Site id and relative
- * paths only: main finds the file and checks each path (shared/ignore-list.ts).
+ * paths only: main finds the file and checks each path (shared/ignore-list.ts). T127: a path at the top of the site
+ * folder is added only after a second click ("Add Anyway") under what it costs; refusals in plain words.
  */
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { ignorePathProblem, NAVETTE_IGNORE_FILE, normalizeIgnoreInput } from '../../../shared/ignore-list';
+import { ignoreErrorText, ignorePathProblem, isTopLevelIgnorePath, NAVETTE_IGNORE_FILE, normalizeIgnoreInput, topLevelIgnoreWarning } from '../../../shared/ignore-list';
 import type { IgnoreListView } from '../../../shared/ignore-list';
 import { api, errorMessage } from '../lib/api';
 import { Button, TextField } from './ui';
@@ -32,6 +33,8 @@ export function SiteIgnoreList({ siteId, open, onToggle, onChanged, disabled }: 
   const [error, setError] = useState<string>();
   /** The path being removed, or `add`. */
   const [busy, setBusy] = useState<string>();
+  /** T127: the top-level path whose cost is shown: the next Add ("Add Anyway") confirms it. */
+  const [confirmTop, setConfirmTop] = useState<string>();
 
   useEffect(() => {
     let live = true;
@@ -61,16 +64,23 @@ export function SiteIgnoreList({ siteId, open, onToggle, onChanged, disabled }: 
       setError(problem);
       return;
     }
+    const top = isTopLevelIgnorePath(path);
+    if (top && confirmTop !== path) {
+      setConfirmTop(path);
+      setError(undefined);
+      return;
+    }
     setBusy('add');
     setError(undefined);
     try {
-      const r = await api.sync.ignoreAdd(siteId, path);
+      const r = await api.sync.ignoreAdd(siteId, path, top ? { topLevel: true } : undefined);
       setList(r.list);
       setText('');
+      setConfirmTop(undefined);
       if (r.added) onChanged();
       else setError(`${path} is already skipped.`);
     } catch (err) {
-      setError(errorMessage(err));
+      setError(ignoreErrorText(err, path));
     } finally {
       setBusy(undefined);
     }
@@ -84,7 +94,7 @@ export function SiteIgnoreList({ siteId, open, onToggle, onChanged, disabled }: 
       setList(r.list);
       if (r.removed) onChanged();
     } catch (err) {
-      setError(errorMessage(err));
+      setError(ignoreErrorText(err, path));
     } finally {
       setBusy(undefined);
     }
@@ -148,13 +158,19 @@ export function SiteIgnoreList({ siteId, open, onToggle, onChanged, disabled }: 
               onChange={(ev) => {
                 setText(ev.target.value);
                 setError(undefined);
+                setConfirmTop(undefined);
               }}
               className="h-[24px] min-w-0 flex-1"
             />
             <Button size="sm" type="submit" disabled={disabled || !list || !text.trim() || (busy !== undefined && busy !== 'add')} loading={busy === 'add'}>
-              Add
+              {confirmTop ? 'Add Anyway' : 'Add'}
             </Button>
           </form>
+          {confirmTop && (
+            <div className="mt-1 leading-snug text-fg" data-ignore-top-level>
+              {topLevelIgnoreWarning(confirmTop, false)}
+            </div>
+          )}
           {error && (
             <div className="selectable mt-1 break-words text-red" role="alert" data-ignore-error>
               {error}
