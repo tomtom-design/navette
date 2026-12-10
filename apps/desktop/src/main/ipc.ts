@@ -21,6 +21,7 @@ import { LOG_COPY_MAX_CHARS } from '../shared/job-logs.js';
 import { FOLDER_NAME_MAX, FOLDER_NAME_RE, LOCAL_DB_SOURCES } from '../shared/adopt.js';
 import { NAME_MAX, PASSWORD_MAX, SLUG_RE } from '../shared/new-site.js';
 import { MAX_SUGGESTED_INSTALLS } from '../shared/wpe-suggest.js';
+import { WP_ADMIN_USER_MAX } from '../shared/wp-admin.js';
 import { channelFor, SERVICE_METHODS } from '../shared/ipc.js';
 import type { MethodArgs, ServiceMethod } from '../shared/ipc.js';
 import type { IpcResult, NavetteService } from '../shared/types.js';
@@ -49,11 +50,35 @@ export const SiteUpdateSchema = z
 
 const EditorIdSchema = z.enum(['vscode', 'cursor']);
 
+// eslint-disable-next-line no-control-regex
+const CONTROL_RE = /[\x00-\x1f\x7f]/;
+
 /** A site link (main checks the URL against the site's hosts, http/https only). */
 export const SiteUrlTargetSchema = z.object({ kind: z.literal('url'), siteId: IdSchema, url: z.string().min(1).max(2048) }).strict();
 
+/**
+ * WP Admin (T74): a site id and, for "Log In As…", a login (main checks it is one of the administrators it listed).
+ * Never a URL, a token or a browser: main builds the URL (a one-time login URL from core, or /wp-admin/).
+ */
+export const WpAdminTargetSchema = z
+  .object({
+    kind: z.literal('wpAdmin'),
+    siteId: IdSchema,
+    user: z
+      .string()
+      .min(1)
+      .max(WP_ADMIN_USER_MAX)
+      .refine((v) => v.trim() === v && !CONTROL_RE.test(v), 'must be a WordPress login')
+      .optional(),
+  })
+  .strict();
+
+/** What "Open in ▸" accepts (T64): a site link, or WP Admin (T74). */
+export const SiteLinkTargetSchema = z.discriminatedUnion('kind', [SiteUrlTargetSchema, WpAdminTargetSchema]);
+
 export const ShellTargetSchema = z.discriminatedUnion('kind', [
   SiteUrlTargetSchema,
+  WpAdminTargetSchema,
   z.object({ kind: z.literal('folder'), siteId: IdSchema, path: AbsolutePathSchema.optional() }).strict(),
   z.object({ kind: z.literal('reveal'), siteId: IdSchema, path: AbsolutePathSchema.optional() }).strict(),
   z.object({ kind: z.literal('editor'), siteId: IdSchema, editor: EditorIdSchema.optional() }).strict(),
@@ -111,9 +136,6 @@ export const RuntimeChangeInputSchema = RuntimeChangeSchema.superRefine((change,
     }
   }
 });
-
-// eslint-disable-next-line no-control-regex
-const CONTROL_RE = /[\x00-\x1f\x7f]/;
 
 /**
  * A new site as the renderer describes it (core's NewSiteInput without the admin password: a
@@ -241,6 +263,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sites.icon': id,
   // Sidebar row context menu: the site id only (main builds the items and acts on the click).
   'sites.showMenu': id,
+  // Log In As… (T74): the site id only; main answers with logins and display names (never emails).
+  'sites.adminUsers': id,
   // New site: a draft without password or path; then the plan id main keeps, plus the password (once).
   'sites.newChoices': none,
   'sites.planNew': z.tuple([NewSiteDraftSchema]),
@@ -293,7 +317,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'update.restart': none,
   'shell.open': z.tuple([ShellTargetSchema]),
   // T64: a site link only; main checks it, then builds the "Open in ▸" menu from its own browser list (no bundle id from here).
-  'shell.showOpenInMenu': z.tuple([SiteUrlTargetSchema]),
+  // T74: or WP Admin (a site id, at most a listed login): main builds its URL once a browser is picked.
+  'shell.showOpenInMenu': z.tuple([SiteLinkTargetSchema]),
   'shell.openTheme': z.tuple([IdSchema, z.object({ target: z.enum(['finder', 'terminal']) }).strict()]),
 };
 

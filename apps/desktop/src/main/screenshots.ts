@@ -55,6 +55,8 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   // Demo sync (service/demo/sync.ts): the home URL the SFTP server's WordPress reports (read on each preview).
   'sync-www-alias': { NAVETTE_DEMO_SYNC_HOME: 'www' },
   'sync-site-mismatch': { NAVETTE_DEMO_SYNC_HOME: 'other-site' },
+  // Demo WP Admin login (service/demo/admin-login.ts): the login URL fails (read on each call), /wp-admin/ opens instead.
+  'wp-admin-fallback': { NAVETTE_DEMO_ADMIN_LOGIN: 'fail' },
 };
 
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {

@@ -135,7 +135,8 @@ export class ShellService {
     await this.adapter.openUri(warpTabUri(site.slug));
   }
 
-  async open(target: ShellTarget, ctx: ShellContext): Promise<void> {
+  /** WP Admin (T74) is the service's: it builds that URL (src/main/service/wp-admin.ts), then calls openWebUrl. */
+  async open(target: Exclude<ShellTarget, { kind: 'wpAdmin' }>, ctx: ShellContext): Promise<void> {
     if (target.kind === 'dataDir') {
       await this.adapter.openFolder(ctx.dataDir);
       return;

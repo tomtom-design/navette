@@ -957,6 +957,37 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     // Main sets NAVETTE_DEMO_SYNC_HOME=other-site: the root holds staging's WordPress; the database step makes it a blocker.
     return publicUrlScene('[data-public-url="mismatch"][data-blocks="true"] [data-public-url-edit]');
   },
+  async 'login-as'() {
+    reset();
+    // T74: the showcase site runs; the demo lists its fictional administrators (never WP-CLI).
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'login-as', siteId: site.id });
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-login-as="ready"] [data-admin-user]'));
+  },
+  async 'wp-admin-fallback'() {
+    reset();
+    // T74: main sets NAVETTE_DEMO_ADMIN_LOGIN=fail; WP Admin opens /wp-admin/ (recorded, never opened: screenshot mode
+    // is a background launch) and the quiet note says why.
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await api.shell.open({ kind: 'wpAdmin', siteId: site.id });
+    return waitFor(() => getState().toasts.some((t) => t.title.includes('without logging in')));
+  },
+  async 'settings-wp-admin'() {
+    reset();
+    await show(shotSite('showcase'));
+    await openFresh({ kind: 'settings', tab: 'general' });
+    const until = '[role="dialog"] [data-wp-admin-auto-login]';
+    if (!(await waitFor(() => !!document.querySelector(until)))) return false;
+    document.querySelector(until)?.scrollIntoView({ block: 'center' });
+    await wait(150);
+    return true;
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');
@@ -1101,6 +1132,8 @@ export function installScreenshotDriver(): void {
       // Favorites persist in the scratch settings: only their own scene shows some.
       if (scene !== 'sidebar-favorites') await setFavorites([]);
       if (scene !== 'settings-browser') await setSiteBrowser('system');
+      // T74: WP Admin logs in by itself in every scene (a driver session may have turned it off on this scratch data).
+      if (getState().settings?.wpAdminAutoLogin === false) setState({ settings: await api.settings.update({ wpAdminAutoLogin: true }) });
       ok = await run();
     } catch (err) {
       console.error(`[screenshots] scene ${scene} failed`, err);

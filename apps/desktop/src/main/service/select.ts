@@ -2,6 +2,7 @@ import { DdevRuntime } from '@navette/core';
 import type { Site } from '@navette/core';
 import type { BackendKind } from '../../shared/types.js';
 import type { Backends } from './backends.js';
+import { DemoAdminLogin } from './demo/admin-login.js';
 import { DemoDeleteSite } from './demo/delete-site.js';
 import { DemoDeploy } from './demo/deploy.js';
 import { DemoNewSite } from './demo/new-site.js';
@@ -15,6 +16,7 @@ import { DemoSshIdentity } from './demo/ssh-identity.js';
 import { DemoSync } from './demo/sync.js';
 import { DemoWpe } from './demo/wpe.js';
 import { CoreSetupBackend } from './real/adopt.js';
+import { CoreAdminLoginBackend } from './real/admin-login.js';
 import { CoreDeleteSiteBackend } from './real/delete-site.js';
 import { CoreDeployBackend } from './real/deploy.js';
 import { CoreNewSiteBackend } from './real/new-site.js';
@@ -101,6 +103,8 @@ export function createBackends(
         ftp: createRealFtpBackend(),
         // Delete Site (T72): folder checks, `ddev list` / `describe`, core's full export and `ddev delete`, only when the user deletes.
         deleteSite: new CoreDeleteSiteBackend(runtime),
+        // WP Admin login (T74): a one-time token file in the project's .ddev and `wp user list`, only when the user asks.
+        adminLogin: new CoreAdminLoginBackend(runtime, deps.dataDir),
       },
     };
   }
@@ -144,6 +148,8 @@ export function createBackends(
       sftp,
       ftp,
       deleteSite,
+      // Fictional administrators and a random token (NAVETTE_DEMO_ADMIN_LOGIN=fail | no-users | users-fail); never WP-CLI.
+      adminLogin: new DemoAdminLogin({ runtime, setupState: (site) => setup.state(site), ...speed }),
     },
     resetDemo: () => {
       runtime.reset();

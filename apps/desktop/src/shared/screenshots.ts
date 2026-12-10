@@ -118,6 +118,12 @@ export const SCREENSHOT_SCENES = [
   // Edit Environment).
   'sync-www-alias',
   'sync-site-mismatch',
+  // WP Admin logs in directly (T74): Log In As… listing a running site's administrators (fictional demo users), WP
+  // Admin falling back to the login page with its quiet note (the demo's login fails: a prepend that isn't Navette's),
+  // and Settings › General › "Log in to WP Admin automatically".
+  'login-as',
+  'wp-admin-fallback',
+  'settings-wp-admin',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

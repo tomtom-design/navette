@@ -3,7 +3,9 @@
  * browser (`open -b <bundleId> <url>`) and custom-scheme URIs (`open warp://…`). A background launch
  * (agents, e2e, drive, screenshot mode) never opens anything: each call is recorded and logged instead,
  * and main exposes the record as `globalThis.__navetteOpens` for the e2e suite. No Electron import.
+ * A WP Admin login URL's one-time token (T74) is masked (`navette_login=***`) in the record and the log line.
  */
+import { redactLoginToken } from './service/wp-admin.js';
 
 export interface UrlOpeners {
   /** The system default browser. */
@@ -27,7 +29,9 @@ export const RECORDED_OPENS_GLOBAL = '__navetteOpens';
 export function urlOpeners(opts: { background: boolean; real: UrlOpeners; log?: (line: string) => void }): UrlOpeners & { recorded: RecordedOpen[] } {
   const recorded: RecordedOpen[] = [];
   if (!opts.background) return { ...opts.real, recorded };
-  const record = (entry: RecordedOpen): Promise<void> => {
+  const record = (raw: RecordedOpen): Promise<void> => {
+    // The token of a one-time login URL is a secret: neither the record nor the log keeps it.
+    const entry = { ...raw, url: redactLoginToken(raw.url) };
     recorded.push(entry);
     if (recorded.length > 200) recorded.splice(0, recorded.length - 200);
     opts.log?.(`background launch: not opening ${entry.url}${entry.via === 'browser' ? ` in ${entry.bundleId}` : ''} (recorded)`);

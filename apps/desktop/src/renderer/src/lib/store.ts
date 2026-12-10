@@ -44,6 +44,8 @@ export type Sheet =
   | { kind: 'job-log'; jobId: string }
   /** Delete Site, or Remove from Navette for a site not set up (T72): steps, typed name, then the job. */
   | { kind: 'delete'; siteId: string }
+  /** Log In As… (T74): the site's administrators (main lists them); one opens WP Admin logged in as them. */
+  | { kind: 'login-as'; siteId: string }
   /** Help › Release Notes (T88): the bundled CHANGELOG.md; `back`: the About or Settings sheet it was opened over. */
   | { kind: 'release-notes'; back?: Extract<Sheet, { kind: 'about' | 'settings' }> }
   /** What's New after an update (T88): the versions after `from` up to the running one (no `from`: the running one's). */

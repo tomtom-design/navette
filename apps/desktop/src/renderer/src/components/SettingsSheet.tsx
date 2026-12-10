@@ -142,6 +142,16 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
               </div>
             </Field>
             <BrowserField value={settings.siteBrowser} choices={browsers} onChange={(siteBrowser) => void update({ siteBrowser })} />
+            {/* T74: WP Admin's one-time login link (main asks core for it; off: /wp-admin/ as before). */}
+            <Field
+              label="WP Admin"
+              hint="On a running site set up in Navette, WP Admin opens with a one-time link that logs you in as its first administrator: no password to type. When it can’t, the login page opens and a note says why. Right-click a site › Log In As… for another administrator."
+            >
+              <label className="flex w-fit items-center gap-2.5 pt-0.5" data-wp-admin-auto-login>
+                <Switch checked={settings.wpAdminAutoLogin} onChange={(wpAdminAutoLogin) => void update({ wpAdminAutoLogin })} />
+                <span className="text-[13px]">Log in to WP Admin automatically</span>
+              </label>
+            </Field>
             <Field label="Code editor" hint="Used by “Open in Editor” (⇧⌘E).">
               <Segmented<Settings['editor']>
                 size="lg"

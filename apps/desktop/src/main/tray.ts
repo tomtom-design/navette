@@ -102,7 +102,8 @@ export class NavetteTray {
         {
           label: 'Open WP Admin',
           enabled: isRunning,
-          click: () => this.open({ kind: 'url', siteId: site.id, url: new URL('/wp-admin/', url).toString() }),
+          // T74: main builds the URL (a one-time login on a site set up in Navette, else /wp-admin/).
+          click: () => this.open({ kind: 'wpAdmin', siteId: site.id }),
         },
         { type: 'separator' },
         // Main resolves the site root and checks it; the menu never passes a path.

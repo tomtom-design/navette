@@ -55,6 +55,7 @@ describe('sites and settings', () => {
       showSiteIcons: true,
       siteBrowser: 'system',
       notifyBackgroundJobs: true,
+      wpAdminAutoLogin: true,
       lastSeenVersion: null,
     });
     await t.service.settings.update({ theme: 'dark' });

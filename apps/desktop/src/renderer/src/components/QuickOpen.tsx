@@ -1,8 +1,8 @@
-import { Activity, ArrowDownToLine, ArrowUpFromLine, CornerDownLeft, Download, Globe, Play, Search, Settings, Square, Star, StarOff } from 'lucide-react';
+import { Activity, ArrowDownToLine, ArrowUpFromLine, CornerDownLeft, Download, Gauge, Globe, Play, Search, Settings, Square, Star, StarOff } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { compareQuickOpenSites } from '../../../shared/favorites';
-import { openShell, openSync, selectSite, setFavorite, siteUrl, toggleRuntime } from '../lib/actions';
+import { openShell, openSync, openWpAdmin, selectSite, setFavorite, siteUrl, toggleRuntime } from '../lib/actions';
 import { hostOf } from '../lib/format';
 import { getState, setState, useStore } from '../lib/store';
 import { QuickOpenSiteIcon } from './SiteIcon';
@@ -91,6 +91,8 @@ export function QuickOpen() {
             if (u) void openShell({ kind: 'url', siteId: current.id, url: u });
           },
         });
+        // T74: main builds the URL (a one-time login on a site set up in Navette, else /wp-admin/).
+        commands.push({ id: 'cmd:wp-admin', icon: Gauge, title: `Open ${current.name}’s WP Admin`, hint: '⇧⌘A', run: () => void openWpAdmin(current.id) });
       }
       commands.push({
         id: 'cmd:favorite',

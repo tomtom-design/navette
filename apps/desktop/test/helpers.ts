@@ -13,7 +13,8 @@ import { DemoFtp } from '../src/main/service/demo/ftp.js';
 import { DemoSftp } from '../src/main/service/demo/sftp.js';
 import { DemoSync } from '../src/main/service/demo/sync.js';
 import { DemoWpe } from '../src/main/service/demo/wpe.js';
-import type { DeleteSiteBackend, DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
+import { DemoAdminLogin } from '../src/main/service/demo/admin-login.js';
+import type { AdminLoginBackend, DeleteSiteBackend, DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, WpeBackend } from '../src/main/service/backends.js';
 import type { MenuCommand } from '../src/shared/types.js';
 import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
@@ -154,6 +155,8 @@ export interface ServiceFixture {
   ftp: DemoFtp;
   /** The demo runtime: spy on it, or change a state behind the service (a `ddev stop` in a terminal). */
   runtime: DemoRuntime;
+  /** The demo setup states (T74: WP Admin's set-up check). */
+  setup: DemoSetup;
 }
 
 /** Service wired to the demo backend at speed 0 (instant) over a temp registry. */
@@ -207,6 +210,10 @@ export async function createTestService(
     siteCommand?: (command: MenuCommand, siteId: string) => void;
     /** Host command PATH and Settings › Runtime › Node and npm (T94; default: the process PATH fallback, no login shell). */
     hostTools?: HostTools;
+    /** WP Admin login (T74): its backend (default: the demo one, which never runs WP-CLI); `null`: none. */
+    adminLogin?: ((deps: { runtime: DemoRuntime; setup: DemoSetup }) => AdminLoginBackend) | null;
+    /** Process env the demo WP Admin login reads (NAVETTE_DEMO_ADMIN_LOGIN); default empty. */
+    adminLoginEnv?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -244,6 +251,13 @@ export async function createTestService(
       sftp: opts.sftp ? opts.sftp(sftp) : sftp,
       ftp: opts.ftp ? opts.ftp(ftp) : ftp,
       ...(opts.deleteSite ? { deleteSite: opts.deleteSite(registry) } : {}),
+      ...(opts.adminLogin === null
+        ? {}
+        : {
+            adminLogin: opts.adminLogin
+              ? opts.adminLogin({ runtime, setup })
+              : new DemoAdminLogin({ runtime, setupState: (site) => setup.state(site), speed, env: opts.adminLoginEnv ?? {}, now: () => clock.now }),
+          }),
     },
     shell,
     local: { dataDir: fx.localDir, logsDir: false },
@@ -262,7 +276,7 @@ export async function createTestService(
     ...(opts.hostTools ? { hostTools: opts.hostTools } : {}),
     jobLogs: opts.jobLogs ?? false,
   });
-  return { fx, service, registry, shell, clock, sftp, ftp, runtime };
+  return { fx, service, registry, shell, clock, sftp, ftp, runtime, setup };
 }
 
 export function wpeEnv(id: string, name: string, install?: string, extra: Partial<Site['environments'][number]> = {}): Site['environments'][number] {

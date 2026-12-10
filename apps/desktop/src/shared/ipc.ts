@@ -64,6 +64,7 @@ const METHOD_TABLE = {
   'sites.theme': true,
   'sites.icon': true,
   'sites.showMenu': true,
+  'sites.adminUsers': true,
   'sites.newChoices': true,
   'sites.planNew': true,
   'sites.create': true,

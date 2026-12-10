@@ -5,7 +5,7 @@ import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { sameValue } from '../../../shared/same-value';
 import { isNothingToDo, isSyncResult, nothingToSyncText, syncDirectionOf } from '../../../shared/sync-view';
 import { whatsNewVersions } from '../../../shared/release-notes';
-import type { AppInfo, MenuCommand, ShellTarget, Site, SiteUrlTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
+import type { AppInfo, MenuCommand, ShellTarget, Site, SiteLinkTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
 import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
 import { api, errorMessage, onEvent } from './api';
@@ -91,6 +91,10 @@ export async function bootstrap(): Promise<void> {
       case 'browser-fallback':
         // Settings › Open sites in names a browser that is not installed (any more): one quiet line.
         toast({ kind: 'info', title: `${e.browser} isn’t installed`, message: 'Opened in the default browser instead.' }, 3600);
+        break;
+      case 'wp-admin-fallback':
+        // T74: WP Admin could not log in by itself (main opened /wp-admin/ instead): one quiet line with the reason.
+        toast({ kind: 'info', title: `Opened ${e.siteName}’s WP Admin without logging in`, message: e.reason }, 6400);
         break;
       case 'menu':
         runCommand(e.command, e);
@@ -443,8 +447,8 @@ export async function openShell(target: ShellTarget): Promise<void> {
   }
 }
 
-/** Right-click or ⌥-click on a site link (T64): main checks it and shows the native "Open in ▸" menu. */
-export function showOpenInMenu(target: SiteUrlTarget): void {
+/** Right-click or ⌥-click on a site link or WP Admin (T64, T74): main checks it and shows the native "Open in ▸" menu. */
+export function showOpenInMenu(target: SiteLinkTarget): void {
   void api.shell.showOpenInMenu(target).catch((err: unknown) => toast({ kind: 'error', title: 'Could not open', message: errorMessage(err) }));
 }
 
@@ -453,7 +457,7 @@ export function showOpenInMenu(target: SiteUrlTarget): void {
  * browser of Settings › Open sites in; ⌥-click or right-click shows "Open in ▸" for a one-off choice.
  * `target` is read at click time (undefined: nothing to open).
  */
-export function siteLinkHandlers(target: () => SiteUrlTarget | undefined): {
+export function siteLinkHandlers(target: () => SiteLinkTarget | undefined): {
   onClick: (e: { altKey: boolean }) => void;
   onContextMenu: (e: { preventDefault: () => void }) => void;
 } {
@@ -482,6 +486,21 @@ export function siteUrl(siteId: string, path = '/'): string | undefined {
 
 export function openSync(siteId: string, direction: SyncDirection, envId?: string): void {
   setState({ sheet: { kind: 'sync', siteId, direction, ...(envId ? { envId } : {}) }, quickOpen: false });
+}
+
+/**
+ * WP Admin (T74): main builds the URL (a one-time login on a running site set up in Navette while Settings › General ›
+ * "Log in to WP Admin automatically" is on; /wp-admin/ otherwise), in the browser of Settings › Open sites in.
+ * `user`: Log In As…, a login main listed.
+ */
+export function openWpAdmin(siteId: string, user?: string): Promise<void> {
+  return openShell({ kind: 'wpAdmin', siteId, ...(user !== undefined ? { user } : {}) });
+}
+
+/** Log In As… (T74, a site's context menu): its sheet, unless another sheet is open. */
+export function openLoginAs(siteId: string): void {
+  if (getState().sheet) return;
+  setState({ sheet: { kind: 'login-as', siteId }, quickOpen: false });
 }
 
 /** Delete Site… / Remove from Navette… (T72; main picks which): its sheet, unless another sheet is open. */
@@ -619,6 +638,12 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
       if (id && s.sites.some((x) => x.id === id)) openDeleteSite(id);
       return;
     }
+    case 'site.login-as': {
+      // T74: a site's context menu names its site (the selection may be another one).
+      const id = target.siteId ?? siteId;
+      if (id && s.sites.some((x) => x.id === id)) openLoginAs(id);
+      return;
+    }
     case 'release-notes.open':
       openReleaseNotes();
       return;
@@ -645,11 +670,10 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
       if (url) void openShell({ kind: 'url', siteId, url });
       return;
     }
-    case 'site.admin': {
-      const url = siteUrl(siteId, '/wp-admin/');
-      if (url) void openShell({ kind: 'url', siteId, url });
+    case 'site.admin':
+      // T74: main builds the URL (one-time login or /wp-admin/).
+      void openWpAdmin(siteId);
       return;
-    }
     case 'site.reveal':
       void openShell({ kind: 'reveal', siteId });
       return;

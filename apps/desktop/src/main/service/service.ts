@@ -65,6 +65,7 @@ import type {
   RuntimeStatusMap,
   ServiceEvent,
   Settings,
+  ShellTarget,
   SiteHints,
   SiteThemeInfo,
   SiteUpdate,
@@ -98,6 +99,8 @@ import { nodeIconFs, normaliseIcon, resolveSiteIcon, SiteIconCache, wpSiteIconFi
 import { WpSiteInfoCache, wpThemeOf } from './wp-site-info.js';
 import type { IconFs, IconImageAdapter } from './site-icon.js';
 import type { SiteIconView } from '../../shared/site-icon.js';
+import type { WpAdminUser } from '../../shared/wp-admin.js';
+import { redactLoginToken, resolveWpAdmin } from './wp-admin.js';
 import { UpdateController } from './updater.js';
 import type { UpdaterAdapter } from './updater.js';
 import type { UpdateDisabledReason } from '../../shared/updates.js';
@@ -200,6 +203,7 @@ export type ContextMenuItem =
         | 'site-icon-refresh'
         | 'site-delete'
         | 'site-remove'
+        | 'site-login-as'
         | 'open-in-system'
         | `open-in:${string}`;
       label: string;
@@ -578,6 +582,21 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     ];
   };
 
+  /**
+   * Log In As… (T74): on a site set up in Navette (DDEV), opens its sheet in the window (main sends the command with the
+   * site id); greyed out while the site is stopped (WordPress lists its administrators only while it runs).
+   */
+  const loginAsItems = async (site: Site): Promise<ContextMenuItem[]> => {
+    const command = opts.siteCommand;
+    if (!command || !opts.backends.adminLogin || site.runtime.provider !== 'ddev') return [];
+    if ((await setup.state(site).catch(() => undefined)) !== 'set-up') return [];
+    const status = statuses.get(site.id) ?? (await runtime.status(await shown(site)).catch(() => undefined));
+    return [
+      { id: 'site-login-as', label: 'Log In As…', enabled: status?.state === 'running', click: () => command('site.login-as', site.id) },
+      { id: 'separator', type: 'separator' },
+    ];
+  };
+
   /** Navette's own history of a site: syncs and git deploys (core writes both; the demo keeps its deploys apart). */
   const navetteHistory = async (site: Site): Promise<SyncHistoryEntry[]> => {
     const [syncs, deploys] = await Promise.all([
@@ -947,6 +966,50 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   };
   const browserFallback = (name: string) => events.emit({ type: 'browser-fallback', browser: name });
 
+  /** Log In As… (T74): the logins main last listed per site (sites.adminUsers); a `wpAdmin` target's user must be one. */
+  const listedAdmins = new Map<string, Set<string>>();
+  const requireListedAdmin = (site: Site, user: string | undefined): void => {
+    if (user === undefined || listedAdmins.get(site.id)?.has(user)) return;
+    throw new NavetteError('ADMIN_LOGIN_USER_UNKNOWN', `${user} is not one of the administrators Navette listed for ${site.name}: choose Log In As… again.`);
+  };
+
+  /**
+   * WP Admin (T74), in `route`'s browser: a one-time login URL from core when the site can have one (running, set up in
+   * Navette; the setting on or a Log In As… user), else /wp-admin/. A login URL that cannot be had opens /wp-admin/ and
+   * says why (`wp-admin-fallback`). The login URL is never logged, sent to the renderer or put in an error.
+   */
+  const openWpAdmin = async (target: Extract<ShellTarget, { kind: 'wpAdmin' }>, route: BrowserRoute): Promise<void> => {
+    const raw = await requireSite(target.siteId);
+    requireListedAdmin(raw, target.user);
+    const site = await shown(raw);
+    const [{ wpAdminAutoLogin }, status, setupState, urlContext] = await Promise.all([
+      loadSettings(),
+      statuses.get(raw.id) ?? runtime.status(site).catch(() => undefined),
+      setup.state(raw).catch(() => undefined),
+      siteUrlContext(raw),
+    ]);
+    const decision = await resolveWpAdmin({
+      site,
+      ...(status ? { status } : {}),
+      ...(setupState ? { setup: setupState } : {}),
+      autoLogin: wpAdminAutoLogin,
+      ...(target.user !== undefined ? { user: target.user } : {}),
+      ...(opts.backends.adminLogin ? { backend: opts.backends.adminLogin } : {}),
+      checkUrl: (url) => shell.checkUrl(url, raw, urlContext),
+    });
+    if (decision.kind === 'login') {
+      try {
+        await shell.openWebUrl(decision.url, route, browserFallback);
+      } catch (err) {
+        // Never the URL: an opener's error may quote it.
+        throw new NavetteError('WP_ADMIN_OPEN_FAILED', `Could not open WP Admin: ${redactLoginToken(err instanceof Error ? err.message : String(err))}`);
+      }
+      return;
+    }
+    await shell.openWebUrl(shell.checkUrl(decision.url, raw, urlContext), route, browserFallback);
+    if (decision.reason) events.emit({ type: 'wp-admin-fallback', siteId: raw.id, siteName: raw.name, reason: decision.reason });
+  };
+
   /** What a site link may point at: the site's hosts, its runtime's URLs (Mailpit…) and Local's URL hints. */
   const siteUrlContext = async (site: Site): Promise<Pick<ShellContext, 'status' | 'extraUrls'>> => {
     const status = statuses.get(site.id) ?? (await runtime.status(site).catch(() => undefined));
@@ -1179,8 +1242,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           : [];
         // Delete Site… / Remove from Navette… (T72): opens its sheet in the window (main sends the command with the site id).
         const deleteItems = await deleteSiteItems(site);
+        // Log In As… (T74): its sheet lists the administrators.
+        const loginItems = await loginAsItems(site);
         opts.popupMenu([
           ...runtimeItems,
+          ...loginItems,
           {
             id: favorite ? 'favorite-remove' : 'favorite-add',
             label: favorite ? 'Remove from Favorites' : 'Add to Favorites',
@@ -1189,6 +1255,16 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           ...iconItems,
           ...deleteItems,
         ]);
+      },
+
+      adminUsers: async (id) => {
+        const raw = await requireSite(id);
+        const backend = opts.backends.adminLogin;
+        if (!backend) throw new NavetteError('ADMIN_LOGIN_UNAVAILABLE', 'Log In As… is not available here.');
+        const users = await backend.users(await shown(raw), {});
+        listedAdmins.set(raw.id, new Set(users.map((u) => u.login)));
+        // Logins and display names only: the emails stay in main.
+        return users.map(({ login, displayName }): WpAdminUser => ({ login, displayName }));
       },
 
       newChoices: async () => {
@@ -1808,6 +1884,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           await shell.open(target, { editorPreference: s.editor, dataDir: opts.dataDir });
           return;
         }
+        if (target.kind === 'wpAdmin') {
+          // T74: main builds the URL (one-time login, or /wp-admin/), in the browser of Settings › Open sites in.
+          await openWpAdmin(target, await browserRoute(s.siteBrowser));
+          return;
+        }
         const site = await requireSite(target.siteId);
         if (target.kind === 'localOriginal') {
           // Computed here from the site: the renderer sends its id only.
@@ -1852,10 +1933,17 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       showOpenInMenu: async (target) => {
         if (!opts.popupMenu) throw new NavetteError('MENU_UNAVAILABLE', 'No context menu here.');
         const site = await requireSite(target.siteId);
-        // Checked before any menu shows: the clicks open this URL only, in the browser picked (once; the setting is unchanged).
-        const url = shell.checkUrl(target.url, site, await siteUrlContext(site));
+        let open: (route: BrowserRoute) => () => void;
+        if (target.kind === 'wpAdmin') {
+          // T74: the URL is built when a browser is picked (a login URL works once, for 60 s).
+          requireListedAdmin(site, target.user);
+          open = (route) => () => void openWpAdmin(target, route).catch(() => undefined);
+        } else {
+          // Checked before any menu shows: the clicks open this URL only, in the browser picked (once; the setting is unchanged).
+          const url = shell.checkUrl(target.url, site, await siteUrlContext(site));
+          open = (route) => () => void shell.openWebUrl(url, route, browserFallback).catch(() => undefined);
+        }
         const [installed, systemDefault] = await Promise.all([browsers.list(), browsers.systemDefault()]);
-        const open = (route: BrowserRoute) => () => void shell.openWebUrl(url, route, browserFallback).catch(() => undefined);
         const browserItems: ContextMenuItem[] = installed.map((b) => ({
           id: `open-in:${b.bundleId}`,
           label: b.name,

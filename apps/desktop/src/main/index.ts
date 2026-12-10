@@ -32,6 +32,7 @@ import { backendFromEnv, createBackends } from './service/select.js';
 import { createNavetteService } from './service/service.js';
 import type { NavetteServiceHost } from './service/service.js';
 import { nodeExists } from './service/shell.js';
+import { loginTokens } from './service/wp-admin.js';
 import { BrowserCatalog, detectBrowsers, fixtureBrowserCatalog, nodeBrowserProbe } from './service/browsers.js';
 import { FIXTURE_HOST_TOOLS, HostTools, nodeHostToolsProbe } from './service/host-tools.js';
 import { RECORDED_OPENS_GLOBAL, urlOpeners } from './url-opener.js';
@@ -394,7 +395,8 @@ async function main(): Promise<void> {
       openExternal: (url) => shell.openExternal(url),
       // T64: a site link in the chosen browser, through core's exec (spawn, never a shell); main checked the URL.
       openInBrowser: async (bundleId, url) => {
-        await exec('/usr/bin/open', ['-b', bundleId, url], { timeoutMs: 15_000 });
+        // T74: a WP Admin login URL's token is masked in exec's command line and errors.
+        await exec('/usr/bin/open', ['-b', bundleId, url], { timeoutMs: 15_000, redact: loginTokens(url) });
       },
       openUri: async (uri) => {
         await execFileAsync('/usr/bin/open', [uri]);

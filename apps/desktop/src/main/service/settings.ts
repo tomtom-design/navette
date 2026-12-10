@@ -85,6 +85,7 @@ export const SettingsSchema = z.object({
   showSiteIcons: z.boolean(),
   siteBrowser: SiteBrowserSchema,
   notifyBackgroundJobs: z.boolean(),
+  wpAdminAutoLogin: z.boolean(),
   lastSeenVersion: AppVersionSchema.nullable(),
 });
 
@@ -119,6 +120,8 @@ export const DEFAULT_SETTINGS: Settings = {
   siteBrowser: 'system',
   // Absent from files written before T71: job notifications on.
   notifyBackgroundJobs: true,
+  // Absent from files written before T74: WP Admin logs in by itself (running sites set up in Navette).
+  wpAdminAutoLogin: true,
   // Absent from files written before T88 (or not a version): never recorded. The launch decision
   // (src/main/service/whats-new.ts) tells an earlier version's data from a fresh install.
   lastSeenVersion: null,

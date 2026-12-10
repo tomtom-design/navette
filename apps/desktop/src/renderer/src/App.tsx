@@ -6,6 +6,7 @@ import { DeleteSiteSheet } from './components/DeleteSiteSheet';
 import { DeploySheet } from './components/DeploySheet';
 import { EnvironmentSheet } from './components/EnvironmentSheet';
 import { ImportSheet } from './components/ImportSheet';
+import { LoginAsSheet } from './components/LoginAsSheet';
 import { LogViewerSheet } from './components/LogViewerSheet';
 import { NewSiteSheet } from './components/NewSiteSheet';
 import { QuickOpen } from './components/QuickOpen';
@@ -127,6 +128,7 @@ export function App() {
       {sheet?.kind === 'deploy' && <DeploySheet key={`${sheet.siteId}:${sheet.envId}`} siteId={sheet.siteId} envId={sheet.envId} />}
       {sheet?.kind === 'job-log' && <LogViewerSheet key={sheet.jobId} jobId={sheet.jobId} />}
       {sheet?.kind === 'delete' && <DeleteSiteSheet key={sheet.siteId} siteId={sheet.siteId} />}
+      {sheet?.kind === 'login-as' && <LoginAsSheet key={sheet.siteId} siteId={sheet.siteId} />}
       {sheet?.kind === 'release-notes' && <ReleaseNotesSheet back={sheet.back} />}
       {sheet?.kind === 'whats-new' && <WhatsNewSheet {...(sheet.from ? { from: sheet.from } : {})} />}
       {sheet?.kind === 'update-notes' && <UpdateNotesSheet back={sheet.back} />}

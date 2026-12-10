@@ -28,6 +28,7 @@ import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePla
 import type { WhatsNewOffer } from './release-notes.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
 import type { JobLogCopyResult, JobLogHeader, JobLogView } from './job-logs.js';
+import type { WpAdminUser } from './wp-admin.js';
 import type { FtpDraft, FtpPasswordInput, FtpPasswordSaved, FtpTestOptions, FtpTestView, FtpTrustResult, FtpTrustTarget } from './ftp.js';
 import type { SftpDraft, SftpPasswordInput, SftpPasswordSaved, SftpTestOptions, SftpTestView, SftpTrustResult, SftpTrustTarget } from './sftp.js';
 import type { SshIdentityView } from './ssh-identity.js';
@@ -143,6 +144,11 @@ export interface Settings {
    * Absent from older files: on.
    */
   notifyBackgroundJobs: boolean;
+  /**
+   * Settings › General › WP Admin (T74): WP Admin on a running site set up in Navette opens a one-time login URL
+   * (main asks core for it), so WordPress asks for no password; off, it opens /wp-admin/. Absent from older files: on.
+   */
+  wpAdminAutoLogin: boolean;
   /**
    * What's New (T88): the app version last launched and acknowledged (`1.2.3`), null when never recorded
    * (a fresh install, or data from a version before T88). Set by main only (app.dismissWhatsNew, and at
@@ -344,6 +350,12 @@ export type ThemeOpenTarget = 'finder' | 'terminal';
 /** Everything the renderer may ask the OS to open. Validated against the site in main. */
 export type ShellTarget =
   | { kind: 'url'; siteId: string; url: string }
+  /**
+   * WP Admin (T74): main builds the URL. On a running site set up in Navette, with Settings › General › "Log in to WP
+   * Admin automatically" on (or a `user`), a one-time login URL from core; otherwise, or when that fails, /wp-admin/.
+   * `user`: "Log In As…", a login of the administrators main last listed for the site (sites.adminUsers).
+   */
+  | { kind: 'wpAdmin'; siteId: string; user?: string }
   | { kind: 'folder'; siteId: string; path?: string }
   | { kind: 'reveal'; siteId: string; path?: string }
   | { kind: 'editor'; siteId: string; editor?: EditorId }
@@ -366,8 +378,11 @@ export type ShellTarget =
    */
   | { kind: 'releasePage'; version?: string };
 
-/** A site link: Open Site, WP Admin, Mailpit, an environment URL (checked against the site's hosts in main). */
+/** A site link: Open Site, Mailpit, an environment URL (checked against the site's hosts in main). */
 export type SiteUrlTarget = Extract<ShellTarget, { kind: 'url' }>;
+
+/** What "Open in ▸" offers a one-off browser for (T64): a site link, or WP Admin (T74: its URL is main's). */
+export type SiteLinkTarget = Extract<ShellTarget, { kind: 'url' | 'wpAdmin' }>;
 
 // ---------------------------------------------------------------------------
 // Events pushed main → renderer
@@ -388,6 +403,8 @@ export type MenuCommand =
   | 'site.editor'
   /** Site › Toggle Favorite (⌘D): the selected site. */
   | 'site.favorite'
+  /** A site's context menu › Log In As… (T74): the event's `siteId`; its administrators, one to open WP Admin as. */
+  | 'site.login-as'
   | 'activity.toggle'
   | 'import.local'
   | 'settings.open'
@@ -423,6 +440,11 @@ export type ServiceEvent =
   | { type: 'settings-changed'; settings: Settings }
   /** A site link opened in the system default because the chosen browser (`browser`, its name) is not installed (T64). */
   | { type: 'browser-fallback'; browser: string }
+  /**
+   * WP Admin could not log in by itself (T74): /wp-admin/ opened instead; `reason` is the plain reason (never the
+   * URL nor its token).
+   */
+  | { type: 'wp-admin-fallback'; siteId: string; siteName: string; reason: string }
   /** Auto-update state (checks, download progress, ready / restart allowed, errors). */
   | { type: 'update-status'; status: UpdateStatus }
   /** A finished job's log was saved (T70): its Show Log buttons appear. */
@@ -540,6 +562,11 @@ export interface NavetteService {
      * resolves once shown. A click acts in main (Delete Site… sends the `site.delete` command back).
      */
     showMenu(id: string): Promise<void>;
+    /**
+     * "Log In As…" (T74): the administrators of a running site set up in Navette (WP-CLI, read-only), login and display
+     * name only (main drops their emails). Main remembers the logins: a `wpAdmin` target's `user` must be one of them.
+     */
+    adminUsers(id: string): Promise<WpAdminUser[]>;
     /** New site: PHP / web server / database choices of the installed DDEV, and the defaults. */
     newChoices(): Promise<NewSiteChoicesView>;
     /** New site: read-only plan of a draft (no password, no path); kept in main under its `id`. */
@@ -656,9 +683,9 @@ export interface NavetteService {
     /**
      * Right-click or ⌥-click on Open Site / WP Admin / an environment URL (T64): main checks the URL against the
      * site, then shows a native "Open in ▸" menu (System Default and the installed browsers); a click opens it
-     * there once (the setting is unchanged). Resolves once shown.
+     * there once (the setting is unchanged). WP Admin (T74): main builds its URL when a browser is picked. Resolves once shown.
      */
-    showOpenInMenu(target: SiteUrlTarget): Promise<void>;
+    showOpenInMenu(target: SiteLinkTarget): Promise<void>;
     /** Open the active theme folder in Finder, or in the terminal app running Teams/Claude. Paths and commands are computed in main. */
     openTheme(siteId: string, opts: { target: ThemeOpenTarget }): Promise<void>;
   };

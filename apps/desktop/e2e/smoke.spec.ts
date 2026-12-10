@@ -1044,11 +1044,12 @@ test('sidebar: Start/Stop on a row acts on that site and never selects it; keybo
     }, label);
   try {
     await row(SITE).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Stop', '—', 'Add to Favorites', '—', 'Refresh Site Icon', '—', 'Delete Site…']);
+    // T74: Log In As… on a site set up in Navette (greyed out while stopped).
+    await expect.poll(lastMenu).toEqual(['Stop', '—', 'Log In As…', '—', 'Add to Favorites', '—', 'Refresh Site Icon', '—', 'Delete Site…']);
     expect(await clickLastMenu('Stop')).toBe(true);
     await expect(toggle('Start')).toBeEnabled({ timeout: 20_000 });
     await row(SITE).click({ button: 'right' });
-    await expect.poll(lastMenu).toEqual(['Start', '—', 'Add to Favorites', '—', 'Refresh Site Icon', '—', 'Delete Site…']);
+    await expect.poll(lastMenu).toEqual(['Start', '—', 'Log In As…', '—', 'Add to Favorites', '—', 'Refresh Site Icon', '—', 'Delete Site…']);
     expect(await clickLastMenu('Start')).toBe(true);
     await expect(toggle('Stop')).toBeEnabled({ timeout: 20_000 });
     await row(OTHER).click({ button: 'right' });
@@ -1167,7 +1168,8 @@ test('browsers: Open sites in sends site links to the chosen browser, “Open in
     return [...opens];
   };
   const SITE_URL = expect.stringMatching(/^https?:\/\/[^/]+\/$/);
-  const ADMIN_URL = expect.stringMatching(/^https?:\/\/[^/]+\/wp-admin\/$/);
+  // T74: WP Admin on a running site set up in Navette opens a one-time login URL (its token masked in the record).
+  const ADMIN_URL = expect.stringMatching(/^https:\/\/[^/]+\/\?navette_login=\*\*\*$/);
   await openSite(page);
   await ensureRuntime(page, 'running');
   expect(await takeOpens()).not.toBe('no recorder');
@@ -1250,6 +1252,121 @@ test('browsers: Open sites in sends site links to the chosen browser, “Open in
       if (g.__e2eBuild) Menu.buildFromTemplate = g.__e2eBuild;
     });
     await bridge(page, 'settings.update', [{ siteBrowser: 'system' }]);
+  }
+});
+
+test('WP Admin logs in directly: a one-time login URL (token masked), /wp-admin/ with the setting off or on a failure (a quiet note), Log In As… (T74)', async ({ page, navette }) => {
+  test.setTimeout(60_000);
+  // A background launch never opens a URL: main records each call (url-opener.ts), a login URL's token masked.
+  type Open = { via: string; url: string; bundleId?: string };
+  const takeOpens = () =>
+    navette.app.evaluate(() => {
+      const opens = (globalThis as { __navetteOpens?: Open[] }).__navetteOpens;
+      return opens ? opens.splice(0) : 'no recorder';
+    });
+  const LOGIN = { via: 'default', url: expect.stringMatching(/^https:\/\/[^/]+\/\?navette_login=\*\*\*$/) };
+  const PLAIN = { via: 'default', url: expect.stringMatching(/^https:\/\/[^/]+\/wp-admin\/$/) };
+  const setDemoLogin = (value: string | undefined) =>
+    navette.app.evaluate((_electron, v) => {
+      if (v === undefined) delete process.env.NAVETTE_DEMO_ADMIN_LOGIN;
+      else process.env.NAVETTE_DEMO_ADMIN_LOGIN = v;
+    }, value);
+  await openSite(page);
+  await ensureRuntime(page, 'running');
+  expect(await takeOpens()).not.toBe('no recorder');
+  const wpAdmin = main(page).getByRole('button', { name: 'WP Admin', exact: true });
+
+  await navette.app.evaluate(({ Menu }) => {
+    const g = globalThis as { __e2eMenus?: unknown[]; __e2eBuild?: typeof Menu.buildFromTemplate };
+    g.__e2eMenus = [];
+    g.__e2eBuild ??= Menu.buildFromTemplate.bind(Menu);
+    Menu.buildFromTemplate = (template) => {
+      g.__e2eMenus!.push(template);
+      return g.__e2eBuild!(template);
+    };
+  });
+  type Item = { label?: string; type?: string; enabled?: boolean; click?: () => void };
+  const lastMenu = () =>
+    navette.app.evaluate(() => {
+      const menus = (globalThis as { __e2eMenus?: Item[][] }).__e2eMenus ?? [];
+      return menus.at(-1)?.map((i) => (i.type === 'separator' ? '—' : `${i.label}${i.enabled === false ? ' (disabled)' : ''}`));
+    });
+  const clickLastMenu = (label: string) =>
+    navette.app.evaluate((_electron, l) => {
+      const item = ((globalThis as { __e2eMenus?: Item[][] }).__e2eMenus ?? []).at(-1)?.find((i) => i.label === l);
+      item?.click?.();
+      return !!item;
+    }, label);
+  try {
+    // On by default: the WP Admin button opens a one-time login URL; the renderer never holds it.
+    await wpAdmin.click();
+    await expect.poll(takeOpens).toEqual([LOGIN]);
+    expect(await page.content()).not.toContain('navette_login');
+
+    // Quick Open's WP Admin command: the same.
+    await navette.app.evaluate(({ Menu }) => {
+      Menu.getApplicationMenu()?.getMenuItemById('quick-open')?.click();
+    });
+    const quick = page.getByPlaceholder('Jump to a site or run a command');
+    await quick.fill('wp admin');
+    await page.getByRole('button', { name: new RegExp(`^Open ${SITE}’s WP Admin`) }).click();
+    await expect.poll(takeOpens).toEqual([LOGIN]);
+
+    // Settings › General › Log in to WP Admin automatically, off: /wp-admin/ as before.
+    await sidebar(page).getByRole('button', { name: 'Settings (⌘,)' }).click();
+    const settings = page.getByRole('dialog', { name: 'Settings' });
+    const toggle = settings.getByRole('switch', { name: 'Log in to WP Admin automatically' });
+    await expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-checked', 'false');
+    await settings.getByRole('button', { name: 'Done' }).click();
+    await expect(settings).toBeHidden();
+    await wpAdmin.click();
+    await expect.poll(takeOpens).toEqual([PLAIN]);
+    expect((await bridge<{ wpAdminAutoLogin: boolean }>(page, 'settings.update', [{ wpAdminAutoLogin: true }])).wpAdminAutoLogin).toBe(true);
+
+    // The login cannot be had (demo: a prepend that isn't Navette's): /wp-admin/ anyway, and a quiet note says why.
+    await setDemoLogin('fail');
+    await wpAdmin.click();
+    await expect.poll(takeOpens).toEqual([PLAIN]);
+    await expect(page.getByText(`Opened ${SITE}’s WP Admin without logging in`)).toBeVisible();
+    await expect(page.getByText(/navette-prepend\.php is missing or was not written by Navette/)).toBeVisible();
+    await setDemoLogin(undefined);
+
+    // The renderer cannot pass a URL: refused at the IPC boundary, nothing opened.
+    await expect(bridge(page, 'shell.open', [{ kind: 'wpAdmin', siteId: 'x', url: 'https://example.com/' }])).rejects.toThrow(/shell\.open/);
+    expect(await takeOpens()).toEqual([]);
+
+    // Log In As… from the header's site menu (main builds it): the sheet lists the administrators (no email); a click
+    // opens WP Admin logged in as that one.
+    await main(page).getByRole('button', { name: 'Site menu', exact: true }).click();
+    await expect.poll(lastMenu).toEqual(['Stop', '—', 'Log In As…', '—', 'Add to Favorites', '—', 'Refresh Site Icon', '—', 'Delete Site…']);
+    expect(await clickLastMenu('Log In As…')).toBe(true);
+    const sheet = page.getByRole('dialog', { name: `Log In As · ${SITE}` });
+    const camille = sheet.getByRole('button', { name: 'Camille Bérubé (camille)' });
+    await expect(camille).toBeVisible();
+    await expect(sheet.getByRole('button', { name: 'Site Admin (admin)' })).toBeVisible();
+    await expect(sheet).not.toContainText('@');
+    expect(await takeOpens()).toEqual([]);
+    await camille.click();
+    await expect(sheet).toBeHidden();
+    await expect.poll(takeOpens).toEqual([LOGIN]);
+
+    // An empty list says so.
+    await setDemoLogin('no-users');
+    await main(page).getByRole('button', { name: 'Site menu', exact: true }).click();
+    await expect.poll(lastMenu).toContain('Log In As…');
+    expect(await clickLastMenu('Log In As…')).toBe(true);
+    await expect(sheet.getByText('No administrator')).toBeVisible();
+    await sheet.getByRole('button', { name: 'Close', exact: true }).last().click();
+    await expect(sheet).toBeHidden();
+  } finally {
+    await setDemoLogin(undefined);
+    await navette.app.evaluate(({ Menu }) => {
+      const g = globalThis as { __e2eBuild?: typeof Menu.buildFromTemplate };
+      if (g.__e2eBuild) Menu.buildFromTemplate = g.__e2eBuild;
+    });
+    await bridge(page, 'settings.update', [{ wpAdminAutoLogin: true }]);
   }
 });
 

@@ -35,7 +35,6 @@ import {
   restartRuntime,
   showSiteMenu,
   siteLinkHandlers,
-  siteUrl,
   toggleFavorite,
   toggleRuntime,
 } from '../lib/actions';
@@ -202,16 +201,8 @@ export function SiteView({ site }: { site: Site }) {
       <div className="mt-5 grid grid-cols-6 gap-2">
         {/* Site links (T64): the browser of Settings › Open sites in; right-click or ⌥-click: "Open in ▸". */}
         <QuickAction icon={Globe} label="Open Site" hint="⌘O" disabled={!running} {...siteLinkHandlers(() => ({ kind: 'url', siteId: site.id, url }))} />
-        <QuickAction
-          icon={Gauge}
-          label="WP Admin"
-          hint="⇧⌘A"
-          disabled={!running}
-          {...siteLinkHandlers(() => {
-            const u = siteUrl(site.id, '/wp-admin/');
-            return u ? { kind: 'url', siteId: site.id, url: u } : undefined;
-          })}
-        />
+        {/* T74: main builds the URL: a one-time login on a site set up in Navette (Settings › General), else /wp-admin/. */}
+        <QuickAction icon={Gauge} label="WP Admin" hint="⇧⌘A" disabled={!running} {...siteLinkHandlers(() => ({ kind: 'wpAdmin', siteId: site.id }))} />
         <QuickAction
           icon={Mail}
           label="Mailpit"

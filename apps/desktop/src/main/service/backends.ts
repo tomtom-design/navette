@@ -4,6 +4,8 @@
  * (SyncPlan, SyncResult, SyncHistoryEntry), so swapping is a wiring change only.
  */
 import type {
+  AdminLoginUrl,
+  AdminUser,
   AdoptPlan,
   AdoptResult,
   CodeDeployCandidate,
@@ -326,6 +328,18 @@ export interface ExportCheck {
   tables: string[];
 }
 
+/**
+ * WP Admin login (T74, core: adminLoginUrl and adminUsers, CONTRACTS.md#admin-login). Real: a one-time token file in
+ * the project's `.ddev`, and a read-only `wp user list`. Demo: fictional administrators and a random token; never
+ * touches a site folder, DDEV or WP-CLI. The URL holds a secret token: never log it.
+ */
+export interface AdminLoginBackend {
+  /** `<local https URL>/?navette_login=<token>`, single use, valid 60 s. Errors: ADMIN_LOGIN_UNAVAILABLE, ADMIN_LOGIN_FAILED. */
+  loginUrl(site: Site, opts: { user?: string }): Promise<AdminLoginUrl>;
+  /** The site's administrators, lowest ID first. Errors: ADMIN_LOGIN_UNAVAILABLE. */
+  users(site: Site, opts: { signal?: AbortSignal }): Promise<AdminUser[]>;
+}
+
 export interface Backends {
   kind: BackendKind;
   runtime: RuntimeBackend;
@@ -347,4 +361,6 @@ export interface Backends {
   ftp?: FtpBackend;
   /** Absent (tests): Delete Site reports DELETE_UNAVAILABLE (Remove from Navette still works); nothing is called. */
   deleteSite?: DeleteSiteBackend;
+  /** Absent (tests): WP Admin opens /wp-admin/ (a note says why) and Log In As… reports ADMIN_LOGIN_UNAVAILABLE. */
+  adminLogin?: AdminLoginBackend;
 }
