@@ -3,26 +3,14 @@
  * a fake SftpSession writing into that docroot. No database: DB actions fail with DB_CONNECT_FAILED,
  * which is enough to exercise signing, expiry, replay protection, wp-config parsing and cleanup.
  */
-import { spawn, spawnSync } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rename, rm, stat, unlink, writeFile, chmod, lstat } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { SftpSession } from '../../src/index.js';
+import { PHP_BIN, startPhpServer, stopPhpServer } from './php-server.js';
+import type { PhpServerHandle } from './php-server.js';
 
-export const PHP_BIN = ['/opt/homebrew/bin/php', '/usr/local/bin/php', '/usr/bin/php'].find((p) => spawnSync(p, ['-v']).status === 0);
-
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      srv.close(() => resolve(typeof addr === 'object' && addr ? addr.port : 0));
-    });
-  });
-}
+export { PHP_BIN };
 
 export interface PhpHost {
   docroot: string;
@@ -57,20 +45,14 @@ export async function startPhpHost(): Promise<PhpHost> {
   await mkdir(docroot);
   await writeFile(path.join(docroot, 'wp-config.php'), WP_CONFIG);
   await writeFile(path.join(docroot, 'index.php'), '<?php echo "home";');
-  const port = await freePort();
-  const child: ChildProcess = spawn(PHP_BIN, ['-S', `127.0.0.1:${port}`, '-t', docroot], {
-    stdio: 'ignore',
-    env: { ...process.env, NAVETTE_TEST_DB_NAME: 'navette_test' },
-  });
-  const url = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 100; i++) {
-    try {
-      await fetch(`${url}/index.php`);
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 50));
-    }
+  let server: PhpServerHandle;
+  try {
+    server = await startPhpServer([], ['-t', docroot], { ...process.env, NAVETTE_TEST_DB_NAME: 'navette_test' });
+  } catch (err) {
+    await rm(base, { recursive: true, force: true });
+    throw err;
   }
+  const url = server.url;
   const remoteRoot = '/public_html';
   const local = (p: string): string => {
     if (p !== remoteRoot && !p.startsWith(`${remoteRoot}/`)) throw new Error(`outside the fake root: ${p}`);
@@ -93,7 +75,7 @@ export async function startPhpHost(): Promise<PhpHost> {
     url,
     remoteRoot,
     async stop() {
-      child.kill('SIGTERM');
+      await stopPhpServer(server);
       await rm(base, { recursive: true, force: true });
     },
     async extraFiles() {

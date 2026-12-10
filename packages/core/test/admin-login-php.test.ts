@@ -5,12 +5,10 @@
  * wp-includes/plugin.php does. Tokens are minted by the real adminLoginUrl into a scratch site's .ddev.
  * Skipped without a php binary (the e2e test runs the real thing in DDEV).
  */
-import { spawn, spawnSync } from 'node:child_process';
-import type { ChildProcess } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -26,7 +24,8 @@ import {
   writeProjectFiles,
 } from '../src/index.js';
 import type { RuntimeSiteStatus, Site, WpDbSettings } from '../src/index.js';
-import { PHP_BIN } from './helpers/php-bridge-host.js';
+import { PHP_BIN, startPhpServer, stopPhpServer } from './helpers/php-server.js';
+import type { PhpServerHandle } from './helpers/php-server.js';
 
 const DB: WpDbSettings = { dbName: 'local', dbUser: 'root', dbPassword: "pa'ss\\word", source: 'wp-config', warnings: [] };
 
@@ -70,38 +69,9 @@ foreach ($init as $callbacks) { foreach ($callbacks as $cb) { call_user_func($cb
 echo 'home page, init hooks: ' . count($init);
 `;
 
-async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      srv.close(() => resolve(typeof addr === 'object' && addr ? addr.port : 0));
-    });
-  });
-}
-
-interface Server {
-  url: string;
-  stop(): void;
-}
-
-async function startServer(docroot: string, prepend: string, env: Record<string, string>): Promise<Server> {
-  const port = await freePort();
-  const child: ChildProcess = spawn(PHP_BIN!, ['-d', `auto_prepend_file=${prepend}`, '-S', `127.0.0.1:${port}`, '-t', docroot], {
-    stdio: 'ignore',
-    env: { PATH: process.env.PATH ?? '', PHP_CLI_SERVER_WORKERS: '6', ...env },
-  });
-  const url = `http://127.0.0.1:${port}`;
-  for (let i = 0; i < 100; i++) {
-    try {
-      await fetch(`${url}/index.php`);
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 50));
-    }
-  }
-  return { url, stop: () => child.kill('SIGTERM') };
+/** `PHP_CLI_SERVER_WORKERS` forks several workers sharing this process's group (the main T116/12 leak). */
+async function startServer(docroot: string, prepend: string, env: Record<string, string>): Promise<PhpServerHandle> {
+  return startPhpServer(['-d', `auto_prepend_file=${prepend}`], ['-t', docroot], { PHP_CLI_SERVER_WORKERS: '6', ...env });
 }
 
 interface RawAnswer {
@@ -161,7 +131,7 @@ describe.skipIf(!PHP_BIN)('generated login hook (local php -S)', () => {
   let site: Site;
   let dir: string;
   let prependFile: string;
-  let server: Server;
+  let server: PhpServerHandle;
 
   beforeAll(async () => {
     base = await mkdtemp(path.join(tmpdir(), 'navette-login-php-'));
@@ -189,7 +159,7 @@ describe.skipIf(!PHP_BIN)('generated login hook (local php -S)', () => {
   });
 
   afterAll(async () => {
-    server?.stop();
+    if (server) await stopPhpServer(server);
     await rm(base, { recursive: true, force: true });
   });
 
@@ -348,7 +318,7 @@ describe.skipIf(!PHP_BIN)('generated login hook (local php -S)', () => {
       expect(await r.text()).toBe('home page, init hooks: 0');
       expect(await tokenFiles()).toEqual([`${sha256(token)}.json`]);
     } finally {
-      plain.stop();
+      await stopPhpServer(plain);
     }
   });
 });
