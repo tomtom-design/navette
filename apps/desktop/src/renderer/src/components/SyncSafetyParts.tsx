@@ -1,16 +1,20 @@
 /*
  * Sync safety outcomes (T81, shared/sync-safety.ts): the names a sync refused because this Mac's disk would
- * merge them (SYNC_NAME_COLLISION), the file a backup could not read (SYNC_BACKUP_FAILED), the changes a sync
- * skipped because they were not what the preview showed (Activity and Recent Syncs), and the preview's callout
- * when the server listed a source folder as empty (local files would be deleted).
+ * merge them (SYNC_NAME_COLLISION; T123: in full, with Keep the Newest of Each and Skip a Folder… in the sync sheet,
+ * and a keep-newest preview's kept and left-out files), the file a backup could not read (SYNC_BACKUP_FAILED), the
+ * changes a sync skipped because they were not what the preview showed, or left out as another spelling of a kept
+ * name (Activity and Recent Syncs), and the preview's callout when the server listed a source folder as empty (local
+ * files would be deleted).
  */
+import type { NameCollisionGroup } from '@navette/core';
 import { AlertOctagon, AlertTriangle, ChevronDown, ChevronRight } from 'lucide-react';
 import { useState } from 'react';
-import { collisionGroupView, SKIPPED_SHOWN, skippedList } from '../../../shared/sync-safety';
-import type { ListedEmptyView, SkippedGroup, SkippedItem } from '../../../shared/sync-safety';
+import { collisionGroupView, keptCollisionsView, SKIPPED_SHOWN, skippedList } from '../../../shared/sync-safety';
+import type { ListedEmptyView, SkippedGroup, SkippedItem, SkipOption } from '../../../shared/sync-safety';
 import type { SyncProblem } from '../../../shared/sync-view';
+import { api, errorMessage } from '../lib/api';
 import { count } from '../lib/format';
-import { cx } from './ui';
+import { Button, cx } from './ui';
 
 /** Groups of colliding names shown before "and N more". */
 const COLLISIONS_SHOWN = 6;
@@ -33,7 +37,13 @@ export function SyncProblemDetails({ problem }: { problem: SyncProblem }) {
   return null;
 }
 
-/** SYNC_NAME_COLLISION: each group on its line, its folder dimmed and the names in bold ("Logo.png / logo.png"). */
+/** The note of a group whose names look the same (their accents are encoded two ways). */
+const ENCODING_ONLY = 'same letters, accents encoded differently';
+
+/**
+ * SYNC_NAME_COLLISION: each group on its line, its folder dimmed and the names in bold ("Logo.png / logo.png"). A long
+ * line wraps (T123): never cut, so the part that differs stays visible.
+ */
 export function NameCollisionList({ groups }: { groups: string[][] }) {
   const [all, setAll] = useState(false);
   const shown = all ? groups : groups.slice(0, COLLISIONS_SHOWN);
@@ -43,9 +53,16 @@ export function NameCollisionList({ groups }: { groups: string[][] }) {
         {shown.map((g) => {
           const v = collisionGroupView(g);
           return (
-            <div key={g.join('\0')} className="selectable truncate py-[1px] font-mono text-[11.5px] leading-[18px]" title={g.join('\n')} data-collision>
+            <div
+              key={g.join('\0')}
+              className="selectable py-[1px] font-mono text-[11.5px] leading-[17px] [overflow-wrap:anywhere]"
+              title={g.join('\n')}
+              data-collision
+              {...(v.encodingOnly ? { 'data-encoding-only': '' } : {})}
+            >
               {v.folder && <span className="text-fg-2">{v.folder}</span>}
               <span className="font-semibold text-fg">{v.text}</span>
+              {v.encodingOnly && <span className="ml-1.5 font-sans text-[11px] text-fg-2">({ENCODING_ONLY})</span>}
             </div>
           );
         })}
@@ -55,6 +72,195 @@ export function NameCollisionList({ groups }: { groups: string[][] }) {
           and {count(groups.length - shown.length)} more
         </button>
       )}
+    </div>
+  );
+}
+
+/**
+ * The sync sheet's ways out of SYNC_NAME_COLLISION (T123), under the list: Keep the Newest of Each (a pull of files
+ * only: `onKeepNewest` previews again with collisions keep-newest) and Skip a Folder…, which lists the folders holding
+ * groups of files and the colliding folders themselves (shared/sync-safety.ts skipOptions) and adds the chosen one to
+ * the site's ignore list (`onSkipped`: the sheet previews again). Nothing on the server changes either way. The options
+ * come from core's details (the error's or the plan's), never typed.
+ */
+export function NameCollisionActions({
+  siteId,
+  options,
+  resolvable,
+  disabled,
+  onKeepNewest,
+  onSkipped,
+  className,
+}: {
+  siteId: string;
+  options: readonly SkipOption[];
+  /** Offer Keep the Newest of Each. */
+  resolvable: boolean;
+  disabled?: boolean;
+  onKeepNewest?: () => void;
+  onSkipped: () => void;
+  className?: string;
+}) {
+  const [choosing, setChoosing] = useState(false);
+  if (!(resolvable && onKeepNewest) && options.length === 0) return null;
+  return (
+    <div className={cx('mt-2', className)} data-collision-actions>
+      <div className="flex flex-wrap items-center gap-2">
+        {resolvable && onKeepNewest && (
+          <Button
+            size="sm"
+            disabled={disabled}
+            onClick={onKeepNewest}
+            title="Preview again: the newest file of each set is pulled, the others are left out and listed. Nothing on the server changes."
+            data-keep-newest
+          >
+            Keep the Newest of Each
+          </Button>
+        )}
+        {options.length > 0 && (
+          <Button
+            size="sm"
+            disabled={disabled}
+            aria-expanded={choosing}
+            onClick={() => setChoosing(!choosing)}
+            title="Choose a folder that every pull and push of this site leaves out"
+            data-skip-folder
+          >
+            Skip a Folder…
+          </Button>
+        )}
+      </div>
+      {choosing && (
+        <SkipFolderChooser
+          siteId={siteId}
+          options={options}
+          disabled={disabled}
+          onCancel={() => setChoosing(false)}
+          onSkipped={() => {
+            setChoosing(false);
+            onSkipped();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/** Skip a Folder…: one of the options (by path), then "Always Skip This Folder for This Site". */
+function SkipFolderChooser({
+  siteId,
+  options,
+  disabled,
+  onCancel,
+  onSkipped,
+}: {
+  siteId: string;
+  options: readonly SkipOption[];
+  disabled?: boolean | undefined;
+  onCancel: () => void;
+  onSkipped: () => void;
+}) {
+  const [picked, setPicked] = useState<SkipOption>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const save = async () => {
+    if (!picked || saving) return;
+    setSaving(true);
+    setError(undefined);
+    let added = 0;
+    try {
+      // Relative paths only: main checks each is inside the site, core writes the line.
+      for (const rule of picked.rules) {
+        await api.sync.ignoreAdd(siteId, rule);
+        added += 1;
+      }
+    } catch (err) {
+      setError(errorMessage(err));
+      setSaving(false);
+      // Part of a colliding folder's names were added: the list changed, so the sheet previews again.
+      if (added > 0) onSkipped();
+      return;
+    }
+    setSaving(false);
+    onSkipped();
+  };
+  return (
+    <div className="mt-2 rounded-[6px] bg-card/70 px-2.5 py-2 shadow-[var(--card-shadow)]" data-skip-folder-chooser>
+      <div className="text-[12px] font-semibold text-fg">Skip a folder for this site</div>
+      <div className="mt-0.5 text-[11.5px] leading-snug text-fg-2">
+        Navette adds it to this site’s ignore list (.navette-ignore in the site folder): every pull and push leaves it out until you remove it. Nothing on the
+        server changes.
+      </div>
+      <div role="radiogroup" aria-label="Folder to skip" className="scroll-thin mt-1.5 max-h-[168px] overflow-y-auto">
+        {options.map((o) => (
+          <label key={o.label} className="flex cursor-default items-start gap-2 rounded-[5px] px-1 py-[3px] hover:bg-fill" data-skip-folder-option={o.label}>
+            <input
+              type="radio"
+              name={`skip-folder-${siteId}`}
+              checked={picked === o}
+              disabled={disabled || saving}
+              onChange={() => setPicked(o)}
+              className="mt-[2px] size-3.5 shrink-0 accent-[var(--accent)]"
+            />
+            <span className="selectable min-w-0 flex-1 font-mono text-[11.5px] leading-[17px] text-fg [overflow-wrap:anywhere]">{o.label}</span>
+            <span className="shrink-0 text-[11px] leading-[17px] text-fg-2">{o.note}</span>
+          </label>
+        ))}
+      </div>
+      {error && (
+        <div className="selectable mt-1 text-[11.5px] break-words text-red" role="alert" data-skip-folder-error>
+          {error}
+        </div>
+      )}
+      <div className="mt-2 flex items-center justify-end gap-2">
+        <Button size="sm" onClick={onCancel} disabled={saving}>
+          Cancel
+        </Button>
+        <Button size="sm" variant="primary" disabled={!picked || disabled} loading={saving} onClick={() => void save()} data-skip-folder-save>
+          Always Skip This Folder for This Site
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** Groups a keep-newest preview lists before "Show all". */
+const KEPT_SHOWN = 6;
+
+/**
+ * A keep-newest preview's groups (T123): per set, its folder, the file kept and the ones left out, in full (long names
+ * wrap, never cut). A set whose names look the same says its accents are encoded differently.
+ */
+export function KeptCollisionList({ groups }: { groups: readonly NameCollisionGroup[] }) {
+  const views = keptCollisionsView(groups);
+  const [all, setAll] = useState(false);
+  const shown = all ? views : views.slice(0, KEPT_SHOWN);
+  return (
+    <div className="py-1" data-kept-collisions={views.length}>
+      {shown.map((v) => (
+        <div key={v.paths.join('\0')} className="border-t border-sep px-3.5 py-1.5 first:border-t-0" data-collision-group>
+          {v.folder && <div className="selectable mb-0.5 font-mono text-[11px] leading-[16px] text-fg-2 [overflow-wrap:anywhere]">{v.folder}</div>}
+          <KeptRow label="Kept" name={v.kept} kept />
+          {v.leftOut.map((name) => (
+            <KeptRow key={name} label="Left out" name={name} />
+          ))}
+          {v.encodingOnly && <div className="mt-0.5 pl-[62px] text-[11px] text-fg-2">Same letters: only the accents are encoded differently.</div>}
+        </div>
+      ))}
+      {views.length > shown.length && (
+        <button type="button" className="mx-3.5 h-[22px] text-[12px] text-accent hover:underline" onClick={() => setAll(true)}>
+          Show all {count(views.length)}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function KeptRow({ label, name, kept }: { label: string; name: string; kept?: boolean }) {
+  return (
+    <div className="flex min-w-0 items-start gap-2" {...(kept ? { 'data-collision-kept': name } : { 'data-collision-left-out': name })}>
+      <span className={cx('w-[54px] shrink-0 text-[11px] leading-[17px] font-medium', kept ? 'text-green' : 'text-fg-2')}>{label}</span>
+      <span className={cx('selectable min-w-0 flex-1 font-mono text-[11.5px] leading-[17px] [overflow-wrap:anywhere]', kept ? 'font-semibold text-fg' : 'text-fg-2')}>{name}</span>
     </div>
   );
 }
@@ -124,6 +330,7 @@ function SkippedGroupRow({ group, variant }: { group: SkippedGroup; variant: 'bo
 
 /** One skipped change: what it would have done, then its path (in a narrow column the folder gives way, never the name). */
 function SkippedRow({ item }: { item: SkippedItem }) {
+  if (item.kept !== undefined) return <LeftOutRow item={item as SkippedItem & { kept: string }} />;
   const meta = ACTION_LABEL[item.action ?? 'add'];
   const cut = item.path.replace(/\/+$/, '').lastIndexOf('/') + 1;
   return (
@@ -132,6 +339,30 @@ function SkippedRow({ item }: { item: SkippedItem }) {
       <span className="selectable flex min-w-0 flex-1 font-mono text-[11.5px]" title={item.path} data-skipped-path>
         {cut > 0 && <span className="min-w-0 truncate text-fg-2">{item.path.slice(0, cut)}</span>}
         <span className="max-w-full shrink-0 truncate text-fg">{item.path.slice(cut)}</span>
+      </span>
+    </div>
+  );
+}
+
+/**
+ * A file a keep-newest pull left out (T123): its path in full (it wraps, so the name that differs stays visible), then
+ * the file kept in its place (its name when in the same folder).
+ */
+function LeftOutRow({ item }: { item: SkippedItem & { kept: string } }) {
+  const cut = item.path.lastIndexOf('/') + 1;
+  const folder = item.path.slice(0, cut);
+  const kept = folder && item.kept.startsWith(folder) ? item.kept.slice(folder.length) : item.kept;
+  return (
+    <div className="flex min-w-0 items-start gap-2 py-[2px]" data-skipped-left-out>
+      <span className="w-[52px] shrink-0 text-[11px] leading-[17px] font-medium text-fg-2">Left out</span>
+      <span className="min-w-0 flex-1">
+        <span className="selectable block font-mono text-[11.5px] leading-[17px] [overflow-wrap:anywhere]" title={item.path} data-skipped-path>
+          {folder && <span className="text-fg-2">{folder}</span>}
+          <span className="text-fg">{item.path.slice(cut)}</span>
+        </span>
+        <span className="block text-[11px] leading-[15px] text-fg-2" data-skipped-kept={item.kept}>
+          Kept instead: <span className="selectable font-mono text-fg [overflow-wrap:anywhere]">{kept}</span>
+        </span>
       </span>
     </div>
   );

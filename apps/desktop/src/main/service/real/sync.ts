@@ -5,7 +5,7 @@
  * the table picker, the preview and the execution of the same site + environment. Sessions are
  * closed after execute, when a preview is discarded, when idle, and on quit.
  */
-import { NavetteError, pendingBridgeLeftovers, readSyncHistory, SyncSession } from '@navette/core';
+import { addNavetteIgnorePath, NavetteError, pendingBridgeLeftovers, readNavetteIgnore, readSyncHistory, removeNavetteIgnorePath, SyncSession } from '@navette/core';
 import type {
   DbTableInfo,
   Environment,
@@ -21,6 +21,7 @@ import type {
   SyncRequest,
   SyncResult,
 } from '@navette/core';
+import type { IgnoreEntryView } from '../../../shared/ignore-list.js';
 import type { SyncBackend, SyncPlanInput, SyncTablesInput, WpeApiHandle } from '../backends.js';
 
 /** The part of SyncSession this backend uses (a fake in tests). */
@@ -153,6 +154,21 @@ export class CoreSyncBackend implements SyncBackend {
   async bridgeLeftovers(env: Environment): Promise<Array<{ path: string; recordedAt: string }>> {
     if (env.host.type !== 'sftp' && env.host.type !== 'ftp') return [];
     return pendingBridgeLeftovers(env.host, { dataDir: this.opts.dataDir });
+  }
+
+  /** T123: core's `.navette-ignore` of the site's local docroot (no absolute path in the answer). */
+  async ignoreList(site: Site): Promise<{ exists: boolean; entries: IgnoreEntryView[] }> {
+    const { exists, entries } = await readNavetteIgnore(site);
+    return { exists, entries: entries.map((e) => ({ line: e.line, text: e.text, ...(e.path !== undefined ? { path: e.path } : {}) })) };
+  }
+
+  /** T123: core writes the anchored line atomically (comments and other lines kept). */
+  ignoreAdd(site: Site, relPath: string): Promise<{ added: boolean; line: string }> {
+    return addNavetteIgnorePath(site, relPath);
+  }
+
+  ignoreRemove(site: Site, relPath: string): Promise<{ removed: boolean }> {
+    return removeNavetteIgnorePath(site, relPath);
   }
 
   async dispose(): Promise<void> {

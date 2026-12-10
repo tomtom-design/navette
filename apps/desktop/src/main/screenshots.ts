@@ -75,6 +75,10 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   // T118 (engine T116): the SFTP staging's folder holds production's WordPress; a database push's ssh link drops mid-import.
   'sync-delete-mismatch': { NAVETTE_DEMO_SYNC_HOME: 'other-site' },
   'sync-import-interrupted': { NAVETTE_DEMO_SYNC: 'import-interrupted' },
+  // T123: names this Mac's disk would merge, Keep the Newest of Each, Skip a Folder… and the site's ignore list.
+  'sync-name-collision-actions': { NAVETTE_DEMO_SYNC: 'name-collision' },
+  'sync-keep-newest': { NAVETTE_DEMO_SYNC: 'name-collision' },
+  'sync-ignore-list': { NAVETTE_DEMO_SYNC: 'name-collision' },
 };
 
 /**

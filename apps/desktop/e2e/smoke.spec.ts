@@ -781,7 +781,7 @@ test('sync preview: a www alias offers “Use https://www.…” (Public URL and
   expect(await storedEnv()).toBeUndefined();
 });
 
-test('sync preview: names this Mac would merge refuse it, each group listed in monospace, nothing changed (demo, T81)', async ({ page, navette }) => {
+test('sync preview: names this Mac would merge refuse it, each group in full in monospace, nothing changed (demo, T81, T123)', async ({ page, navette }) => {
   await ensureRuntime(page, 'running');
   const scenario = (mode: string | undefined) =>
     navette.app.evaluate((_electron, m) => {
@@ -790,25 +790,28 @@ test('sync preview: names this Mac would merge refuse it, each group listed in m
     }, mode);
   const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
   try {
-    // The staging server has names that differ only by case (demo switch, read by main on each preview).
+    // The staging server has names that differ only by case or accent (demo switch, read by main on each preview).
     await scenario('name-collision');
     await toolbar(page, 'Pull').click();
     await sheet.getByRole('button', { name: /^Staging/ }).click();
     await sheet.getByRole('button', { name: 'Preview Pull' }).click();
     const problem = sheet.getByRole('alert').filter({ hasText: 'Some names would overwrite each other on this Mac' });
     await expect(problem).toBeVisible();
+    // The cause in one sentence; nothing on the server changes.
     await expect(problem).toContainText(
-      'This Mac’s disk ignores upper/lower case and accents, so these names would overwrite each other. Nothing was changed: rename one of each pair on the server (or locally), then preview again.',
+      'These names differ only by upper/lower case or accents, and this Mac’s disk stores each set as one file. Nothing was changed. Keep the newest of each, or skip their folder for this site: either way, nothing on the server changes.',
     );
-    // Each group on its line (its folder, then the names), in monospace; core's longer message is not repeated.
+    // Each group on its line (its folder, then the names, never cut), in monospace; core's longer message is not repeated.
     const groups = problem.locator('[data-collision]');
     await expect(groups).toHaveCount(3);
     await expect(groups.nth(0)).toHaveText('wp-content/uploads/2025/03/Logo.png / logo.png');
-    await expect(groups.nth(1)).toHaveText('wp-content/uploads/2025/03/Team-Photo.JPG / team-photo.jpg');
-    await expect(groups.nth(2)).toHaveText('wp-content/themes/atelier-nord/Fonts / fonts');
+    await expect(groups.nth(1)).toHaveText('wp-content/uploads/gravity_forms/1-5f2c9a/2025/03/CV.pdf / cv.pdf');
+    await expect(groups.nth(2)).toContainText('(same letters, accents encoded differently)');
     await expect(groups.nth(0)).toHaveCSS('font-family', /mono/i);
     await expect(problem.getByText(/set\(s\) of names/)).toHaveCount(0);
-    // Back on the options, nothing to run: Preview again once the names are fixed.
+    await expect(problem.getByRole('button', { name: 'Keep the Newest of Each' })).toBeEnabled();
+    await expect(problem.getByRole('button', { name: 'Skip a Folder…' })).toBeEnabled();
+    // Back on the options, nothing to run.
     await expect(sheet.getByRole('button', { name: 'Preview Pull' })).toBeEnabled();
     await expect(sheet.getByRole('button', { name: 'Pull from Staging' })).toHaveCount(0);
   } finally {
@@ -818,6 +821,96 @@ test('sync preview: names this Mac would merge refuse it, each group listed in m
   await sheet.getByRole('button', { name: 'Preview Pull' }).click();
   await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
   await expect(sheet.getByRole('alert').filter({ hasText: 'Some names would overwrite each other' })).toHaveCount(0);
+  await resetUi(page);
+});
+
+test('name collisions: Keep the Newest of Each lists kept and left out, the run reports them; Skip a Folder… and the site’s ignore list (demo, T123)', async ({ page, navette }) => {
+  await ensureRuntime(page, 'running');
+  const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
+  const scenario = (mode: string | undefined) =>
+    navette.app.evaluate((_electron, m) => {
+      if (m === undefined) delete process.env.NAVETTE_DEMO_SYNC;
+      else process.env.NAVETTE_DEMO_SYNC = m;
+    }, mode);
+  const GF = 'wp-content/uploads/gravity_forms/1-5f2c9a/2025/03';
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  const problem = sheet.getByRole('alert').filter({ hasText: 'Some names would overwrite each other on this Mac' });
+  const previewStaging = async () => {
+    await toolbar(page, 'Pull').click();
+    await sheet.getByRole('button', { name: /^Staging/ }).click();
+    await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+    await expect(problem).toBeVisible();
+  };
+  try {
+    await scenario('name-collision');
+
+    // Keep the Newest of Each: the preview lists, per set, the file kept and the ones left out, in full.
+    await previewStaging();
+    await problem.getByRole('button', { name: 'Keep the Newest of Each' }).click();
+    const kept = sheet.locator('[data-kept-collisions]');
+    await expect(kept).toBeVisible();
+    await expect(kept.locator('[data-collision-group]')).toHaveCount(3);
+    await expect(kept.locator('[data-collision-group]').nth(0)).toContainText('wp-content/uploads/2025/03/');
+    for (const [i, name] of ['logo.png', 'CV.pdf', 'Lettre-pr\u00e9sentation.pdf'].entries()) {
+      await expect(kept.locator('[data-collision-kept]').nth(i)).toHaveAttribute('data-collision-kept', name);
+    }
+    await expect(kept.locator('[data-collision-left-out]').nth(1)).toHaveText('Left outcv.pdf');
+    await expect(kept.locator('[data-collision-left-out="cv.pdf"]')).toHaveCount(1);
+    await expect(sheet.locator('[data-keep-newest-note]')).toContainText('Nothing on the server changes.');
+    // "Left out …" lines are in that section, not in the warnings.
+    await expect(sheet.getByText(/^Left out .+ on this Mac, which is newer$/)).toHaveCount(0);
+
+    // The run: the left-out files in Recent Syncs, each with the file kept instead.
+    await sheet.getByRole('button', { name: 'Pull from Staging' }).click();
+    await expect(sheet).toBeHidden();
+    const leftOut = main(page).locator('[data-recent-syncs] [data-skipped-group="name-collision"]').first();
+    await expect(leftOut).toContainText('3 files left out (same name as a kept file on this Mac)', { timeout: 30_000 });
+    await leftOut.getByRole('button').first().click();
+    await expect(leftOut.locator('[data-skipped-left-out]')).toHaveCount(3);
+    await expect(leftOut.locator(`[data-skipped-kept="${GF}/CV.pdf"]`)).toContainText('Kept instead: CV.pdf');
+
+    // Skip a Folder…: the Gravity Forms folder goes to the site's ignore list; the preview runs again without its sets.
+    await previewStaging();
+    await problem.getByRole('button', { name: 'Skip a Folder…' }).click();
+    const chooser = sheet.locator('[data-skip-folder-chooser]');
+    await expect(chooser.locator('[data-skip-folder-option]')).toHaveCount(7);
+    await expect(chooser.locator('[data-skip-folder-option="wp-content"]')).toHaveCount(0);
+    await chooser.getByRole('radio', { name: /^wp-content\/uploads\/gravity_forms\/ / }).check();
+    await chooser.getByRole('button', { name: 'Always Skip This Folder for This Site' }).click();
+    await expect(chooser).toBeHidden();
+    await expect(problem.locator('[data-collision]')).toHaveCount(1);
+    await expect(problem.locator('[data-collision]')).toHaveText('wp-content/uploads/2025/03/Logo.png / logo.png');
+    expect(await bridge(page, 'sync.ignoreList', [siteId])).toEqual({
+      exists: true,
+      entries: [{ line: 1, text: '/wp-content/uploads/gravity_forms/', path: 'wp-content/uploads/gravity_forms/' }],
+    });
+
+    // The ignore list under "Always excluded": add a path (a wildcard is refused in plain words), remove it again.
+    await problem.getByRole('button', { name: 'Keep the Newest of Each' }).click();
+    await expect(sheet.locator('[data-kept-collisions] [data-collision-group]')).toHaveCount(1);
+    const list = sheet.locator('[data-ignore-list]');
+    await expect(list).toContainText('Skipped for this site: wp-content/uploads/gravity_forms/');
+    await list.getByRole('button', { name: /^Skipped for this site/ }).click();
+    const field = list.getByRole('textbox', { name: 'Path to skip' });
+    await field.fill('*.log');
+    await list.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(list.locator('[data-ignore-error]')).toContainText('Wildcards (* ? [ \\) can’t be added here');
+    await field.fill('wp-content/cache/');
+    await list.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(list.locator('[data-ignore-entry]')).toHaveCount(2);
+    await expect(list.locator('[data-ignore-entry="wp-content/cache/"]')).toContainText('wp-content/cache/');
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+    await list.getByRole('button', { name: 'Remove wp-content/cache/' }).click();
+    await expect(list.locator('[data-ignore-entry]')).toHaveCount(1);
+    await expect(list.locator('[data-ignore-entry="wp-content/uploads/gravity_forms/"]')).toHaveCount(1);
+    // Removing the folder brings its sets back in the (still keep-newest) preview.
+    await list.getByRole('button', { name: 'Remove wp-content/uploads/gravity_forms/' }).click();
+    await expect(sheet.locator('[data-kept-collisions] [data-collision-group]')).toHaveCount(3);
+    await expect(sheet.locator('[data-ignore-list]')).toContainText('Skipped for this site: nothing yet');
+  } finally {
+    await scenario(undefined);
+    for (const p of ['wp-content/uploads/gravity_forms/', 'wp-content/cache/']) await bridge(page, 'sync.ignoreRemove', [siteId, p]).catch(() => undefined);
+  }
   await resetUi(page);
 });
 

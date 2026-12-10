@@ -8,6 +8,7 @@ import {
   confirmationPhrase,
   defaultDataDir,
   ftpEndpointLabel,
+  gitignoreLineToRule,
   HttpUrlSchema,
   isEnvironmentProtected,
   isPathInside,
@@ -28,11 +29,13 @@ import {
 } from '@navette/core';
 import type {
   BridgeSiteCheck,
+  CollisionFolder,
   DbTableInfo,
   Environment,
   FileChange,
   FilePlan,
   JobContext,
+  NameCollisionGroup,
   RuntimeSiteStatus,
   Site,
   SiteRegistry,
@@ -44,6 +47,8 @@ import type {
   SyncPlan,
   SyncResult,
 } from '@navette/core';
+import { ignorePathProblem, NAVETTE_IGNORE_FILE } from '../../../shared/ignore-list.js';
+import type { IgnoreEntryView } from '../../../shared/ignore-list.js';
 import { redactedBridgePath } from '../../../shared/sync-view.js';
 import type { SyncBackend, SyncPlanInput } from '../backends.js';
 import { demoFileChanges, demoTables, int, rng } from './fixtures.js';
@@ -65,8 +70,16 @@ export const DEMO_SYNC_HOME_ENV = 'NAVETTE_DEMO_SYNC_HOME';
 /**
  * NAVETTE_DEMO_SYNC (read on each preview and run): core's sync safety outcomes (engine T62, shown by T81), with
  * fictional names and core's wording:
- *  - `name-collision`: the file comparison refuses names this Mac's disk stores as one file (SYNC_NAME_COLLISION,
- *    details `{ paths: string[][] }`), before anything is changed;
+ *  - `name-collision`: the file comparison finds names this Mac's disk stores as one file (engine T122, shown by
+ *    T123): a refusal (SYNC_NAME_COLLISION, details `{ paths, groups, folders, resolvable }`, core's wording) before
+ *    anything is changed, unless a pull asks `files.collisions: 'keep-newest'`: then each group keeps its newest file,
+ *    the others are left out (plan `files.nameCollisions` and `files.skipped`, "Left out …" warnings; the run's
+ *    `skipped`, reason `name-collision`). Fictional uploads (Logo.png / logo.png, a Gravity Forms folder's CV.pdf /
+ *    cv.pdf and a name whose accent is encoded two ways) are files; a Themes-only preview finds a folder pair
+ *    (Fonts / fonts) that keep-newest can't resolve, and a push always refuses. Each group carries core's `kind`, and
+ *    `folders` come from groups of files only, never a top-level folder (engine T126). Groups under a path of the
+ *    site's ignore list (the demo keeps it in memory: ignoreList / ignoreAdd / ignoreRemove) are not found; on an
+ *    SFTP/FTP pull, a group's other spellings of an ignored name are left out too, one WARN each (engine T126);
  *  - `backup-failed`: the run stops in "Back up destination" on a file it cannot read (SYNC_BACKUP_FAILED, details
  *    `{ path }`), before anything is written;
  *  - `skipped`: the run skips changes that were not what the preview showed (core's "Skipped …" result and
@@ -176,6 +189,8 @@ export class DemoSync implements SyncBackend {
   private readonly env: NodeJS.ProcessEnv;
   /** Servers (bridgeEndpointKey) whose leftover DB bridges a preview deleted (NAVETTE_DEMO_SYNC=bridge-leftovers), until reset. */
   private readonly cleanedBridges = new Set<string>();
+  /** T123: each site's `.navette-ignore` lines, in memory (never a file), until reset. */
+  private readonly ignored = new Map<string, string[]>();
 
   constructor(opts: DemoSyncOptions = {}) {
     this.speed = opts.speed ?? 1;
@@ -209,9 +224,38 @@ export class DemoSync implements SyncBackend {
     return Promise.resolve(demoLeftoverBridges(env, this.now()));
   }
 
-  /** Screenshot mode's reset before each theme pass: the leftover bridges are back. */
+  /** Screenshot mode's reset before each theme pass: the leftover bridges are back, the ignore lists empty. */
   reset(): void {
     this.cleanedBridges.clear();
+    this.ignored.clear();
+  }
+
+  /** T123: the site's ignore list, as core's readNavetteIgnore lists it (the demo's lines have no comment). */
+  ignoreList(site: Site): Promise<{ exists: boolean; entries: IgnoreEntryView[] }> {
+    const lines = this.ignored.get(site.id);
+    return Promise.resolve({ exists: lines !== undefined, entries: (lines ?? []).map((text, i) => ({ line: i + 1, text, ...pathOf(text) })) });
+  }
+
+  /** T123: core's addNavetteIgnorePath, in memory: the anchored line `/<relPath>`, de-duplicated (a folder is covered by its bare path). */
+  ignoreAdd(site: Site, relPath: string): Promise<{ added: boolean; line: string }> {
+    assertIgnorePath(relPath);
+    const line = `/${relPath}`;
+    const lines = this.ignored.get(site.id) ?? [];
+    const bare = relPath.replace(/\/$/, '');
+    if (lines.some((l) => anchoredPath(l) === relPath || (relPath.endsWith('/') && anchoredPath(l) === bare))) return Promise.resolve({ added: false, line });
+    this.ignored.set(site.id, [...lines, line]);
+    return Promise.resolve({ added: true, line });
+  }
+
+  /** T123: core's removeNavetteIgnorePath, in memory: the lines whose rule is that path, with or without the folder slash. */
+  ignoreRemove(site: Site, relPath: string): Promise<{ removed: boolean }> {
+    assertIgnorePath(relPath);
+    const bare = relPath.replace(/\/$/, '');
+    const lines = this.ignored.get(site.id);
+    const kept = (lines ?? []).filter((l) => anchoredPath(l) !== bare && anchoredPath(l) !== `${bare}/`);
+    if (!lines || kept.length === lines.length) return Promise.resolve({ removed: false });
+    this.ignored.set(site.id, kept);
+    return Promise.resolve({ removed: true });
   }
 
   async plan(input: SyncPlanInput, ctx: JobContext): Promise<SyncPlan> {
@@ -284,16 +328,37 @@ export class DemoSync implements SyncBackend {
         // T109: the listing (SFTP/FTP) or rsync's dry run (SSH) hangs past its timeout (files only over SFTP/FTP).
         if (scenario === 'step-timeout' && (!bridgedHost || !request.db)) throw demoStepTimeout('list', endpoint);
         const paths = normalizeSelectedPaths(req.paths);
-        // Core refuses before any write when names on the server would be one file here (T62).
-        if (scenario === 'name-collision') throw demoNameCollision(site, label, paths);
+        // The site's ignore list (T123, in memory): its rules in the filters, its paths left out of the comparison.
+        const ignoreLines = this.ignored.get(site.id) ?? [];
+        const ignoredPaths = ignoreLines.flatMap((l) => anchoredPath(l) ?? []);
+        const isIgnored = (p: string, dir = false) =>
+          ignoredPaths.some((ip) => (ip.endsWith('/') ? p.startsWith(ip) || (dir && `${p}/` === ip) : p === ip || p.startsWith(`${ip}/`)));
+        // An SFTP/FTP pull leaves out the other spellings of an ignored name, one WARN each (engine T126).
+        if (scenario === 'name-collision' && bridgedHost && direction === 'pull') {
+          for (const o of demoExcludedSpellings(demoCollisionCandidates(site, paths), isIgnored)) ctx.warn(excludedSpellingWarning(o.shown, o.excluded));
+        }
+        // Core refuses before any write when names on the server would be one file here (T62), unless a pull keeps
+        // the newest of each (engine T122).
+        const collisions = scenario === 'name-collision' ? demoCollisions(site, paths, isIgnored) : undefined;
+        if (collisions) {
+          const resolvable = direction === 'pull' && collisions.every((g) => g.kind === 'file');
+          if (!resolvable || req.collisions !== 'keep-newest') throw demoNameCollision(label, collisions, resolvable);
+        }
         // git-deployed envs, as core's sync/code-deploy.ts: pushes exclude the code paths, pulls warn.
         const code = demoCodeDeploy(site, env, direction, paths);
         if (code) warnings.push(...code.warnings);
         const exclude = code?.exclude ?? [];
-        const filters = buildFilterRules({ direction, ignoreFiles: [], paths, codePaths: exclude });
+        const ignoreFiles = ignoreLines.length ? [{ name: NAVETTE_IGNORE_FILE, text: `${ignoreLines.join('\n')}\n` }] : [];
+        const filters = buildFilterRules({ direction, ignoreFiles, paths, codePaths: exclude });
         const demo = demoFileChanges(site, { seed, scope: paths, direction, delete: req.delete === true });
         const scanned = demo.scanned;
-        const changes = demo.changes.filter((c) => !exclude.some((p) => c.path === p || c.path.startsWith(`${p}/`)));
+        const changes = demo.changes.filter((c) => !isIgnored(c.path) && !exclude.some((p) => c.path === p || c.path.startsWith(`${p}/`)));
+        // keep-newest: the kept files are compared as any other; the others are left out (core's "Left out …" warnings).
+        const resolved = collisions ? keepNewestOf(collisions) : undefined;
+        if (resolved) {
+          for (const c of resolved.kept) if (!changes.some((x) => x.path === c.path)) changes.push(c);
+          warnings.push(...resolved.skipped.map((x) => `Left out ${x.path}: same name as ${x.kept ?? 'another file'} on this Mac, which is newer`));
+        }
         // A remote folder listed empty: every local file under it would be deleted (core warns in the preview).
         const listedEmpty = scenario === 'listed-empty' && direction === 'pull' && req.delete === true ? demoListedEmpty(paths) : undefined;
         if (listedEmpty) {
@@ -315,13 +380,14 @@ export class DemoSync implements SyncBackend {
           paths,
           delete: req.delete === true,
           filters,
-          ignoreFiles: [],
+          ignoreFiles: ignoreFiles.map((f) => f.name),
           counts,
           bytes,
           bytesByAction,
           entries: sorted.slice(0, PLAN_MAX_ENTRIES),
           truncated: sorted.length > PLAN_MAX_ENTRIES,
           ...(code ? { codeDeployed: code.codeDeployed } : {}),
+          ...(resolved ? { nameCollisions: { groups: resolved.groups, folders: demoCollisionFolders(resolved.groups) }, skipped: resolved.skipped } : {}),
         };
       });
       if (files.counts.delete > 0) warnings.push(`${files.counts.delete} file(s) will be DELETED on ${direction === 'pull' ? 'the local site' : env.name}`);
@@ -534,6 +600,8 @@ export class DemoSync implements SyncBackend {
 
     /** Core's "Skipped …" warnings of the transfer (NAVETTE_DEMO_SYNC=skipped), and the previewed update it left out. */
     const skipped = scenario === 'skipped' && plan.files ? demoSkipped(plan, listed) : undefined;
+    /** A keep-newest pull's left-out files (T123, engine T122): logged, then in the result and the history. */
+    const leftOut = (plan.files?.skipped ?? []).filter((s) => s.reason === 'name-collision');
     if (plan.files) {
       const files = plan.files;
       const moving = listed.filter((c) => c.action !== 'delete' && c.path !== skipped?.changed?.path);
@@ -555,6 +623,8 @@ export class DemoSync implements SyncBackend {
         ctx.log('info', `sent ${fmtBytes(pull ? 48_213 : sent)}  received ${fmtBytes(pull ? sent : 51_877)}`, { stream: 'stdout' });
         // Core logs each skipped change, then one warning per reason for the result and the history.
         for (const line of skipped?.log ?? []) ctx.warn(line);
+        // Left-out names are logged only: their warnings are the plan's.
+        for (const s of leftOut) ctx.warn(`Left out ${s.path}: same name as ${s.kept ?? 'another file'} on this Mac, which is kept`);
       });
     }
 
@@ -637,8 +707,9 @@ export class DemoSync implements SyncBackend {
       historyId,
       demo: true,
     };
-    // Core's structured list (T110), from which its "Skipped …" warnings above are built.
-    if (skipped?.skipped.length) result.skipped = skipped.skipped;
+    // Core's structured list (T110), from which its "Skipped …" warnings above are built; the left-out names first.
+    const all = [...leftOut, ...(skipped?.skipped ?? [])];
+    if (all.length) result.skipped = all;
     if (plan.files) {
       const counts = { ...plan.files.counts };
       if (skipped?.changed) counts.update = Math.max(0, counts.update - 1);
@@ -671,22 +742,146 @@ function demoPathsIn(selected: readonly string[], candidates: readonly string[],
   return inside.length ? inside : fallback.map((name) => `${selected[0] ?? 'wp-content'}/${name}`);
 }
 
-/** NAVETTE_DEMO_SYNC=name-collision: core's SYNC_NAME_COLLISION (local-names.ts assertNoNameCollisions), fictional names. */
-export function demoNameCollision(site: Site, label: string, selected: readonly string[]): NavetteError {
+/** A group of the name-collision scenario: its names (UTF-8 byte order), the newest, and what each would have been. */
+export interface DemoCollision {
+  paths: string[];
+  kind: 'file' | 'dir';
+  /** The newest member (kept by keep-newest). */
+  newest: string;
+  /** What a member would have been here: an update when this Mac has the name, else an add. */
+  action: 'add' | 'update';
+  bytes: number;
+}
+
+const utf8Order = (a: string, b: string) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+const parentDir = (p: string) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+
+/** The Gravity Forms uploads folder of the scenario (fictional form id and hash). */
+const DEMO_GF = 'wp-content/uploads/gravity_forms/1-5f2c9a/2025/03';
+
+/**
+ * NAVETTE_DEMO_SYNC=name-collision (T123, engine T122): the fictional names under the selected paths that are one file
+ * on this Mac, by group, whatever the site's ignore list. Uploads hold files only (keep-newest resolves them); a
+ * Themes-only selection finds the theme's Fonts / fonts folders.
+ */
+export function demoCollisionCandidates(site: Site, selected: readonly string[]): DemoCollision[] {
   const theme = `wp-content/themes/${site.slug}`;
-  const pairs = [
-    ['wp-content/uploads/2025/03/Logo.png', 'wp-content/uploads/2025/03/logo.png'],
-    ['wp-content/uploads/2025/03/Team-Photo.JPG', 'wp-content/uploads/2025/03/team-photo.jpg'],
-    [`${theme}/Fonts`, `${theme}/fonts`],
+  const nfd = 'Lettre-pre\u0301sentation.pdf';
+  const nfc = 'Lettre-pr\u00e9sentation.pdf';
+  const all: DemoCollision[] = [
+    { paths: ['wp-content/uploads/2025/03/Logo.png', 'wp-content/uploads/2025/03/logo.png'], kind: 'file', newest: 'wp-content/uploads/2025/03/logo.png', action: 'update', bytes: 52_904 },
+    { paths: [`${DEMO_GF}/CV.pdf`, `${DEMO_GF}/cv.pdf`], kind: 'file', newest: `${DEMO_GF}/CV.pdf`, action: 'add', bytes: 184_320 },
+    { paths: [`${DEMO_GF}/${nfd}`, `${DEMO_GF}/${nfc}`], kind: 'file', newest: `${DEMO_GF}/${nfc}`, action: 'add', bytes: 96_256 },
   ];
-  const inside = pairs.filter((g) => inSelection(g[0]!, selected));
-  const paths = inside.length ? inside : [[`${selected[0] ?? 'wp-content'}/README.md`, `${selected[0] ?? 'wp-content'}/readme.md`]];
-  const listed = paths.map((g) => g.join(' / ')).join('; ');
+  const themesOnly = selected.length > 0 && selected.every((p) => p === 'wp-content/themes' || p.startsWith('wp-content/themes/'));
+  if (themesOnly) all.push({ paths: [`${theme}/Fonts`, `${theme}/fonts`], kind: 'dir', newest: `${theme}/fonts`, action: 'update', bytes: 0 });
+  let found = all.filter((g) => inSelection(g.paths[0]!, selected) && (g.kind === 'file' || themesOnly));
+  if (found.length === 0) {
+    const base = selected[0] ?? 'wp-content';
+    found = [{ paths: [`${base}/README.md`, `${base}/readme.md`], kind: 'file', newest: `${base}/readme.md`, action: 'update', bytes: 2_048 }];
+  }
+  return found.map((g) => ({ ...g, paths: [...g.paths].sort(utf8Order) })).sort((a, b) => utf8Order(a.paths[0]!, b.paths[0]!));
+}
+
+/**
+ * The groups of demoCollisionCandidates that the site's ignore list leaves whole (`ignored(path, isFolder)`): a group
+ * with an ignored name is not one any more (over SFTP/FTP its other spellings are left out too: demoExcludedSpellings);
+ * undefined when none is left.
+ */
+export function demoCollisions(site: Site, selected: readonly string[], ignored: (p: string, dir: boolean) => boolean = () => false): DemoCollision[] | undefined {
+  const groups = demoCollisionCandidates(site, selected).filter((g) => !g.paths.some((p) => ignored(p, g.kind === 'dir')));
+  return groups.length ? groups : undefined;
+}
+
+/**
+ * Core's excludedSpellings (engine T126) over the demo's groups: on an SFTP/FTP pull, each name of a group that is the
+ * same name on this Mac as an ignored one is left out too, shown with a trailing `/` for a folder, with the ignored
+ * name it folds to (the first in UTF-8 byte order); sorted by path.
+ */
+export function demoExcludedSpellings(groups: readonly DemoCollision[], ignored: (p: string, dir: boolean) => boolean): Array<{ path: string; shown: string; excluded: string }> {
+  const out: Array<{ path: string; shown: string; excluded: string }> = [];
+  for (const g of groups) {
+    const shown = (p: string) => (g.kind === 'dir' ? `${p}/` : p);
+    const dir = g.kind === 'dir';
+    const excluded = g.paths.filter((p) => ignored(p, dir)).sort(utf8Order)[0];
+    if (excluded === undefined) continue;
+    for (const p of g.paths) if (!ignored(p, dir)) out.push({ path: p, shown: shown(p), excluded: shown(excluded) });
+  }
+  return out.sort((a, b) => utf8Order(a.path, b.path));
+}
+
+/** Core's WARN for each such name (bridged-transport.ts, engine T126), word for word. */
+export function excludedSpellingWarning(shown: string, excluded: string): string {
+  return `${shown} is the same name on this Mac as the excluded ${excluded}: left out`;
+}
+
+/**
+ * Core's collisionFolders (engine T126): every folder holding a group of files (`kind: 'files'`; its parent and each
+ * ancestor), never the docroot nor a top-level folder such as wp-content, path-sorted, the shallowest 200 kept. Groups
+ * holding a folder add none: the sheet offers that folder itself.
+ */
+export function demoCollisionFolders(groups: ReadonlyArray<Pick<NameCollisionGroup, 'paths' | 'kind'>>): CollisionFolder[] {
+  const counts = new Map<string, number>();
+  for (const g of groups) {
+    if (g.kind !== 'files') continue;
+    for (let q = parentDir(g.paths[0] ?? ''); q.includes('/'); q = parentDir(q)) counts.set(q, (counts.get(q) ?? 0) + 1);
+  }
+  const depth = (p: string) => p.split('/').length;
+  return [...counts]
+    .map(([path, n]) => ({ path, groups: n }))
+    .sort((a, b) => depth(a.path) - depth(b.path) || utf8Order(a.path, b.path))
+    .slice(0, 200)
+    .sort((a, b) => utf8Order(a.path, b.path));
+}
+
+/** Core's `kind` of a demo group (local-names.ts collisionKind): the demo's groups are all files or all folders. */
+const kindOf = (c: DemoCollision): 'files' | 'folders' => (c.kind === 'file' ? 'files' : 'folders');
+
+/** keep-newest: each group keeps its newest file; the others are left out (reason `name-collision`, with the kept one). */
+function keepNewestOf(groups: readonly DemoCollision[]): { groups: NameCollisionGroup[]; kept: FileChange[]; skipped: SkippedFileChange[] } {
+  return {
+    groups: groups.map((g) => ({ paths: g.paths, kind: 'files' as const, kept: g.newest })),
+    kept: groups.map((g) => ({ path: g.newest, action: g.action, kind: 'file', bytes: g.bytes })),
+    skipped: groups.flatMap((g) => g.paths.filter((p) => p !== g.newest).map((path): SkippedFileChange => ({ path, action: g.action, kind: 'file', reason: 'name-collision', kept: g.newest }))),
+  };
+}
+
+/**
+ * NAVETTE_DEMO_SYNC=name-collision: core's SYNC_NAME_COLLISION (local-names.ts nameCollisionError), its wording and
+ * details, each group with its `kind` (engine T126) and the folders of the groups of files.
+ */
+export function demoNameCollision(label: string, collisions: readonly DemoCollision[], resolvable: boolean): NavetteError {
+  const groups = collisions.map((c) => c.paths);
+  const kinded = collisions.map((c) => ({ paths: c.paths, kind: kindOf(c) }));
+  const shown = 10;
+  const listed = groups
+    .slice(0, shown)
+    .map((g) => g.join(' / '))
+    .join('; ');
+  const fix = resolvable ? 'Keep the newest of each, or exclude the folder, then preview again' : 'Exclude the folder (or rename them on the server), then preview again';
   return new NavetteError(
     'SYNC_NAME_COLLISION',
-    `${label} has ${paths.length} set(s) of names that differ only by upper/lower case or accent encoding, which the local disk stores as one file: ${listed}. Nothing was changed: rename or exclude them, then preview again`,
-    { details: { paths } },
+    `${label} has ${groups.length} set(s) of names that differ only by case or accent: ${listed}${groups.length > shown ? '; ...' : ''}. Each set is one file on this Mac, so nothing changed on either side. ${fix}`,
+    { details: { paths: groups, groups: kinded, folders: demoCollisionFolders(kinded), resolvable } },
   );
+}
+
+/** The docroot path an ignore line excludes as an anchored literal (core's rule: no wildcard), if it is one. */
+function anchoredPath(text: string): string | undefined {
+  const rule = gitignoreLineToRule(text);
+  if (rule?.type !== 'exclude' || !rule.pattern.startsWith('/') || /[*?[\\]/.test(rule.pattern)) return undefined;
+  return rule.pattern.slice(1);
+}
+
+const pathOf = (text: string): { path?: string } => {
+  const p = anchoredPath(text);
+  return p !== undefined ? { path: p } : {};
+};
+
+/** Core's IGNORE_PATH_INVALID, with the app's plain words. */
+function assertIgnorePath(relPath: string): void {
+  const problem = ignorePathProblem(relPath);
+  if (problem) throw new NavetteError('IGNORE_PATH_INVALID', `"${relPath}" is not a path for ${NAVETTE_IGNORE_FILE}: ${problem}`, { details: { path: relPath } });
 }
 
 /** NAVETTE_DEMO_SYNC=backup-failed: core's SYNC_BACKUP_FAILED on the first file the sync would overwrite or delete. */

@@ -178,6 +178,13 @@ export const SCREENSHOT_SCENES = [
   // Activity says the database may be partly imported, core's message names the backup, the log has the heartbeats.
   'sync-delete-mismatch',
   'sync-import-interrupted',
+  // Name collisions on pull (T123, engine T122; NAVETTE_DEMO_SYNC=name-collision on Studio Pivot's SFTP server): the
+  // red panel with Keep the Newest of Each and Skip a Folder… (its chooser open, the Gravity Forms folder picked);
+  // the keep-newest preview (per set, the file kept and the ones left out, in full); then the site's ignore list
+  // (Gravity Forms skipped by the scene) open under "Always excluded" in a keep-newest preview.
+  'sync-name-collision-actions',
+  'sync-keep-newest',
+  'sync-ignore-list',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

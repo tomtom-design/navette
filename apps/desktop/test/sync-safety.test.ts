@@ -47,11 +47,12 @@ describe('SYNC_NAME_COLLISION', () => {
     expect(collisionGroupView(['a/X', 'b/x'])).toEqual({ folder: '', names: ['a/X', 'b/x'], text: 'a/X / b/x' });
   });
 
-  it('the problem: one plain sentence (this Mac ignores case and accents, nothing changed, rename one of each pair) and the groups', () => {
+  it('the problem: the cause in one sentence, nothing changed (nothing on the server either), what to do; the groups (T123 wording)', () => {
     const p = syncProblem('SYNC_NAME_COLLISION', 'sftp', { direction: 'pull', envName: 'staging', details });
+    // Core's details from before T122 (paths only): not resolvable, so skip a folder or rename on the server.
     expect(p).toEqual({
       title: 'Some names would overwrite each other on this Mac',
-      fix: 'This Mac’s disk ignores upper/lower case and accents, so these names would overwrite each other. Nothing was changed: rename one of each pair on the server (or locally), then preview again.',
+      fix: 'These names differ only by upper/lower case or accents, and this Mac’s disk stores each set as one file. Nothing was changed. Skip their folder for this site (nothing on the server changes), or rename one of each set on the server, then preview again.',
       collisions: details.paths,
     });
     // Without details (an older core, a notification's short reason): the same words, no list.
@@ -216,17 +217,17 @@ describe('demo scenarios (NAVETTE_DEMO_SYNC)', () => {
     expect(demoSyncScenario({})).toBeUndefined();
   });
 
-  it('name-collision: the preview fails like core, its groups in details.paths (fictional names)', async () => {
+  it('name-collision: the preview fails like core, its groups in details.paths (fictional names; T123: sync-name-collisions.test.ts)', async () => {
     const t = await service('name-collision');
     const err = await t.service.sync.plan({ ...pull, files: { paths: [] } }).then(
       () => undefined,
       (e: unknown) => e as { code?: string; message: string; details?: Record<string, unknown> },
     );
     expect(err?.code).toBe('SYNC_NAME_COLLISION');
-    expect(err?.message).toMatch(/^acmestg@acmestg\.ssh\.wpengine\.net has 3 set\(s\) of names that differ only by upper\/lower case or accent encoding/);
-    expect(err?.message).toMatch(/Nothing was changed: rename or exclude them, then preview again$/);
+    expect(err?.message).toMatch(/^acmestg@acmestg\.ssh\.wpengine\.net has 3 set\(s\) of names that differ only by case or accent: /);
+    expect(err?.message).toMatch(/Each set is one file on this Mac, so nothing changed on either side\. Keep the newest of each, or exclude the folder, then preview again$/);
     const groups = nameCollisionGroups(err);
-    expect(groups?.map((g) => collisionGroupView(g).text)).toEqual(['Logo.png / logo.png', 'Team-Photo.JPG / team-photo.jpg', 'Fonts / fonts']);
+    expect(groups?.map((g) => collisionGroupView(g).text)).toEqual(['Logo.png / logo.png', 'CV.pdf / cv.pdf', 'Lettre-pre\u0301sentation.pdf / Lettre-pr\u00e9sentation.pdf']);
     // A database-only preview compares no files: nothing to refuse.
     await expect(t.service.sync.plan({ ...pull, db: { mode: 'full' } })).resolves.toMatchObject({ blockers: [] });
   });

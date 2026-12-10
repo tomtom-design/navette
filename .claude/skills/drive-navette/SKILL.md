@@ -160,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 208 PNGs = 104 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 214 PNGs = 107 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 
@@ -173,7 +173,16 @@ The demo engines read these from main's `process.env` on each call, so a test fl
 `navette.app.evaluate(() => { process.env.NAVETTE_DEMO_SYNC = 'step-timeout'; })` and deletes them in a `finally`
 (screenshot scenes set theirs in `SCENE_ENV`, `src/main/screenshots.ts`). Each engine's header comment lists its values.
 
-- `NAVETTE_DEMO_SYNC`: `name-collision`, `backup-failed`, `skipped` (core's structured `skipped` list and its warnings),
+- `NAVETTE_DEMO_SYNC`: `name-collision` (T123, engine T122: a files preview finds names this Mac stores as one file:
+  Logo.png / logo.png, a Gravity Forms folder's CV.pdf / cv.pdf and a name whose accent is encoded two ways;
+  SYNC_NAME_COLLISION with core's `groups` (each with `kind`), `folders` (never a top-level one) and `resolvable`, so
+  the sheet's red panel offers `[data-keep-newest]` and `[data-skip-folder]`; a pull with `collisions: 'keep-newest'`
+  previews the newest of each, the others in `files.skipped` and `[data-kept-collisions]`, and its run lists them as
+  left out in Activity and Recent Syncs; a Themes-only scope finds a Fonts / fonts folder pair keep-newest can't
+  resolve, a push always refuses). The demo keeps each site's ignore list (`sync.ignoreList/ignoreAdd/ignoreRemove`,
+  the sheet's "Skipped for this site" under "Always excluded", `[data-ignore-list]`) in memory, honoured by every demo
+  preview whatever the scenario and emptied by the demo reset; never a `.navette-ignore` file.
+  Also `backup-failed`, `skipped` (core's structured `skipped` list and its warnings),
   `listed-empty`; T109: `step-timeout` (SYNC_STEP_TIMEOUT: the DB bridge never answers on SFTP/FTP with a database step,
   the listing otherwise, the WordPress probe over SSH), `wpe-backup-timeout` (a push to WP Engine stops at its backup
   point) and `bridge-leftovers` (two DB bridges recorded on each SFTP/FTP server: the environment card's orange

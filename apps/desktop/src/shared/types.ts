@@ -24,6 +24,7 @@ import type { BrowserChoices, SiteBrowserSetting } from './browsers.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { DeleteSiteOptions, DeleteSitePlanView } from './delete-site.js';
 import type { HostToolsView } from './host-tools.js';
+import type { IgnoreAddResult, IgnoreListView, IgnoreRemoveResult } from './ignore-list.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { WhatsNewOffer } from './release-notes.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
@@ -659,6 +660,19 @@ export interface NavetteService {
     history(siteId: string): Promise<SyncHistoryItem[]>;
     /** Drop a preview that will not run (frees the engine's SSH session). */
     discard(planId: string): Promise<boolean>;
+    /**
+     * The site's ignore list (T123, engine T122): the `.navette-ignore` in its local docroot, whose paths every pull and
+     * push leaves out. Blank lines and comments are not listed; no absolute path is sent. A site set up in Navette only
+     * (a Local import not set up yet: SITE_NOT_SET_UP, Local's folder is never written).
+     */
+    ignoreList(siteId: string): Promise<IgnoreListView>;
+    /**
+     * Add a docroot-relative path (a trailing `/` = a folder: what Skip a Folder… sends), as the anchored line
+     * `/<path>`. Main checks it is a relative path inside the site; core refuses patterns (IGNORE_PATH_INVALID).
+     */
+    ignoreAdd(siteId: string, relPath: string): Promise<IgnoreAddResult>;
+    /** Remove the lines whose rule is that anchored path (with or without the folder slash); comments are kept. */
+    ignoreRemove(siteId: string, relPath: string): Promise<IgnoreRemoveResult>;
   };
   /** Git deploy of an environment's code (theme via the WP Engine GitHub Action). No path or command from the renderer. */
   deploy: {

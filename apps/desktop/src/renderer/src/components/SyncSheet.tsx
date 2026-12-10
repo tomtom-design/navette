@@ -31,8 +31,8 @@ import type { DbTableInfo, Environment, FileChange, JobSnapshot, Site, SyncDirec
 import {
   backupDescription,
   codeDeployedView,
+  alwaysExcludedPatterns,
   emptyPlanView,
-  excludePatterns,
   fileTotals,
   includedTables,
   isPlanOutOfDate,
@@ -47,7 +47,7 @@ import {
   wpeApiLine,
 } from '../../../shared/sync-view';
 import type { EmptyPlanView, PublicUrlView, WarningLevel } from '../../../shared/sync-view';
-import { listedEmptyView } from '../../../shared/sync-safety';
+import { listedEmptyView, skipOptions } from '../../../shared/sync-safety';
 import { openActivity, openSetup } from '../lib/actions';
 import { OUTSIDE_CLICK_CLOSES, syncSheetClose } from '../lib/sheet-dismiss';
 import { api, ApiError, errorMessage } from '../lib/api';
@@ -67,7 +67,9 @@ import { SshIdentityErrorBanner } from './ConnectionsTab';
 import { envDotClass, hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
 import { CertificateTrust, PlainFtpLine } from './FtpParts';
 import { EnvOpAccountChoice, HostKeyChanged, ProblemBox } from './SftpParts';
-import { hasProblemDetails, ListedEmptyCallout, SyncProblemDetails } from './SyncSafetyParts';
+import { SiteIgnoreList } from './IgnoreList';
+import type { SiteIgnoreListProps } from './IgnoreList';
+import { hasProblemDetails, KeptCollisionList, ListedEmptyCallout, NameCollisionActions, SyncProblemDetails } from './SyncSafetyParts';
 import { Button, Checkbox, CloseButton, cx, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch } from './ui';
 
 type Scope = 'all' | 'wp-content' | 'themes' | 'plugins' | 'uploads' | 'custom';
@@ -82,6 +84,14 @@ const SCOPES: Array<{ value: Scope; label: string; paths: string[]; hint: string
 ];
 
 const syncable = (e: Environment) => !(e.host.type === 'wpengine' && !e.host.install);
+
+/** What a preview overrides of the sheet's choices (their state may not have re-rendered yet). */
+interface PreviewOptions {
+  /** Delete extraneous files (Push Without Deleting: off). */
+  delete?: boolean;
+  /** T123: collisions keep-newest (Keep the Newest of Each). */
+  keepNewest?: boolean;
+}
 
 /** A start or restart of the site in progress (a stop is not: a start would queue behind it). */
 function activeStartJob(s: State, siteId: string): JobSnapshot | undefined {
@@ -141,6 +151,10 @@ export function SyncSheet({
   const [scope, setScope] = useState<Scope>('wp-content');
   const [customPaths, setCustomPaths] = useState('');
   const [deleteExtra, setDeleteExtra] = useState(false);
+  /** T123: a pull keeps the newest of names that are one file on this Mac (Keep the Newest of Each); off on a new direction or environment. */
+  const [keepNewest, setKeepNewest] = useState(false);
+  /** T123: the preview's "Skipped for this site" list is open (kept across previews). */
+  const [ignoreOpen, setIgnoreOpen] = useState(false);
   const [withDb, setWithDb] = useState(true);
   const [dbMode, setDbMode] = useState<'full' | 'tables'>('full');
   const [tables, setTables] = useState<DbTableInfo[]>();
@@ -251,17 +265,21 @@ export function SyncSheet({
   const customInvalid = scope === 'custom' && (paths.length === 0 || paths.some((p) => p.split('/').includes('..')));
   const canPreview = !!env && (withFiles || withDb) && !(withFiles && customInvalid) && !(withDb && dbMode === 'tables' && picked.size === 0);
 
-  /** `opts.delete`: overrides Delete extraneous files (Push Without Deleting builds its preview before the switch re-renders). */
-  const request = (opts: { delete?: boolean } = {}): SyncRequest | undefined => {
+  /**
+   * `opts.delete`: overrides Delete extraneous files (Push Without Deleting builds its preview before the switch
+   * re-renders); `opts.keepNewest` likewise for Keep the Newest of Each (T123: a pull only).
+   */
+  const request = (opts: PreviewOptions = {}): SyncRequest | undefined => {
     if (!env) return undefined;
     const r: SyncRequest = { siteId, envId: env.id, direction };
-    if (withFiles) r.files = { paths, delete: opts.delete ?? deleteExtra };
+    const collisions = direction === 'pull' && (opts.keepNewest ?? keepNewest) ? { collisions: 'keep-newest' as const } : {};
+    if (withFiles) r.files = { paths, delete: opts.delete ?? deleteExtra, ...collisions };
     if (withDb) r.db = dbMode === 'full' ? { mode: 'full' } : { mode: 'tables', include: [...picked] };
     return r;
   };
 
   /** Build the preview; with `start`, start the local site first (only ever on a click). */
-  const preview = async (start = false, opts: { delete?: boolean } = {}) => {
+  const preview = async (start = false, opts: PreviewOptions = {}) => {
     const r = request(opts);
     if (!r || !canPreview) return;
     setError(undefined);
@@ -331,6 +349,25 @@ export function SyncSheet({
     await preview(false, { delete: false });
   };
 
+  /** T123: "Keep the Newest of Each": the same pull, previewed again with collisions keep-newest. */
+  const previewKeepingNewest = async () => {
+    setKeepNewest(true);
+    await preview(false, { keepNewest: true });
+  };
+
+  /** T123: Skip a Folder… added a folder to the site's ignore list, or the list was edited: preview again (unless closed meanwhile). */
+  const previewAfterIgnoreChange = async () => {
+    if (sheetOpen.current) await preview();
+  };
+
+  /** The preview's "Skipped for this site" list (T123). */
+  const ignoreList: Omit<SiteIgnoreListProps, 'disabled'> = {
+    siteId,
+    open: ignoreOpen,
+    onToggle: () => setIgnoreOpen(!ignoreOpen),
+    onChanged: () => void previewAfterIgnoreChange(),
+  };
+
   /** Edit Environment replaces this sheet: a preview holds no edits (its plan is discarded on close). */
   const editEnvironment = () => {
     if (env) setState({ sheet: { kind: 'env', siteId, envId: env.id } });
@@ -356,6 +393,7 @@ export function SyncSheet({
             value={direction}
             onChange={(d) => {
               setDirection(d);
+              setKeepNewest(false);
               flowCtl.reset();
               setPlan(undefined);
               setTables(undefined);
@@ -415,6 +453,7 @@ export function SyncSheet({
                   disabled={!ok}
                   onClick={() => {
                     setEnvId(e.id);
+                    setKeepNewest(false);
                     setTables(undefined);
                     setPicked(new Set());
                   }}
@@ -463,6 +502,16 @@ export function SyncSheet({
                   spellCheck={false}
                   rows={3}
                   className="mt-2 w-full resize-none rounded-[6px] border border-input-border bg-input px-2 py-1.5 font-mono text-[11.5px] text-fg placeholder:text-fg-3 focus:border-accent"
+                />
+              )}
+              {direction === 'pull' && keepNewest && (
+                <Checkbox
+                  className={cx('mt-2.5 border-t border-sep pt-2.5', !withFiles && 'opacity-45')}
+                  checked
+                  disabled={!withFiles}
+                  onChange={setKeepNewest}
+                  label={<span className="text-[12px] font-medium">Keep the newest of names that are one file on this Mac</span>}
+                  description={<span className="text-[12px] leading-snug">The others are left out of the pull and listed. Nothing on the server changes.</span>}
                 />
               )}
               <div className={cx('mt-3 flex items-start gap-2.5 border-t border-sep pt-3', !withFiles && 'opacity-45')}>
@@ -563,6 +612,18 @@ export function SyncSheet({
               problem={planProblem}
               detail={planProblem.collisions || planProblem.replacesMessage ? undefined : planError}
               data-sync-problem={planFlowError?.code ?? ''}
+              after={
+                planProblem.collisions && (
+                  // T123: keep the newest of each (a pull of files only), or skip a folder for the site; either previews again.
+                  <NameCollisionActions
+                    siteId={siteId}
+                    options={planProblem.skipOptions ?? []}
+                    resolvable={direction === 'pull' && planProblem.resolvable === true && withFiles}
+                    onKeepNewest={() => void previewKeepingNewest()}
+                    onSkipped={() => void previewAfterIgnoreChange()}
+                  />
+                )
+              }
             >
               {hasProblemDetails(planProblem) && <SyncProblemDetails problem={planProblem} />}
             </ProblemBox>
@@ -584,6 +645,8 @@ export function SyncSheet({
           plainFtp={!!plainFtpLine(env)}
           error={error}
           staleNote={staleNote}
+          ignoreList={{ ...ignoreList, disabled: running }}
+          onSkippedFolder={() => void previewAfterIgnoreChange()}
           publicUrl={{
             view: publicUrl,
             saving: urlSaving,
@@ -978,6 +1041,8 @@ function PlanPreview({
   plainFtp,
   error,
   staleNote,
+  ignoreList,
+  onSkippedFolder,
   publicUrl,
 }: {
   plan?: SyncPlan;
@@ -991,6 +1056,10 @@ function PlanPreview({
   error?: string;
   /** This preview replaces one refused as out of date when run (T109): why, first thing. */
   staleNote?: string | undefined;
+  /** T123: the site's ignore list under "Always excluded". */
+  ignoreList: SiteIgnoreListProps;
+  /** T123: Skip a Folder… in the keep-newest section added a folder: preview again. */
+  onSkippedFolder: () => void;
   publicUrl: PublicUrlNoticeProps;
 }) {
   const planLine = useStore((s) => {
@@ -1020,7 +1089,7 @@ function PlanPreview({
   }
 
   const empty = emptyPlanView(plan);
-  if (empty) return <EmptyPlan plan={plan} view={empty} error={error} staleNote={staleNote} publicUrl={publicUrl} />;
+  if (empty) return <EmptyPlan plan={plan} view={empty} error={error} staleNote={staleNote} publicUrl={publicUrl} ignoreList={ignoreList} />;
 
   const f = plan.files;
   const totals = f ? fileTotals(f) : undefined;
@@ -1033,6 +1102,8 @@ function PlanPreview({
   const code = codeDeployedView(plan);
   // The server listed a source folder as empty (T81): local files would be deleted, first thing in the preview.
   const listedEmpty = listedEmptyView(plan);
+  // T123: a keep-newest pull's sets (files only) can still be skipped by folder.
+  const keptSkipOptions = f?.nameCollisions ? skipOptions({ groups: f.nameCollisions.groups.map((g) => g.paths), folderGroups: [], folders: f.nameCollisions.folders }) : [];
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready={plan.id}>
       {staleNote && <Banner level="info" message={staleNote} className="mb-3" data-plan-stale />}
@@ -1094,6 +1165,28 @@ function PlanPreview({
         </div>
       )}
 
+      {f?.nameCollisions && f.nameCollisions.groups.length > 0 && (
+        // T123: a keep-newest pull: per set, the file kept and the ones left out; Skip a Folder… is still there.
+        <Section title="Same name on this Mac" right={`${plural(f.nameCollisions.groups.length, 'set')} · newest of each kept`}>
+          <div className="border-b border-sep px-3.5 py-2 text-[12px] leading-snug text-fg-2" data-keep-newest-note>
+            These names differ only by upper/lower case or accents, so each set is one file on this Mac. The pull keeps the newest of each and leaves the
+            others out. Nothing on the server changes.
+          </div>
+          <KeptCollisionList groups={f.nameCollisions.groups} />
+          {keptSkipOptions.length > 0 && (
+            <div className="border-t border-sep px-3.5 pt-0.5 pb-2">
+              <NameCollisionActions
+                siteId={siteId}
+                options={keptSkipOptions}
+                resolvable={false}
+                disabled={ignoreList.disabled}
+                onSkipped={onSkippedFolder}
+              />
+            </div>
+          )}
+        </Section>
+      )}
+
       {f && (
         <Section
           title="Files"
@@ -1108,7 +1201,7 @@ function PlanPreview({
               <FileGroup action="delete" files={listed} />
             </>
           )}
-          <Excludes excludes={excludePatterns(f)} />
+          <Excludes excludes={alwaysExcludedPatterns(f)} ignoreList={ignoreList} />
         </Section>
       )}
 
@@ -1279,12 +1372,14 @@ function EmptyPlan({
   error,
   staleNote,
   publicUrl,
+  ignoreList,
 }: {
   plan: SyncPlan;
   view: EmptyPlanView;
   error?: string | undefined;
   staleNote?: string | undefined;
   publicUrl: PublicUrlNoticeProps;
+  ignoreList: SiteIgnoreListProps;
 }) {
   const code = view.leftOut;
   return (
@@ -1329,7 +1424,7 @@ function EmptyPlan({
             </div>
           </div>
         )}
-        {plan.files && <Excludes excludes={excludePatterns(plan.files)} />}
+        {plan.files && <Excludes excludes={alwaysExcludedPatterns(plan.files)} ignoreList={ignoreList} />}
       </Section>
 
       {error && <Banner level="danger" message={error} className="mt-4" />}
@@ -1454,16 +1549,20 @@ function TableList({ tables }: { tables: DbTableInfo[] }) {
   );
 }
 
-function Excludes({ excludes }: { excludes: string[] }) {
+/** "Always excluded" (Navette's and the host's rules), then the site's own ignore list, editable (T123). */
+function Excludes({ excludes, ignoreList }: { excludes: string[]; ignoreList: SiteIgnoreListProps }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="border-t border-sep bg-group/40 px-3.5 py-2 text-[11.5px] text-fg-2">
-      <button className="flex items-center gap-1 hover:text-fg" onClick={() => setOpen(!open)}>
-        {open ? <ChevronDown className="size-3" strokeWidth={2.2} /> : <ChevronRight className="size-3" strokeWidth={2.2} />}
-        Always excluded: {excludes.slice(0, 3).join(', ')}
-        {excludes.length > 3 ? ` and ${excludes.length - 3} more` : ''}
-      </button>
-      {open && <div className="selectable mt-1.5 pl-4 font-mono leading-relaxed">{excludes.join('  ')}</div>}
-    </div>
+    <>
+      <div className="border-t border-sep bg-group/40 px-3.5 py-2 text-[11.5px] text-fg-2">
+        <button className="flex items-center gap-1 hover:text-fg" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? <ChevronDown className="size-3" strokeWidth={2.2} /> : <ChevronRight className="size-3" strokeWidth={2.2} />}
+          Always excluded: {excludes.slice(0, 3).join(', ')}
+          {excludes.length > 3 ? ` and ${excludes.length - 3} more` : ''}
+        </button>
+        {open && <div className="selectable mt-1.5 pl-4 font-mono leading-relaxed">{excludes.join('  ')}</div>}
+      </div>
+      <SiteIgnoreList {...ignoreList} />
+    </>
   );
 }

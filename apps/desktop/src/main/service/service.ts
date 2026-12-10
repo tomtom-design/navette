@@ -73,7 +73,7 @@ import type {
   SiteUpdate,
   SyncHistoryItem,
 } from '../../shared/types.js';
-import type { Backends, DeleteSiteBackend } from './backends.js';
+import type { Backends, DeleteSiteBackend, SyncBackend } from './backends.js';
 import { createConnections } from './connections.js';
 import { checkTrashFolder } from './delete-guard.js';
 import { FileDeleteProgressStore, resumeView } from './delete-progress.js';
@@ -83,6 +83,8 @@ import type { FolderContext } from './delete-site.js';
 import type { ChooseFile } from './connections.js';
 import { bridgeLeftoversView, isSyncResult } from '../../shared/sync-view.js';
 import { syncSkippedGroups } from '../../shared/sync-safety.js';
+import { ignorePathProblem } from '../../shared/ignore-list.js';
+import type { IgnoreEntryView, IgnoreListView } from '../../shared/ignore-list.js';
 import { activeSiteJobs, runtimeToggle } from '../../shared/site-jobs.js';
 import type { RuntimeToggle } from '../../shared/site-jobs.js';
 import { Emitter } from './emitter.js';
@@ -297,6 +299,11 @@ function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
  * A pull or push's changes skipped because they were not what the preview showed (T81): core's structured list
  * (T110), else the "Skipped …" warnings of an entry written before it.
  */
+/** T123: a site's ignore list as the renderer gets it (core's absolute `file` left out, entries as they are). */
+function ignoreView(list: { exists: boolean; entries: IgnoreEntryView[] }): IgnoreListView {
+  return { exists: list.exists, entries: list.entries.map((e) => ({ line: e.line, text: e.text, ...(e.path !== undefined ? { path: e.path } : {}) })) };
+}
+
 function skippedOf(h: SyncHistoryEntry): Pick<SyncHistoryItem, 'skipped'> {
   const skipped = syncSkippedGroups(h);
   return skipped.length ? { skipped } : {};
@@ -422,6 +429,29 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     if (state !== 'set-up') {
       throw new NavetteError('SITE_NOT_SET_UP', `${site.name} isn’t set up in Navette yet. Set it up first: Navette copies it from Local, whose folder stays untouched.`);
     }
+  };
+
+  /**
+   * T123: the site whose ignore list is read or changed, and the backend that keeps it. A Local import not set up yet
+   * is refused (its docroot is Local's folder, which Navette never writes). A path (from Skip a Folder… one of the
+   * plan's folders, from the editor what was typed) must be relative and stay inside the site's docroot: the IPC schema
+   * already refused absolute paths, `..` and wildcards, and core refuses them again (IGNORE_PATH_INVALID).
+   */
+  const ignoreTarget = async (siteId: string, relPath?: string): Promise<{ site: Site; backend: Required<Pick<SyncBackend, 'ignoreList' | 'ignoreAdd' | 'ignoreRemove'>> }> => {
+    const site = await requireSite(siteId);
+    const backend = sync;
+    if (!backend.ignoreList || !backend.ignoreAdd || !backend.ignoreRemove) {
+      throw new NavetteError('IGNORE_UNAVAILABLE', 'The ignore list is not available here.');
+    }
+    await requireSetUp(site);
+    if (relPath !== undefined) {
+      const problem = ignorePathProblem(relPath);
+      const target = path.resolve(site.docroot, relPath);
+      if (problem || path.isAbsolute(relPath) || target === path.resolve(site.docroot) || !isPathInside(target, site.docroot)) {
+        throw new NavetteError('IGNORE_PATH_INVALID', problem ?? `"${relPath}" is not a path inside ${site.name}'s folder`, { details: { path: relPath } });
+      }
+    }
+    return { site, backend: backend as Required<Pick<SyncBackend, 'ignoreList' | 'ignoreAdd' | 'ignoreRemove'>> };
   };
 
   const requireEnv = (site: Site, envId: string): Environment => {
@@ -1909,6 +1939,24 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         const known = plans.has(planId);
         if (known) dropPlan(planId);
         return Promise.resolve(known);
+      },
+
+      // T123: the site's ignore list (.navette-ignore in its local docroot). No absolute path either way.
+      ignoreList: async (siteId) => {
+        const { site, backend } = await ignoreTarget(siteId);
+        return ignoreView(await backend.ignoreList(site));
+      },
+
+      ignoreAdd: async (siteId, relPath) => {
+        const { site, backend } = await ignoreTarget(siteId, relPath);
+        const { added, line } = await backend.ignoreAdd(site, relPath);
+        return { added, line, list: ignoreView(await backend.ignoreList(site)) };
+      },
+
+      ignoreRemove: async (siteId, relPath) => {
+        const { site, backend } = await ignoreTarget(siteId, relPath);
+        const { removed } = await backend.ignoreRemove(site, relPath);
+        return { removed, list: ignoreView(await backend.ignoreList(site)) };
       },
     },
 

@@ -50,6 +50,7 @@ import type {
 import type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from './ftp-core.js';
 import type { DdevProjectRef } from './delete-guard.js';
 import type { DeleteProgressStore } from './delete-progress.js';
+import type { IgnoreEntryView } from '../../shared/ignore-list.js';
 import type { BackendKind } from '../../shared/types.js';
 
 /**
@@ -113,6 +114,15 @@ export interface SyncBackend {
    * (core's pendingBridgeLeftovers, oldest first). Read-only, from the local record in the data dir: never connects.
    */
   bridgeLeftovers?(env: Environment): Promise<Array<{ path: string; recordedAt: string }>>;
+  /**
+   * T123 (engine T122): the site's `.navette-ignore` in its local docroot (core's readNavetteIgnore): its rule lines,
+   * blank lines and comments left out. The demo keeps one list per site in memory (never a file).
+   */
+  ignoreList?(site: Site): Promise<{ exists: boolean; entries: IgnoreEntryView[] }>;
+  /** Core's addNavetteIgnorePath: the anchored line `/<relPath>` (created when absent, de-duplicated). IGNORE_PATH_INVALID. */
+  ignoreAdd?(site: Site, relPath: string): Promise<{ added: boolean; line: string }>;
+  /** Core's removeNavetteIgnorePath: the lines whose rule is that anchored path, with or without the folder slash. */
+  ignoreRemove?(site: Site, relPath: string): Promise<{ removed: boolean }>;
   /** Close open sessions (app quit). */
   dispose?(): Promise<void>;
 }

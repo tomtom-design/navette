@@ -1,14 +1,20 @@
 /*
  * Sync safety outcomes in plain words (T81, over engine T62): names this Mac's disk would merge
- * (SYNC_NAME_COLLISION), a destination file that could not be backed up (SYNC_BACKUP_FAILED), the changes a
- * sync skipped because they were not (or no longer) what the preview showed (core's structured `skipped` list
- * since T110, CONTRACTS.md#sync-skipped-structured; the "Skipped …" result and history warnings of older entries),
- * and the preview's "remote folder listed empty" warning (local files would be deleted).
+ * (SYNC_NAME_COLLISION; since T123, engine T122's groups, folders and `resolvable`, and a keep-newest pull's kept
+ * and left-out files, CONTRACTS.md#sync-name-collisions), a destination file that could not be backed up
+ * (SYNC_BACKUP_FAILED), the changes a sync skipped because they were not (or no longer) what the preview showed
+ * (core's structured `skipped` list since T110, CONTRACTS.md#sync-skipped-structured; the "Skipped …" result and
+ * history warnings of older entries), and the preview's "remote folder listed empty" warning (local files would be
+ * deleted).
  * Pure, type-only imports: shared by main, the renderer and the tests.
  */
-import type { SkippedFileChange, SyncPlan } from '@navette/core';
+import type { CollisionFolder, NameCollisionGroup, SkippedFileChange, SyncPlan } from '@navette/core';
 
-/** Core: names on one side that this Mac's disk stores as one file (details `{ paths: string[][] }`); nothing was changed. */
+/**
+ * Core: names on one side that this Mac's disk stores as one file; nothing was changed. Details (T122): `paths`
+ * (string[][], kept for older readers), `groups` ({ paths }[]), `folders` (CollisionFolder[]) and `resolvable` (a pull
+ * whose every group holds only files: keep-newest resolves it).
+ */
 export const SYNC_NAME_COLLISION = 'SYNC_NAME_COLLISION';
 /** Core: the backup before the sync failed (details `{ path }` when a file is named); nothing was written. */
 export const SYNC_BACKUP_FAILED = 'SYNC_BACKUP_FAILED';
@@ -19,13 +25,130 @@ type ErrorLike = { code?: string | undefined; details?: Record<string, unknown> 
 // SYNC_NAME_COLLISION
 // ---------------------------------------------------------------------------
 
-/** The groups of colliding names of a SYNC_NAME_COLLISION (core's `details.paths`); undefined for any other error or bad details. */
+/** Folders core lists at most (CONTRACTS.md#sync-name-collisions: capped at 200, the shallowest kept). */
+export const COLLISION_FOLDERS_MAX = 200;
+
+const isGroup = (g: unknown): g is string[] => Array.isArray(g) && g.length > 1 && g.every((p) => typeof p === 'string' && p.length > 0);
+
+/**
+ * The groups of colliding names of a SYNC_NAME_COLLISION (core's `details.paths`, else the `paths` of its
+ * `details.groups`); undefined for any other error or bad details.
+ */
 export function nameCollisionGroups(err: ErrorLike): string[][] | undefined {
   if (err?.code !== SYNC_NAME_COLLISION) return undefined;
-  const paths = err.details?.paths;
-  if (!Array.isArray(paths)) return undefined;
-  const groups = paths.filter((g): g is string[] => Array.isArray(g) && g.length > 1 && g.every((p) => typeof p === 'string' && p.length > 0));
+  const { paths, groups: objects } = err.details ?? {};
+  const raw: unknown[] | undefined = Array.isArray(paths)
+    ? paths
+    : Array.isArray(objects)
+      ? objects.map((g: unknown) => (typeof g === 'object' && g !== null ? (g as { paths?: unknown }).paths : undefined))
+      : undefined;
+  if (!raw) return undefined;
+  const groups = raw.filter(isGroup);
   return groups.length ? groups : undefined;
+}
+
+/** A docroot-relative folder as core lists it: relative, no empty, `.` or `..` part, no control character. */
+function isRelativeFolder(p: unknown): p is string {
+  // eslint-disable-next-line no-control-regex
+  return typeof p === 'string' && p.length > 0 && !p.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(p) && p.split('/').every((s) => s !== '' && s !== '.' && s !== '..');
+}
+
+/** Core's `details.folders` (or a plan's `nameCollisions.folders`), its well-formed entries, at most COLLISION_FOLDERS_MAX. */
+export function collisionFoldersOf(value: unknown): CollisionFolder[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (f): f is CollisionFolder =>
+        typeof f === 'object' && f !== null && isRelativeFolder((f as CollisionFolder).path) && Number.isInteger((f as CollisionFolder).groups) && (f as CollisionFolder).groups > 0,
+    )
+    .slice(0, COLLISION_FOLDERS_MAX)
+    .map((f) => ({ path: f.path, groups: f.groups }));
+}
+
+/**
+ * What a group holds (engine T126, CONTRACTS.md#sync-name-collisions "T126 review fixes"): files only (keep-newest
+ * resolves it), folders, or both. Core sets it on every group; absent from older cores (read as files).
+ */
+export type CollisionGroupKind = 'files' | 'folders' | 'mixed';
+
+/** A group holding a folder (`folders` or `mixed`): keep-newest can't resolve it; skipping its names can. */
+export interface FolderCollisionGroup {
+  paths: string[];
+  kind: Exclude<CollisionGroupKind, 'files'>;
+}
+
+/** SYNC_NAME_COLLISION as the sync sheet reads it (T123): the groups, the folders holding them, and whether keep-newest resolves it. */
+export interface NameCollisionDetails {
+  groups: string[][];
+  /** The groups holding a folder (core's `kind` `folders` or `mixed`), in core's order. */
+  folderGroups: FolderCollisionGroup[];
+  /**
+   * The folders holding groups of files (their parent and each ancestor, the docroot excluded), sorted by path. Since
+   * engine T126: from groups of files only, never a top-level folder.
+   */
+  folders: CollisionFolder[];
+  /** A pull whose every group holds only files: "Keep the Newest of Each" resolves it. */
+  resolvable: boolean;
+}
+
+const KINDS: ReadonlySet<string> = new Set<CollisionGroupKind>(['files', 'folders', 'mixed']);
+
+/** Core's `kind` of each group, by its members (`details.groups`); absent ones are left out. */
+function groupKinds(value: unknown): Map<string, CollisionGroupKind> {
+  const out = new Map<string, CollisionGroupKind>();
+  if (!Array.isArray(value)) return out;
+  for (const g of value as unknown[]) {
+    if (typeof g !== 'object' || g === null) continue;
+    const { paths, kind } = g as { paths?: unknown; kind?: unknown };
+    if (isGroup(paths) && typeof kind === 'string' && KINDS.has(kind)) out.set(JSON.stringify(paths), kind as CollisionGroupKind);
+  }
+  return out;
+}
+
+/** The details of a SYNC_NAME_COLLISION; undefined for any other error, or without groups. */
+export function nameCollisionDetails(err: ErrorLike): NameCollisionDetails | undefined {
+  const groups = nameCollisionGroups(err);
+  if (!groups) return undefined;
+  const kinds = groupKinds(err?.details?.groups);
+  const folderGroups = groups.flatMap((paths): FolderCollisionGroup[] => {
+    const kind = kinds.get(JSON.stringify(paths));
+    return kind === 'folders' || kind === 'mixed' ? [{ paths, kind }] : [];
+  });
+  return { groups, folderGroups, folders: collisionFoldersOf(err?.details?.folders), resolvable: err?.details?.resolvable === true };
+}
+
+/** One choice of Skip a Folder…: what the list shows, what is added to the ignore list, and why it is offered. */
+export interface SkipOption {
+  /** As listed: a folder with its trailing slash, or a colliding set's names under their parent ("…/acme/Fonts / fonts"). */
+  label: string;
+  /**
+   * What `sync.ignoreAdd` gets, one call each, so the set is left out under each spelling whatever the transport (as
+   * the CLI's hints): `<folder>/` for a folder holding sets of files; for a set of folders (`folders`) each spelling as
+   * a folder rule (`<name>/`); for a set of a folder and a file (`mixed`: core doesn't say which is the folder) each
+   * spelling as is, no folder slash, so the rule matches either.
+   */
+  rules: string[];
+  /** "all 3 sets", "2 of 3 sets", "the folder itself", "the folder and the file". */
+  note: string;
+}
+
+/**
+ * What Skip a Folder… offers (T123 over engine T126, CONTRACTS.md#sync-name-collisions): each folder holding groups of
+ * files (core's `folders`; a top-level folder such as wp-content is never offered, even by an older core), then each
+ * group holding a folder, as its own names (every spelling), never its parent.
+ */
+export function skipOptions(d: Pick<NameCollisionDetails, 'groups' | 'folderGroups' | 'folders'>): SkipOption[] {
+  const filesTotal = d.groups.length - d.folderGroups.length;
+  const folders = d.folders
+    .filter((f) => f.path.includes('/'))
+    .map((f): SkipOption => ({ label: `${f.path}/`, rules: [`${f.path}/`], note: folderSetsText(f, filesTotal) }));
+  const own = d.folderGroups.map((g): SkipOption => {
+    const v = collisionGroupView(g.paths);
+    return g.kind === 'folders'
+      ? { label: `${v.folder}${v.text}`, rules: g.paths.map((p) => `${p}/`), note: 'the folder itself' }
+      : { label: `${v.folder}${v.text}`, rules: [...g.paths], note: 'the folder and the file' };
+  });
+  return [...folders, ...own];
 }
 
 /** One group as the list shows it: the folder its names share ('' at the root), then the names ("Logo.png / logo.png"). */
@@ -35,16 +158,53 @@ export interface CollisionGroupView {
   names: string[];
   /** "Logo.png / logo.png". */
   text: string;
+  /** The names look the same: only their accents are encoded differently (NFC / NFD). */
+  encodingOnly?: true;
+}
+
+const parentOf = (p: string) => (p.lastIndexOf('/') >= 0 ? p.slice(0, p.lastIndexOf('/') + 1) : '');
+
+/** Names that differ only by how their accents are encoded: identical once normalized, so they look the same. */
+function encodingOnly(names: readonly string[]): boolean {
+  return names.length > 1 && new Set(names).size === names.length && new Set(names.map((x) => x.normalize('NFC'))).size === 1;
 }
 
 export function collisionGroupView(group: readonly string[]): CollisionGroupView {
-  const slash = (p: string) => p.lastIndexOf('/');
-  const parent = (p: string) => (slash(p) >= 0 ? p.slice(0, slash(p) + 1) : '');
-  const folder = parent(group[0] ?? '');
+  const folder = parentOf(group[0] ?? '');
   // Core groups names of one folder (a clash between folders is listed as the folders' own group).
-  const shared = group.every((p) => parent(p) === folder);
+  const shared = group.every((p) => parentOf(p) === folder);
   const names = shared ? group.map((p) => p.slice(folder.length)) : [...group];
-  return { folder: shared ? folder : '', names, text: names.join(' / ') };
+  return { folder: shared ? folder : '', names, text: names.join(' / '), ...(encodingOnly(names) ? { encodingOnly: true as const } : {}) };
+}
+
+/** A group a keep-newest pull resolved (T123): the file kept, the ones left out, by name under their shared folder. */
+export interface KeptCollisionView {
+  /** Shared folder with its trailing slash; '' at the root or when the names are in different folders. */
+  folder: string;
+  /** The kept file's name (its full path when the folder is ''). */
+  kept: string;
+  /** The left-out names, in core's order. */
+  leftOut: string[];
+  /** The full paths: kept first, then the left-out ones. */
+  paths: string[];
+  encodingOnly?: true;
+}
+
+/** A plan's `files.nameCollisions` groups as the preview lists them; groups without a kept file are left out. */
+export function keptCollisionsView(groups: readonly NameCollisionGroup[] | undefined): KeptCollisionView[] {
+  return (groups ?? []).flatMap((g): KeptCollisionView[] => {
+    if (!g.kept || !g.paths.includes(g.kept) || g.paths.length < 2) return [];
+    const v = collisionGroupView(g.paths);
+    const name = (p: string) => p.slice(v.folder.length);
+    const others = g.paths.filter((p) => p !== g.kept);
+    return [{ folder: v.folder, kept: name(g.kept), leftOut: others.map(name), paths: [g.kept, ...others], ...(v.encodingOnly ? { encodingOnly: true as const } : {}) }];
+  });
+}
+
+/** How many of the groups a folder holds, in words: "all 3 sets", "2 of 3 sets", "1 set" (when there is one). */
+export function folderSetsText(folder: Pick<CollisionFolder, 'groups'>, total: number): string {
+  if (total <= 1) return '1 set';
+  return folder.groups >= total ? `all ${total.toLocaleString('en-US')} sets` : `${folder.groups.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} sets`;
 }
 
 // ---------------------------------------------------------------------------
@@ -58,13 +218,29 @@ export function backupFailedPath(err: ErrorLike): string | undefined {
   return typeof p === 'string' && p.trim() ? p : undefined;
 }
 
+/** SYNC_NAME_COLLISION's details as main passes them to the renderer (validated, nothing else). */
+export interface NameCollisionErrorDetails {
+  paths: string[][];
+  groups: Array<{ paths: string[]; kind?: CollisionGroupKind }>;
+  folders: CollisionFolder[];
+  resolvable: boolean;
+}
+
 /**
  * The details of a safety refusal the renderer shows (main passes a failed preview's details only when allowed):
- * SYNC_NAME_COLLISION's `paths`, SYNC_BACKUP_FAILED's `path`; undefined for anything else.
+ * SYNC_NAME_COLLISION's `paths`, `groups`, `folders` and `resolvable` (T123), SYNC_BACKUP_FAILED's `path`;
+ * undefined for anything else.
  */
-export function syncSafetyDetails(err: ErrorLike): { paths: string[][] } | { path: string } | undefined {
-  const paths = nameCollisionGroups(err);
-  if (paths) return { paths };
+export function syncSafetyDetails(err: ErrorLike): NameCollisionErrorDetails | { path: string } | undefined {
+  const collisions = nameCollisionDetails(err);
+  if (collisions) {
+    const kinds = groupKinds(err?.details?.groups);
+    const groups = collisions.groups.map((paths) => {
+      const kind = kinds.get(JSON.stringify(paths));
+      return kind ? { paths, kind } : { paths };
+    });
+    return { paths: collisions.groups, groups, folders: collisions.folders, resolvable: collisions.resolvable };
+  }
   const path = backupFailedPath(err);
   return path ? { path } : undefined;
 }
@@ -77,17 +253,20 @@ export function syncSafetyDetails(err: ErrorLike): { paths: string[][] } | { pat
  * Why core skipped a change: `unplanned` not in the preview; `changed` / `gone` since the preview; `exists` the
  * destination has something the preview did not (never backed up); `new-file` a new file the destination has now
  * (core's `exists` for an add or update); `blocked` a deletion held back because a write of the same sync was
- * skipped (SSH; structured list only); `unchanged` an update the destination already had.
+ * skipped (SSH; structured list only); `name-collision` a file a keep-newest pull left out because another
+ * spelling of its name was kept (T122/T123; structured list only); `unchanged` an update the destination already had.
  */
-export type SkippedReason = 'unplanned' | 'changed' | 'gone' | 'exists' | 'new-file' | 'blocked' | 'unchanged';
+export type SkippedReason = 'unplanned' | 'changed' | 'gone' | 'exists' | 'new-file' | 'blocked' | 'name-collision' | 'unchanged';
 
 /** Display order of the groups ("not in the preview" first, "already up to date" last). */
-const SKIPPED_ORDER: readonly SkippedReason[] = ['unplanned', 'changed', 'gone', 'exists', 'new-file', 'blocked', 'unchanged'];
+const SKIPPED_ORDER: readonly SkippedReason[] = ['unplanned', 'changed', 'gone', 'exists', 'new-file', 'blocked', 'name-collision', 'unchanged'];
 
 export interface SkippedItem {
   /** What the sync would have done (absent for new files: always an add). */
   action?: 'add' | 'update' | 'delete';
   path: string;
+  /** `name-collision`: the file kept in its place (another spelling of the same name). */
+  kept?: string;
 }
 
 export interface SkippedGroup {
@@ -145,6 +324,11 @@ function titleOf(reason: SkippedReason, count: number): Pick<SkippedGroup, 'titl
         title: `${n(count, 'deletion', 'deletions')} held back (the source changed during the sync)`,
         hint: 'A file this sync would have written was skipped, so deleting these could lose the only copy of a renamed file. Run the sync again once the source has settled.',
       };
+    case 'name-collision':
+      return {
+        title: `${n(count, 'file', 'files')} left out (same name as a kept file on this Mac)`,
+        hint: 'Their names differ only by upper/lower case or accents, so each is one file on this Mac: the newest of each was kept. Nothing on the server changed.',
+      };
     case 'unchanged':
       return { title: `${n(count, 'update', 'updates')} skipped (already up to date)` };
   }
@@ -183,7 +367,7 @@ export function skippedChanges(warnings: readonly string[] | undefined): Skipped
 const byReason = (a: SkippedGroup, b: SkippedGroup) => SKIPPED_ORDER.indexOf(a.reason) - SKIPPED_ORDER.indexOf(b.reason);
 
 const ACTIONS: ReadonlySet<string> = new Set(['add', 'update', 'delete']);
-const CORE_REASONS: ReadonlySet<string> = new Set<SkippedFileChange['reason']>(['unplanned', 'exists', 'gone', 'changed', 'unchanged', 'blocked']);
+const CORE_REASONS: ReadonlySet<string> = new Set<SkippedFileChange['reason']>(['unplanned', 'exists', 'gone', 'changed', 'unchanged', 'blocked', 'name-collision']);
 
 /** Core's structured list (SyncResult / SyncHistoryEntry `skipped`), its well-formed entries; undefined when absent (an older entry). */
 export function structuredSkipped(value: unknown): SkippedFileChange[] | undefined {
@@ -215,8 +399,12 @@ export function skippedGroupsOf(list: readonly SkippedFileChange[]): SkippedGrou
   }
   return [...by.entries()]
     .map(([reason, changes]): SkippedGroup => {
-      // New files are always adds: the row says "New" (as the warnings' bare paths do).
-      const items = changes.slice(0, SKIPPED_ITEMS_MAX).map((s): SkippedItem => (reason === 'new-file' ? { path: s.path } : { action: s.action, path: s.path }));
+      // New files are always adds: the row says "New" (as the warnings' bare paths do). A left-out name says what was kept.
+      const items = changes.slice(0, SKIPPED_ITEMS_MAX).map((s): SkippedItem => {
+        if (reason === 'new-file') return { path: s.path };
+        const kept = reason === 'name-collision' && typeof s.kept === 'string' && s.kept ? { kept: s.kept } : {};
+        return { action: s.action, path: s.path, ...kept };
+      });
       return { reason, count: changes.length, items, ...titleOf(reason, changes.length) };
     })
     .sort(byReason);
@@ -240,6 +428,14 @@ export function skippedCount(groups: readonly SkippedGroup[]): number {
 export function skippedList(g: SkippedGroup, shown: number = SKIPPED_SHOWN): { items: SkippedItem[]; more: number } {
   const items = g.items.slice(0, Math.max(0, shown));
   return { items, more: Math.max(0, g.count - items.length) };
+}
+
+/**
+ * Core's plan warning for each file a keep-newest pull leaves out ("Left out <path>: same name as <kept> on this
+ * Mac, which is newer"), and its "…and N more" after 50: the preview lists them in its own section (T123).
+ */
+export function isLeftOutWarning(message: string): boolean {
+  return /^Left out .+: same name as .+ on this Mac, which /s.test(message) || /^…and \d+ more$/.test(message);
 }
 
 // ---------------------------------------------------------------------------

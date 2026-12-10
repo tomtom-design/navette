@@ -4,10 +4,12 @@
 import type { DbTableInfo, Environment, EnvironmentPatch, FileChange, SyncDirection, SyncPlan, SyncResult } from '@navette/core';
 import { deployNoun } from './deploy.js';
 import { ftpProblem, PLAIN_FTP_WARNING } from './ftp.js';
+import { NAVETTE_IGNORE_FILE } from './ignore-list.js';
 import { homeHostBlockerText, isDeletesRefused, sftpProblem } from './sftp.js';
 import type { SftpProblem } from './sftp.js';
 import type { BridgeLeftoversView } from './types.js';
-import { backupFailedPath, isListedEmptyWarning, nameCollisionGroups, skippedCount, SYNC_BACKUP_FAILED, SYNC_NAME_COLLISION, syncSkippedGroups } from './sync-safety.js';
+import { backupFailedPath, isLeftOutWarning, isListedEmptyWarning, nameCollisionDetails, skippedCount, skipOptions, SYNC_BACKUP_FAILED, SYNC_NAME_COLLISION, syncSkippedGroups } from './sync-safety.js';
+import type { SkipOption } from './sync-safety.js';
 import { DB_IMPORT_FAILED, dbImportInterruptedProblem, stepTimeoutProblem, SYNC_STEP_TIMEOUT, WPE_BACKUP_TIMEOUT, wpeBackupTimeoutProblem } from './transport-errors.js';
 
 /**
@@ -38,6 +40,7 @@ export interface ChangeTotals {
 export function planWarnings(plan: SyncPlan, publicUrl?: PublicUrlView): PlanWarning[] {
   const out: PlanWarning[] = [];
   const empty = plan.planEmpty === true;
+  const keptCollisions = (plan.files?.nameCollisions?.groups.length ?? 0) > 0;
   // An empty plan overwrites nothing (its own empty state says so: emptyPlanView).
   if (plan.direction === 'push' && plan.env.protected && !empty) {
     const what = [plan.files && 'files', plan.db && 'database'].filter(Boolean).join(' and ');
@@ -53,6 +56,8 @@ export function planWarnings(plan: SyncPlan, publicUrl?: PublicUrlView): PlanWar
     if (/^Plain FTP\b/.test(message)) continue;
     // A source folder the server listed empty: the callout at the top of the preview (listedEmptyView, T81).
     if (isListedEmptyWarning(message)) continue;
+    // A keep-newest pull's "Left out …" lines (one per file): the preview's own section lists them (T123).
+    if (keptCollisions && isLeftOutWarning(message)) continue;
     // A files-only plan's site check (T106): the mismatch box shows it with both URLs; else in plain words.
     const site = homeHostBlockerText(message);
     if (site !== undefined) {
@@ -288,6 +293,10 @@ export interface SyncProblem extends SftpProblem {
   neutral?: boolean;
   /** SYNC_NAME_COLLISION: the groups of names this Mac's disk would merge (core's `details.paths`), listed under the fix. */
   collisions?: string[][];
+  /** SYNC_NAME_COLLISION (T123): what the sheet's Skip a Folder… lists (folders of file groups, a folder group's names). */
+  skipOptions?: SkipOption[];
+  /** SYNC_NAME_COLLISION (T123): a pull of files only, which Keep the Newest of Each resolves. */
+  resolvable?: true;
   /** SYNC_BACKUP_FAILED: the file that could not be backed up (core's `details.path`), shown under the fix. */
   file?: string;
   /** A shorter title without addresses (SYNC_STEP_TIMEOUT: no endpoint), for notifications. */
@@ -362,13 +371,26 @@ export function planOutOfDateNote(code: string | undefined, message: string | un
   return `That preview was out of date${reason ? ` (${reason})` : ''}, so nothing ran. Navette built a new one: check it before you run it.`;
 }
 
-/** SYNC_NAME_COLLISION (T81): why, that nothing changed, what to rename; the groups when core sent them. */
+/** The cause, in one sentence (T123): the names, and why they are one file here. */
+export const NAME_COLLISION_CAUSE = 'These names differ only by upper/lower case or accents, and this Mac’s disk stores each set as one file.';
+
+/**
+ * SYNC_NAME_COLLISION (T81, T123): the cause in one sentence, that nothing changed (on the server neither), and
+ * what resolves it: keep the newest of each (a pull of files only, `resolvable`) or skip a folder for the site, else
+ * rename on the server. The groups, folders and `resolvable` when core sent them.
+ */
 function nameCollisionProblem(context: SyncProblemContext): SyncProblem {
-  const collisions = nameCollisionGroups({ code: SYNC_NAME_COLLISION, details: context.details });
+  const d = nameCollisionDetails({ code: SYNC_NAME_COLLISION, details: context.details });
+  const resolvable = d?.resolvable === true;
+  const what = resolvable
+    ? 'Keep the newest of each, or skip their folder for this site: either way, nothing on the server changes.'
+    : 'Skip their folder for this site (nothing on the server changes), or rename one of each set on the server, then preview again.';
   return {
     title: 'Some names would overwrite each other on this Mac',
-    fix: 'This Mac’s disk ignores upper/lower case and accents, so these names would overwrite each other. Nothing was changed: rename one of each pair on the server (or locally), then preview again.',
-    ...(collisions ? { collisions } : {}),
+    fix: `${NAME_COLLISION_CAUSE} Nothing was changed. ${what}`,
+    ...(d ? { collisions: d.groups } : {}),
+    ...(d && skipOptions(d).length ? { skipOptions: skipOptions(d) } : {}),
+    ...(resolvable ? { resolvable: true as const } : {}),
   };
 }
 
@@ -507,6 +529,14 @@ export function excludePatterns(files: NonNullable<SyncPlan['files']>): string[]
   return files.filters.filter((r) => r.type === 'exclude').map((r) => r.pattern);
 }
 
+/**
+ * The preview's "Always excluded" patterns (T123): every exclude but the site's own ignore list (`.navette-ignore`,
+ * listed and edited apart under it).
+ */
+export function alwaysExcludedPatterns(files: NonNullable<SyncPlan['files']>): string[] {
+  return files.filters.filter((r) => r.type === 'exclude' && r.source !== NAVETTE_IGNORE_FILE).map((r) => r.pattern);
+}
+
 export function includedTables(db: NonNullable<SyncPlan['db']>): DbTableInfo[] {
   return db.tables.filter((t) => t.included).map((t) => ({ name: t.name, bytes: t.bytes }));
 }
@@ -563,8 +593,13 @@ export function describeSyncResult(r: SyncResult & { demo?: boolean }, envName?:
   const pull = r.direction === 'pull';
   const where = envName ? ` ${pull ? 'from' : 'to'} ${envName}` : '';
   // Changes left out because they were not (or no longer) what the preview showed (T81); updates already up to date are no news.
-  const skipped = skippedCount(syncSkippedGroups(r).filter((g) => g.reason !== 'unchanged'));
-  const skippedNotice = skipped ? ` · ${skipped.toLocaleString('en-US')} ${skipped === 1 ? 'change' : 'changes'} skipped` : '';
+  const groups = syncSkippedGroups(r);
+  const skipped = skippedCount(groups.filter((g) => g.reason !== 'unchanged' && g.reason !== 'name-collision'));
+  // A keep-newest pull's left-out names (T123): chosen in the preview, said apart.
+  const leftOut = skippedCount(groups.filter((g) => g.reason === 'name-collision'));
+  const skippedNotice =
+    (skipped ? ` · ${skipped.toLocaleString('en-US')} ${skipped === 1 ? 'change' : 'changes'} skipped` : '') +
+    (leftOut ? ` · ${leftOut.toLocaleString('en-US')} ${leftOut === 1 ? 'file' : 'files'} left out (same name on this Mac)` : '');
   const demoNotice = r.demo ? ' · Demo backend: nothing was copied/changed' : '';
   return `${pull ? 'Pulled' : 'Pushed'} ${parts.join(', ') || 'nothing'}${where}${r.verification.ok ? '' : ' · verification failed'}${skippedNotice}${demoNotice}`;
 }

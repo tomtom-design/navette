@@ -18,6 +18,7 @@ import {
 import type { SerializedError } from '@navette/core';
 import { z } from 'zod';
 import { LOG_COPY_MAX_CHARS } from '../shared/job-logs.js';
+import { IGNORE_PATH_MAX, ignorePathProblem } from '../shared/ignore-list.js';
 import { FOLDER_NAME_MAX, FOLDER_NAME_RE, LOCAL_DB_SOURCES } from '../shared/adopt.js';
 import { NAME_MAX, PASSWORD_MAX, SLUG_RE } from '../shared/new-site.js';
 import { MAX_SUGGESTED_INSTALLS } from '../shared/wpe-suggest.js';
@@ -211,6 +212,19 @@ const LocalSiteIdSchema = z.string().min(1).max(200);
 
 export const ImportWpeChoiceSchema = WpeSuggestionChoiceSchema.extend({ localSiteId: LocalSiteIdSchema }).strict();
 
+/**
+ * A path for a site's ignore list (T123): docroot-relative, a trailing `/` for a folder (Skip a Folder… sends one of the
+ * plan's folders), never absolute, no `.` / `..` / empty part, no control character, no wildcard (core's
+ * IGNORE_PATH_INVALID rules). Main also checks it stays inside the site's docroot.
+ */
+export const IgnorePathSchema = z
+  .string()
+  .max(IGNORE_PATH_MAX)
+  .superRefine((p, ctx) => {
+    const problem = ignorePathProblem(p);
+    if (problem) ctx.addIssue({ code: 'custom', message: problem });
+  });
+
 const none = z.tuple([]);
 const id = z.tuple([IdSchema]);
 
@@ -305,6 +319,10 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sync.tables': z.tuple([z.object({ siteId: IdSchema, envId: IdSchema, direction: SyncDirectionSchema }).strict()]),
   'sync.history': id,
   'sync.discard': id,
+  // T123: a site's ignore list (.navette-ignore): the site id, and a relative path (never absolute); main finds the file.
+  'sync.ignoreList': id,
+  'sync.ignoreAdd': z.tuple([IdSchema, IgnorePathSchema]),
+  'sync.ignoreRemove': z.tuple([IdSchema, IgnorePathSchema]),
   // Git deploy: ids only (main keeps the plan; repo, checkout and commands never come from the renderer).
   'deploy.detect': id,
   'deploy.plan': z.tuple([IdSchema, IdSchema]),

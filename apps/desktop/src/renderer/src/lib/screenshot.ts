@@ -1300,7 +1300,68 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await clearJobToast();
     return waitFor(() => !!document.querySelector('section[aria-label="Activity"] [data-job-problem="DB_IMPORT_FAILED"]'));
   },
+  async 'sync-name-collision-actions'() {
+    // T123: the red panel's two ways out; Skip a Folder… open, the Gravity Forms folder picked (nothing saved).
+    const site = await nameCollisionPull();
+    if (!site) return false;
+    if (!clickIn('[data-skip-folder]')) return false;
+    const option = '[role="dialog"] [data-skip-folder-option="wp-content/uploads/gravity_forms/"] input';
+    if (!(await waitFor(() => !!document.querySelector(option)))) return false;
+    document.querySelector<HTMLInputElement>(option)?.click();
+    if (!(await waitFor(() => !!document.querySelector<HTMLButtonElement>('[role="dialog"] [data-skip-folder-save]:not(:disabled)')))) return false;
+    document.querySelector('[role="dialog"] [data-skip-folder-chooser]')?.scrollIntoView({ block: 'end' });
+    await wait(450); // smooth scroll to the chooser
+    return true;
+  },
+  async 'sync-keep-newest'() {
+    // T123: Keep the Newest of Each: the preview lists, per set, the file kept and the ones left out.
+    if (!(await nameCollisionPull())) return false;
+    if (!clickIn('[data-keep-newest]')) return false;
+    if (!(await waitFor(() => !!document.querySelector('[role="dialog"] [data-kept-collisions] [data-collision-group]'), 10_000))) return false;
+    await frame();
+    return true;
+  },
+  async 'sync-ignore-list'() {
+    // T123: Gravity Forms skipped for the site (as Skip a Folder… does), the remaining set kept newest, the site's
+    // ignore list open under "Always excluded".
+    const site = shotSite('sftp');
+    if (!site) return false;
+    await clearIgnoreList(site.id);
+    await api.sync.ignoreAdd(site.id, 'wp-content/uploads/gravity_forms/');
+    if (!(await nameCollisionPull(false))) return false;
+    if (!clickIn('[data-keep-newest]')) return false;
+    const toggle = '[role="dialog"] [data-ignore-list="1"] > button';
+    if (!(await waitFor(() => !!document.querySelector(toggle), 10_000))) return false;
+    document.querySelector<HTMLButtonElement>(toggle)?.click();
+    if (!(await waitFor(() => !!document.querySelector('[role="dialog"] [data-ignore-editor] [data-ignore-entry]')))) return false;
+    document.querySelector('[role="dialog"] [data-ignore-editor]')?.scrollIntoView({ block: 'center' });
+    await wait(450); // smooth scroll to the list
+    return true;
+  },
 };
+
+/** T123: the demo's in-memory ignore list of a site, emptied (a scene re-run in the same pass starts clean). */
+async function clearIgnoreList(siteId: string): Promise<void> {
+  const list = await api.sync.ignoreList(siteId);
+  for (const e of list.entries) if (e.path !== undefined) await api.sync.ignoreRemove(siteId, e.path);
+}
+
+/**
+ * T123: a files pull from Studio Pivot's SFTP server (NAVETTE_DEMO_SYNC=name-collision) refused for names this Mac
+ * would merge, with its actions shown; `clean` first empties the site's ignore list.
+ */
+async function nameCollisionPull(clean = true): Promise<Site | undefined> {
+  reset();
+  const site = shotSite('sftp');
+  const env = site?.environments.find((e) => e.host.type === 'sftp');
+  if (!site || !env) return undefined;
+  if (clean) await clearIgnoreList(site.id);
+  await show(site);
+  if (!(await ensureRunning(site))) return undefined;
+  await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id, autoPreview: true });
+  const until = '[role="dialog"] [data-sync-problem="SYNC_NAME_COLLISION"] [data-collision-actions]';
+  return (await waitFor(() => !!document.querySelector(until), 10_000)) ? site : undefined;
+}
 
 /**
  * T118: Studio Pivot's unprotected SFTP staging (sync-delete-mismatch). Only that scene shows it: every other scene's
