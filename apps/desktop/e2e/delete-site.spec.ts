@@ -3,7 +3,8 @@
  * (never visible). Site › Delete Site… and the header's site menu open the sheet; it lists the steps and
  * keeps its button disabled until the site's name is typed; a Local site not set up gets Remove from Navette
  * (nothing deleted on disk). The demo delete runs through its steps and only hides the site: no folder moves
- * (main's Trash record stays empty) and the scratch files stay. Its own app: it removes its sites.
+ * (main's Trash record stays empty) and the scratch files stay. A site whose setup main cannot read (T101:
+ * main's answer stubbed for one test) gets only the reason. Its own app: it removes its sites.
  */
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -141,6 +142,55 @@ test('the header’s site menu (and a row’s) ends with Delete Site…, which o
     await menus.restore();
   }
   await resetUi(page);
+});
+
+/** Main's `sites.deletePlan` answer replaced by `plan` until the returned restore runs (its IPC handler swapped in main). */
+async function stubDeletePlan(navette: Navette, plan: unknown): Promise<() => Promise<void>> {
+  const channel = 'navette:sites.deletePlan';
+  await navette.app.evaluate(
+    ({ ipcMain }, [ch, value]) => {
+      const handlers = (ipcMain as unknown as { _invokeHandlers?: Map<string, unknown> })._invokeHandlers;
+      const original = handlers?.get(ch);
+      if (typeof original !== 'function') throw new Error(`no handler to restore for ${ch}`);
+      (globalThis as Record<string, unknown>).__e2eDeletePlan = original;
+      ipcMain.removeHandler(ch);
+      ipcMain.handle(ch, () => ({ ok: true, value }));
+    },
+    [channel, plan] as const,
+  );
+  return () =>
+    navette.app.evaluate(({ ipcMain }, ch) => {
+      const original = (globalThis as Record<string, unknown>).__e2eDeletePlan as Parameters<typeof ipcMain.handle>[1];
+      ipcMain.removeHandler(ch);
+      ipcMain.handle(ch, original);
+    }, channel);
+}
+
+test('a site whose setup main cannot read: the sheet gives the reason and offers neither Delete nor Remove (T101)', async ({ navette, page }) => {
+  await showSite(page, SITE);
+  const site = (await bridge<Array<{ id: string; name: string; root: string }>>(page, 'sites.list', [])).find((s) => s.name === SITE)!;
+  // As the service answers for an unreadable folder (its side: test/delete-site.test.ts).
+  const reason = `The site folder ${site.root} cannot be read (permission denied). Navette cannot tell whether ${SITE} is set up, so it offers neither Delete nor Remove from Navette: reconnect its disk or fix the folder, then try again.`;
+  const restore = await stubDeletePlan(navette, { siteId: site.id, siteName: SITE, mode: 'unknown', steps: [], root: site.root, refusal: { rule: 'setup-unknown', message: reason } });
+  try {
+    await clickMenuItem(navette, 'site-delete');
+    const dialog = sheet(page, 'Delete Site', SITE);
+    await expect(dialog.locator('[data-delete-plan="ready"]')).toBeVisible();
+    await expect(dialog.locator('[data-delete-sheet="unknown"]')).toContainText('Navette cannot tell whether it is set up');
+    await expect(dialog.locator('[data-delete-refusal="setup-unknown"]')).toContainText('cannot be read (permission denied)');
+    await expect(dialog.locator('[data-delete-unknown]')).toContainText('Nothing was changed');
+    await expect(dialog.locator('[data-delete-step]')).toHaveCount(0);
+    await expect(dialog.getByLabel('Confirmation phrase')).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Delete Site', exact: true })).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Remove from Navette', exact: true })).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+    await expect(dialog).toBeHidden();
+    await expect(row(page, SITE)).toBeVisible();
+  } finally {
+    await restore();
+  }
+  // Main's own answer again.
+  expect(await bridge<{ mode: string }>(page, 'sites.deletePlan', [site.id])).toMatchObject({ mode: 'delete' });
 });
 
 test('a Local site not set up: Remove from Navette… (nothing deleted on disk), then it leaves the list', async ({ navette, page }) => {

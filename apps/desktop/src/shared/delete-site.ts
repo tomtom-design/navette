@@ -15,6 +15,12 @@ export const DELETE_SITE_JOB_KIND = 'site.delete';
  */
 export type DeleteSiteMode = 'delete' | 'remove';
 
+/**
+ * What the sheet offers (T101): a mode, or `unknown` when Navette cannot tell whether the site is set up (its
+ * folder or its setup cannot be read): neither Delete nor Remove from Navette, only the reason (`refusal`).
+ */
+export type DeletePlanMode = DeleteSiteMode | 'unknown';
+
 export type DeleteStepId = 'check' | 'export' | 'stop' | 'remove-ddev' | 'trash' | 'forget';
 
 /** A step of the job; its `step-start` title is `title` (stable: the sheet follows the job by title). */
@@ -65,7 +71,8 @@ export type RemoveReason = 'local' | 'foreign-ddev' | 'not-set-up';
 export interface DeleteSitePlanView {
   siteId: string;
   siteName: string;
-  mode: DeleteSiteMode;
+  mode: DeletePlanMode;
+  /** None for `unknown`. */
   steps: readonly DeleteStep[];
   /** The folder that goes to the Trash (`delete`), or the one that stays (`remove`). */
   root: string;
@@ -73,7 +80,10 @@ export interface DeleteSitePlanView {
   removeReason?: RemoveReason;
   /** The Local folder the site was copied from ("Copied from", a frozen backup): never touched. */
   copiedFrom?: string;
-  /** A safety rule that refuses the delete (main refuses it again in the job): the button stays disabled. */
+  /**
+   * A safety rule that refuses the delete (main refuses it again in the job): the button stays disabled.
+   * `unknown` mode: rule `setup-unknown`, the plain reason.
+   */
   refusal?: { rule: string; message: string };
   /** Title of another job holding the site: the delete waits until it ends. */
   busy?: string;

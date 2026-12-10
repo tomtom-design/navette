@@ -301,8 +301,29 @@ export interface DeleteSiteBackend {
   exportDatabase(site: Site, file: string, ctx: JobContext): Promise<void>;
   /** Remove the DDEV project: containers and database volume (no snapshot: the export is the copy). Files stay. */
   remove(site: Site, ctx: JobContext): Promise<void>;
+  /** T101: the folder's identity (device and inode): the folder the Trash step moves must be the one checked. */
+  folderIdentity(p: string): Promise<string>;
+  /** T101: the export read back (core's inspectDumpFile and dumpTableNames). Throws when it is not a readable gzip. */
+  inspectExport(file: string): Promise<ExportCheck>;
+  /** T101: the site's table prefix (wp-config.php's literal `$table_prefix`); undefined when it cannot be read. */
+  tablePrefix(site: Site): Promise<string | undefined>;
+  /**
+   * T101: why the site's setup state cannot be trusted, as a plain sentence (core's setup state reads any error as
+   * "not set up"); undefined when it can: a readable folder, or one gone from a folder that is still there.
+   */
+  unreadableReason(root: string): Promise<string | undefined>;
   /** Demo only: forget the hidden sites and simulated exports (screenshot passes). */
   reset?(): void;
+}
+
+/** The final export read back before anything is removed (T101). */
+export interface ExportCheck {
+  /** mysqldump's “-- Dump completed” line is there. */
+  complete: boolean;
+  /** Bytes of SQL (uncompressed). */
+  bytes: number;
+  /** The tables it creates. */
+  tables: string[];
 }
 
 export interface Backends {

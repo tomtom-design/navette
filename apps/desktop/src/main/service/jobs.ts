@@ -1,5 +1,6 @@
-import { JobManager, TERMINAL_JOB_STATUSES } from '@navette/core';
+import { JobManager, NavetteError, TERMINAL_JOB_STATUSES } from '@navette/core';
 import type { Job, JobEvent, JobSnapshot, JobTask } from '@navette/core';
+import { DELETE_SITE_JOB_KIND } from '../../shared/delete-site.js';
 import { RETAINED_FINISHED_JOBS } from '../../shared/site-jobs.js';
 import type { JobsReplay, ServiceEvent } from '../../shared/types.js';
 import type { Emitter } from './emitter.js';
@@ -44,7 +45,9 @@ const REPLAY_EVENTS_PER_JOB = 400;
 
 /**
  * Wraps core's JobManager: every job is announced (`job-added`), its events forwarded
- * (`job-events`) and its final snapshot published (`job-updated`).
+ * (`job-events`) and its final snapshot published (`job-updated`). A site whose delete (or removal from
+ * Navette) is queued or running takes no new job (SITE_BUSY, T101): the site lock would only queue it to run
+ * on a site that is gone by then.
  */
 export class JobHub {
   readonly manager: JobManager;
@@ -64,6 +67,9 @@ export class JobHub {
   }
 
   run<R>(opts: RunOptions, task: JobTask<R>): Job<R> {
+    const siteId = opts.meta.siteId;
+    const deleting = siteId ? this.manager.list().find((j) => j.kind === DELETE_SITE_JOB_KIND && j.meta?.siteId === siteId && !TERMINAL_JOB_STATUSES.has(j.status)) : undefined;
+    if (deleting) throw new NavetteError('SITE_BUSY', `“${deleting.title}” is under way: nothing else can run on this site meanwhile.`, { details: { jobId: deleting.id } });
     const job = this.manager.enqueue(opts.kind, task, {
       title: opts.title,
       meta: opts.meta,

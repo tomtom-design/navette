@@ -2,9 +2,10 @@
  * Delete Site / Remove from Navette (T72). Main decides which (a site set up in Navette is deleted; anything
  * else only leaves Navette's list), lists the steps and checks the folder (sites.deletePlan); the sheet asks
  * for the site's name, then follows the `site.delete` job. The renderer sends the site id and the name typed,
- * never a path.
+ * never a path. When main cannot tell whether the site is set up (`unknown`, T101), the sheet only says why:
+ * neither Delete nor Remove from Navette.
  */
-import { Archive, CheckCircle2, CircleMinus, Container, Database, FolderX, ShieldCheck, Square, Trash2, X } from 'lucide-react';
+import { Archive, CheckCircle2, CircleHelp, CircleMinus, Container, Database, FolderX, ShieldCheck, Square, Trash2, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { deleteNameConfirmed, EXPORT_FILE_PATTERN } from '../../../shared/delete-site';
@@ -71,6 +72,9 @@ export function DeleteSiteSheet({ siteId }: { siteId: string }) {
   const canRun = !!plan && !blocked && confirmed && !submitting;
   const title = mode === 'remove' ? 'Remove from Navette' : 'Delete Site';
   const action = mode === 'remove' ? 'Remove from Navette' : 'Delete Site';
+  /** Main cannot tell whether the site is set up: neither action is offered. */
+  const unknown = mode === 'unknown';
+  const neutral = mode === 'remove' || unknown;
 
   const run = async () => {
     if (!canRun) return;
@@ -88,15 +92,21 @@ export function DeleteSiteSheet({ siteId }: { siteId: string }) {
 
   return (
     <Sheet onClose={close} width={640} label={`${title} · ${site.name}`}>
-      <div className={cx('shrink-0 border-b border-sep px-5 pt-4 pb-4', mode === 'remove' ? 'bg-fill/60' : 'bg-red-soft/50')} data-delete-sheet={mode ?? 'loading'}>
+      <div className={cx('shrink-0 border-b border-sep px-5 pt-4 pb-4', neutral ? 'bg-fill/60' : 'bg-red-soft/50')} data-delete-sheet={mode ?? 'loading'}>
         <div className="flex items-center gap-3">
-          <div className={cx('flex size-9 shrink-0 items-center justify-center rounded-[9px] text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]', mode === 'remove' ? 'bg-fg-3' : 'bg-red-dot')}>
-            {mode === 'remove' ? <CircleMinus className="size-[18px]" strokeWidth={1.9} /> : <Trash2 className="size-[18px]" strokeWidth={1.9} />}
+          <div className={cx('flex size-9 shrink-0 items-center justify-center rounded-[9px] text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]', neutral ? 'bg-fg-3' : 'bg-red-dot')}>
+            {unknown ? (
+              <CircleHelp className="size-[18px]" strokeWidth={1.9} />
+            ) : mode === 'remove' ? (
+              <CircleMinus className="size-[18px]" strokeWidth={1.9} />
+            ) : (
+              <Trash2 className="size-[18px]" strokeWidth={1.9} />
+            )}
           </div>
           <div className="min-w-0 flex-1">
             <div className="text-[15px] leading-tight font-semibold">{title}</div>
             <div className="truncate text-[12.5px] text-fg-2">
-              {site.name} · {mode === 'remove' ? 'Nothing is deleted on disk' : 'The site folder goes to the Trash'}
+              {site.name} · {unknown ? 'Navette cannot tell whether it is set up' : mode === 'remove' ? 'Nothing is deleted on disk' : 'The site folder goes to the Trash'}
             </div>
           </div>
           {plan?.demo && <Badge tone="orange">Demo: nothing is deleted</Badge>}
@@ -122,12 +132,12 @@ export function DeleteSiteSheet({ siteId }: { siteId: string }) {
                   {runError && <Banner level="danger" message={runError.message} />}
                 </div>
               )}
-              {plan.mode === 'delete' ? <DeletePlan plan={plan} /> : <RemovePlan plan={plan} />}
+              {plan.mode === 'delete' ? <DeletePlan plan={plan} /> : plan.mode === 'remove' ? <RemovePlan plan={plan} /> : <UnknownPlan />}
             </>
           )}
         </div>
       ) : (
-        <RunView siteName={site.name} mode={mode ?? 'delete'} phase={phase} result={job?.result as DeleteSiteResult | undefined} error={job?.error} steps={steps} progress={readProgress(events, steps)} />
+        <RunView siteName={site.name} mode={mode === 'remove' ? 'remove' : 'delete'} phase={phase} result={job?.result as DeleteSiteResult | undefined} error={job?.error} steps={steps} progress={readProgress(events, steps)} />
       )}
 
       <SheetFooter
@@ -146,7 +156,11 @@ export function DeleteSiteSheet({ siteId }: { siteId: string }) {
           )
         }
       >
-        {phase === 'confirm' ? (
+        {phase === 'confirm' && unknown ? (
+          <Button size="lg" variant="primary" onClick={close} data-autofocus>
+            Close
+          </Button>
+        ) : phase === 'confirm' ? (
           <>
             <Button size="lg" onClick={close}>
               Cancel
@@ -226,6 +240,19 @@ function RemovePlan({ plan }: { plan: DeleteSitePlanView }) {
       </div>
       <Kept plan={plan} />
     </>
+  );
+}
+
+/** `unknown` (T101): the reason is the banner above; nothing was changed, nothing is offered. */
+function UnknownPlan() {
+  return (
+    <div className="flex items-start gap-3 rounded-[10px] border border-card-border bg-card px-4 py-3 shadow-[var(--card-shadow)]" data-delete-unknown>
+      <ShieldCheck className="mt-0.5 size-5 shrink-0 text-green" strokeWidth={1.9} />
+      <div className="min-w-0 text-[12.5px] leading-snug">
+        <div className="text-[13px] font-medium">Nothing was changed</div>
+        <div className="mt-0.5 text-fg-2">Once Navette can read the site folder again, this sheet offers Delete Site or Remove from Navette, whichever fits.</div>
+      </div>
+    </div>
   );
 }
 

@@ -56,7 +56,7 @@ import { hostnameOf, restorableSnapshot } from '../../shared/runtime-edit.js';
 import type { RuntimeChangePlanView } from '../../shared/runtime-edit.js';
 import type { NewSiteDraft, NewSitePlanView } from '../../shared/new-site.js';
 import { DELETE_SITE_JOB_KIND, deleteNameConfirmed, deleteSteps } from '../../shared/delete-site.js';
-import type { DeleteSiteMode, DeleteSitePlanView, RemoveReason } from '../../shared/delete-site.js';
+import type { DeletePlanMode, DeleteSitePlanView, RemoveReason } from '../../shared/delete-site.js';
 import type {
   AppInfo,
   ImportApplyResult,
@@ -509,11 +509,26 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
    * Delete Site / Remove from Navette (T72). A site set up in Navette (its own folder, Navette's DDEV project) is
    * deleted; anything else (a Local import not set up yet, a DDEV project Navette did not write) is only removed
    * from the registry. Main decides the mode and computes every path: the renderer sends the site id and the
-   * name typed.
+   * name typed. A setup state that cannot be read is `unknown` (T101): neither, with the reason, never Remove
+   * from Navette (that would leave a set-up site's DDEV project behind, unmanaged).
    */
-  const deleteMode = async (site: Site): Promise<{ mode: DeleteSiteMode; removeReason?: RemoveReason }> => {
-    const state = await setup.state(site).catch(() => undefined);
+  const deleteMode = async (site: Site): Promise<{ mode: DeletePlanMode; removeReason?: RemoveReason; unknownReason?: string }> => {
+    const unknown = (why: string) => ({
+      mode: 'unknown' as const,
+      unknownReason: `${why} Navette cannot tell whether ${site.name} is set up, so it offers neither Delete nor Remove from Navette: reconnect its disk or fix the folder, then try again.`,
+    });
+    let state: SiteSetupState;
+    try {
+      state = await setup.state(site);
+    } catch (err) {
+      return unknown(`Its setup could not be read (${err instanceof Error ? err.message : String(err)}).`);
+    }
     if (state === 'set-up') return { mode: 'delete' };
+    // Core reads any error as "not set up": only a folder that can be read, or is gone from one that is there, says so.
+    const unreadable = await opts.backends.deleteSite
+      ?.unreadableReason(site.root)
+      .catch((err: unknown) => `The site folder ${site.root} cannot be checked (${err instanceof Error ? err.message : String(err)}).`);
+    if (unreadable) return unknown(unreadable);
     return { mode: 'remove', removeReason: state === 'foreign-ddev' ? 'foreign-ddev' : site.importedFrom?.localDomain ? 'local' : 'not-set-up' };
   };
   /** The delete backend, when a delete can run here (the real engines need main's Trash). */
@@ -528,21 +543,36 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     localDataDir: opts.local.dataDir,
     sites: await registry.listSites(),
   });
-  /** Out of Navette: the registry entry goes (the demo only hides the site). */
+  /**
+   * Out of Navette: the registry entry goes (the demo only hides the site), and, like sites.update, the Keychain
+   * passwords Navette wrote that no environment of any site uses any more (T101).
+   */
   const forgetSite = async (siteId: string): Promise<void> => {
     const sim = opts.backends.deleteSite?.simulated;
-    if (sim) sim.forget(siteId);
-    else await registry.removeSite(siteId);
+    if (sim) return sim.forget(siteId);
+    const sitesBefore = await registry.listSites();
+    const keychainBefore = { sftp: navetteSftpAccounts(sitesBefore), ftp: navetteFtpAccounts(sitesBefore) };
+    await registry.removeSite(siteId);
+    // Best effort: the site is out of Navette already, whatever happens here.
+    try {
+      const sitesAfter = await registry.listSites();
+      await sftp.collectKeychain(keychainBefore.sftp, navetteSftpAccounts(sitesAfter));
+      await ftp.collectKeychain(keychainBefore.ftp, navetteFtpAccounts(sitesAfter));
+    } catch (err) {
+      console.warn(`[navette] Keychain cleanup after removing ${siteId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
   const deleteSiteItems = async (site: Site): Promise<ContextMenuItem[]> => {
     const command = opts.siteCommand;
     if (!command) return [];
     const { mode } = await deleteMode(site);
+    // `unknown` (T101): the sheet says why it offers neither.
+    const remove = mode === 'remove';
     return [
       { id: 'separator', type: 'separator' },
       {
-        id: mode === 'delete' ? 'site-delete' : 'site-remove',
-        label: mode === 'delete' ? 'Delete Site…' : 'Remove from Navette…',
+        id: remove ? 'site-remove' : 'site-delete',
+        label: remove ? 'Remove from Navette…' : 'Delete Site…',
         click: () => command('site.delete', site.id),
       },
     ];
@@ -1238,11 +1268,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       deletePlan: async (id): Promise<DeleteSitePlanView> => {
         // As shown: the folder a set-up site runs from, and the Local copy it came from.
         const site = await shown(await requireSite(id));
-        const { mode, removeReason } = await deleteMode(site);
+        const { mode, removeReason, unknownReason } = await deleteMode(site);
         const backend = deleteBackend();
         const busy = activeSiteJobs(hub.list(), site.id)[0]?.title;
         let root = site.root;
         let refusal: DeleteSitePlanView['refusal'];
+        if (mode === 'unknown') refusal = { rule: 'setup-unknown', message: unknownReason! };
         if (mode === 'delete') {
           if (!backend) refusal = { rule: 'unavailable', message: 'Deleting a site is not available here.' };
           else if (!backend.simulated) {
@@ -1260,7 +1291,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           siteId: site.id,
           siteName: site.name,
           mode,
-          steps: deleteSteps(mode),
+          steps: mode === 'unknown' ? [] : deleteSteps(mode),
           root,
           ...(removeReason ? { removeReason } : {}),
           ...(site.importedFrom?.localRoot ? { copiedFrom: site.importedFrom.localRoot } : {}),
@@ -1275,11 +1306,13 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         if (!deleteNameConfirmed(site.name, confirmName)) {
           throw new NavetteError('CONFIRMATION_REQUIRED', `Type the site’s name, “${site.name}”, to confirm.`);
         }
-        const busy = activeSiteJobs(hub.list(), site.id)[0];
-        if (busy) throw new NavetteError('SITE_BUSY', `Wait for “${busy.title}” to finish.`);
-        const { mode } = await deleteMode(site);
+        const { mode, unknownReason } = await deleteMode(site);
+        if (mode === 'unknown') throw new NavetteError('DELETE_REFUSED', `${unknownReason} Nothing was deleted.`, { details: { rule: 'setup-unknown' } });
         const backend = deleteBackend();
         if (mode === 'delete' && !backend) throw new NavetteError('DELETE_UNAVAILABLE', 'Deleting a site is not available here.');
+        // Checked right before the job is queued (no await in between), so no other job of the site slips in.
+        const busy = activeSiteJobs(hub.list(), site.id)[0];
+        if (busy) throw new NavetteError('SITE_BUSY', `Wait for “${busy.title}” to finish.`);
         const job = hub.run(
           {
             kind: DELETE_SITE_JOB_KIND,
@@ -1291,7 +1324,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           async (ctx) => {
             // The site as it is now: nothing else changed it since the sheet asked (the lock keeps others out from here).
             const fresh = await shown(await requireSite(site.id));
-            if ((await deleteMode(fresh)).mode !== mode) {
+            const current = await deleteMode(fresh);
+            if (current.mode === 'unknown') throw new NavetteError('DELETE_REFUSED', `${current.unknownReason} Nothing was deleted.`, { details: { rule: 'setup-unknown' } });
+            if (current.mode !== mode) {
               throw new NavetteError('DELETE_REFUSED', `${fresh.name} changed since the sheet opened (set up or not). Nothing was deleted.`);
             }
             if (mode === 'remove') return removeFromNavetteFlow(fresh, ctx, { forget: forgetSite, simulated: !!opts.backends.deleteSite?.simulated });

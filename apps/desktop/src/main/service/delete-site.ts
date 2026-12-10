@@ -4,17 +4,19 @@
  *
  * Delete, in order, each a job step: check (folder rules + DDEV's project list, no change) → export the
  * database into the site folder (the site started first if it is stopped: the database is only readable
- * while it runs; the DDEV project checked again with `ddev describe`; the file must exist and not be empty)
- * → stop → remove the DDEV project (checked once more; afterwards DDEV must no longer list it) → the folder
- * to the Trash → out of the registry. A failure before the Trash leaves the folder and the registry entry
- * as they are, and its error says what was already done (the export's path, a project already removed).
+ * while it runs; the DDEV project checked again with `ddev describe`; the file read back: a complete dump
+ * with tables, those of the site's prefix among them, T101) → stop → remove the DDEV project (checked once
+ * more; afterwards DDEV must no longer list it) → the folder rules again on fresh input, the same realpath
+ * and the same folder (device/inode) as at the check (T101), then the folder to the Trash → out of the
+ * registry. A failure before the Trash leaves the folder and the registry entry as they are, and its error
+ * says what was already done (the export's path, a project already removed).
  */
 import path from 'node:path';
 import { expandHome, NavetteError, projectName, readLocalSites } from '@navette/core';
 import type { JobContext, Site } from '@navette/core';
 import { DELETE_STEPS, exportFileName, REMOVE_STEPS } from '../../shared/delete-site.js';
 import type { DeleteSiteResult, DeleteStepId } from '../../shared/delete-site.js';
-import type { DeleteSiteBackend, RuntimeBackend } from './backends.js';
+import type { DeleteSiteBackend, ExportCheck, RuntimeBackend } from './backends.js';
 import { checkDdevProject, checkTrashFolder } from './delete-guard.js';
 import type { DdevProjectRef, FolderGuardInput, GuardRefusal } from './delete-guard.js';
 
@@ -73,7 +75,9 @@ export async function folderGuardInput(site: Site, c: FolderContext, backend: Pi
     ...(c.localDataDir ? { localDataDir: await real(c.localDataDir) } : {}),
     localSites: await Promise.all(localSites.map(real)),
     ...(site.importedFrom?.localRoot ? { copiedFrom: await real(site.importedFrom.localRoot) } : {}),
-    otherSites: await Promise.all(others.map(async (s) => ({ name: s.name, root: await real(s.root) }))),
+    otherSites: await Promise.all(
+      others.map(async (s) => ({ name: s.name, root: await real(s.root), ...(s.importedFrom?.localRoot ? { copiedFrom: await real(s.importedFrom.localRoot) } : {}) })),
+    ),
   };
 }
 
@@ -121,13 +125,19 @@ export async function deleteSiteFlow(site: Site, ctx: JobContext, deps: DeleteFl
   const expectedName = projectName(site.slug);
   const sim = backend.simulated;
 
-  // 1. Check: folder rules and DDEV's project list. Nothing changes.
-  const realRoot = await ctx.step(title('check'), async () => {
+  // 1. Check: folder rules and DDEV's project list. Nothing changes. The folder's identity is kept for the Trash step.
+  const { realRoot, identity } = await ctx.step(title('check'), async () => {
     const input = await deps.guardInput(site);
     const root = input ? input.realRoot : path.resolve(site.root);
+    let id: string | undefined;
     if (input) {
       const refusal = checkTrashFolder(input);
       if (refusal) throw refused('DELETE_REFUSED', refusal);
+      try {
+        id = await backend.folderIdentity(root);
+      } catch (err) {
+        throw new NavetteError('DELETE_REFUSED', `The site folder ${root} cannot be read (${errorText(err)}). Nothing was deleted.`, { cause: err, details: { rule: 'unreadable' } });
+      }
       ctx.info(`site folder: ${root}`);
     } else {
       ctx.info(`demo: ${root} is not checked nor touched`);
@@ -136,7 +146,7 @@ export async function deleteSiteFlow(site: Site, ctx: JobContext, deps: DeleteFl
     const ddev = checkDdevProject({ realRoot: root, expectedName, navetteProject: await backend.isNavetteProject(root), listed, requireDescribed: false });
     if (ddev) throw refused('DELETE_DDEV_MISMATCH', ddev);
     ctx.info(`DDEV project: ${expectedName}${listed.some((p) => p.name === expectedName) ? '' : ' (not listed by DDEV yet: the start creates it)'}`);
-    return root;
+    return { realRoot: root, identity: id };
   });
 
   // 2. Export (the site runs first: the database lives in DDEV's volume, readable through the db container only).
@@ -176,7 +186,25 @@ export async function deleteSiteFlow(site: Site, ctx: JobContext, deps: DeleteFl
         details: { exportFile },
       });
     }
-    ctx.info(`database exported: ${exportFile} (${bytes} bytes)`);
+    // Read back before anything is removed (T101): a gzip that reads, a complete dump, tables, the site's prefix among them.
+    const unusable = (why: string, cause?: unknown) =>
+      new NavetteError('DELETE_EXPORT_FAILED', `The database export ${exportFile} ${why} Nothing was deleted; the file stays in the site folder.`, {
+        ...(cause ? { cause } : {}),
+        details: { exportFile },
+      });
+    let check: ExportCheck;
+    try {
+      check = await backend.inspectExport(exportFile);
+    } catch (err) {
+      throw unusable(`cannot be read back (${errorText(err)}).`, err);
+    }
+    if (!check.complete) throw unusable('was cut short: it does not end with mysqldump’s “-- Dump completed” line.');
+    if (check.tables.length === 0) throw unusable('holds no table: the database Navette read is empty, or is not the site’s.');
+    const prefix = await backend.tablePrefix(site).catch(() => undefined);
+    if (prefix && !check.tables.some((t) => t.startsWith(prefix))) {
+      throw unusable(`holds no table with the prefix “${prefix}” that wp-config.php sets (${check.tables.length} other table${check.tables.length === 1 ? '' : 's'}): it is not the site’s database.`);
+    }
+    ctx.info(`database exported: ${exportFile} (${bytes} bytes; ${check.tables.length} tables, ${check.bytes} bytes of SQL)`);
     return bytes;
   });
   const kept = ` The site stays in Navette, its folder untouched, with the database export ${exportFile}.`;
@@ -219,8 +247,30 @@ export async function deleteSiteFlow(site: Site, ctx: JobContext, deps: DeleteFl
     ctx.info(`DDEV no longer lists ${expectedName}: its containers and database volume are gone`);
   });
 
-  // 5. The folder (with the export inside) to the Trash.
+  /** The Trash step's own check (T101): the folder rules on fresh input, the same realpath and the same folder. */
+  const recheckFolder = async (): Promise<void> => {
+    const stays = `The DDEV project and its database volume were removed, but the folder was not moved to the Trash: ${realRoot} is still there with the database export ${exportFile}, and the site stays in Navette.`;
+    const refuse = (rule: string, why: string, cause?: unknown) =>
+      new NavetteError('DELETE_REFUSED', `${why} ${stays}`, { ...(cause ? { cause } : {}), details: { rule, exportFile, projectRemoved: true } });
+    let again: FolderGuardInput | undefined;
+    try {
+      again = await deps.guardInput(site);
+    } catch (err) {
+      throw refuse('unreadable', errorText(err).replace(/\s*Nothing was deleted\.$/, ''), err);
+    }
+    if (!again) return;
+    const refusal = checkTrashFolder(again);
+    if (refusal) throw refuse(refusal.rule, refusal.message);
+    if (again.realRoot !== realRoot) throw refuse('root-changed', `${site.root} now leads to ${again.realRoot}, not to ${realRoot} as when the delete started.`);
+    const now = await backend.folderIdentity(realRoot).catch(() => undefined);
+    if (now === undefined || now !== identity) throw refuse('root-changed', `${realRoot} is no longer the folder checked when the delete started (moved or replaced meanwhile).`);
+    ctx.info(`site folder checked again: ${realRoot}`);
+  };
+
+  // 5. The folder (with the export inside) to the Trash, once the folder rules pass again on fresh input (T101):
+  // the same realpath, the same folder (device/inode) as at the check.
   await ctx.step(title('trash'), async () => {
+    if (!sim) await recheckFolder();
     try {
       if (sim) await sim.trash(realRoot, ctx);
       else await deps.trash(realRoot);

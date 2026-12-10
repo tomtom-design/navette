@@ -6,9 +6,11 @@
 import path from 'node:path';
 import { projectName } from '@navette/core';
 import type { JobContext, Site } from '@navette/core';
-import type { DeleteSiteBackend } from '../backends.js';
+import type { DeleteSiteBackend, ExportCheck } from '../backends.js';
 import type { DdevProjectRef } from '../delete-guard.js';
 import { sleep } from './sleep.js';
+
+const DEMO_TABLES = ['wp_options', 'wp_posts', 'wp_postmeta', 'wp_users', 'wp_usermeta', 'wp_terms', 'wp_term_taxonomy', 'wp_comments'];
 
 export class DemoDeleteSite implements DeleteSiteBackend {
   private readonly speed: number;
@@ -68,7 +70,7 @@ export class DemoDeleteSite implements DeleteSiteBackend {
 
   async exportDatabase(site: Site, file: string, ctx: JobContext): Promise<void> {
     ctx.log('info', '$ ddev exec -s db mysqldump --single-transaction --routines --triggers db', { stream: 'system' });
-    const tables = ['wp_options', 'wp_posts', 'wp_postmeta', 'wp_users', 'wp_usermeta', 'wp_terms', 'wp_term_taxonomy', 'wp_comments'];
+    const tables = DEMO_TABLES;
     for (const [i, table] of tables.entries()) {
       ctx.progress(i + 1, tables.length, { unit: 'tables', message: table });
       await this.delay(140, ctx);
@@ -90,6 +92,26 @@ export class DemoDeleteSite implements DeleteSiteBackend {
       await this.delay(260, ctx);
     }
     this.removed.add(path.resolve(site.root));
+  }
+
+  folderIdentity(p: string): Promise<string> {
+    return Promise.resolve(`demo:${path.resolve(p)}`);
+  }
+
+  /** The simulated export: complete, the demo tables, about four times its compressed size. */
+  inspectExport(file: string): Promise<ExportCheck> {
+    const bytes = this.exports.get(file);
+    if (bytes === undefined) return Promise.reject(new Error(`${file} does not exist`));
+    return Promise.resolve({ complete: true, bytes: bytes * 4, tables: [...DEMO_TABLES] });
+  }
+
+  tablePrefix(): Promise<string | undefined> {
+    return Promise.resolve('wp_');
+  }
+
+  /** Demo sites are never on disk: their setup state is the simulated one. */
+  unreadableReason(): Promise<string | undefined> {
+    return Promise.resolve(undefined);
   }
 
   reset(): void {

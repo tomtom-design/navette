@@ -3,14 +3,17 @@
  * `ddev list -j` / `ddev describe -j` through core's DdevCli (spawn, never a shell), parsed by core; the
  * export is core's full mysqldump (DdevLocalTarget.dbExportAll: every table, routines, triggers, gzip); the
  * removal is core's `remove` without DDEV's own snapshot (`ddev delete --omit-snapshot --yes`, run in the
- * site folder after the job checked that DDEV resolves that folder to this site's project).
+ * site folder after the job checked that DDEV resolves that folder to this site's project). T101: the export
+ * is read back with core's dump inspection, the folder's device/inode identifies it, and the setup state is
+ * only trusted when the folder can be read.
  */
-import { lstat, realpath, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, lstat, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { isNavetteProject, isNotFound, parseDescribe, parseList } from '@navette/core';
+import { dumpTableNames, inspectDumpFile, isNavetteProject, isNotFound, parseDescribe, parseList, readWpConfig } from '@navette/core';
 import type { DdevRuntime, JobContext, Site } from '@navette/core';
-import type { DeleteSiteBackend } from '../backends.js';
+import type { DeleteSiteBackend, ExportCheck } from '../backends.js';
 import type { DdevProjectRef } from '../delete-guard.js';
 
 const LIST_TIMEOUT_MS = 60_000;
@@ -68,4 +71,65 @@ export class CoreDeleteSiteBackend implements DeleteSiteBackend {
   remove(site: Site, ctx: JobContext): Promise<void> {
     return this.runtime.remove(site, ctx, { keepDatabase: false });
   }
+
+  async folderIdentity(p: string): Promise<string> {
+    const st = await lstat(p);
+    return `${st.dev}:${st.ino}`;
+  }
+
+  async inspectExport(file: string): Promise<ExportCheck> {
+    const check = await inspectDumpFile(file); // throws on a corrupt gzip
+    const tables = check.hasCreateTable ? [...(await dumpTableNames(file))] : [];
+    return { complete: check.complete, bytes: check.bytes, tables };
+  }
+
+  async tablePrefix(site: Site): Promise<string | undefined> {
+    return (await readWpConfig(site.docroot).catch(() => undefined))?.tablePrefix;
+  }
+
+  unreadableReason(root: string): Promise<string | undefined> {
+    return setupStateUnreadable(root);
+  }
+}
+
+const IS_GONE = new Set(['ENOENT', 'ENOTDIR']);
+const codeOf = (err: unknown): string | undefined => (err as NodeJS.ErrnoException | undefined)?.code;
+const cause = (err: unknown): string => {
+  const code = codeOf(err);
+  if (code === 'EACCES' || code === 'EPERM') return 'permission denied';
+  return code ?? (err instanceof Error ? err.message : String(err));
+};
+
+/**
+ * Why core's setup state (which reads any error as "not set up") cannot be trusted for `root`, or undefined
+ * when it can (T101): the folder is a readable folder whose `.ddev` markers are absent or readable, or it is
+ * gone from a folder that is still there (deleted, not on a disk that is not connected).
+ */
+export async function setupStateUnreadable(root: string): Promise<string | undefined> {
+  try {
+    if (!(await stat(root)).isDirectory()) return `The site folder ${root} is not a folder.`;
+    await access(root, constants.R_OK | constants.X_OK);
+  } catch (err) {
+    if (!isNotFound(err)) return `The site folder ${root} cannot be read (${cause(err)}).`;
+    const parent = path.dirname(root);
+    const parentThere = await stat(parent).then(
+      (st) => st.isDirectory(),
+      () => false,
+    );
+    return parentThere ? undefined : `The site folder ${root} cannot be found, nor ${parent} that holds it (a disk that is not connected?).`;
+  }
+  for (const name of ['navette.json', 'config.yaml']) {
+    const file = path.join(root, '.ddev', name);
+    try {
+      const text = await readFile(file, 'utf8');
+      if (name === 'navette.json') {
+        const meta: unknown = JSON.parse(text);
+        if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new Error('not a JSON object');
+      }
+    } catch (err) {
+      if (IS_GONE.has(codeOf(err) ?? '')) continue;
+      return `${file} cannot be read (${cause(err)}).`;
+    }
+  }
+  return undefined;
 }

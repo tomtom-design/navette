@@ -4,23 +4,29 @@
  * name, the site's lock, registry, menu items, demo hiding, plan refusals), IPC payloads and main's Trash
  * adapter. Temp folders only.
  */
-import { lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { JobManager, siteJobKey } from '@navette/core';
-import type { JobContext, JobSnapshot, Site, SiteInput } from '@navette/core';
+import { dumpTableNames, inspectDumpFile, JobManager, NavetteError, siteJobKey } from '@navette/core';
+import type { DdevRuntime, Environment, JobContext, JobSnapshot, SftpHost, Site, SiteInput } from '@navette/core';
 import { describe, expect, it, vi } from 'vitest';
-import { DELETE_STEPS, deleteNameConfirmed, EXPORT_FILE_RE, exportFileName } from '../src/shared/delete-site.js';
+import { DELETE_SITE_JOB_KIND, DELETE_STEPS, deleteNameConfirmed, EXPORT_FILE_RE, exportFileName } from '../src/shared/delete-site.js';
 import type { DeleteSiteResult } from '../src/shared/delete-site.js';
 import type { MenuCommand } from '../src/shared/types.js';
 import { dispatch } from '../src/main/ipc.js';
 import type { DeleteSiteBackend } from '../src/main/service/backends.js';
+import { checkTrashFolder } from '../src/main/service/delete-guard.js';
 import type { DdevProjectRef, FolderGuardInput } from '../src/main/service/delete-guard.js';
-import { deleteSiteFlow, removeFromNavetteFlow } from '../src/main/service/delete-site.js';
+import { deleteSiteFlow, folderGuardInput, removeFromNavetteFlow } from '../src/main/service/delete-site.js';
 import type { DeleteFlowDeps } from '../src/main/service/delete-site.js';
 import { DemoDeleteSite } from '../src/main/service/demo/delete-site.js';
+import { DemoSetup } from '../src/main/service/demo/setup.js';
+import { Emitter } from '../src/main/service/emitter.js';
+import { JobHub } from '../src/main/service/jobs.js';
+import { CoreDeleteSiteBackend } from '../src/main/service/real/delete-site.js';
 import type { ContextMenuItem } from '../src/main/service/service.js';
+import type { ServiceEvent } from '../src/shared/types.js';
 import { scratchTrashDir, trashAdapter } from '../src/main/trash.js';
 import { createTestService, siteInput } from './helpers.js';
 import type { Fixture } from './helpers.js';
@@ -43,8 +49,33 @@ const SITE = {
 
 type FailAt = 'list' | 'start' | 'describe' | 'export' | 'export-empty' | 'stop' | 'remove' | 'remove-after-delete' | 'remove-still-listed' | 'trash' | 'forget';
 
-function world(opts: { running?: boolean; fail?: FailAt; listed?: DdevProjectRef[]; described?: DdevProjectRef; guard?: Partial<FolderGuardInput> } = {}) {
+interface DumpCheck {
+  complete?: boolean;
+  tables?: string[];
+  /** Not a readable gzip: the inspection throws. */
+  corrupt?: boolean;
+}
+
+function world(
+  opts: {
+    running?: boolean;
+    fail?: FailAt;
+    listed?: DdevProjectRef[];
+    described?: DdevProjectRef;
+    guard?: Partial<FolderGuardInput>;
+    /** T101: the folder rules' input when asked again (the Trash step); 'throw': the folder cannot be read by then. */
+    guardAtTrash?: Partial<FolderGuardInput> | 'throw';
+    /** T101: the folder's device/inode, one per call (the last one repeats). */
+    identities?: string[];
+    /** T101: what the export's inspection finds (default: complete, two wp_ tables). */
+    dump?: DumpCheck;
+    /** T101: the site's table prefix (default wp_; null: unknown). */
+    tablePrefix?: string | null;
+  } = {},
+) {
   const calls: string[] = [];
+  let guardCalls = 0;
+  let identityCalls = 0;
   let running = opts.running ?? true;
   let listed: DdevProjectRef[] = opts.listed ?? [{ name: 'acme', approot: ROOT }];
   const files = new Map<string, number>();
@@ -81,6 +112,17 @@ function world(opts: { running?: boolean; fail?: FailAt; listed?: DdevProjectRef
       if (opts.fail !== 'remove-still-listed') listed = [];
       return Promise.resolve();
     },
+    folderIdentity: () => {
+      const ids = opts.identities ?? ['1:100'];
+      return Promise.resolve(ids[Math.min(identityCalls++, ids.length - 1)]!);
+    },
+    inspectExport: () => {
+      const d = opts.dump ?? {};
+      if (d.corrupt) return Promise.reject(new Error('incorrect header check'));
+      return Promise.resolve({ complete: d.complete ?? true, bytes: 98_765, tables: d.tables ?? ['wp_options', 'wp_posts'] });
+    },
+    tablePrefix: () => Promise.resolve(opts.tablePrefix === null ? undefined : (opts.tablePrefix ?? 'wp_')),
+    unreadableReason: () => Promise.resolve(undefined),
   };
   const deps: DeleteFlowDeps = {
     backend,
@@ -99,8 +141,10 @@ function world(opts: { running?: boolean; fail?: FailAt; listed?: DdevProjectRef
         return Promise.resolve();
       },
     },
-    guardInput: () =>
-      Promise.resolve({
+    guardInput: () => {
+      const later = guardCalls++ > 0 ? opts.guardAtTrash : undefined;
+      if (later === 'throw') return Promise.reject(new NavetteError('DELETE_REFUSED', `The site folder ${ROOT} cannot be read (EIO). Nothing was deleted.`));
+      return Promise.resolve({
         root: ROOT,
         realRoot: ROOT,
         rootIsSymlink: false,
@@ -109,7 +153,9 @@ function world(opts: { running?: boolean; fail?: FailAt; listed?: DdevProjectRef
         localSites: ['/Users/demo/Local Sites'],
         otherSites: [],
         ...opts.guard,
-      }),
+        ...later,
+      });
+    },
     trash: (folder) => {
       calls.push(`trash ${folder}`);
       fail('trash');
@@ -223,6 +269,83 @@ describe('delete job: a failure at each step', () => {
     expect(snap.error).toMatchObject({ code: 'DELETE_DDEV_MISMATCH', details: { rule: 'ddev-name-elsewhere' } });
     expect(w.calls).toEqual(['list']);
   });
+
+  it('another DDEV project inside the site folder refuses at the check: nothing exported, removed or trashed (T101)', async () => {
+    const w = world({ listed: [{ name: 'acme', approot: ROOT }, { name: 'styleguide', approot: `${ROOT}/tools/styleguide` }] });
+    const { snap, failedStep } = await w.run();
+    expect(snap.error).toMatchObject({ code: 'DELETE_DDEV_MISMATCH', details: { rule: 'ddev-nested-project' } });
+    expect(failedStep).toBe('Check the site folder and its DDEV project');
+    expect(w.calls).toEqual(['list']);
+  });
+});
+
+describe('delete job: the folder checked again right before the Trash (T101)', () => {
+  const TRASH_STEP = 'Move the site folder to the Trash';
+
+  it('a folder rule that refuses by then (another site now inside the folder): the folder stays, the error says the project is already gone', async () => {
+    const w = world({ guardAtTrash: { otherSites: [{ name: 'Newcomer', root: `${ROOT}/newcomer` }] } });
+    const { snap, failedStep } = await w.run();
+    expect(snap.status).toBe('failed');
+    expect(failedStep).toBe(TRASH_STEP);
+    expect(snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'other-site', exportFile: `${ROOT}/${EXPORT}`, projectRemoved: true } });
+    expect(snap.error?.message).toContain('Newcomer');
+    expect(snap.error?.message).toContain(`${ROOT}/${EXPORT}`);
+    expect(snap.error?.message).not.toContain('Nothing was deleted');
+    expect(removing(w.calls)).toEqual(['remove']);
+  });
+
+  it('the root now resolving to another folder refuses (root-changed)', async () => {
+    const w = world({ guardAtTrash: { realRoot: '/scratch/elsewhere/acme' } });
+    const { snap, failedStep } = await w.run();
+    expect(failedStep).toBe(TRASH_STEP);
+    expect(snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'root-changed', projectRemoved: true } });
+    expect(removing(w.calls)).toEqual(['remove']);
+  });
+
+  it('the same path now being another folder (device / inode changed) refuses (root-changed)', async () => {
+    const w = world({ identities: ['1:100', '1:200'] });
+    const { snap, failedStep } = await w.run();
+    expect(failedStep).toBe(TRASH_STEP);
+    expect(snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { rule: 'root-changed', projectRemoved: true } });
+    expect(removing(w.calls)).toEqual(['remove']);
+  });
+
+  it('a folder that can no longer be read refuses, without claiming nothing was deleted', async () => {
+    const w = world({ guardAtTrash: 'throw' });
+    const { snap, failedStep } = await w.run();
+    expect(failedStep).toBe(TRASH_STEP);
+    expect(snap.error).toMatchObject({ code: 'DELETE_REFUSED', details: { projectRemoved: true } });
+    expect(snap.error?.message).not.toContain('Nothing was deleted');
+    expect(removing(w.calls)).toEqual(['remove']);
+  });
+});
+
+describe('delete job: the export is inspected before anything is removed (T101)', () => {
+  const cases: Array<{ name: string; dump: DumpCheck; tablePrefix?: string | null; message: RegExp }> = [
+    { name: 'cut short (no “-- Dump completed” line)', dump: { complete: false }, message: /cut short/ },
+    { name: 'header only (no table)', dump: { tables: [] }, message: /holds no table/ },
+    { name: 'not a readable gzip', dump: { corrupt: true }, message: /cannot be read back \(incorrect header check\)/ },
+    { name: 'no table with the site’s prefix', dump: { tables: ['other_options'] }, message: /no table with the prefix “wp_”/ },
+  ];
+  for (const c of cases) {
+    it(`${c.name}: DELETE_EXPORT_FAILED at the export, nothing stopped, removed or trashed`, async () => {
+      const w = world({ dump: c.dump, ...(c.tablePrefix !== undefined ? { tablePrefix: c.tablePrefix } : {}) });
+      const { snap, failedStep } = await w.run();
+      expect(snap.status).toBe('failed');
+      expect(snap.error?.code).toBe('DELETE_EXPORT_FAILED');
+      expect(snap.error?.details).toMatchObject({ exportFile: `${ROOT}/${EXPORT}` });
+      expect(failedStep).toBe('Export the database');
+      expect(snap.error?.message).toMatch(c.message);
+      expect(snap.error?.message).toContain('Nothing was deleted');
+      expect(w.calls.filter((x) => x === 'stop' || x === 'remove' || x.startsWith('trash') || x.startsWith('forget'))).toEqual([]);
+    });
+  }
+
+  it('a prefix Navette cannot read (no wp-config literal): any table will do', async () => {
+    const w = world({ dump: { tables: ['navette_e2e_marker'] }, tablePrefix: null });
+    const { snap } = await w.run();
+    expect(snap.status).toBe('succeeded');
+  });
 });
 
 describe('remove from Navette job', () => {
@@ -248,7 +371,7 @@ function ownSite(fx: Fixture, slug: string, name = slug[0]!.toUpperCase() + slug
 }
 
 /** Fake DDEV over real folders: projects listed by folder, a real gzip export, `ddev delete` forgets the project. */
-function fsBackend(opts: { failExport?: boolean } = {}) {
+function fsBackend(opts: { failExport?: boolean; holdExport?: Promise<void>; unreadable?: Record<string, string> } = {}) {
   const removed = new Set<string>();
   const calls: string[] = [];
   const backend: DeleteSiteBackend = {
@@ -267,19 +390,41 @@ function fsBackend(opts: { failExport?: boolean } = {}) {
     describe: async (site) => (removed.has(site.id) ? undefined : { name: site.slug, approot: await realpath(site.root) }),
     exportDatabase: async (_site, file) => {
       calls.push('export');
+      if (opts.holdExport) await opts.holdExport;
       if (opts.failExport) throw new Error('mysqldump: Got error: 2002');
-      await writeFile(file, gzipSync('-- MySQL dump\nCREATE TABLE wp_options (option_id int);\n'));
+      await writeFile(file, gzipSync('-- MySQL dump\nCREATE TABLE `wp_options` (option_id int);\n-- Dump completed on 2026-12-09 14:03:07\n'));
     },
     remove: (site) => {
       calls.push('remove');
       removed.add(site.id);
       return Promise.resolve();
     },
+    folderIdentity: async (p) => {
+      const st = await lstat(p);
+      return `${st.dev}:${st.ino}`;
+    },
+    inspectExport: async (file) => {
+      const check = await inspectDumpFile(file);
+      return { complete: check.complete, bytes: check.bytes, tables: [...(await dumpTableNames(file))] };
+    },
+    tablePrefix: () => Promise.resolve('wp_'),
+    unreadableReason: (root) => Promise.resolve(Object.entries(opts.unreadable ?? {}).find(([r]) => root.endsWith(`/${r}`))?.[1]),
   };
   return { backend, calls };
 }
 
-async function deleteService(opts: { failExport?: boolean; trash?: boolean; siteCommand?: (c: MenuCommand, id: string) => void; demo?: boolean } = {}) {
+async function deleteService(
+  opts: {
+    failExport?: boolean;
+    holdExport?: Promise<void>;
+    /** T101: folder name → why the fake backend cannot read that site folder. */
+    unreadable?: Record<string, string>;
+    trash?: boolean;
+    siteCommand?: (c: MenuCommand, id: string) => void;
+    demo?: boolean;
+    setup?: Record<string, 'set-up' | 'not-set-up' | 'foreign-ddev'>;
+  } = {},
+) {
   const fake = fsBackend(opts);
   const trashDir = await mkdtemp(path.join(tmpdir(), 'navette-delete-trash-'));
   const trashed: string[] = [];
@@ -287,7 +432,7 @@ async function deleteService(opts: { failExport?: boolean; trash?: boolean; site
   const t = await createTestService({
     sites: (fx) => [ownSite(fx, 'gamma', 'Gamma Studio'), siteInput(fx, 'acme'), { ...siteInput(fx, 'beta'), importedFrom: { tool: 'local', localSiteId: fx.local.beta, localDomain: 'beta.local' } }],
     // Gamma set up (Navette's DDEV project in its own folder); Beta a Local import not set up.
-    setup: { site_gamma: 'set-up', site_beta: 'not-set-up', site_acme: 'set-up' },
+    setup: { site_gamma: 'set-up', site_beta: 'not-set-up', site_acme: 'set-up', ...opts.setup },
     deleteSite: opts.demo ? (registry) => new DemoDeleteSite({ listSites: () => registry.listSites(), speed: 0 }) : () => fake.backend,
     ...(opts.trash === false
       ? {}
@@ -435,6 +580,229 @@ describe('service: Delete Site', () => {
     await expect(t.service.sites.get('site_gamma')).rejects.toMatchObject({ code: 'SITE_NOT_FOUND' });
     expect(await t.registry.getSite('site_gamma')).toBeDefined();
     await expect(stat(t.gammaRoot)).resolves.toBeTruthy();
+  });
+});
+
+describe('service: a site being deleted takes no new job (T101)', () => {
+  it('while the delete runs, Start, Stop, Restart and another delete of that site are refused with SITE_BUSY; another site is not', async () => {
+    let release!: () => void;
+    const t = await deleteService({ holdExport: new Promise<void>((r) => (release = r)) });
+    const snap = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' });
+    await vi.waitFor(() => expect(t.fake.calls).toContain('export'));
+    for (const call of [() => t.service.runtime.start('site_gamma'), () => t.service.runtime.stop('site_gamma'), () => t.service.runtime.restart('site_gamma')]) {
+      const err = await call().then(
+        () => undefined,
+        (e: unknown) => e as NavetteError,
+      );
+      expect(err).toMatchObject({ code: 'SITE_BUSY' });
+      expect(err?.message).toContain('Delete Gamma Studio');
+    }
+    await expect(t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' })).rejects.toMatchObject({ code: 'SITE_BUSY' });
+    expect(t.service.hub.list().filter((j) => j.meta?.siteId === 'site_gamma').map((j) => j.kind)).toEqual(['site.delete']);
+    const other = await t.service.runtime.start('site_acme');
+    expect(other.kind).toBe('runtime.start');
+    release();
+    await t.wait(snap);
+    expect(t.job(snap.id).status).toBe('succeeded');
+  });
+
+  it('JobHub: a queued delete holds the site too, for background jobs as well; the site takes jobs again once it ends', async () => {
+    const hub = new JobHub(new Emitter<ServiceEvent>());
+    let release!: () => void;
+    const push = hub.run({ kind: 'sync.push', title: 'Push A', meta: { siteId: 'a', action: 'push' }, exclusiveKey: siteJobKey('a') }, () => new Promise<void>((r) => (release = r)));
+    const del = hub.run({ kind: DELETE_SITE_JOB_KIND, title: 'Delete A', meta: { siteId: 'a', action: 'delete' }, exclusiveKey: siteJobKey('a') }, () => Promise.resolve());
+    expect(del.snapshot().status).toBe('queued');
+    const start = () => hub.run({ kind: 'runtime.start', title: 'Start A', meta: { siteId: 'a', action: 'start' }, exclusiveKey: siteJobKey('a') }, () => Promise.resolve());
+    expect(start).toThrow(expect.objectContaining({ code: 'SITE_BUSY' }) as Error);
+    expect(() => hub.run({ kind: 'sync.plan', title: 'Preview A', meta: { siteId: 'a', action: 'plan' } }, () => Promise.resolve())).toThrow(
+      expect.objectContaining({ code: 'SITE_BUSY' }) as Error,
+    );
+    await hub.run({ kind: 'runtime.start', title: 'Start B', meta: { siteId: 'b', action: 'start' }, exclusiveKey: siteJobKey('b') }, () => Promise.resolve()).done;
+    release();
+    await push.done;
+    await del.done;
+    expect((await start().done).status).toBe('succeeded');
+  });
+});
+
+const KC_HOST = 'files.harbor.example';
+const KC_PASSWORD = 'Tr0ub4dor-&-3-harbor';
+const kcHost = (port: number, secretRef: string): SftpHost => ({ type: 'sftp', host: KC_HOST, user: 'harbor', port, root: '/var/www/harbor', secretRef, publicUrl: 'https://harbor.example' });
+
+describe('service: forgetting a site cleans its Navette Keychain items, like sites.update (T101)', () => {
+  it('Remove from Navette and Delete Site delete the items no other site uses; one another site shares stays', async () => {
+    const t = await deleteService();
+    const save = async (port: number) => (await t.service.environments.saveSftpPassword({ user: 'harbor', host: KC_HOST, port, password: KC_PASSWORD })).secretRef;
+    const [own, shared, betaOwn] = [await save(2201), await save(2202), await save(2203)];
+    const env = (name: string, port: number, ref: string): Omit<Environment, 'id'> => ({ name, url: 'https://harbor.example', host: kcHost(port, ref) });
+    await t.service.sites.update('site_gamma', { addEnvironments: [env('staging', 2201, own), env('preprod', 2202, shared)] });
+    await t.service.sites.update('site_acme', { addEnvironments: [env('staging', 2202, shared)] });
+    await t.service.sites.update('site_beta', { addEnvironments: [env('staging', 2203, betaOwn)] });
+    const item = (port: number) => `navette.sftp/harbor@${KC_HOST}:${port}`;
+    expect(t.sftp.keychainItems.sort()).toEqual([item(2201), item(2202), item(2203)]);
+
+    const removed = await t.service.sites.delete('site_beta', { confirmName: 'Beta' });
+    await t.wait(removed);
+    expect(t.job(removed.id).status).toBe('succeeded');
+    expect(t.sftp.keychainItems.sort()).toEqual([item(2201), item(2202)]);
+
+    const deleted = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' });
+    await t.wait(deleted);
+    expect(t.job(deleted.id).status).toBe('succeeded');
+    // Acme still uses the shared one.
+    expect(t.sftp.keychainItems).toEqual([item(2202)]);
+  });
+
+  it('demo: a simulated delete only hides the site, its Keychain items stay', async () => {
+    const t = await deleteService({ demo: true, trash: false });
+    const ref = (await t.service.environments.saveSftpPassword({ user: 'harbor', host: KC_HOST, port: 2201, password: KC_PASSWORD })).secretRef;
+    await t.service.sites.update('site_gamma', { addEnvironments: [{ name: 'staging', url: 'https://harbor.example', host: kcHost(2201, ref) }] });
+    const snap = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' });
+    await t.wait(snap);
+    expect(t.job(snap.id).status).toBe('succeeded');
+    expect(t.sftp.keychainItems).toEqual([`navette.sftp/harbor@${KC_HOST}:2201`]);
+  });
+});
+
+describe('service: a setup state Navette cannot read is unknown, never Remove from Navette (T101)', () => {
+  it('a set-up site whose folder cannot be read (its state reads as not set up): plan unknown with a plain reason; delete refused; nothing runs', async () => {
+    const t = await deleteService({ setup: { site_gamma: 'not-set-up' }, unreadable: { gamma: 'The site folder cannot be read (permission denied).' } });
+    const plan = await t.service.sites.deletePlan('site_gamma');
+    expect(plan).toMatchObject({ mode: 'unknown', steps: [], refusal: { rule: 'setup-unknown' } });
+    expect(plan.removeReason).toBeUndefined();
+    expect(plan.refusal?.message).toContain('The site folder cannot be read (permission denied).');
+    expect(plan.refusal?.message).toContain('cannot tell whether Gamma Studio is set up');
+    const err = await t.service.sites.delete('site_gamma', { confirmName: 'Gamma Studio' }).then(
+      () => undefined,
+      (e: unknown) => e as NavetteError,
+    );
+    expect(err).toMatchObject({ code: 'DELETE_REFUSED' });
+    expect(err?.message).toContain('permission denied');
+    expect(t.service.hub.list().filter((j) => j.kind === 'site.delete')).toHaveLength(0);
+    expect(await t.registry.getSite('site_gamma')).toBeDefined();
+    expect(t.fake.calls).toEqual([]);
+  });
+
+  it('a setup state that cannot be read at all (the read throws) is unknown too', async () => {
+    const t = await deleteService();
+    const spy = vi.spyOn(DemoSetup.prototype, 'state').mockRejectedValue(new Error('EIO: i/o error'));
+    try {
+      const plan = await t.service.sites.deletePlan('site_beta');
+      expect(plan).toMatchObject({ mode: 'unknown', refusal: { rule: 'setup-unknown' } });
+      expect(plan.refusal?.message).toContain('EIO: i/o error');
+      await expect(t.service.sites.delete('site_beta', { confirmName: 'Beta' })).rejects.toMatchObject({ code: 'DELETE_REFUSED' });
+      expect(await t.registry.getSite('site_beta')).toBeDefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('the context menu still opens the sheet (Delete Site…), which says why', async () => {
+    const sent: Array<[MenuCommand, string]> = [];
+    const t = await deleteService({ siteCommand: (c, id) => sent.push([c, id]), setup: { site_gamma: 'not-set-up' }, unreadable: { gamma: 'The site folder cannot be read.' } });
+    await t.service.sites.showMenu('site_gamma');
+    expect(t.shown.at(-1)!.at(-1)).toMatchObject({ id: 'site-delete', label: 'Delete Site…' });
+  });
+
+  it('a readable folder that is simply not set up is still Remove from Navette', async () => {
+    const t = await deleteService({ unreadable: { gamma: 'unreadable' } });
+    expect(await t.service.sites.deletePlan('site_beta')).toMatchObject({ mode: 'remove', removeReason: 'local' });
+  });
+});
+
+describe('folderGuardInput (T101)', () => {
+  it('carries every other site’s “Copied from” folder, resolved, so the guard protects it', async () => {
+    const other = { ...SITE, id: 'site_b', slug: 'b', name: 'B', root: '/scratch/sites/b', importedFrom: { tool: 'local', localSiteId: 'x', localDomain: 'b.local', localRoot: `${ROOT}/old-b` } } as unknown as Site;
+    const input = await folderGuardInput(
+      SITE,
+      { home: '/Users/demo', dataDir: '/scratch/data', sites: [SITE, other] },
+      { realpath: (p) => Promise.resolve(p.replace('/scratch/link', '/scratch/sites')), isSymlink: () => Promise.resolve(false) },
+    );
+    expect(input.otherSites).toEqual([{ name: 'B', root: '/scratch/sites/b', copiedFrom: `${ROOT}/old-b` }]);
+    expect(checkTrashFolder(input)?.rule).toBe('copied-from');
+  });
+});
+
+describe('real Delete Site backend: folder identity, export inspection, table prefix, unreadable setup (T101)', () => {
+  const withBase = async (fn: (base: string, b: CoreDeleteSiteBackend) => Promise<void>) => {
+    const base = await realpath(await mkdtemp(path.join(tmpdir(), 'navette-delete-real-')));
+    try {
+      await fn(base, new CoreDeleteSiteBackend({} as DdevRuntime, base));
+    } finally {
+      await chmod(base, 0o755).catch(() => undefined);
+      await rm(base, { recursive: true, force: true });
+    }
+  };
+
+  it('inspectExport uses core’s dump inspection: complete, tables; a corrupt gzip throws', async () => {
+    await withBase(async (base, b) => {
+      const full = path.join(base, 'full.sql.gz');
+      await writeFile(full, gzipSync('-- MySQL dump\nCREATE TABLE `wp_options` (id int);\nCREATE TABLE `wp_posts` (id int);\n-- Dump completed on 2026-12-09\n'));
+      expect(await b.inspectExport(full)).toMatchObject({ complete: true, tables: ['wp_options', 'wp_posts'] });
+      const header = path.join(base, 'header.sql.gz');
+      await writeFile(header, gzipSync('-- MySQL dump\n/*!40101 SET NAMES utf8mb4 */;\n-- Dump completed on 2026-12-09\n'));
+      expect(await b.inspectExport(header)).toMatchObject({ complete: true, tables: [] });
+      const cut = path.join(base, 'cut.sql.gz');
+      await writeFile(cut, gzipSync('-- MySQL dump\nCREATE TABLE `wp_options` (id int);\n'));
+      expect(await b.inspectExport(cut)).toMatchObject({ complete: false });
+      const corrupt = path.join(base, 'corrupt.sql.gz');
+      await writeFile(corrupt, 'not gzip at all');
+      await expect(b.inspectExport(corrupt)).rejects.toThrow();
+    });
+  });
+
+  it('tablePrefix: wp-config.php’s literal $table_prefix, else undefined', async () => {
+    await withBase(async (base, b) => {
+      const docroot = path.join(base, 'site', 'app', 'public');
+      await mkdir(docroot, { recursive: true });
+      const site: Site = { ...SITE, root: path.join(base, 'site'), docroot };
+      expect(await b.tablePrefix(site)).toBeUndefined();
+      await writeFile(path.join(docroot, 'wp-config.php'), "<?php\n$table_prefix = 'an_';\n");
+      expect(await b.tablePrefix(site)).toBe('an_');
+    });
+  });
+
+  it('folderIdentity: the same folder keeps it; a folder put in its place does not', async () => {
+    await withBase(async (base, b) => {
+      const dir = path.join(base, 'site');
+      await mkdir(dir);
+      const first = await b.folderIdentity(dir);
+      expect(await b.folderIdentity(dir)).toBe(first);
+      await rename(dir, path.join(base, 'moved'));
+      await mkdir(dir);
+      expect(await b.folderIdentity(dir)).not.toBe(first);
+    });
+  });
+
+  it('unreadableReason: a readable folder, or one gone from a folder that is there, can be told; a missing disk or a permission error cannot', async () => {
+    await withBase(async (base, b) => {
+      const root = path.join(base, 'site');
+      await mkdir(path.join(root, '.ddev'), { recursive: true });
+      expect(await b.unreadableReason(root)).toBeUndefined();
+      await writeFile(path.join(root, '.ddev', 'navette.json'), '{"projectName":"site"}');
+      expect(await b.unreadableReason(root)).toBeUndefined();
+      // Gone, from a parent that is there: a folder deleted (Remove from Navette is right).
+      expect(await b.unreadableReason(path.join(base, 'gone'))).toBeUndefined();
+      // Neither it nor its parent: a disk that is not connected.
+      expect(await b.unreadableReason(path.join(base, 'no-disk', 'site'))).toMatch(/cannot be found/);
+      // navette.json there but not JSON.
+      await writeFile(path.join(root, '.ddev', 'navette.json'), '{');
+      expect(await b.unreadableReason(root)).toMatch(/navette\.json/);
+      await writeFile(path.join(root, '.ddev', 'navette.json'), '{}');
+      // .ddev unreadable, then the folder itself.
+      await chmod(path.join(root, '.ddev'), 0o000);
+      try {
+        expect(await b.unreadableReason(root)).toMatch(/cannot be read/);
+      } finally {
+        await chmod(path.join(root, '.ddev'), 0o755);
+      }
+      await chmod(root, 0o000);
+      try {
+        expect(await b.unreadableReason(root)).toMatch(/cannot be read/);
+      } finally {
+        await chmod(root, 0o755);
+      }
+    });
   });
 });
 

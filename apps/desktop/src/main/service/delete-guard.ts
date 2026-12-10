@@ -1,7 +1,9 @@
 /*
  * Delete Site safety rules (T72), pure: the caller resolves every path (realpath) and reads DDEV's project
- * list; these functions only compare. The job (delete-site.ts) checks them before any change, and the DDEV
- * rules again right before `ddev delete`. A refusal names its rule; nothing here touches the disk.
+ * list; these functions only compare. The job (delete-site.ts) checks them before any change, the DDEV
+ * rules again right before `ddev delete`, and the folder rules again right before the Trash (T101: on fresh
+ * input, the same realpath and the same folder required). A refusal names its rule; nothing here touches
+ * the disk.
  */
 import path from 'node:path';
 
@@ -24,9 +26,18 @@ export type FolderRule =
   | 'local-data'
   | 'local-site'
   | 'copied-from'
-  | 'other-site';
+  | 'other-site'
+  /** T101: right before the Trash, the root resolves to another path, or the path is another folder (device/inode). */
+  | 'root-changed';
 
-export type DdevRule = 'ddev-not-navette' | 'ddev-name-elsewhere' | 'ddev-other-project' | 'ddev-describe-missing' | 'ddev-describe-mismatch';
+export type DdevRule =
+  | 'ddev-not-navette'
+  | 'ddev-name-elsewhere'
+  | 'ddev-other-project'
+  /** T101: another listed project's approot is inside the site folder. */
+  | 'ddev-nested-project'
+  | 'ddev-describe-missing'
+  | 'ddev-describe-mismatch';
 
 /** Everything the folder rules compare. Every path absolute and already resolved (realpath) by the caller. */
 export interface FolderGuardInput {
@@ -47,8 +58,8 @@ export interface FolderGuardInput {
   localSites: readonly string[];
   /** The Local folder this site was copied from (`importedFrom.localRoot`, shown as "Copied from"). */
   copiedFrom?: string;
-  /** The other registry sites. */
-  otherSites: ReadonlyArray<{ name: string; root: string }>;
+  /** The other registry sites, with the Local folder each was copied from (its frozen backup, T101). */
+  otherSites: ReadonlyArray<{ name: string; root: string; copiedFrom?: string }>;
 }
 
 /** Folders of the home folder that are never a site's own folder (the folder itself; inside them is fine unless listed below). */
@@ -74,10 +85,10 @@ export const HOME_NO_GO = ['Library', '.Trash', '.ssh', '.ddev'] as const;
 /** System folders nothing inside of which is ever trashed. */
 export const SYSTEM_DIRS = ['/System', '/Library', '/Applications', '/usr', '/bin', '/sbin', '/etc', '/private/etc', '/opt', '/cores', '/dev'] as const;
 
-/** `child` is `parent` or inside it (both absolute and normalized). */
+/** `child` is `parent` or inside it (both absolute and normalized). A folder named “..old” is a folder like any other (T101). */
 export function isInside(child: string, parent: string): boolean {
   const rel = path.relative(parent, child);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 /** One folder is the other or holds it. */
@@ -125,6 +136,9 @@ export function checkTrashFolder(input: FolderGuardInput): GuardRefusal | undefi
     if (overlaps(realRoot, other.root)) {
       return refuse('other-site', `${shown} ${isInside(realRoot, other.root) ? 'is inside' : 'holds'} the folder of ${other.name} (${other.root}).`);
     }
+    if (other.copiedFrom && overlaps(realRoot, other.copiedFrom)) {
+      return refuse('copied-from', `${shown} overlaps ${other.copiedFrom}, the Local site ${other.name} was copied from (kept untouched as its backup).`);
+    }
   }
   return undefined;
 }
@@ -162,6 +176,11 @@ export function checkDdevProject(input: DdevGuardInput): GuardRefusal | undefine
   if (elsewhere) return refuse('ddev-name-elsewhere', `DDEV’s project “${expectedName}” belongs to ${elsewhere.approot}, not ${realRoot}.`);
   const other = input.listed.find((p) => p.approot === realRoot && p.name !== expectedName);
   if (other) return refuse('ddev-other-project', `DDEV knows ${realRoot} as project “${other.name}”, not “${expectedName}”.`);
+  // Its files would go to the Trash with the folder while DDEV keeps its containers and database (T101).
+  const nested = input.listed.find((p) => p.approot !== realRoot && isInside(p.approot, realRoot));
+  if (nested) {
+    return refuse('ddev-nested-project', `${realRoot} holds another DDEV project, “${nested.name}” (${nested.approot}). Move it out of the folder, or remove it with ddev delete, first.`);
+  }
   const d = input.described;
   if (!d) return input.requireDescribed ? refuse('ddev-describe-missing', `DDEV did not describe the project in ${realRoot}.`) : undefined;
   if (d.name !== expectedName || d.approot !== realRoot) {

@@ -116,6 +116,37 @@ describe('delete guard: the folder that goes to the Trash', () => {
     expect(overlaps('/a', '/a/b')).toBe(true);
     expect(overlaps('/a/c', '/a/b')).toBe(false);
   });
+
+  it('isInside: a folder whose name only starts with two dots (“..old”) is inside; a real “..” segment is not (T101)', () => {
+    expect(isInside('/s/a/..old/x', '/s/a')).toBe(true);
+    expect(isInside('/s/a/..', '/s/a')).toBe(false);
+    expect(isInside('/s/..a', '/s/a')).toBe(false);
+    expect(isInside('/s', '/s/a')).toBe(false);
+    expect(overlaps('/s/a', '/s/a/..archive/b')).toBe(true);
+  });
+
+  it('the rules see through a “..name” folder: another site, a Local site or ~/Library inside one is still refused (T101)', () => {
+    expect(rule(folder({ otherSites: [{ name: 'Archived', root: `${ROOT}/..archive/b` }] }))).toBe('other-site');
+    expect(rule(folder({ copiedFrom: undefined, localSites: [`${ROOT}/..old/local-site`] }))).toBe('local-site');
+    const lib = `${HOME}/Library/..x/site`;
+    expect(rule(folder({ root: lib, realRoot: lib }))).toBe('user-folder');
+    const opt = '/opt/..x/site';
+    expect(rule(folder({ root: opt, realRoot: opt }))).toBe('system');
+  });
+
+  it('copied-from: another site’s “Copied from” folder (its frozen Local backup) is refused too, either way (T101)', () => {
+    const other = { name: 'Harbor Bakery', root: `${HOME}/Sites/Navette/harbor-bakery` };
+    // The folder holds it…
+    const holds = checkTrashFolder(folder({ otherSites: [{ ...other, copiedFrom: `${ROOT}/old-local` }] }));
+    expect(holds?.rule).toBe('copied-from');
+    expect(holds?.message).toContain('Harbor Bakery');
+    // …is it…
+    expect(rule(folder({ copiedFrom: undefined, localSites: [], otherSites: [{ ...other, copiedFrom: ROOT }] }))).toBe('copied-from');
+    // …or sits inside it.
+    expect(rule(folder({ sitesRoot: undefined, localSites: [], otherSites: [{ ...other, copiedFrom: `${HOME}/Sites/Navette` }] }))).toBe('copied-from');
+    // A sibling is fine.
+    expect(checkTrashFolder(folder({ otherSites: [{ ...other, copiedFrom: `${HOME}/Sites/Navette/harbor-old` }] }))).toBeUndefined();
+  });
 });
 
 function ddev(patch: Partial<DdevGuardInput> = {}): DdevGuardInput {
@@ -149,6 +180,17 @@ describe('delete guard: the DDEV project that gets removed', () => {
 
   it('ddev-other-project: DDEV knows the folder under another name', () => {
     expect(checkDdevProject(ddev({ listed: [{ name: 'client-site', approot: ROOT }] }))?.rule).toBe('ddev-other-project');
+  });
+
+  it('ddev-nested-project: another listed project inside the site folder (its files would go to the Trash with it) (T101)', () => {
+    const nested = { name: 'styleguide', approot: `${ROOT}/tools/styleguide` };
+    const r = checkDdevProject(ddev({ listed: [...ddev().listed, nested] }));
+    expect(r?.rule).toBe('ddev-nested-project');
+    expect(r?.message).toContain('styleguide');
+    expect(r?.message).toContain(`${ROOT}/tools/styleguide`);
+    // Before the start (not described yet) too; a sibling project is fine.
+    expect(checkDdevProject(ddev({ listed: [nested], described: undefined, requireDescribed: false }))?.rule).toBe('ddev-nested-project');
+    expect(checkDdevProject(ddev({ listed: [...ddev().listed, { name: 'sibling', approot: `${ROOT}-old` }] }))).toBeUndefined();
   });
 
   it('ddev-describe-missing / mismatch: `ddev` in the folder must act on this project', () => {
