@@ -78,6 +78,7 @@ import { deleteSiteFlow, folderGuardInput, removeFromNavetteFlow } from './delet
 import type { FolderContext } from './delete-site.js';
 import type { ChooseFile } from './connections.js';
 import { isSyncResult } from '../../shared/sync-view.js';
+import { skippedChanges } from '../../shared/sync-safety.js';
 import { activeSiteJobs, runtimeToggle } from '../../shared/site-jobs.js';
 import type { RuntimeToggle } from '../../shared/site-jobs.js';
 import { Emitter } from './emitter.js';
@@ -278,9 +279,15 @@ function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
             ...(d.conclusion !== undefined ? { conclusion: d.conclusion } : {}),
           },
         }
-      : { scope: { files: !!h.files, db: !!h.db } }),
+      : { scope: { files: !!h.files, db: !!h.db }, ...skippedOf(h) }),
     ...(h.jobId ? { jobId: h.jobId } : {}),
   };
+}
+
+/** A pull or push's changes skipped because they were not what the preview showed (T81: core's "Skipped …" warnings). */
+function skippedOf(h: SyncHistoryEntry): Pick<SyncHistoryItem, 'skipped'> {
+  const skipped = skippedChanges(h.warnings);
+  return skipped.length ? { skipped } : {};
 }
 
 /** https://github.com/<repo>/actions/runs/<id>, when `repo` is owner/name. */

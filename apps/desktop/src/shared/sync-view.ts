@@ -6,6 +6,7 @@ import { deployNoun } from './deploy.js';
 import { ftpProblem, PLAIN_FTP_WARNING } from './ftp.js';
 import { homeHostBlockerText, sftpProblem } from './sftp.js';
 import type { SftpProblem } from './sftp.js';
+import { backupFailedPath, isListedEmptyWarning, nameCollisionGroups, skippedChanges, skippedCount, SYNC_BACKUP_FAILED, SYNC_NAME_COLLISION } from './sync-safety.js';
 
 /**
  * Core's error when a plan with nothing to do is run (CONTRACTS.md#sync-empty-plan): thrown before any
@@ -45,6 +46,8 @@ export function planWarnings(plan: SyncPlan, publicUrl?: PublicUrlView): PlanWar
     if (empty && /^Nothing to (push|pull)\b/.test(message)) continue;
     // Plain FTP: the sheet shows its own warning line (plainFtpLine).
     if (/^Plain FTP\b/.test(message)) continue;
+    // A source folder the server listed empty: the callout at the top of the preview (listedEmptyView, T81).
+    if (isListedEmptyWarning(message)) continue;
     // A files-only plan's site check (T106): the mismatch box shows it with both URLs; else in plain words.
     const site = homeHostBlockerText(message);
     if (site !== undefined) {
@@ -218,24 +221,61 @@ export function plainFtpLine(env: { host: { type: string; security?: unknown } }
 export interface SyncProblem extends SftpProblem {
   /** An outcome, not an error (SYNC_NOTHING_TO_DO): shown without failure styling. */
   neutral?: boolean;
+  /** SYNC_NAME_COLLISION: the groups of names this Mac's disk would merge (core's `details.paths`), listed under the fix. */
+  collisions?: string[][];
+  /** SYNC_BACKUP_FAILED: the file that could not be backed up (core's `details.path`), shown under the fix. */
+  file?: string;
 }
 
 /** What names the outcome of a sync job: its direction and environment, when known. */
 export interface SyncProblemContext {
   direction?: SyncDirection | undefined;
   envName?: string | undefined;
+  /** The error's details (SYNC_NAME_COLLISION's colliding names, SYNC_BACKUP_FAILED's file). */
+  details?: Record<string, unknown> | undefined;
 }
 
 /**
- * Title and fix of a failed preview or sync over SFTP or FTP (SFTP_*, FTP_*, BRIDGE_*, SECRET_*), or of a
- * sync that had nothing to do (SYNC_NOTHING_TO_DO: neutral, worded from `context`); undefined for other
- * codes. `hostType`: the environment's (names the protocol in the bridge fixes).
+ * Title and fix of a failed preview or sync over SFTP or FTP (SFTP_*, FTP_*, BRIDGE_*, SECRET_*), of a sync
+ * core refused for its safety (SYNC_NAME_COLLISION, SYNC_BACKUP_FAILED: nothing was changed), or of a sync that
+ * had nothing to do (SYNC_NOTHING_TO_DO: neutral, worded from `context`); undefined for other codes.
+ * `hostType`: the environment's (names the protocol in the bridge fixes).
  */
 export function syncProblem(code: string | undefined, hostType?: string, context: SyncProblemContext = {}): SyncProblem | undefined {
   if (code === SYNC_NOTHING_TO_DO) {
     return { title: nothingToSyncText(context.direction, context.envName), fix: 'Nothing was copied, backed up or changed. Build a new preview after you change something.', neutral: true };
   }
+  if (code === SYNC_NAME_COLLISION) return nameCollisionProblem(context);
+  if (code === SYNC_BACKUP_FAILED) return backupFailedProblem(context);
   return hostType === 'ftp' ? ftpProblem(code) : (sftpProblem(code) ?? ftpProblem(code));
+}
+
+/** SYNC_NAME_COLLISION (T81): why, that nothing changed, what to rename; the groups when core sent them. */
+function nameCollisionProblem(context: SyncProblemContext): SyncProblem {
+  const collisions = nameCollisionGroups({ code: SYNC_NAME_COLLISION, details: context.details });
+  return {
+    title: 'Some names would overwrite each other on this Mac',
+    fix: 'This Mac’s disk ignores upper/lower case and accents, so these names would overwrite each other. Nothing was changed: rename one of each pair on the server (or locally), then preview again.',
+    ...(collisions ? { collisions } : {}),
+  };
+}
+
+/** SYNC_BACKUP_FAILED (T81): the file that could not be backed up, and that nothing was written. */
+function backupFailedProblem(context: SyncProblemContext): SyncProblem {
+  const file = backupFailedPath({ code: SYNC_BACKUP_FAILED, details: context.details });
+  if (!file) {
+    return {
+      title: 'The backup before the sync failed, so nothing was written',
+      fix: 'Navette stops before changing anything when it can’t back up the destination first. See why in the log, then run the sync again.',
+    };
+  }
+  const name = file.slice(file.lastIndexOf('/') + 1) || file;
+  const where = context.direction === 'push' ? `on ${context.envName ?? 'the server'}` : context.direction === 'pull' ? 'on this Mac' : 'on the destination';
+  return {
+    title: `Couldn’t back up ${name}, so nothing was written`,
+    fix: `Navette backs up every file it overwrites or deletes before changing anything, and couldn’t read this one ${where}. Check that it can be read (permissions, or an app still writing it), then run the sync again.`,
+    file,
+  };
 }
 
 /** A finished job or saved log that ended on SYNC_NOTHING_TO_DO: the destination already matched, nothing ran. */
@@ -410,8 +450,11 @@ export function describeSyncResult(r: SyncResult & { demo?: boolean }, envName?:
   if (dropped) parts.push(`${dropped} local table${dropped === 1 ? '' : 's'} dropped`);
   const pull = r.direction === 'pull';
   const where = envName ? ` ${pull ? 'from' : 'to'} ${envName}` : '';
+  // Changes left out because they were not (or no longer) what the preview showed (T81); updates already up to date are no news.
+  const skipped = skippedCount(skippedChanges(r.warnings).filter((g) => g.reason !== 'unchanged'));
+  const skippedNotice = skipped ? ` · ${skipped.toLocaleString('en-US')} ${skipped === 1 ? 'change' : 'changes'} skipped` : '';
   const demoNotice = r.demo ? ' · Demo backend: nothing was copied/changed' : '';
-  return `${pull ? 'Pulled' : 'Pushed'} ${parts.join(', ') || 'nothing'}${where}${r.verification.ok ? '' : ' · verification failed'}${demoNotice}`;
+  return `${pull ? 'Pulled' : 'Pushed'} ${parts.join(', ') || 'nothing'}${where}${r.verification.ok ? '' : ' · verification failed'}${skippedNotice}${demoNotice}`;
 }
 
 export function isSyncResult(v: unknown): v is SyncResult & { demo?: boolean } {

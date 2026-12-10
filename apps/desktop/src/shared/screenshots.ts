@@ -124,6 +124,15 @@ export const SCREENSHOT_SCENES = [
   'login-as',
   'wp-admin-fallback',
   'settings-wp-admin',
+  // Sync safety (T81, engine T62): a pull preview refused because names on Studio Pivot's server would overwrite each
+  // other on this Mac (each group listed); a pull stopped before writing anything because a file couldn't be backed
+  // up (Activity); a pull that skipped files changed after its preview (Activity, the list open) and the same pull in
+  // Recent Syncs; a preview whose remote uploads/2024 was listed empty (red callout first: local files would be deleted).
+  'sync-name-collision',
+  'sync-backup-failed',
+  'sync-skipped',
+  'recent-syncs-skipped',
+  'sync-listed-empty',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

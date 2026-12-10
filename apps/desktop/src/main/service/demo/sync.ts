@@ -56,6 +56,31 @@ import { sleep } from './sleep.js';
  */
 export const DEMO_SYNC_HOME_ENV = 'NAVETTE_DEMO_SYNC_HOME';
 
+/**
+ * NAVETTE_DEMO_SYNC (read on each preview and run): core's sync safety outcomes (engine T62, shown by T81), with
+ * fictional names and core's wording:
+ *  - `name-collision`: the file comparison refuses names this Mac's disk stores as one file (SYNC_NAME_COLLISION,
+ *    details `{ paths: string[][] }`), before anything is changed;
+ *  - `backup-failed`: the run stops in "Back up destination" on a file it cannot read (SYNC_BACKUP_FAILED, details
+ *    `{ path }`), before anything is written;
+ *  - `skipped`: the run skips changes that were not what the preview showed (core's "Skipped …" result and
+ *    history warnings): files that changed after the preview, and one previewed update that changed since;
+ *  - `listed-empty`: a pull with Delete extraneous files finds a remote folder listed empty, so its local files
+ *    would be deleted (core's preview warning).
+ * Unset (or another value): none of these.
+ */
+export const DEMO_SYNC_SCENARIO_ENV = 'NAVETTE_DEMO_SYNC';
+
+export type DemoSyncScenario = 'name-collision' | 'backup-failed' | 'skipped' | 'listed-empty';
+
+const DEMO_SYNC_SCENARIOS: readonly DemoSyncScenario[] = ['name-collision', 'backup-failed', 'skipped', 'listed-empty'];
+
+/** The scenario NAVETTE_DEMO_SYNC picks; undefined when unset or unknown. */
+export function demoSyncScenario(env: NodeJS.ProcessEnv): DemoSyncScenario | undefined {
+  const v = env[DEMO_SYNC_SCENARIO_ENV]?.trim();
+  return DEMO_SYNC_SCENARIOS.find((s) => s === v);
+}
+
 export interface DemoSyncOptions {
   /** Delay multiplier (0 = instant, for tests). */
   speed?: number;
@@ -185,9 +210,12 @@ export class DemoSync implements SyncBackend {
     let files: FilePlan | undefined;
     if (request.files) {
       const req = request.files;
+      const scenario = demoSyncScenario(this.env);
       files = await ctx.step('Compare files (dry run)', async () => {
         await d(600);
         const paths = normalizeSelectedPaths(req.paths);
+        // Core refuses before any write when names on the server would be one file here (T62).
+        if (scenario === 'name-collision') throw demoNameCollision(site, label, paths);
         // git-deployed envs, as core's sync/code-deploy.ts: pushes exclude the code paths, pulls warn.
         const code = demoCodeDeploy(site, env, direction, paths);
         if (code) warnings.push(...code.warnings);
@@ -196,6 +224,12 @@ export class DemoSync implements SyncBackend {
         const demo = demoFileChanges(site, { seed, scope: paths, direction, delete: req.delete === true });
         const scanned = demo.scanned;
         const changes = demo.changes.filter((c) => !exclude.some((p) => c.path === p || c.path.startsWith(`${p}/`)));
+        // A remote folder listed empty: every local file under it would be deleted (core warns in the preview).
+        const listedEmpty = scenario === 'listed-empty' && direction === 'pull' && req.delete === true ? demoListedEmpty(paths) : undefined;
+        if (listedEmpty) {
+          changes.push(...listedEmpty.deletes);
+          warnings.push(`Remote folder ${listedEmpty.folder} was listed empty: ${listedEmpty.deletes.length} local file(s) under it will be DELETED`);
+        }
         const counts = { add: 0, update: 0, delete: 0, dirsAdded: 0, dirsDeleted: 0 };
         const bytesByAction = { add: 0, update: 0 };
         for (const c of changes) {
@@ -352,7 +386,13 @@ export class DemoSync implements SyncBackend {
       await ctx.step('Refresh file list', () => d(400));
     }
 
+    const scenario = demoSyncScenario(this.env);
     await ctx.step('Back up destination', async () => {
+      // Core stops here, before anything is written, when a file it would overwrite cannot be backed up (T62).
+      if (scenario === 'backup-failed' && plan.files) {
+        await d(400);
+        throw demoBackupFailed(plan, listed);
+      }
       const touched = listed.filter((c) => c.action !== 'add').length;
       if (pull) {
         if (plan.db) {
@@ -395,9 +435,11 @@ export class DemoSync implements SyncBackend {
       backups.push(backup);
     }
 
+    /** Core's "Skipped …" warnings of the transfer (NAVETTE_DEMO_SYNC=skipped), and the previewed update it left out. */
+    const skipped = scenario === 'skipped' && plan.files ? demoSkipped(plan, listed) : undefined;
     if (plan.files) {
       const files = plan.files;
-      const moving = listed.filter((c) => c.action !== 'delete');
+      const moving = listed.filter((c) => c.action !== 'delete' && c.path !== skipped?.changed?.path);
       await ctx.step('Transfer files', async () => {
         const src = pull ? `${env.label}:${plan.remote.root}/` : `${plan.local.docroot}/`;
         ctx.log('info', `rsync -az --itemize-changes ${files.delete ? '--delete ' : ''}${src} …`, { stream: 'system' });
@@ -414,6 +456,8 @@ export class DemoSync implements SyncBackend {
           await d(40);
         }
         ctx.log('info', `sent ${fmtBytes(pull ? 48_213 : sent)}  received ${fmtBytes(pull ? sent : 51_877)}`, { stream: 'stdout' });
+        // Core logs each skipped change, then one warning per reason for the result and the history.
+        for (const line of skipped?.log ?? []) ctx.warn(line);
       });
     }
 
@@ -479,11 +523,15 @@ export class DemoSync implements SyncBackend {
       durationMs: ended - started,
       backups,
       verification: { ok: true, checks },
-      warnings: [],
+      warnings: skipped?.warnings ?? [],
       historyId,
       demo: true,
     };
-    if (plan.files) result.files = { counts: plan.files.counts, bytes: plan.files.bytes };
+    if (plan.files) {
+      const counts = { ...plan.files.counts };
+      if (skipped?.changed) counts.update = Math.max(0, counts.update - 1);
+      result.files = { counts, bytes: plan.files.bytes - (skipped?.changed?.bytes ?? 0) };
+    }
     if (plan.db) result.db = { tables: plan.db.tables.filter((t) => t.included).length, searchReplacePairs: plan.db.searchReplace.length };
     return result;
   }
@@ -501,6 +549,77 @@ export class DemoSync implements SyncBackend {
       ctx.log('info', `Success: Made ${n.toLocaleString('en-US')} replacements.`, { stream: 'stdout' });
     }
   }
+}
+
+const inSelection = (p: string, selected: readonly string[]) => selected.length === 0 || selected.some((s) => p === s || p.startsWith(`${s}/`));
+
+/** Fictional files under the selected paths (the first one's folder when none of `candidates` is). */
+function demoPathsIn(selected: readonly string[], candidates: readonly string[], fallback: readonly string[]): string[] {
+  const inside = candidates.filter((p) => inSelection(p, selected));
+  return inside.length ? inside : fallback.map((name) => `${selected[0] ?? 'wp-content'}/${name}`);
+}
+
+/** NAVETTE_DEMO_SYNC=name-collision: core's SYNC_NAME_COLLISION (local-names.ts assertNoNameCollisions), fictional names. */
+export function demoNameCollision(site: Site, label: string, selected: readonly string[]): NavetteError {
+  const theme = `wp-content/themes/${site.slug}`;
+  const pairs = [
+    ['wp-content/uploads/2025/03/Logo.png', 'wp-content/uploads/2025/03/logo.png'],
+    ['wp-content/uploads/2025/03/Team-Photo.JPG', 'wp-content/uploads/2025/03/team-photo.jpg'],
+    [`${theme}/Fonts`, `${theme}/fonts`],
+  ];
+  const inside = pairs.filter((g) => inSelection(g[0]!, selected));
+  const paths = inside.length ? inside : [[`${selected[0] ?? 'wp-content'}/README.md`, `${selected[0] ?? 'wp-content'}/readme.md`]];
+  const listed = paths.map((g) => g.join(' / ')).join('; ');
+  return new NavetteError(
+    'SYNC_NAME_COLLISION',
+    `${label} has ${paths.length} set(s) of names that differ only by upper/lower case or accent encoding, which the local disk stores as one file: ${listed}. Nothing was changed: rename or exclude them, then preview again`,
+    { details: { paths } },
+  );
+}
+
+/** NAVETTE_DEMO_SYNC=backup-failed: core's SYNC_BACKUP_FAILED on the first file the sync would overwrite or delete. */
+export function demoBackupFailed(plan: SyncPlan, listed: readonly FileChange[]): NavetteError {
+  const file = listed.find((c) => c.action !== 'add')?.path ?? demoPathsIn(plan.files?.paths ?? [], ['wp-content/uploads/2025/03/brochure.pdf'], ['brochure.pdf'])[0]!;
+  const message =
+    plan.direction === 'pull'
+      ? `Could not back up ${file} (tar exited with code 1): stopped before changing anything`
+      : `Could not back up ${file} from ${plan.env.label} (Permission denied): stopped before changing anything`;
+  return new NavetteError('SYNC_BACKUP_FAILED', message, { details: { path: file } });
+}
+
+/**
+ * NAVETTE_DEMO_SYNC=skipped: what core's engine reports (skippedWarnings, sync/engine.ts) when files changed after
+ * the preview: three changes not in it (fictional files) and the first previewed update, changed since.
+ */
+export function demoSkipped(plan: SyncPlan, listed: readonly FileChange[]): { warnings: string[]; log: string[]; changed?: FileChange } {
+  const selected = plan.files?.paths ?? [];
+  const unplanned = demoPathsIn(
+    selected,
+    ['wp-content/uploads/2025/12/poster-draft.png', 'wp-content/uploads/2025/12/poster-final.png', 'wp-content/uploads/2025/12/menu-hiver.pdf'],
+    ['notes-draft.txt', 'poster-final.png', 'menu-hiver.pdf'],
+  );
+  const changed = listed.find((c) => c.action === 'update');
+  const log = [
+    ...unplanned.map((p) => `Skipped adding ${p}: not in the preview`),
+    ...(changed ? [`Skipped updating ${changed.path}: it changed since the preview`] : []),
+  ];
+  const warnings = [
+    ...(changed ? [`Skipped 1 previewed change(s) that changed since the preview (preview again to include them): updating ${changed.path}`] : []),
+    `Skipped ${unplanned.length} change(s) not in the preview (the files changed since; preview again to include them): ${unplanned.map((p) => `adding ${p}`).join(', ')}`,
+  ];
+  return { warnings, log, ...(changed ? { changed } : {}) };
+}
+
+/** NAVETTE_DEMO_SYNC=listed-empty: a remote uploads folder listed empty, and the local files under it a pull would delete. */
+export function demoListedEmpty(selected: readonly string[]): { folder: string; deletes: FileChange[] } {
+  const folder = demoPathsIn(selected, ['wp-content/uploads/2024'], ['2024'])[0]!;
+  const deletes: FileChange[] = [];
+  for (let month = 1; month <= 12; month++) {
+    for (const name of ['event', 'team', 'menu', 'poster']) {
+      deletes.push({ path: `${folder}/${String(month).padStart(2, '0')}/${name}-${month}.jpg`, action: 'delete', kind: 'file', bytes: 0 });
+    }
+  }
+  return { folder, deletes };
 }
 
 /**

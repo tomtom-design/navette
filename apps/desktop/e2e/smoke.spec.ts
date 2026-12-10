@@ -735,6 +735,46 @@ test('sync preview: a www alias offers “Use https://www.…” (Public URL and
   expect(await storedEnv()).toBeUndefined();
 });
 
+test('sync preview: names this Mac would merge refuse it, each group listed in monospace, nothing changed (demo, T81)', async ({ page, navette }) => {
+  await ensureRuntime(page, 'running');
+  const scenario = (mode: string | undefined) =>
+    navette.app.evaluate((_electron, m) => {
+      if (m === undefined) delete process.env.NAVETTE_DEMO_SYNC;
+      else process.env.NAVETTE_DEMO_SYNC = m;
+    }, mode);
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  try {
+    // The staging server has names that differ only by case (demo switch, read by main on each preview).
+    await scenario('name-collision');
+    await toolbar(page, 'Pull').click();
+    await sheet.getByRole('button', { name: /^Staging/ }).click();
+    await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+    const problem = sheet.getByRole('alert').filter({ hasText: 'Some names would overwrite each other on this Mac' });
+    await expect(problem).toBeVisible();
+    await expect(problem).toContainText(
+      'This Mac’s disk ignores upper/lower case and accents, so these names would overwrite each other. Nothing was changed: rename one of each pair on the server (or locally), then preview again.',
+    );
+    // Each group on its line (its folder, then the names), in monospace; core's longer message is not repeated.
+    const groups = problem.locator('[data-collision]');
+    await expect(groups).toHaveCount(3);
+    await expect(groups.nth(0)).toHaveText('wp-content/uploads/2025/03/Logo.png / logo.png');
+    await expect(groups.nth(1)).toHaveText('wp-content/uploads/2025/03/Team-Photo.JPG / team-photo.jpg');
+    await expect(groups.nth(2)).toHaveText('wp-content/themes/atelier-nord/Fonts / fonts');
+    await expect(groups.nth(0)).toHaveCSS('font-family', /mono/i);
+    await expect(problem.getByText(/set\(s\) of names/)).toHaveCount(0);
+    // Back on the options, nothing to run: Preview again once the names are fixed.
+    await expect(sheet.getByRole('button', { name: 'Preview Pull' })).toBeEnabled();
+    await expect(sheet.getByRole('button', { name: 'Pull from Staging' })).toHaveCount(0);
+  } finally {
+    await scenario(undefined);
+  }
+  // Without the switch, the same preview builds.
+  await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+  await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+  await expect(sheet.getByRole('alert').filter({ hasText: 'Some names would overwrite each other' })).toHaveCount(0);
+  await resetUi(page);
+});
+
 test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {
   await sidebar(page).getByRole('button', { name: 'New Site… (⌘N)' }).click();
   const sheet = page.getByRole('dialog', { name: 'New Site' });

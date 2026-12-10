@@ -113,7 +113,8 @@ export function spokenDuration(ms: number): string {
  * at most REASON_MAX_CHARS. Undefined when nothing is left.
  */
 export function shortReason(error: JobSnapshot['error'], opts: { hostType?: string; home?: string } = {}): string | undefined {
-  const known = runtimeProblem(error?.code)?.title ?? syncProblem(error?.code, opts.hostType)?.title;
+  // SYNC_BACKUP_FAILED names its file (details.path, T81).
+  const known = runtimeProblem(error?.code)?.title ?? syncProblem(error?.code, opts.hostType, { details: error?.details })?.title;
   if (known) return known;
   const first = (error?.message ?? '')
     .split(/\r?\n/)

@@ -15,6 +15,7 @@ import type { Site } from '../../../shared/types';
 import { loadDeployRuns, openJobLog, openShell } from '../lib/actions';
 import { capitalize, relativeTime } from '../lib/format';
 import { useStore } from '../lib/store';
+import { SkippedChanges } from './SyncSafetyParts';
 import { Badge, cx, Group, SectionTitle, Spinner } from './ui';
 
 const short = (sha: string) => sha.slice(0, 7);
@@ -68,8 +69,8 @@ export function RecentSyncs({ site }: { site: Site }) {
 function RecentRow({ row, siteId, noun }: { row: RecentSyncRow; siteId: string; noun: string }) {
   if (row.kind === 'sync') {
     const h = row.item;
-    return (
-      <div className="flex h-[36px] items-center gap-2.5 border-b border-sep px-3 last:border-b-0" data-recent-row="sync">
+    const head = (
+      <div className={cx('flex h-[36px] items-center gap-2.5 px-3', !h.skipped?.length && 'border-b border-sep last:border-b-0')} data-recent-row="sync">
         <span className={cx('flex size-6 shrink-0 items-center justify-center rounded-[6px]', h.direction === 'pull' ? 'bg-accent-soft text-accent' : 'bg-orange-soft text-orange')}>
           {h.direction === 'pull' ? <ArrowDownToLine className="size-3.5" strokeWidth={2.2} /> : <ArrowUpFromLine className="size-3.5" strokeWidth={2.2} />}
         </span>
@@ -80,6 +81,14 @@ function RecentRow({ row, siteId, noun }: { row: RecentSyncRow; siteId: string; 
         {h.status !== 'succeeded' && <Badge tone={h.status === 'failed' ? 'red' : 'neutral'}>{capitalize(h.status)}</Badge>}
         <ShowLog jobId={h.jobId} />
         <When at={h.at} />
+      </div>
+    );
+    if (!h.skipped?.length) return head;
+    // Changes the sync skipped because they were not what the preview showed (T81): one expandable line per reason.
+    return (
+      <div className="border-b border-sep last:border-b-0">
+        {head}
+        <SkippedChanges groups={h.skipped} variant="inline" className="-mt-1.5 pr-3 pb-1.5 pl-[46px]" />
       </div>
     );
   }

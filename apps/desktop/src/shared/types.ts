@@ -32,6 +32,7 @@ import type { WpAdminUser } from './wp-admin.js';
 import type { FtpDraft, FtpPasswordInput, FtpPasswordSaved, FtpTestOptions, FtpTestView, FtpTrustResult, FtpTrustTarget } from './ftp.js';
 import type { SftpDraft, SftpPasswordInput, SftpPasswordSaved, SftpTestOptions, SftpTestView, SftpTrustResult, SftpTrustTarget } from './sftp.js';
 import type { SshIdentityView } from './ssh-identity.js';
+import type { SkippedGroup } from './sync-safety.js';
 import type { SiteIconView } from './site-icon.js';
 import type { UpdateStatus } from './updates.js';
 import type { ImportWpeChoice, ImportWpeSuggestions, WpeSiteSuggestionsView, WpeSuggestionChoice } from './wpe-suggest.js';
@@ -289,6 +290,11 @@ export interface SyncHistoryItem {
   /** `local`: imported from Local's push/pull history. */
   source: 'navette' | 'local';
   scope?: { files: boolean; db: boolean };
+  /**
+   * Navette pulls and pushes: the changes the sync skipped because they were not (or no longer) what the preview
+   * showed, one group per reason, from core's "Skipped …" history warnings (T81, shared/sync-safety.ts). Absent: none.
+   */
+  skipped?: SkippedGroup[];
   jobId?: string;
   /** `deploy`: a Navette git deploy (its `direction` stays 'push'); absent: a pull or push. */
   kind?: 'deploy';

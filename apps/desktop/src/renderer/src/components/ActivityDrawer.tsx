@@ -6,7 +6,8 @@ import type { JobLogHeader } from '../../../shared/job-logs';
 import { OP_ACCOUNT_REQUIRED, opAccountsOf } from '../../../shared/op-ref';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { runtimeProblem } from '../../../shared/runtime-problem';
-import { isNothingToDo, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
+import { isNothingToDo, isSyncResult, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
+import { skippedChanges } from '../../../shared/sync-safety';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
 import { openJobLog } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
@@ -14,6 +15,7 @@ import { bytes, clockTime, duration, relativeTime } from '../lib/format';
 import { addJobEvents, isActive, isBackgroundJob, jobSummary, setState, toast, useStore } from '../lib/store';
 import { CertificateTrust } from './FtpParts';
 import { EnvOpAccountChoice, HostKeyChanged, ProblemBox } from './SftpParts';
+import { hasProblemDetails, SkippedChanges, SyncProblemDetails } from './SyncSafetyParts';
 import { Button, cx, IconButton, Segmented } from './ui';
 
 type LogEvent = Extract<JobEvent, { type: 'log' }>;
@@ -313,9 +315,12 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   // A sync with nothing to do (T93) reads as a neutral outcome: "Nothing to push: staging already matches".
   const problem =
     job.status === 'failed'
-      ? (syncProblem(job.error?.code, env?.host.type, { direction: syncDirectionOf(job.kind), envName: env?.name }) ?? runtimeProblem(job.error?.code))
+      ? (syncProblem(job.error?.code, env?.host.type, { direction: syncDirectionOf(job.kind), envName: env?.name, details: job.error?.details }) ??
+        runtimeProblem(job.error?.code))
       : undefined;
   const nothingToDo = isNothingToDo(job);
+  // A finished pull or push that left changes out because they were not what the preview showed (T81).
+  const skipped = useMemo(() => (job.status === 'succeeded' && job.kind.startsWith('sync.') && isSyncResult(job.result) ? skippedChanges(job.result.warnings) : []), [job]);
 
   return (
     <>
@@ -359,8 +364,13 @@ function JobDetail({ job }: { job: JobSnapshot }) {
           data-job-problem={OP_ACCOUNT_REQUIRED}
         />
       ) : (
-        problem && <ProblemBox className="mx-4 mb-2 shrink-0" problem={problem} data-job-problem={job.error?.code ?? ''} />
+        problem && (
+          <ProblemBox className="mx-4 mb-2 shrink-0" problem={problem} data-job-problem={job.error?.code ?? ''}>
+            {hasProblemDetails(problem) && <SyncProblemDetails problem={problem} />}
+          </ProblemBox>
+        )
       )}
+      {skipped.length > 0 && <SkippedChanges className="mx-4 mb-2 shrink-0" groups={skipped} />}
       {steps.length > 0 && (
         <div className="flex shrink-0 flex-wrap gap-1.5 px-4 pb-2">
           {steps.map((s, i) => (

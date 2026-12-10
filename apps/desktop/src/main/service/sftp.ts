@@ -25,6 +25,7 @@ import {
 import type { Environment, EnvironmentInput, JobSnapshot, SerializedError, SftpHost, SftpTestHost, Site } from '@navette/core';
 import { z } from 'zod';
 import { connectionSecretOf, secretErrorDetails } from '../../shared/op-ref.js';
+import { syncSafetyDetails } from '../../shared/sync-safety.js';
 import {
   hostKeyDetailsOf,
   isInsecurePublicUrl,
@@ -397,10 +398,11 @@ export function sanitize(err: unknown, fallbackCode: string, secret: string): Na
 /**
  * A job error for the renderer: code + message, plus the details of a host key error (host, port,
  * fingerprints: what the warning shows) or the secret details (the 1Password accounts of
- * SECRET_OP_ACCOUNT_REQUIRED, what a test used as the password). Other details stay in main.
+ * SECRET_OP_ACCOUNT_REQUIRED, what a test used as the password), or of a sync safety refusal (the colliding
+ * names of SYNC_NAME_COLLISION, the file of SYNC_BACKUP_FAILED, T81). Other details stay in main.
  */
 export function rendererJobError(e: SerializedError | undefined, fallbackCode: string, fallbackMessage: string): NavetteError {
-  const details = hostKeyDetailsOf(e) ?? secretErrorDetails(e);
+  const details = hostKeyDetailsOf(e) ?? secretErrorDetails(e) ?? syncSafetyDetails(e);
   return new NavetteError(e?.code ?? fallbackCode, e?.message ?? fallbackMessage, details ? { details: { ...details } } : undefined);
 }
 

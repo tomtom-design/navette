@@ -57,6 +57,12 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'sync-site-mismatch': { NAVETTE_DEMO_SYNC_HOME: 'other-site' },
   // Demo WP Admin login (service/demo/admin-login.ts): the login URL fails (read on each call), /wp-admin/ opens instead.
   'wp-admin-fallback': { NAVETTE_DEMO_ADMIN_LOGIN: 'fail' },
+  // Demo sync (service/demo/sync.ts): core's safety outcomes (read on each preview and run).
+  'sync-name-collision': { NAVETTE_DEMO_SYNC: 'name-collision' },
+  'sync-backup-failed': { NAVETTE_DEMO_SYNC: 'backup-failed' },
+  'sync-skipped': { NAVETTE_DEMO_SYNC: 'skipped' },
+  'recent-syncs-skipped': { NAVETTE_DEMO_SYNC: 'skipped' },
+  'sync-listed-empty': { NAVETTE_DEMO_SYNC: 'listed-empty' },
 };
 
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {

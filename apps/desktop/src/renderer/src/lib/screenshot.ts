@@ -988,6 +988,73 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(150);
     return true;
   },
+  async 'sync-name-collision'() {
+    reset();
+    // Main sets NAVETTE_DEMO_SYNC=name-collision: Studio Pivot's SFTP server has names this Mac's disk would merge.
+    const site = shotSite('sftp');
+    const env = site?.environments.find((e) => e.host.type === 'sftp');
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id, autoPreview: true });
+    const until = '[role="dialog"] [data-sync-problem="SYNC_NAME_COLLISION"] [data-name-collisions] [data-collision]';
+    if (!(await waitFor(() => !!document.querySelector(until), 10_000))) return false;
+    document.querySelector(until)?.closest('[data-sync-problem]')?.scrollIntoView({ block: 'end' });
+    await wait(450); // smooth scroll to the box
+    return true;
+  },
+  async 'sync-backup-failed'() {
+    reset();
+    // Main sets NAVETTE_DEMO_SYNC=backup-failed: the pull stops in "Back up destination" on a file it cannot read.
+    const run = await skippedOrFailedPull();
+    if (!run) return false;
+    if ((await waitForJob(run.jobId)).status !== 'failed') return false;
+    await clearJobToast();
+    return waitFor(() => !!document.querySelector('[data-job-problem="SYNC_BACKUP_FAILED"] [data-backup-failed-file]'));
+  },
+  async 'sync-skipped'() {
+    reset();
+    // Main sets NAVETTE_DEMO_SYNC=skipped: files changed after the preview were left out; Activity lists them (opened).
+    const run = await skippedOrFailedPull();
+    if (!run) return false;
+    if ((await waitForJob(run.jobId)).status !== 'succeeded') return false;
+    await clearJobToast();
+    // The drawer's list (Recent Syncs behind it shows the same pull).
+    return openSkipped('section[aria-label="Activity"] [data-skipped-changes]');
+  },
+  async 'recent-syncs-skipped'() {
+    // The skipped pull of the showcase in Recent Syncs (the scene above's, or one run here), its line opened.
+    const site = shotSite('showcase');
+    if (!site) return false;
+    reset();
+    await show(site);
+    if (!getState().history[site.id]?.some((h) => h.skipped?.length)) {
+      const run = await skippedOrFailedPull();
+      if (!run || (await waitForJob(run.jobId)).status !== 'succeeded') return false;
+      reset();
+      await show(site);
+      await clearJobToast();
+    }
+    if (!(await openSkipped('[data-recent-syncs] [data-skipped-changes]'))) return false;
+    document.querySelector('[data-recent-syncs]')?.scrollIntoView({ block: 'end' });
+    await wait(150);
+    return true;
+  },
+  async 'sync-listed-empty'() {
+    reset();
+    // Main sets NAVETTE_DEMO_SYNC=listed-empty: with Delete extraneous files on, the server lists wp-content/uploads/2024 empty.
+    const site = shotSite('showcase');
+    const env = site?.environments.find((e) => !isProtected(e) && wpeInstall(e));
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id });
+    if (!(await waitFor(() => !!deleteSwitch()))) return false;
+    if (deleteSwitch()?.getAttribute('aria-checked') !== 'true') deleteSwitch()?.click();
+    if (!(await waitFor(() => deleteSwitch()?.getAttribute('aria-checked') === 'true'))) return false;
+    if (!clickButton('Preview Pull')) return false;
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-plan-ready] > [data-listed-empty]:first-child'), 10_000);
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');
@@ -1021,6 +1088,41 @@ async function publicUrlScene(until: string): Promise<boolean> {
   await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id, autoPreview: true });
   const box = `[role="dialog"] [data-plan-ready] ${until}`;
   return waitFor(() => !!document.querySelector(box), 10_000);
+}
+
+/**
+ * A files pull of the showcase's unprotected WP Engine environment (uploads and themes), its job selected in Activity;
+ * the scene's NAVETTE_DEMO_SYNC makes it skip changes or fail its backup.
+ */
+async function skippedOrFailedPull(): Promise<{ jobId: string } | undefined> {
+  const site = shotSite('showcase');
+  const env = site?.environments.find((e) => !isProtected(e) && wpeInstall(e));
+  if (!site || !env) return undefined;
+  await show(site);
+  if (!(await ensureRunning(site))) return undefined;
+  const plan = await api.sync.plan({ siteId: site.id, envId: env.id, direction: 'pull', files: { paths: ['wp-content/uploads', 'wp-content/themes'] } });
+  const job = await api.sync.execute(plan.id, plan.confirmationPhrase ? { confirmation: plan.confirmationPhrase } : undefined);
+  setState({ activity: { open: true, jobId: job.id }, toasts: [] });
+  return { jobId: job.id };
+}
+
+/** The finished pull's toast comes just after its job ends: cleared once it is there. */
+async function clearJobToast(): Promise<void> {
+  await waitFor(() => getState().toasts.length > 0, 1500);
+  setState({ toasts: [] });
+}
+
+/** Opens the "not in the preview" line of the skipped changes under `root`; true once its list shows. */
+async function openSkipped(root: string): Promise<boolean> {
+  const line = `${root} [data-skipped-group="unplanned"]`;
+  if (!(await waitFor(() => !!document.querySelector(`${line} button[aria-expanded]`)))) return false;
+  document.querySelector<HTMLButtonElement>(`${line} button[aria-expanded="false"]`)?.click();
+  return waitFor(() => !!document.querySelector(`${line} [data-skipped-list] [data-skipped-path]`));
+}
+
+/** The sync sheet's Delete extraneous files switch. */
+function deleteSwitch(): HTMLButtonElement | undefined {
+  return [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button[role="switch"]')].find((b) => b.parentElement?.textContent?.includes('Delete extraneous files'));
 }
 
 /** What the job-log scene searches for (the pull's rsync lines). */

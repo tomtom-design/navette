@@ -45,6 +45,7 @@ import {
   wpeApiLine,
 } from '../../../shared/sync-view';
 import type { EmptyPlanView, PublicUrlView, WarningLevel } from '../../../shared/sync-view';
+import { listedEmptyView } from '../../../shared/sync-safety';
 import { openActivity, openSetup } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { bytes, capitalize, count, hostOf, plural } from '../lib/format';
@@ -63,6 +64,7 @@ import { SshIdentityErrorBanner } from './ConnectionsTab';
 import { envDotClass, hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
 import { CertificateTrust, PlainFtpLine } from './FtpParts';
 import { EnvOpAccountChoice, HostKeyChanged, ProblemBox } from './SftpParts';
+import { hasProblemDetails, ListedEmptyCallout, SyncProblemDetails } from './SyncSafetyParts';
 import { Button, Checkbox, CloseButton, cx, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch } from './ui';
 
 type Scope = 'all' | 'wp-content' | 'themes' | 'plugins' | 'uploads' | 'custom';
@@ -193,7 +195,8 @@ export function SyncSheet({
   // ("Trust This Certificate…"); DB bridge and secret errors in plain words.
   const hostKey = hostKeyDetailsOf(planFlowError);
   const certificate = certificateDetailsOf(planFlowError);
-  const planProblem = syncProblem(planFlowError?.code, env?.host.type);
+  // Core's safety refusals (T81) list what they found: the names this Mac would merge, the file not backed up.
+  const planProblem = syncProblem(planFlowError?.code, env?.host.type, { direction, envName: env?.name, details: planFlowError?.details });
 
   // A preview holds an SSH session on the engine side: drop it when it is replaced or the sheet
   // closes without running it.
@@ -521,7 +524,10 @@ export function SyncSheet({
               data-sync-problem={OP_ACCOUNT_REQUIRED}
             />
           ) : planProblem ? (
-            <ProblemBox className="mt-4" problem={planProblem} detail={planError} data-sync-problem={planFlowError?.code ?? ''} />
+            // The colliding names replace core's message (it lists the same names, fewer of them).
+            <ProblemBox className="mt-4" problem={planProblem} detail={planProblem.collisions ? undefined : planError} data-sync-problem={planFlowError?.code ?? ''}>
+              {hasProblemDetails(planProblem) && <SyncProblemDetails problem={planProblem} />}
+            </ProblemBox>
           ) : (
             planError && <Banner level="danger" message={planError} className="mt-4" />
           )}
@@ -973,8 +979,11 @@ function PlanPreview({
   const wpe = wpeApiLine(plan);
   const bridge = bridgeLine(plan);
   const code = codeDeployedView(plan);
+  // The server listed a source folder as empty (T81): local files would be deleted, first thing in the preview.
+  const listedEmpty = listedEmptyView(plan);
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready>
+      {listedEmpty && <ListedEmptyCallout view={listedEmpty} className="mb-2" />}
       <PlanNotices plan={plan} publicUrl={publicUrl} />
 
       <div className="grid grid-cols-3 gap-2.5">
