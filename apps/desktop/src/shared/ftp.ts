@@ -6,6 +6,7 @@
  * and a fix (BRIDGE_* / SECRET_* are worded as for SFTP).
  */
 import type { FtpHost, FtpSecurity, FtpTlsUntrustedReason, Host } from '@navette/core';
+import type { ConnectionSecret } from './op-ref.js';
 import { isKeychainPart, remoteCommonProblem, sftpHostProblem } from './sftp.js';
 import type { SftpHostFields, SftpProblem, SftpSecretMode } from './sftp.js';
 
@@ -81,6 +82,8 @@ export interface FtpTestView {
    * that look like WordPress, as absolute paths ("Use This Folder").
    */
   root: { path: string; exists: boolean; looksLikeWordPress: boolean; found: string[]; suggestedRoots?: string[] };
+  /** Where the password came from and what it looked like (T97): never the value. */
+  secret?: ConnectionSecret;
   demo?: boolean;
 }
 

@@ -909,6 +909,46 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(150);
     return true;
   },
+  'env-sftp-op-account'() {
+    // Main sets NAVETTE_DEMO_OP=accounts: two 1Password accounts are signed in and the saved reference names neither.
+    return sftpEnvScene('[data-sftp-test="op-account"] [data-op-account]');
+  },
+  async 'env-ftp-secret-account'() {
+    // The reference names its 1Password account (?account=studio): the good test says which account answered.
+    if (!(await ftpEnvScene())) return false;
+    if (!typeInto('Password reference', 'op://Private/Studio Pivot FTP/password?account=studio')) return false;
+    await wait(100);
+    if (!clickButton('Test Connection')) return false;
+    const until = '[role="dialog"] [data-ftp-test="ok"] [data-secret-source="1password"]';
+    if (!(await waitFor(() => !!document.querySelector(until)))) return false;
+    document.querySelector(until)?.scrollIntoView({ block: 'center' });
+    await wait(150);
+    return true;
+  },
+  async 'env-sftp-secret-padded'() {
+    // Main sets NAVETTE_DEMO_OP=padded: the 1Password value has spaces around it and the server refuses the login. The host
+    // key env-sftp-hostkey-changed left changed is trusted first (the key is checked before the login).
+    const site = shotSite('sftp');
+    const env = site?.environments.find((e) => e.host.type === 'sftp');
+    if (!site || !env) return false;
+    await api.environments.trustSftpHostKey(site.id, { envId: env.id }, { confirmed: true }).catch(() => undefined);
+    return sftpEnvScene('[data-sftp-test="error"] [data-secret-warning="surrounding-whitespace"]');
+  },
+  async 'sync-op-account'() {
+    reset();
+    // Main sets NAVETTE_DEMO_OP=accounts: the pull preview from Studio Pivot's SFTP production offers the accounts.
+    const site = shotSite('sftp');
+    const env = site?.environments.find((e) => e.host.type === 'sftp');
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id, autoPreview: true });
+    const until = '[role="dialog"] [data-op-account-choice="accounts"] [data-op-account]';
+    if (!(await waitFor(() => !!document.querySelector(until), 10_000))) return false;
+    document.querySelector(until)?.scrollIntoView({ block: 'center' });
+    await wait(450); // smooth scroll to the box
+    return true;
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');

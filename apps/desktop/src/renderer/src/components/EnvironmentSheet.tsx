@@ -6,6 +6,7 @@ import { envFormDirty, portAfterSwitch } from '../../../shared/env-form';
 import type { EnvFormDraft } from '../../../shared/env-form';
 import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem } from '../../../shared/ftp';
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
+import { connectionSecretOf, OP_ACCOUNT_REQUIRED, opAccountsOf, withOpAccount } from '../../../shared/op-ref';
 import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
 import type { SftpDraft, SftpSecretMode } from '../../../shared/sftp';
 import { siteUrlPatch, siteUrlPrefill } from '../../../shared/site-url';
@@ -20,7 +21,7 @@ import { setState, toast, useStore } from '../lib/store';
 import { CertificateTrust, FtpTestResult } from './FtpParts';
 import type { FtpTestOutcome } from './FtpParts';
 import { HostKeyChanged, PasswordField, SftpTestResult } from './SftpParts';
-import type { SftpTestOutcome } from './SftpParts';
+import type { SecretTestOutcome, SftpTestOutcome } from './SftpParts';
 import { Banner } from './SyncSheet';
 import { Button, Checkbox, CloseButton, Segmented, Sheet, SheetAlert, SheetFooter, Switch, TextField } from './ui';
 import { WpeInstallFinder } from './WpeInstallFinder';
@@ -184,7 +185,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
     return () => setState({ sheetUnsaved: false });
   }, [dirty]);
 
-  /** "Use This Folder" (a suggested WordPress root): test again once the root it set is on screen. */
+  /** "Use This Folder" (a suggested WordPress root) or "Use <account>": test again once the field it set is on screen. */
   const [retest, setRetest] = useState(0);
   useEffect(() => {
     if (retest > 0) void (type === 'ftp' ? testFtp() : testSftp());
@@ -261,8 +262,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
         return;
       }
       const code = err instanceof ApiError ? err.code : undefined;
-      const problem = sftpProblem(code, typed ? undefined : secretMode) ?? { title: 'The connection test failed', fix: 'Check the fields, then test again.' };
-      setTestOutcome({ kind: 'error', problem, detail: errorMessage(err) });
+      setTestOutcome(failedTest(err, sftpProblem(code, typed ? undefined : secretMode)));
     }
   };
 
@@ -298,8 +298,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
         setFtpOutcome({ kind: 'certificate', code, details });
         return;
       }
-      const problem = ftpProblem(code, typed ? undefined : secretMode) ?? { title: 'The connection test failed', fix: 'Check the fields, then test again.' };
-      setFtpOutcome({ kind: 'error', problem, detail: errorMessage(err) });
+      setFtpOutcome(failedTest(err, ftpProblem(code, typed ? undefined : secretMode)));
     }
   };
 
@@ -317,6 +316,14 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
 
   const chooseRoot = (path: string) => {
     setRoot(path);
+    setRetest((n) => n + 1);
+  };
+
+  /** "Use <account>" (several 1Password accounts signed in): ?account= written into the reference, then tested again. */
+  const chooseAccount = (account: string) => {
+    const next = withOpAccount(opRef, account);
+    if (!next) return;
+    setOpRef(next);
     setRetest((n) => n + 1);
   };
 
@@ -608,7 +615,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
                     ftpOutcome.kind === 'certificate' ? (
                       <CertificateTrust className="mt-2" siteId={site.id} code={ftpOutcome.code} details={ftpOutcome.details} onTrusted={(fp) => void testFtp(fp)} />
                     ) : (
-                      <FtpTestResult outcome={ftpOutcome} onUseRoot={chooseRoot} footer={unsavedNote} />
+                      <FtpTestResult outcome={ftpOutcome} onUseRoot={chooseRoot} onUseAccount={chooseAccount} footer={unsavedNote} />
                     )
                   ) : testOutcome.kind === 'hostkey' ? (
                     <HostKeyChanged
@@ -619,7 +626,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
                       onTrusted={(approved) => void testSftp(approved)}
                     />
                   ) : (
-                    <SftpTestResult outcome={testOutcome} onUseRoot={chooseRoot} footer={unsavedNote} />
+                    <SftpTestResult outcome={testOutcome} onUseRoot={chooseRoot} onUseAccount={chooseAccount} footer={unsavedNote} />
                   )}
                 </FormRow>
               </>
@@ -842,6 +849,22 @@ function CodeDeploySection({
       )}
     </div>
   );
+}
+
+/**
+ * A failed SFTP or FTP test: several 1Password accounts signed in (the accounts to choose from, when core
+ * listed them), or the problem in plain words with what the test used as the password.
+ */
+function failedTest(err: unknown, problem: { title: string; fix: string } | undefined): SecretTestOutcome {
+  const e = err instanceof ApiError ? err : undefined;
+  if (e?.code === OP_ACCOUNT_REQUIRED) return { kind: 'op-account', accounts: opAccountsOf(e), detail: errorMessage(err) };
+  const secret = connectionSecretOf(e?.details?.secret);
+  return {
+    kind: 'error',
+    problem: problem ?? { title: 'The connection test failed', fix: 'Check the fields, then test again.' },
+    detail: errorMessage(err),
+    ...(secret ? { secret } : {}),
+  };
 }
 
 /** What the FTPS choice means (plain FTP has its own opt-in box). */

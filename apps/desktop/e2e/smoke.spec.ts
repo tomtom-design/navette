@@ -600,6 +600,69 @@ test('Edit Environment: trusting a certificate keeps the sheet and its edits; un
   expect(await storedHost()).toBeUndefined();
 });
 
+test('1Password: several accounts signed in, “Use studio” writes ?account= into the reference and tests again; a padded value is flagged (demo, T105)', async ({ page, navette }) => {
+  await main(page).getByRole('button', { name: 'Add Environment' }).first().click();
+  const sheet = page.getByRole('dialog', { name: 'Add environment' });
+  await sheet.getByRole('radio', { name: 'SFTP only' }).click();
+  await sheet.getByRole('textbox', { name: 'Host name' }).fill('files.ateliernord.example');
+  await sheet.getByRole('textbox', { name: 'User' }).fill('ateliernord');
+  await sheet.getByRole('textbox', { name: 'WordPress root' }).fill('/var/www/ateliernord');
+  await sheet.getByRole('textbox', { name: 'Public URL' }).fill('https://dev.ateliernord.example');
+  await sheet.getByRole('radio', { name: '1Password' }).click();
+  const ref = sheet.getByRole('textbox', { name: 'Password reference' });
+  const testButton = sheet.getByRole('button', { name: 'Test Connection' });
+
+  // The field takes ?account= (core's rule): a malformed account is caught before any test.
+  await ref.fill('op://Private/Atelier Nord SFTP/password?account=my team');
+  await expect(sheet.locator('[data-env-problem]')).toContainText('After ?account=, give the 1Password account’s shorthand or sign-in address');
+  await expect(testButton).toBeDisabled();
+  await ref.fill('op://Private/Atelier Nord SFTP/password');
+
+  // Two 1Password accounts signed in (demo switch, read by main on each call): one button per account.
+  await navette.app.evaluate(() => {
+    process.env.NAVETTE_DEMO_OP = 'accounts';
+  });
+  const ok = sheet.locator('[data-sftp-test="ok"]');
+  try {
+    await testButton.click();
+    const choice = sheet.locator('[data-sftp-test="op-account"]');
+    await expect(choice).toContainText('Several 1Password accounts are signed in');
+    await expect(choice.getByRole('button', { name: 'Use my.1password.com' })).toBeVisible();
+    await choice.getByRole('button', { name: 'Use studio' }).click();
+    // The reference names the account, and the test ran again with it.
+    await expect(ref).toHaveValue('op://Private/Atelier Nord SFTP/password?account=studio');
+    await expect(ok.locator('[data-secret-source="1password"]')).toHaveText('Password from 1Password (account studio).');
+    await expect(ok.locator('[data-secret-warning]')).toHaveCount(0);
+    await expect(choice).toHaveCount(0);
+  } finally {
+    await navette.app.evaluate(() => {
+      delete process.env.NAVETTE_DEMO_OP;
+    });
+  }
+
+  // A 1Password value with spaces around it: the refused login says so (never the value).
+  await navette.app.evaluate(() => {
+    process.env.NAVETTE_DEMO_OP = 'padded';
+  });
+  try {
+    await testButton.click();
+    const failed = sheet.locator('[data-sftp-test="error"]');
+    await expect(failed).toContainText('The server refused the login');
+    await expect(failed.locator('[data-secret-source="1password"]')).toHaveText('Password from 1Password (account studio).');
+    await expect(failed.locator('[data-secret-warning="surrounding-whitespace"]')).toHaveText('The password starts or ends with a space: check the 1Password field.');
+  } finally {
+    await navette.app.evaluate(() => {
+      delete process.env.NAVETTE_DEMO_OP;
+    });
+  }
+
+  // Nothing is saved: Cancel asks, Discard closes.
+  await sheet.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByRole('alertdialog', { name: 'Discard changes?' }).getByRole('button', { name: 'Discard' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(main(page).getByText('files.ateliernord.example')).toHaveCount(0);
+});
+
 test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {
   await sidebar(page).getByRole('button', { name: 'New Site… (⌘N)' }).click();
   const sheet = page.getByRole('dialog', { name: 'New Site' });

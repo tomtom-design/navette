@@ -22,16 +22,21 @@
  *        reset) while an older one is pinned: FTP_TLS_PIN_MISMATCH until the new one is trusted;
  *  - plain FTP: no TLS (trust `none`); refused for a protected environment (FTP_INSECURE), as core does;
  *  - a 1Password reference whose field is not a usual credential name (a typo such as `pasword`), or a
- *    Keychain item not saved in this session: SECRET_NOT_FOUND; no password and no reference: SECRET_REF_INVALID.
- * Nothing is ever pinned by a connection: only pinCertificate (after the user's confirmation) pins.
+ *    Keychain item not saved in this session: SECRET_NOT_FOUND; no password and no reference: SECRET_REF_INVALID;
+ *  - NAVETTE_DEMO_OP (demo/op.ts): several 1Password accounts signed in (SECRET_OP_ACCOUNT_REQUIRED, previews
+ *    included), an empty field, or a value with spaces around it (530: the login is refused).
+ * Nothing is ever pinned by a connection: only pinCertificate (after the user's confirmation) pins. Like
+ * core, a result says where the password came from (`secret`), and errors once it is known carry it
+ * (`details.secret`): never the value.
  */
 import { createHash } from 'node:crypto';
 import { NavetteError, parseSecretRef, SecretError } from '@navette/core';
-import type { Environment } from '@navette/core';
+import type { ConnectionTestSecret, Environment } from '@navette/core';
 import { ftpHostOf, ftpPort } from '../../../shared/ftp.js';
 import type { FtpSecurity } from '../../../shared/ftp.js';
 import type { FtpBackend } from '../backends.js';
 import type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from '../ftp-core.js';
+import { demoOpAccountCheck, demoOpRead, demoValueClass, withDemoSecret } from './op.js';
 import { sleep } from './sleep.js';
 
 export const DEMO_FTP_ENV = 'NAVETTE_DEMO_FTP';
@@ -68,21 +73,26 @@ export class DemoFtp implements FtpBackend {
       throw new NavetteError('FTP_INSECURE', 'Plain FTP is refused for a protected environment: use FTPS');
     }
     await sleep(250 * this.speed, opts.signal);
-    if (!opts.password) this.resolveSecret(host.secretRef);
-    const tls = await this.connect(host.host, ftpPort(host), host.security ?? 'ftps-explicit', opts.signal);
-    if (/invalid/i.test(host.user) || opts.password === 'wrong-password') {
-      throw new NavetteError('FTP_AUTH_FAILED', `${endpoint(host)}: 530 Login incorrect`);
+    const secret: ConnectionTestSecret = opts.password ? { provider: 'typed', value: demoValueClass(opts.password) } : this.resolveSecret(host.secretRef);
+    try {
+      const tls = await this.connect(host.host, ftpPort(host), host.security ?? 'ftps-explicit', opts.signal);
+      // A 1Password value with spaces around it (NAVETTE_DEMO_OP=padded) is not the server's password.
+      if (/invalid/i.test(host.user) || opts.password === 'wrong-password' || (secret.provider === '1password' && secret.value !== 'ok')) {
+        throw new NavetteError('FTP_AUTH_FAILED', `${endpoint(host)}: 530 Login incorrect`);
+      }
+      await sleep(300 * this.speed, opts.signal);
+      this.dataChannel(host.host, ftpPort(host), tls);
+      const root = host.root.replace(/\/+$/, '') || '/';
+      if (/missing/i.test(root)) return { tls, root: { path: root, exists: false, looksLikeWordPress: false, found: [] }, secret };
+      if (/empty/i.test(root)) return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] }, secret };
+      if (root === '/') return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/public_html'] }, secret };
+      if (/account/i.test(root)) {
+        return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: [`${root}/public_html`, `${root}/www`] }, secret };
+      }
+      return { tls, root: { path: root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] }, secret };
+    } catch (err) {
+      throw withDemoSecret(err, secret);
     }
-    await sleep(300 * this.speed, opts.signal);
-    this.dataChannel(host.host, ftpPort(host), tls);
-    const root = host.root.replace(/\/+$/, '') || '/';
-    if (/missing/i.test(root)) return { tls, root: { path: root, exists: false, looksLikeWordPress: false, found: [] } };
-    if (/empty/i.test(root)) return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] } };
-    if (root === '/') return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/public_html'] } };
-    if (/account/i.test(root)) {
-      return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: [`${root}/public_html`, `${root}/www`] } };
-    }
-    return { tls, root: { path: root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] } };
   }
 
   pinCertificate(_tlsPinsFile: string, host: string, port: number, fingerprint256: string): Promise<void> {
@@ -113,6 +123,11 @@ export class DemoFtp implements FtpBackend {
     if (!h) return;
     if (h.security === 'plain' && (env.protected ?? env.name === 'production')) {
       throw new NavetteError('FTP_INSECURE', `${env.name} is protected: plain FTP is refused, use FTPS`);
+    }
+    // Several 1Password accounts signed in (NAVETTE_DEMO_OP): a reference without ?account= fails like core's resolver.
+    if (h.secretRef.startsWith('op://')) {
+      const parsed = parseSecretRef(h.secretRef);
+      if (parsed.kind === 'op') demoOpAccountCheck(parsed.account, this.env);
     }
     const tls = await this.connect(h.host, ftpPort(h), h.security ?? 'ftps-explicit');
     this.dataChannel(h.host, ftpPort(h), tls);
@@ -190,18 +205,15 @@ export class DemoFtp implements FtpBackend {
     }
   }
 
-  /** Like core's resolver: a missing 1Password field or Keychain item fails before connecting. */
-  private resolveSecret(ref: string | undefined): void {
+  /** Like core's resolver: a missing 1Password field or Keychain item fails before connecting. What the value looked like, never a value. */
+  private resolveSecret(ref: string | undefined): ConnectionTestSecret {
     if (!ref) throw new SecretError('SECRET_REF_INVALID', 'No password and no secret reference to test the connection with');
     const parsed = parseSecretRef(ref);
-    if (parsed.kind === 'op') {
-      const field = (ref.split('?')[0] ?? '').split('/').pop()?.toLowerCase() ?? '';
-      if (!KNOWN_FIELDS.has(field)) throw new SecretError('SECRET_NOT_FOUND', `1Password could not resolve the reference: no field "${field}" in that item`);
-      return;
-    }
+    if (parsed.kind === 'op') return demoOpRead(parsed, KNOWN_FIELDS, this.env);
     if (!this.keychain.has(`${parsed.service}/${parsed.account}`)) {
       throw new SecretError('SECRET_NOT_FOUND', `No Keychain password for service "${parsed.service}", account "${parsed.account}": save it again in Navette settings`);
     }
+    return { provider: 'keychain', value: 'ok' };
   }
 }
 

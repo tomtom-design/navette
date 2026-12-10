@@ -296,9 +296,9 @@ describe('Test Connection on the demo backend', () => {
     const reuse = await rejectsWith(test({ host: 'noreuse.lighthouse.example' }), 'FTP_TLS_SESSION_REUSE');
     expect(reuse.message).toMatch(/requires TLS session reuse/);
     const mismatch = await rejectsWith(test({ host: 'intercepted.lighthouse.example' }), 'FTP_TLS_DATA_MISMATCH');
-    // Never offered for trusting: no certificate details, no trust id.
+    // Never offered for trusting: no certificate details, no trust id; only what the test used as the password (T105).
     expect(certificateDetailsOf(mismatch)).toBeUndefined();
-    expect(mismatch.details).toBeUndefined();
+    expect(mismatch.details).toEqual({ secret: { provider: '1password', value: 'ok' } });
     // Plain FTP has no data-connection TLS to check.
     expect((await test({ host: 'intercepted.lighthouse.example', security: 'plain', allowInsecureFtp: true })).tls.trust).toBe('none');
   });

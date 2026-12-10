@@ -1,24 +1,31 @@
 import { AlertTriangle, CheckCircle2, CircleAlert, FolderCheck, Info, KeyRound, ShieldAlert } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
+import { hostWithOpAccount, opAccountProblem, secretSourceText, secretValueWarning } from '../../../shared/op-ref';
+import type { ConnectionSecret } from '../../../shared/op-ref';
 import { missingWordPressParts, sftpProblem } from '../../../shared/sftp';
 import type { SftpHostKeyDetails, SftpProblem, SftpSecretMode, SftpTestView, SftpTrustTarget } from '../../../shared/sftp';
+import type { Environment } from '../../../shared/types';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { Button, cx, Segmented, Spinner, TextField } from './ui';
 
 /**
  * A problem in plain words: what happened, how to fix it, and the engine's own message as the detail. A
  * `neutral` one is an outcome rather than an error (a sync with nothing to do): no red, a status, not an alert.
+ * `children`: more lines between the fix and the detail (what a connection test used as the password).
  */
 export function ProblemBox({
   problem,
   detail,
   className,
+  children,
   ...data
 }: {
   problem: SftpProblem & { neutral?: boolean };
   detail?: string | undefined;
   className?: string;
+  children?: ReactNode;
   [data: `data-${string}`]: string;
 }) {
   const neutral = problem.neutral === true;
@@ -33,9 +40,140 @@ export function ProblemBox({
       <div className="min-w-0">
         <div className="font-semibold">{problem.title}</div>
         <div className="mt-0.5 text-fg">{problem.fix}</div>
+        {children && <div className="mt-1.5">{children}</div>}
         {detail && <div className="selectable mt-1 text-[11.5px] break-words text-fg-2">{detail}</div>}
       </div>
     </div>
+  );
+}
+
+/**
+ * SECRET_OP_ACCOUNT_REQUIRED: several 1Password accounts are signed in and the reference names none. One
+ * "Use <account>" per account core listed (`onChoose`: the caller writes ?account= into the reference);
+ * without the list (or without `onChoose`), how to add it by hand, with core's message. `note`: what the choice did.
+ */
+export function OpAccountChoice({
+  accounts,
+  onChoose,
+  busy,
+  note,
+  detail,
+  className,
+  ...data
+}: {
+  accounts?: string[] | undefined;
+  onChoose?: ((account: string) => void) | undefined;
+  /** The account being saved (its button spins, the others wait). */
+  busy?: string | undefined;
+  note?: string | undefined;
+  detail?: string | undefined;
+  className?: string;
+  [data: `data-${string}`]: string;
+}) {
+  const choices = onChoose && accounts?.length ? accounts : undefined;
+  const problem = opAccountProblem(choices);
+  return (
+    <div
+      className={cx('rounded-[8px] border border-orange-dot/35 bg-orange-soft/60 px-3 py-2.5 text-[12.5px] leading-snug', className)}
+      role="alert"
+      data-op-account-choice={choices ? 'accounts' : 'unlisted'}
+      {...data}
+    >
+      <div className="flex items-start gap-2.5">
+        <KeyRound className="mt-px size-4 shrink-0 text-orange" strokeWidth={2} />
+        <div className="min-w-0 flex-1">
+          <div className="font-semibold">{problem.title}</div>
+          <div className="mt-0.5 text-fg">{problem.fix}</div>
+          {choices && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              {choices.map((a) => (
+                <Button key={a} size="sm" loading={busy === a} disabled={busy !== undefined && busy !== a} onClick={() => onChoose!(a)} data-op-account={a}>
+                  Use {a}
+                </Button>
+              ))}
+            </div>
+          )}
+          {note && (
+            <div className="mt-1.5 text-[11.5px] text-fg" data-op-account-note>
+              {note}
+            </div>
+          )}
+          {/* Core's message repeats the fix; it is worth showing only when there is nothing to choose from. */}
+          {detail && !choices && <div className="selectable mt-1 text-[11.5px] break-words text-fg-2">{detail}</div>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * SECRET_OP_ACCOUNT_REQUIRED of a sync (preview or run) of a saved environment: "Use <account>" writes
+ * ?account= into the environment's 1Password reference through sites.update (main checks it like any
+ * save), then the user tries again (`retry`: "Preview again."). An environment without a 1Password
+ * reference only gets the explanation.
+ */
+export function EnvOpAccountChoice({
+  siteId,
+  env,
+  accounts,
+  detail,
+  retry,
+  className,
+  ...data
+}: {
+  siteId: string;
+  env: Environment | undefined;
+  accounts?: string[] | undefined;
+  detail?: string | undefined;
+  retry: string;
+  className?: string;
+  [data: `data-${string}`]: string;
+}) {
+  const [busy, setBusy] = useState<string>();
+  const [note, setNote] = useState<string>();
+  const canChoose = !!env && !!hostWithOpAccount(env.host, 'my');
+  const choose = async (account: string) => {
+    const host = env ? hostWithOpAccount(env.host, account) : undefined;
+    if (!env || !host) return;
+    setBusy(account);
+    setNote(undefined);
+    try {
+      await api.sites.update(siteId, { updateEnvironments: [{ id: env.id, patch: { host } }] });
+      setNote(`Saved: ${env.name}’s password reference now names the account ${account}. ${retry}`);
+    } catch (err) {
+      setNote(`The reference wasn’t saved: ${errorMessage(err)}`);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+  return (
+    <OpAccountChoice
+      className={className}
+      accounts={accounts}
+      onChoose={canChoose ? (a) => void choose(a) : undefined}
+      busy={busy}
+      note={note}
+      detail={detail}
+      {...data}
+    />
+  );
+}
+
+/** Where a connection test's password came from, and a warning when the value looks wrong (T97). Never the value. */
+export function SecretStatus({ secret, tone = 'ok' }: { secret: ConnectionSecret | undefined; tone?: 'ok' | 'neutral' }) {
+  if (!secret) return null;
+  const warning = secretValueWarning(secret);
+  return (
+    <>
+      <Line ok={tone === 'ok'} icon={tone === 'ok' ? undefined : KeyRound}>
+        <span data-secret-source={secret.provider}>{secretSourceText(secret)}.</span>
+      </Line>
+      {warning && (
+        <Line warn>
+          <span data-secret-warning={secret.value}>{warning}.</span>
+        </Line>
+      )}
+    </>
   );
 }
 
@@ -123,21 +261,63 @@ export function HostKeyChanged({
   );
 }
 
+/**
+ * A connection test that failed on the 1Password account (SECRET_OP_ACCOUNT_REQUIRED, `accounts`: core's
+ * list) or after reading the password (`secret`: what it used), shared by the SFTP and FTP results.
+ */
+export type SecretTestOutcome =
+  | { kind: 'op-account'; accounts?: string[] | undefined; detail?: string }
+  | { kind: 'error'; problem: SftpProblem; detail?: string; secret?: ConnectionSecret | undefined };
+
 export type SftpTestOutcome =
   | { kind: 'idle' }
   | { kind: 'testing'; source: SftpSecretMode; typed: boolean }
   | { kind: 'ok'; result: SftpTestView; user: string; host: string; port: number; approved?: string }
   | { kind: 'hostkey'; details: SftpHostKeyDetails }
-  | { kind: 'error'; problem: SftpProblem; detail?: string };
+  | SecretTestOutcome;
 
 /**
- * What Test Connection found: the host key (pinned now, or known), the login, the WordPress root.
- * `onUseRoot`: "Use This Folder" on a suggested root; `footer`: below a good result (the form's "Not saved yet").
+ * A failed test: the account choice (`onUseAccount`: the form writes ?account= and tests again), or the
+ * problem with what the test used as the password. `test`: the `data-*-test` attribute's name.
  */
-export function SftpTestResult({ outcome, onUseRoot, footer }: { outcome: SftpTestOutcome; onUseRoot?: (path: string) => void; footer?: ReactNode }) {
+export function FailedTest({
+  outcome,
+  onUseAccount,
+  test,
+}: {
+  outcome: SecretTestOutcome;
+  onUseAccount?: ((account: string) => void) | undefined;
+  test: 'data-sftp-test' | 'data-ftp-test';
+}) {
+  if (outcome.kind === 'op-account') {
+    return <OpAccountChoice className="mt-2" accounts={outcome.accounts} onChoose={onUseAccount} detail={outcome.detail} {...{ [test]: 'op-account' }} />;
+  }
+  return (
+    <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} {...{ [test]: 'error' }}>
+      {outcome.secret && <SecretStatus secret={outcome.secret} tone="neutral" />}
+    </ProblemBox>
+  );
+}
+
+/**
+ * What Test Connection found: the host key (pinned now, or known), the login and where its password came
+ * from, the WordPress root. `onUseRoot`: "Use This Folder" on a suggested root; `onUseAccount`: "Use
+ * <account>" when several 1Password accounts are signed in; `footer`: below a good result (the form's "Not saved yet").
+ */
+export function SftpTestResult({
+  outcome,
+  onUseRoot,
+  onUseAccount,
+  footer,
+}: {
+  outcome: SftpTestOutcome;
+  onUseRoot?: (path: string) => void;
+  onUseAccount?: (account: string) => void;
+  footer?: ReactNode;
+}) {
   if (outcome.kind === 'idle' || outcome.kind === 'hostkey') return null;
   if (outcome.kind === 'testing') return <TestingLine source={outcome.source} typed={outcome.typed} data-sftp-test="testing" />;
-  if (outcome.kind === 'error') return <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} data-sftp-test="error" />;
+  if (outcome.kind === 'error' || outcome.kind === 'op-account') return <FailedTest outcome={outcome} onUseAccount={onUseAccount} test="data-sftp-test" />;
   const { result: r, approved } = outcome;
   const keyChangedAgain = approved !== undefined && approved !== r.hostKey.fingerprint;
   return (
@@ -150,6 +330,7 @@ export function SftpTestResult({ outcome, onUseRoot, footer }: { outcome: SftpTe
         </span>
         . Nothing was written on the server.
       </Line>
+      <SecretStatus secret={r.secret} />
       <Line ok={!keyChangedAgain} warn={keyChangedAgain}>
         {keyChangedAgain
           ? 'The server now presents yet another key than the one you trusted:'
@@ -227,9 +408,9 @@ export function DemoNote() {
   return <div className="mt-1 pl-6 text-[11px] text-fg-3">Demo backend: no server was contacted.</div>;
 }
 
-/** One line of a connection test result: a green check, an orange warning, or neutral. */
-export function Line({ ok, warn, children }: { ok?: boolean; warn?: boolean; children: React.ReactNode }) {
-  const Icon = warn ? CircleAlert : CheckCircle2;
+/** One line of a connection test result: a green check, an orange warning, or neutral (`icon`: another neutral icon). */
+export function Line({ ok, warn, icon, children }: { ok?: boolean; warn?: boolean; icon?: LucideIcon | undefined; children: React.ReactNode }) {
+  const Icon = warn ? CircleAlert : (icon ?? CheckCircle2);
   return (
     <div className="flex items-start gap-2 py-[2px]">
       <Icon className={cx('mt-px size-4 shrink-0', warn ? 'text-orange' : ok ? 'text-green' : 'text-fg-3')} strokeWidth={2.2} />

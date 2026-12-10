@@ -1,9 +1,13 @@
 /*
- * SFTP-only environments, as the UI and main see them (pure, no imports: safe in every bundle).
- * Contract: CONTRACTS.md "sftp-transport" (keychain convention, error codes, connection test).
+ * SFTP-only environments, as the UI and main see them (pure, no runtime imports beyond ./op-ref: safe in
+ * every bundle). Contract: CONTRACTS.md "sftp-transport" (keychain convention, error codes, connection test).
  * Main validates authoritatively (src/main/service/sftp.ts); these give the form its inline problems
  * and turn SFTP_* / BRIDGE_* / SECRET_* codes into a title and a fix.
  */
+import { OP_ACCOUNT_REQUIRED, opAccountProblem, opRefProblem } from './op-ref.js';
+import type { ConnectionSecret } from './op-ref.js';
+
+export { isOpRef } from './op-ref.js';
 
 /** Keychain service of SFTP passwords (core's SFTP_KEYCHAIN_SERVICE; account `<user>@<host>:<port>`). */
 export const SFTP_KEYCHAIN_SERVICE = 'navette.sftp';
@@ -44,6 +48,8 @@ export interface SftpTestOptions {
 export interface SftpTestView {
   hostKey: { fingerprint: string; pinned: 'new' | 'known' };
   root: { path: string; exists: boolean; looksLikeWordPress: boolean; found: string[] };
+  /** Where the password came from and what it looked like (T97): never the value. */
+  secret?: ConnectionSecret;
   demo?: boolean;
 }
 
@@ -161,13 +167,6 @@ export function isSftpRoot(v: string): boolean {
   return v.startsWith('/') && v.length <= 1024 && !v.split('/').includes('..') && !CONTROL_RE.test(v);
 }
 
-/** 1Password reference `op://<vault>/<item>/[<section>/]<field>` (core's parseSecretRef rule). */
-export function isOpRef(value: string): boolean {
-  if (!value.startsWith('op://') || value.length > 1024 || CONTROL_RE.test(value)) return false;
-  const segments = (value.slice('op://'.length).split('?')[0] ?? '').split('/');
-  return segments.length >= 3 && segments.length <= 4 && segments.every((s) => s.trim() !== '');
-}
-
 export interface SftpHostFields {
   host: string;
   port?: number | undefined;
@@ -206,7 +205,7 @@ export function sftpSecretProblem(
 ): string | undefined {
   if (mode === 'op') {
     if (!v.opRef.trim()) return 'Paste the 1Password reference of the password.';
-    return isOpRef(v.opRef.trim()) ? undefined : 'Paste the 1Password reference (op://vault/item/field), not the password.';
+    return opRefProblem(v.opRef);
   }
   if (!isKeychainPart(v.user) || !isKeychainPart(v.host)) return 'To keep the password in the Keychain, the user and host may only use letters, digits and . _ @ + -.';
   if (!v.password && !v.saved) return 'Type the password: Navette saves it in your login keychain.';
@@ -288,6 +287,9 @@ export function remoteCommonProblem(code: string | undefined, source: SftpSecret
       return { title: '1Password is locked', fix: 'Unlock 1Password and turn on Settings › Developer › Integrate with 1Password CLI, then try again.' };
     case 'SECRET_OP_CANCELLED':
       return { title: 'Touch ID was cancelled', fix: 'Try again and approve the 1Password prompt.' };
+    case OP_ACCOUNT_REQUIRED:
+      // Without its `details.accounts` (the forms and sync errors offer "Use <account>" when they have them).
+      return opAccountProblem();
     case 'SECRET_KEYCHAIN_DENIED':
       return { title: 'Keychain access denied', fix: 'Click Allow when macOS asks, or unlock the login keychain, then try again.' };
     case 'BRIDGE_CONFIG_UNSUPPORTED':

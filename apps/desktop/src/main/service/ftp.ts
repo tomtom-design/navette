@@ -38,6 +38,7 @@ import type {
   FtpTrustResult,
   FtpTrustTarget,
 } from '../../shared/ftp.js';
+import { connectionSecretOf, secretErrorDetails } from '../../shared/op-ref.js';
 import { isInsecurePublicUrl, isKeychainPart, isSftpHostName, isSftpRoot, isSftpUser, sftpHostProblem } from '../../shared/sftp.js';
 import type { BackendKind } from '../../shared/types.js';
 import type { FtpBackend } from './backends.js';
@@ -247,7 +248,8 @@ export class FtpEnvironments {
     const snap = await job.done;
     if (snap.status !== 'succeeded' || job.result === undefined) throw this.testError(snap, site.id, draft.host, port, password);
     const r = job.result;
-    return { tls: r.tls, root: r.root, ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
+    const secret = connectionSecretOf(r.secret);
+    return { tls: r.tls, root: r.root, ...(secret ? { secret } : {}), ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
   }
 
   /**
@@ -308,7 +310,9 @@ export class FtpEnvironments {
     const message = createRedactor(password ? [password] : [])(e?.message ?? 'The connection test failed');
     if (snap.status === 'cancelled') return new NavetteError('CANCELLED', 'The connection test was cancelled.');
     if (e && certificateDetailsOf(e)) return this.certificateError(e, siteId, host, port, message);
-    return new NavetteError(e?.code ?? 'FTP_TEST_FAILED', message);
+    // The 1Password accounts to choose from, and what the test used as the password (T97): checked, never a value.
+    const secretDetails = secretErrorDetails(e);
+    return new NavetteError(e?.code ?? 'FTP_TEST_FAILED', message, secretDetails ? { details: { ...secretDetails } } : undefined);
   }
 
   /** Remember the certificate (host and port from main's own host, not from the error) and hand out a trust id. */

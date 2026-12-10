@@ -52,6 +52,7 @@ import type { StartThenPlanState } from '../lib/start-then-plan';
 import { activeJobForSite, getState, setState, useStore, waitForJob } from '../lib/store';
 import type { State } from '../lib/store';
 import { certificateDetailsOf } from '../../../shared/ftp';
+import { OP_ACCOUNT_REQUIRED, opAccountsOf } from '../../../shared/op-ref';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { siteUrlOf } from '../../../shared/site-url';
@@ -60,7 +61,7 @@ import { ConfirmPhrase, phraseConfirmed } from './Confirmation';
 import { SshIdentityErrorBanner } from './ConnectionsTab';
 import { envDotClass, hostDetail, hostTypeLabel, isProtected } from './EnvironmentCard';
 import { CertificateTrust, PlainFtpLine } from './FtpParts';
-import { HostKeyChanged, ProblemBox } from './SftpParts';
+import { EnvOpAccountChoice, HostKeyChanged, ProblemBox } from './SftpParts';
 import { Button, Checkbox, CloseButton, cx, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch } from './ui';
 
 type Scope = 'all' | 'wp-content' | 'themes' | 'plugins' | 'uploads' | 'custom';
@@ -471,6 +472,17 @@ export function SyncSheet({
             <HostKeyChanged className="mt-4" siteId={siteId} target={{ envId: env.id }} details={hostKey} onTrusted={() => void preview()} />
           ) : certificate && (planFlowError?.code === 'FTP_TLS_UNTRUSTED' || planFlowError?.code === 'FTP_TLS_PIN_MISMATCH') ? (
             <CertificateTrust className="mt-4" siteId={siteId} code={planFlowError.code} details={certificate} onTrusted={() => void preview()} />
+          ) : planFlowError?.code === OP_ACCOUNT_REQUIRED ? (
+            // Several 1Password accounts signed in: "Use <account>" saves ?account= on the environment, then Preview again.
+            <EnvOpAccountChoice
+              className="mt-4"
+              siteId={siteId}
+              env={env}
+              accounts={opAccountsOf(planFlowError)}
+              detail={planError}
+              retry="Preview again."
+              data-sync-problem={OP_ACCOUNT_REQUIRED}
+            />
           ) : planProblem ? (
             <ProblemBox className="mt-4" problem={planProblem} detail={planError} data-sync-problem={planFlowError?.code ?? ''} />
           ) : (

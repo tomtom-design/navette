@@ -24,6 +24,7 @@ import {
 } from '@navette/core';
 import type { Environment, EnvironmentInput, JobSnapshot, SerializedError, SftpHost, SftpTestHost, Site } from '@navette/core';
 import { z } from 'zod';
+import { connectionSecretOf, secretErrorDetails } from '../../shared/op-ref.js';
 import {
   hostKeyDetailsOf,
   isInsecurePublicUrl,
@@ -302,7 +303,8 @@ export class SftpEnvironments {
     const snap = await job.done;
     if (snap.status !== 'succeeded' || job.result === undefined) throw this.testError(snap, site.id, draft.host, port, password);
     const r = job.result;
-    return { hostKey: r.hostKey, root: r.root, ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
+    const secret = connectionSecretOf(r.secret);
+    return { hostKey: r.hostKey, root: r.root, ...(secret ? { secret } : {}), ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
   }
 
   /** Forget the pinned key of a saved environment's host, or of a host a recent test of this site saw mismatching. */
@@ -374,7 +376,9 @@ export class SftpEnvironments {
       return new NavetteError(e.code, message, { details: { ...details } });
     }
     if (hk) return new NavetteError(e!.code!, message, { details: { ...hk, host, port } });
-    return new NavetteError(e?.code ?? 'SFTP_TEST_FAILED', message);
+    // The 1Password accounts to choose from, and what the test used as the password (T97): checked, never a value.
+    const secretDetails = secretErrorDetails(e);
+    return new NavetteError(e?.code ?? 'SFTP_TEST_FAILED', message, secretDetails ? { details: { ...secretDetails } } : undefined);
   }
 
   private sweep(): void {
@@ -392,11 +396,12 @@ export function sanitize(err: unknown, fallbackCode: string, secret: string): Na
 
 /**
  * A job error for the renderer: code + message, plus the details of a host key error (host, port,
- * fingerprints: what the warning shows). Other details stay in main.
+ * fingerprints: what the warning shows) or the secret details (the 1Password accounts of
+ * SECRET_OP_ACCOUNT_REQUIRED, what a test used as the password). Other details stay in main.
  */
 export function rendererJobError(e: SerializedError | undefined, fallbackCode: string, fallbackMessage: string): NavetteError {
-  const hk = hostKeyDetailsOf(e);
-  return new NavetteError(e?.code ?? fallbackCode, e?.message ?? fallbackMessage, hk ? { details: { ...hk } } : undefined);
+  const details = hostKeyDetailsOf(e) ?? secretErrorDetails(e);
+  return new NavetteError(e?.code ?? fallbackCode, e?.message ?? fallbackMessage, details ? { details: { ...details } } : undefined);
 }
 
 /** Environments of a site update, as they would be stored (for the SFTP rules). */

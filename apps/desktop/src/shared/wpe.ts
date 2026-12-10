@@ -1,8 +1,11 @@
 /*
- * WP Engine API helpers shared by main and the renderer (pure, no imports: safe in every bundle).
- * Main validates authoritatively with core's schemas; these give the form its inline hints and turn
- * error codes into a title and a fix.
+ * WP Engine API helpers shared by main and the renderer (pure, no runtime imports beyond ./op-ref: safe in
+ * every bundle). Main validates authoritatively with core's schemas; these give the form its inline hints
+ * and turn error codes into a title and a fix.
  */
+import { OP_ACCOUNT_PROBLEM, OP_ACCOUNT_REQUIRED, opRefCheck, opRefProblem } from './op-ref.js';
+
+export { isOpRef } from './op-ref.js';
 
 /** Keychain service of the API password (core's WPE_API_KEYCHAIN_SERVICE). */
 export const WPE_KEYCHAIN_SERVICE = 'navette.wpengine.api';
@@ -11,21 +14,6 @@ export const WPE_KEYCHAIN_SERVICE = 'navette.wpengine.api';
 export const WPE_NOT_CONFIGURED = 'WPE_API_NOT_CONFIGURED';
 
 const MAX_REF = 1024;
-
-function hasControlChars(s: string): boolean {
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c < 32 || c === 127) return true;
-  }
-  return false;
-}
-
-/** `op://<vault>/<item>/[<section>/]<field>` (same rule as core's parseSecretRef). */
-export function isOpRef(value: string): boolean {
-  if (!value.startsWith('op://') || value.length > MAX_REF || hasControlChars(value)) return false;
-  const segments = (value.slice('op://'.length).split('?')[0] ?? '').split('/');
-  return segments.length >= 3 && segments.length <= 4 && segments.every((s) => s.trim() !== '');
-}
 
 /** A plain API user id: no whitespace, no colon (core's WpeApiSettingsSchema). */
 export function isPlainUserId(value: string): boolean {
@@ -45,14 +33,17 @@ export function isEmail(value: string): boolean {
 export function userRefProblem(value: string): string | undefined {
   const v = value.trim();
   if (!v) return undefined;
-  if (v.startsWith('op://')) return isOpRef(v) ? undefined : 'Expected op://vault/item/field.';
+  if (v.startsWith('op://')) {
+    const check = opRefCheck(v);
+    return check === 'ok' ? undefined : check === 'invalid-account' ? OP_ACCOUNT_PROBLEM : 'Expected op://vault/item/field.';
+  }
   return isPlainUserId(v) ? undefined : 'Enter the API user ID or its 1Password reference (op://…).';
 }
 
 export function passwordRefProblem(value: string): string | undefined {
   const v = value.trim();
   if (!v) return undefined;
-  return isOpRef(v) ? undefined : 'Paste the 1Password reference (op://vault/item/field), not the password.';
+  return opRefProblem(v);
 }
 
 export function emailProblem(value: string): string | undefined {
@@ -93,6 +84,12 @@ export function wpeProblem(code: string | undefined, source?: 'op' | 'keychain')
       };
     case 'SECRET_OP_CANCELLED':
       return { title: 'Touch ID was cancelled', fix: 'Try again and approve the 1Password prompt.', settings: false };
+    case OP_ACCOUNT_REQUIRED:
+      return {
+        title: 'Several 1Password accounts are signed in',
+        fix: 'Add ?account=<shorthand> to the 1Password references in Settings › Hosting (for example ?account=my; op account list shows the shorthands), then try again.',
+        settings: true,
+      };
     case 'SECRET_NOT_FOUND':
       return {
         title: source === 'keychain' ? 'Password not in the Keychain' : 'Secret not found',

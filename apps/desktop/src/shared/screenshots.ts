@@ -106,6 +106,13 @@ export const SCREENSHOT_SCENES = [
   // "Discard changes?" (Keep Editing the default); a test whose root isn't WordPress offers the folder that is.
   'env-discard-prompt',
   'env-ftp-suggested-roots',
+  // 1Password accounts (T105): with two accounts signed in, Test Connection offers "Use <account>"; a good test says
+  // which account answered (?account=); a value with spaces around it is flagged next to the refused login; a
+  // preview offers the same choice and saves it on the environment.
+  'env-sftp-op-account',
+  'env-ftp-secret-account',
+  'env-sftp-secret-padded',
+  'sync-op-account',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

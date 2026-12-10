@@ -3,9 +3,10 @@ import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { certName, ftpProblem, PLAIN_FTP_WARNING, shortDate, tlsReasonText } from '../../../shared/ftp';
 import type { FtpCertificateDetails, FtpTestView } from '../../../shared/ftp';
-import type { SftpProblem, SftpSecretMode } from '../../../shared/sftp';
+import type { SftpSecretMode } from '../../../shared/sftp';
 import { ApiError, api, errorMessage } from '../lib/api';
-import { DemoNote, Line, ProblemBox, RootLine, TestingLine } from './SftpParts';
+import { DemoNote, FailedTest, Line, RootLine, SecretStatus, TestingLine } from './SftpParts';
+import type { SecretTestOutcome } from './SftpParts';
 import { Button, cx } from './ui';
 
 export type FtpCertificateCode = 'FTP_TLS_UNTRUSTED' | 'FTP_TLS_PIN_MISMATCH';
@@ -16,7 +17,7 @@ export type FtpTestOutcome =
   /** `trusted`: the fingerprint the user just trusted (a different one now is worth saying). */
   | { kind: 'ok'; result: FtpTestView; user: string; host: string; port: number; trusted?: string }
   | { kind: 'certificate'; code: FtpCertificateCode; details: FtpCertificateDetails }
-  | { kind: 'error'; problem: SftpProblem; detail?: string };
+  | SecretTestOutcome;
 
 const where = (host: string, port: number) => `${host}:${port}`;
 
@@ -149,13 +150,25 @@ export function CertificateTrust({
 }
 
 /**
- * What Test Connection found: the TLS state (encrypted and trusted how, or plain), the login, the WordPress
- * root. `onUseRoot`: "Use This Folder" on a suggested root; `footer`: below a good result (the form's "Not saved yet").
+ * What Test Connection found: the TLS state (encrypted and trusted how, or plain), the login and where its
+ * password came from, the WordPress root. `onUseRoot`: "Use This Folder" on a suggested root;
+ * `onUseAccount`: "Use <account>" when several 1Password accounts are signed in; `footer`: below a good
+ * result (the form's "Not saved yet").
  */
-export function FtpTestResult({ outcome, onUseRoot, footer }: { outcome: FtpTestOutcome; onUseRoot?: (path: string) => void; footer?: ReactNode }) {
+export function FtpTestResult({
+  outcome,
+  onUseRoot,
+  onUseAccount,
+  footer,
+}: {
+  outcome: FtpTestOutcome;
+  onUseRoot?: (path: string) => void;
+  onUseAccount?: (account: string) => void;
+  footer?: ReactNode;
+}) {
   if (outcome.kind === 'idle' || outcome.kind === 'certificate') return null;
   if (outcome.kind === 'testing') return <TestingLine source={outcome.source} typed={outcome.typed} data-ftp-test="testing" />;
-  if (outcome.kind === 'error') return <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} data-ftp-test="error" />;
+  if (outcome.kind === 'error' || outcome.kind === 'op-account') return <FailedTest outcome={outcome} onUseAccount={onUseAccount} test="data-ftp-test" />;
   const { result: r, trusted } = outcome;
   const tls = r.tls;
   const changedAgain = trusted !== undefined && tls.fingerprint256 !== undefined && tls.fingerprint256 !== trusted;
@@ -166,6 +179,7 @@ export function FtpTestResult({ outcome, onUseRoot, footer }: { outcome: FtpTest
         Logged in as <span className="font-mono text-[12px]">{outcome.user}</span> on <span className="font-mono text-[12px]">{where(outcome.host, outcome.port)}</span>. Nothing
         was written on the server.
       </Line>
+      <SecretStatus secret={r.secret} />
       {tls.trust === 'none' ? (
         <Line warn>
           <span data-ftp-tls="none">Not encrypted (plain FTP): the password and files travel in the clear.</span>

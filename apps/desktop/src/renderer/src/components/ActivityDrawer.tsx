@@ -3,6 +3,7 @@ import { ArrowDown, Ban, Check, CircleDashed, Copy, FileText, Inbox, Loader2, Mi
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { certificateDetailsOf } from '../../../shared/ftp';
 import type { JobLogHeader } from '../../../shared/job-logs';
+import { OP_ACCOUNT_REQUIRED, opAccountsOf } from '../../../shared/op-ref';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { runtimeProblem } from '../../../shared/runtime-problem';
 import { isNothingToDo, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
@@ -12,7 +13,7 @@ import { api, errorMessage } from '../lib/api';
 import { bytes, clockTime, duration, relativeTime } from '../lib/format';
 import { addJobEvents, isActive, isBackgroundJob, jobSummary, setState, toast, useStore } from '../lib/store';
 import { CertificateTrust } from './FtpParts';
-import { HostKeyChanged, ProblemBox } from './SftpParts';
+import { EnvOpAccountChoice, HostKeyChanged, ProblemBox } from './SftpParts';
 import { Button, cx, IconButton, Segmented } from './ui';
 
 type LogEvent = Extract<JobEvent, { type: 'log' }>;
@@ -347,6 +348,16 @@ function JobDetail({ job }: { job: JobSnapshot }) {
         <HostKeyChanged className="mx-4 mb-2 shrink-0" siteId={siteId} target={{ envId }} details={hostKey} />
       ) : certificate && siteId && (job.error?.code === 'FTP_TLS_UNTRUSTED' || job.error?.code === 'FTP_TLS_PIN_MISMATCH') ? (
         <CertificateTrust className="mx-4 mb-2 shrink-0" siteId={siteId} code={job.error.code} details={certificate} />
+      ) : job.kind.startsWith('sync.') && siteId && job.error?.code === OP_ACCOUNT_REQUIRED ? (
+        // Several 1Password accounts signed in: "Use <account>" saves ?account= on the environment, then the sync runs again.
+        <EnvOpAccountChoice
+          className="mx-4 mb-2 shrink-0"
+          siteId={siteId}
+          env={env}
+          accounts={opAccountsOf(job.error)}
+          retry="Run the sync again."
+          data-job-problem={OP_ACCOUNT_REQUIRED}
+        />
       ) : (
         problem && <ProblemBox className="mx-4 mb-2 shrink-0" problem={problem} data-job-problem={job.error?.code ?? ''} />
       )}

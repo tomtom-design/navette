@@ -48,6 +48,10 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'env-sftp-hostkey-changed': { NAVETTE_DEMO_SFTP: 'hostkey-changed' },
   // Demo FTP (service/demo/ftp.ts): the server presents a self-signed certificate no authority vouches for.
   'env-ftp-untrusted': { NAVETTE_DEMO_FTP: 'self-signed' },
+  // Demo 1Password (service/demo/op.ts): two accounts signed in; a field whose value has spaces around it.
+  'env-sftp-op-account': { NAVETTE_DEMO_OP: 'accounts' },
+  'env-sftp-secret-padded': { NAVETTE_DEMO_OP: 'padded' },
+  'sync-op-account': { NAVETTE_DEMO_OP: 'accounts' },
 };
 
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {
