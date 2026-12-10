@@ -17,6 +17,7 @@ import {
   readablePairs,
   restorableSnapshot,
   runtimeEditBlocker,
+  splitDatabaseSwitchNote,
 } from '../src/shared/runtime-edit.js';
 import { createFixture, createTestService, FakeShell, siteInput } from './helpers.js';
 import type { Fixture, ServiceFixture } from './helpers.js';
@@ -98,6 +99,36 @@ describe('shared runtime-edit helpers', () => {
     const plain = core.localUrlChangeReplacements('https://acme.ddev.site:8443', 'https://acme.test:8443');
     expect(plain.length).toBeGreaterThan(2);
     expect(readablePairs(plain)).toEqual(plain.map((p) => ({ from: p.from, to: p.to })));
+  });
+
+  it('pulls the database-switch warning out as a neutral note (T90): core-format, bare, and non-matching', () => {
+    const NEUTRAL =
+      'Navette exports the database and converts MySQL 8 / MariaDB-only collations while importing; a snapshot is taken first.';
+    // Core's format with a collation note (packages/core/src/runtime/ddev/edits.ts, collationSwitchNote).
+    const withNote = splitDatabaseSwitchNote([
+      'switching from MySQL to MariaDB: MySQL 8 collations that MariaDB 10.11 does not know are translated during the import (utf8mb4_0900_bin → utf8mb4_bin, utf8mb4_0900_* → utf8mb4_unicode_520_ci) (the snapshot keeps the current data)',
+    ]);
+    expect(withNote).toEqual({ note: `Switching from MySQL to MariaDB: ${NEUTRAL}`, rest: [] });
+
+    // Bare format: no note when the target server already knows the source's collations.
+    const bare = splitDatabaseSwitchNote(['switching from MySQL to MariaDB (the snapshot keeps the current data)']);
+    expect(bare).toEqual({ note: `Switching from MySQL to MariaDB: ${NEUTRAL}`, rest: [] });
+
+    // The reverse direction, among other warnings: extracted, the rest left in order.
+    const mixed = splitDatabaseSwitchNote([
+      'the web server changes from nginx-fpm to apache-fpm (.htaccess rules apply)',
+      'switching from MariaDB to MySQL: MariaDB-only collations that MySQL 8.4 does not know are translated during the import (utf8mb4_uca1400_* → utf8mb4_0900_ai_ci) (the snapshot keeps the current data)',
+      "DDEV's migrate-database exports the database, recreates its volume and imports it",
+    ]);
+    expect(mixed).toEqual({
+      note: `Switching from MariaDB to MySQL: ${NEUTRAL}`,
+      rest: ['the web server changes from nginx-fpm to apache-fpm (.htaccess rules apply)', "DDEV's migrate-database exports the database, recreates its volume and imports it"],
+    });
+
+    // A non-matching warning (no "switching from …"): stays a warning, nothing extracted.
+    const none = splitDatabaseSwitchNote(['PHP 8.4 is not preinstalled in DDEV’s web image: the restart adds it']);
+    expect(none).toEqual({ note: undefined, rest: ['PHP 8.4 is not preinstalled in DDEV’s web image: the restart adds it'] });
+    expect(splitDatabaseSwitchNote([])).toEqual({ note: undefined, rest: [] });
   });
 
   it('explains why the Edit… actions are disabled', () => {
@@ -212,7 +243,9 @@ describe('runtime edits (demo backend)', () => {
 
     const maria = await t.service.runtime.planChange('site_acme', { kind: 'database', type: 'mariadb', version: '11.4' });
     expect(maria.blockers).toEqual([]);
-    expect(maria.warnings.join(' ')).toMatch(/switching from MySQL to MariaDB/);
+    // T90/T86: core's exact wording (collationSwitchNote); MySQL 8.4 -> MariaDB 11.4 needs no translation,
+    // so there is no note (the sheet still turns this into a neutral note: splitDatabaseSwitchNote).
+    expect(maria.warnings.join(' ')).toMatch(/switching from MySQL to MariaDB \(the snapshot keeps the current data\)/);
     expect(maria.method).toBe('migrate-database');
     expect(maria.steps.map((s) => s.id)).toEqual(['snapshot', 'migrate', 'configure', 'verify']);
 
@@ -249,7 +282,7 @@ describe('runtime edits (demo backend)', () => {
     const end = await done(t, snap.id);
     expect(end.status).toBe('failed');
     expect(end.error).toMatchObject({ code: 'RUNTIME_CHANGE_FAILED' });
-    expect(end.error!.message).toMatch(/Unknown collation/);
+    expect(end.error!.message).toMatch(/Lost connection to server/);
     const snapshot = end.error!.details!.snapshot as string;
     expect(snapshot).toMatch(/^navette-database-\d{14}-[0-9a-f]+$/);
     // Not applied (like core: the registry only changes once verified).

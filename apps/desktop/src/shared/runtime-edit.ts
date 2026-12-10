@@ -200,3 +200,21 @@ export function runtimeErrorHint(code: string | undefined): string | undefined {
       return undefined;
   }
 }
+
+/**
+ * Core's and the demo's database-engine-switch warning ("switching from MySQL to MariaDB[: note]
+ * (the snapshot keeps the current data)", core's collationSwitchNote) names the collations
+ * translated during the import; the sheet shows a neutral note instead (T90), so this pulls it out
+ * of `warnings` and returns the text to show in its place, plus the remaining warnings unchanged.
+ */
+export function splitDatabaseSwitchNote(warnings: readonly string[]): { note: string | undefined; rest: string[] } {
+  const i = warnings.findIndex((w) => /^switching from /i.test(w));
+  if (i === -1) return { note: undefined, rest: [...warnings] };
+  const m = /^switching from (.+?) to ([^:(]+)/i.exec(warnings[i]!);
+  if (!m) return { note: undefined, rest: [...warnings] };
+  const [, from, to] = m;
+  return {
+    note: `Switching from ${from!.trim()} to ${to!.trim()}: Navette exports the database and converts MySQL 8 / MariaDB-only collations while importing; a snapshot is taken first.`,
+    rest: [...warnings.slice(0, i), ...warnings.slice(i + 1)],
+  };
+}

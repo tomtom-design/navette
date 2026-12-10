@@ -14,6 +14,7 @@ import {
   restorableSnapshot,
   RUNTIME_EDIT_TITLES,
   runtimeErrorHint,
+  splitDatabaseSwitchNote,
 } from '../../../shared/runtime-edit';
 import type {
   DatabaseType,
@@ -624,15 +625,17 @@ function PlanView({
       </div>
     ) : null;
   }
-  const warnings = plan.warnings.filter((w) => !isFoldedWarning(w));
+  const { note: switchNote, rest } = splitDatabaseSwitchNote(plan.warnings);
+  const warnings = rest.filter((w) => !isFoldedWarning(w));
   return (
     <div className={cx('space-y-4 transition-opacity', planning && 'opacity-60')} data-runtime-blocked={plan.blockers.length > 0 ? 'yes' : 'no'}>
-      {(plan.blockers.length > 0 || warnings.length > 0 || runError) && (
+      {(plan.blockers.length > 0 || warnings.length > 0 || switchNote || runError) && (
         <div className="space-y-2">
           {runError && <ErrorBox error={runError} />}
           {plan.blockers.map((b, i) => (
             <Banner key={`b${i}`} level="danger" message={capitalize(b)} />
           ))}
+          {switchNote && <Banner level="info" message={switchNote} />}
           {warnings.map((w, i) => (
             <Banner key={`w${i}`} level="warn" message={capitalize(w)} />
           ))}

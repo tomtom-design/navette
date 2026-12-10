@@ -6,10 +6,12 @@
  * shown through `view()`.
  *
  * Failure path (for the "Restore Previous Setup" flow): switching MySQL → MariaDB fails while the
- * database imports (MySQL 8 collations MariaDB does not know), after the snapshot, like core.
+ * database imports (a dropped connection), after the snapshot. Core now translates MySQL 8 /
+ * MariaDB-only collations during the import (T86), so that is no longer a plausible failure here.
  */
 import {
   checkLocalHostname,
+  collationSwitchNote,
   compareVersions,
   DDEV_RUNTIME_TABLES,
   defaultLocalHostname,
@@ -159,8 +161,11 @@ export class DemoRuntimeEdit implements RuntimeEditBackend {
             `downgrading ${dbLabel(cur.type)} ${cur.version} to ${change.version} is refused: a database written by a newer server may not load into an older one`,
           );
         } else if (change.type !== cur.type) {
+          // Core's exact wording (util/sql-collations collationSwitchNote): the renderer turns
+          // this into a neutral note instead of showing it as a warning (T90).
+          const note = collationSwitchNote(cur, { type: change.type, version: change.version });
           warnings.push(
-            `switching from ${dbLabel(cur.type)} to ${dbLabel(change.type)}: tables using server-specific collations may not import (the snapshot keeps the current data)`,
+            `switching from ${dbLabel(cur.type)} to ${dbLabel(change.type)}${note ? `: ${note}` : ''} (the snapshot keeps the current data)`,
           );
         }
         // Local imports keep WordPress's own database name ("local"): DDEV's migrate-database only carries "db".
@@ -274,7 +279,7 @@ export class DemoRuntimeEdit implements RuntimeEditBackend {
               await runtime.restart(next, ctx);
               ctx.log('info', `Importing database (${dumpMb} MB)...`, { stream: 'stdout' });
               await d(700);
-              if (failsImport) throw importCollationError();
+              if (failsImport) throw importFailureError();
               ctx.log('info', `Database migrated to ${change.type}:${change.version}`, { stream: 'stdout' });
             });
             await step('configure', () => this.writeConfig(next, ctx, d));
@@ -294,7 +299,7 @@ export class DemoRuntimeEdit implements RuntimeEditBackend {
             await step('import', async () => {
               ctx.log('info', `Importing database (${dumpMb} MB)...`, { stream: 'stdout' });
               await d(900);
-              if (failsImport) throw importCollationError();
+              if (failsImport) throw importFailureError();
               ctx.log('info', `Successfully imported database for ${site.slug}`, { stream: 'stdout' });
             });
           }
@@ -407,8 +412,8 @@ export class DemoRuntimeEdit implements RuntimeEditBackend {
   }
 }
 
-function importCollationError(): Error {
-  return new Error("ERROR 1273 (HY000) at line 48: Unknown collation: 'utf8mb4_0900_ai_ci'");
+function importFailureError(): Error {
+  return new Error('ERROR 2013 (HY000): Lost connection to server during query');
 }
 
 const errText = (err: unknown): string => (err instanceof Error ? (err.message.split('\n')[0] ?? '') : String(err));

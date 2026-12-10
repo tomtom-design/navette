@@ -473,7 +473,7 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     return waitFor(() => !!document.querySelector('[data-runtime-phase="running"] [data-step="start"][data-step-state="active"]'), 15_000);
   },
   async 'runtime-failed'() {
-    // The progress scene's change fails while the database imports (demo: MySQL 8 collations); the sheet stays open.
+    // The progress scene's change fails while the database imports (demo: a dropped connection); the sheet stays open.
     // Run alone (NAVETTE_SCREENSHOT_ONLY), start that change here.
     if (!document.querySelector('[role="dialog"] [data-runtime-phase]') && !(await scenes['runtime-progress']())) return false;
     return waitFor(() => !!document.querySelector('[data-runtime-phase="failed"]') && !!document.querySelector('[data-runtime-restore]'), 20_000);
