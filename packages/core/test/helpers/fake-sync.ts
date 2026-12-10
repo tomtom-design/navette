@@ -15,6 +15,7 @@ import type {
   LocalTarget,
   RemoteSiteInfo,
   Site,
+  SkippedFileChange,
   Transport,
 } from '../../src/index.js';
 
@@ -66,13 +67,20 @@ export class FakeTransport implements Transport {
   }
   /** Options of the last transferFiles call. */
   transferOptions: FileTransferOptions | undefined;
-  /** Act like a transport that applies only `allowed` (returns `skipped`, empty). */
+  /** Act like a transport that applies only `allowed` (returns `skipped`, empty unless `transferSkipped` is set). */
   restrictsToPlan = false;
+  /** Changes the transport itself reports as skipped (contract sync-skipped-structured), e.g. found at apply time. */
+  transferSkipped: SkippedFileChange[] = [];
   transferFiles(spec: FileTransferSpec, _ctx?: JobContext, opts?: FileTransferOptions): Promise<FileTransferResult> {
     this.calls.push(`transferFiles:${spec.direction}`);
     this.transferOptions = opts;
     const s = summarizeChanges(this.changes);
-    return Promise.resolve({ counts: s.counts, bytes: s.bytes, warnings: [], ...(this.restrictsToPlan ? { skipped: [] } : {}) });
+    return Promise.resolve({
+      counts: s.counts,
+      bytes: s.bytes,
+      warnings: [],
+      ...(this.restrictsToPlan || this.transferSkipped.length > 0 ? { skipped: [...this.transferSkipped] } : {}),
+    });
   }
   downloadFiles(paths: string[], destDir: string): Promise<{ warnings: string[] }> {
     this.calls.push(`downloadFiles:${paths.join(',')}:${path.basename(destDir)}`);

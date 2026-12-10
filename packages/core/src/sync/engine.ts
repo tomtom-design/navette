@@ -296,6 +296,8 @@ export class SyncSession {
     let resultDb: SyncResult['db'];
     let verification: SyncResult['verification'] | undefined;
     let storedEnvUrl: string | undefined;
+    /** Contract sync-skipped-structured: every previewed change left out of the apply, engine + transport. */
+    let skippedChanges: SkippedFileChange[] = [];
     let failure: unknown;
 
     const held = opts.siteLock;
@@ -427,10 +429,13 @@ export class SyncSession {
           warnings.push('Skipped deletion(s): source changed during the sync: run it again');
         }
         const total = candidates.reduce((n, c) => n + (allowed[c.action].has(c.path) ? c.bytes : 0), 0);
+        // The engine's own list first: a transfer that fails still leaves it in the history entry (next to
+        // the "Skipped deletion(s)" warning above); the transport's own entries join it once it returns.
+        skippedChanges = mergeSkipped(leftOut, []);
         const res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total, allowed }));
         warnings.push(...res.warnings);
-        const skipped = mergeSkipped(leftOut, res.skipped ?? []);
-        if (skipped.length > 0) warnings.push(...skippedWarnings(skipped, direction === 'pull' ? 'the local site' : env.name, ctx));
+        skippedChanges = mergeSkipped(leftOut, res.skipped ?? []);
+        if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, direction === 'pull' ? 'the local site' : env.name, ctx));
         resultFiles = { counts: res.counts, bytes: res.bytes };
       }
 
@@ -541,6 +546,7 @@ export class SyncSession {
         }
       }
       if (plan.db) entry.db = { mode: plan.db.mode, tables: plan.db.tables.filter((t) => t.included).length };
+      if (skippedChanges.length > 0) entry.skipped = skippedChanges;
       if (failure !== undefined) {
         const e = serializeError(failure);
         entry.error = { message: e.message, ...(e.code ? { code: e.code } : {}) };
@@ -566,6 +572,7 @@ export class SyncSession {
     if (resultFiles) result.files = resultFiles;
     if (resultDb) result.db = resultDb;
     if (storedEnvUrl) result.storedEnvUrl = storedEnvUrl;
+    if (skippedChanges.length > 0) result.skipped = skippedChanges;
     return result;
   }
 

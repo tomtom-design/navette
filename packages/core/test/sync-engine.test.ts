@@ -17,6 +17,7 @@ import {
   SiteRegistry,
   SiteSchema,
   SyncSession,
+  syncStepTimeoutError,
   toDbPlan,
   enqueueSync,
 } from '../src/index.js';
@@ -262,6 +263,79 @@ describe('executeSync', () => {
     const result = await executeSync(plan, createTestContext(), deps('env-stg'));
     expect([...(transport.transferOptions?.allowed?.delete ?? [])]).toEqual([]);
     expect(result.warnings.join('\n')).toMatch(/source changed during the sync: run it again/);
+  });
+
+  it('T110: merges the engine\'s own left-out changes with the transport\'s reported ones into result.skipped and the history entry, warnings unchanged', async () => {
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', files: { paths: [], delete: true } }, deps('env-stg'), createTestContext());
+    // Between plan and execute, an extra remote change nobody previewed appears: an engine-side ('unplanned') left-out entry.
+    transport.changes = [...transport.changes, { path: 'wp-content/themes/acme/extra.php', action: 'add', kind: 'file', bytes: 5 }];
+    // The transport's own apply-time re-check reports a change it found but did not apply.
+    transport.transferSkipped = [{ path: 'wp-content/uploads/missing.jpg', action: 'delete', kind: 'file', reason: 'gone' }];
+    const result = await executeSync(plan, createTestContext(), deps('env-stg'));
+    expect(result.skipped).toEqual(
+      expect.arrayContaining([
+        { path: 'wp-content/themes/acme/extra.php', action: 'add', kind: 'file', reason: 'unplanned' },
+        { path: 'wp-content/uploads/missing.jpg', action: 'delete', kind: 'file', reason: 'gone' },
+      ]),
+    );
+    expect(result.skipped).toHaveLength(2);
+    // The "Skipped ..." warning lines are unchanged: built from that same merged list.
+    expect(result.warnings.join('\n')).toMatch(/Skipped 1 change\(s\) not in the preview .*adding wp-content\/themes\/acme\/extra\.php/);
+    expect(result.warnings.join('\n')).toMatch(/Skipped 1 change\(s\) whose file is gone since the preview: deleting wp-content\/uploads\/missing\.jpg/);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry!.skipped).toEqual(result.skipped);
+  });
+
+  it('T110 review: a sync that fails during the transfer keeps the engine\'s left-out changes in its history entry, next to its "Skipped deletion(s)" warning', async () => {
+    transport.changes = [
+      { path: 'wp-content/themes/acme/new.php', action: 'add', kind: 'file', bytes: 20 },
+      { path: 'wp-content/themes/acme/old.php', action: 'delete', kind: 'file', bytes: 0 },
+    ];
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', files: { paths: [], delete: true } }, deps('env-stg'), createTestContext());
+    // Between plan and execute the add's source vanished: the add is left out as changed, the delete withheld.
+    transport.changes = [{ path: 'wp-content/themes/acme/old.php', action: 'delete', kind: 'file', bytes: 0 }];
+    const stalled = syncStepTimeoutError('transfer', 120_000, transport.label);
+    vi.spyOn(transport, 'transferFiles').mockRejectedValueOnce(stalled);
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toBe(stalled);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'failed', error: { code: 'SYNC_STEP_TIMEOUT' } });
+    expect(entry!.warnings.join('\n')).toMatch(/Skipped deletion\(s\): source changed during the sync/);
+    expect(entry!.skipped).toEqual([
+      { path: 'wp-content/themes/acme/new.php', action: 'add', kind: 'file', reason: 'changed' },
+      { path: 'wp-content/themes/acme/old.php', action: 'delete', kind: 'file', reason: 'blocked' },
+    ]);
+  });
+
+  it('T110: omits skipped from the result and the history entry when nothing was left out', async () => {
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', files: { paths: [], delete: true } }, deps('env-stg'), createTestContext());
+    const result = await executeSync(plan, createTestContext(), deps('env-stg'));
+    expect(result.skipped).toBeUndefined();
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry!.skipped).toBeUndefined();
+  });
+
+  it('T110: an old history line written before `skipped` existed still parses', async () => {
+    const dataDir = path.join(dir, 'data');
+    const oldEntry = {
+      id: 'sync-old',
+      planId: 'plan-old',
+      siteId: site.id,
+      siteSlug: site.slug,
+      envId: 'env-stg',
+      envName: 'staging',
+      direction: 'pull',
+      status: 'succeeded',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      endedAt: '2026-01-01T00:00:01.000Z',
+      durationMs: 1000,
+      backups: [],
+      warnings: [],
+    };
+    await mkdir(path.join(dataDir, 'history'), { recursive: true });
+    await writeFile(path.join(dataDir, 'history', `${site.id}.jsonl`), JSON.stringify(oldEntry) + '\n');
+    const [entry] = await readSyncHistory(dataDir, site.id);
+    expect(entry).toMatchObject({ id: 'sync-old', status: 'succeeded' });
+    expect(entry!.skipped).toBeUndefined();
   });
 
   it('full pull: plans and drops local tables with the site prefix that the remote lacks, keeps other prefixes', async () => {

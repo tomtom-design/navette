@@ -4,7 +4,7 @@
 import { z } from 'zod';
 import type { SiteRegistry } from '../registry/registry.js';
 import type { LocalTarget } from '../runtime/types.js';
-import type { FileChange, FileChangeCounts, FilterRule, Transport } from '../transports/types.js';
+import type { FileChange, FileChangeCounts, FilterRule, SkippedFileChange, Transport } from '../transports/types.js';
 import type { TransportOptions } from '../transports/index.js';
 import type { SyncStepName } from '../transports/shared/step-timeout.js';
 import type { Environment, Site, SyncDirection, SyncRequest } from '../types/index.js';
@@ -168,6 +168,12 @@ export interface SyncResult {
    * when it was actually stored (a registry was given and the environment had no URL).
    */
   storedEnvUrl?: string;
+  /**
+   * Every change the preview had that the sync left out of the apply (contract sync-skipped-structured),
+   * deduplicated by action + path (the engine's own entry wins over the transport's for the same one).
+   * Absent when nothing was skipped. The "Skipped …" warning lines are built from this same list.
+   */
+  skipped?: SkippedFileChange[];
 }
 
 /** What executeSync / planSync need besides the request/plan. */
@@ -222,6 +228,14 @@ export const DeployHistoryInfoSchema = z.object({
 });
 export type DeployHistoryInfo = z.infer<typeof DeployHistoryInfoSchema>;
 
+/** `SkippedFileChange` (transports/types.ts), zod for history/IPC; the `reason` enum must match the TS union. */
+export const SkippedFileChangeSchema = z.object({
+  path: z.string(),
+  action: z.enum(['add', 'update', 'delete']),
+  kind: z.enum(['file', 'dir', 'symlink', 'other']),
+  reason: z.enum(['unplanned', 'exists', 'gone', 'changed', 'unchanged', 'blocked']),
+});
+
 /**
  * One line of `<dataDir>/history/<siteId>.jsonl`: a sync, or a git deploy (`kind: 'deploy'` + `deploy`).
  * Migration-safe: entries written before `kind` existed have none and are syncs (see historyEntryKind).
@@ -250,6 +264,11 @@ export const SyncHistoryEntrySchema = z.object({
   db: z.object({ mode: z.enum(['full', 'tables']), tables: z.number() }).optional(),
   backups: z.array(z.object({ kind: z.string(), path: z.string().optional(), name: z.string().optional(), description: z.string() })),
   warnings: z.array(z.string()),
+  /**
+   * Contract sync-skipped-structured: absent on entries written before it existed, and when nothing was
+   * skipped. A sync that failed during the transfer keeps the engine's own entries (the transport's are lost).
+   */
+  skipped: z.array(SkippedFileChangeSchema).optional(),
   error: z.object({ code: z.string().optional(), message: z.string() }).optional(),
   /** Absent = 'sync' (entries written before deploys were recorded). */
   kind: z.enum(['sync', 'deploy']).optional(),
