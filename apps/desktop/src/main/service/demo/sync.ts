@@ -207,6 +207,15 @@ export class DemoSync implements SyncBackend {
       if (direction === 'push' && isEnvironmentProtected(env)) warnings.push(`The ${env.name} database will be REPLACED (a backup is downloaded first)`);
     }
 
+    // Core's rule (T92/T102, CONTRACTS.md#sync-empty-plan): no file change (directory-only adds/deletes count)
+    // and no database step, nothing for execute to do. In the demo: a files-only preview of a scope without
+    // demo changes (a custom path such as wp-content/mu-plugins), or of Themes to an environment whose theme
+    // GitHub deploys.
+    const c = files?.counts;
+    const filesEmpty = !c || c.add + c.update + c.delete + c.dirsAdded + c.dirsDeleted === 0;
+    const planEmpty = filesEmpty && !db;
+    if (planEmpty) warnings.push(`Nothing to ${direction === 'pull' ? 'pull' : 'push'}: ${env.name} already matches`);
+
     const needsConfirm = requiresConfirmation(direction, env);
     const plan: SyncPlan = {
       version: SYNC_PLAN_VERSION,
@@ -225,6 +234,7 @@ export class DemoSync implements SyncBackend {
       // SFTP / FTP: the WordPress the DB bridge reaches must be the public URL's site (core's blockers, same wording).
       blockers: [bridgeBlocker(env, remote.url)].filter((b): b is string => !!b),
       requiresConfirmation: needsConfirm,
+      planEmpty,
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
     const wpeApi = planWpeApi(direction, env, input.wpeApi?.client);
@@ -243,6 +253,10 @@ export class DemoSync implements SyncBackend {
   async execute(plan: SyncPlan, ctx: JobContext): Promise<SyncResult & { demo: true }> {
     const registry = this.registries.get(plan.id);
     this.registries.delete(plan.id);
+    // Like core: refused before any step, backup or flush, and no history entry.
+    if (plan.planEmpty) {
+      throw new NavetteError('SYNC_NOTHING_TO_DO', `Nothing to ${plan.direction === 'pull' ? 'pull' : 'push'}: the destination already matches`);
+    }
     const started = this.now();
     const historyId = newId('sync');
     const record = (status: SyncHistoryEntry['status'], extra: Partial<SyncHistoryEntry> = {}) => {

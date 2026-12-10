@@ -5,10 +5,14 @@
  *
  * Notified: a pull, push, deploy, setup (or database re-import) or new site that succeeded, failed, or
  * succeeded with something to look at ("attention": warnings, skipped changes, a failed verification),
- * and a start that failed. Never: a cancelled job (the user cancelled it, or quit), any other kind, a job
- * that ended while a Navette window had focus (the window's own toast says it), nor a short job the user
- * watched: one that started while a window had focus and ended less than MIN_WATCHED_JOB_MS after it
- * was started. A job started while no window had focus (menu-bar item, opened at login) always notifies.
+ * and a start that failed. A pull or push that had nothing to do (T93, core's SYNC_NOTHING_TO_DO: the
+ * destination already matched, nothing ran) is told as a success without changes, never as a failure:
+ * such a job may have waited behind another one on the site and end long after the click, so the user
+ * who looked away still learns the push or pull is not coming, and there is no failure log to open.
+ * Never: a cancelled job (the user cancelled it, or quit), any other kind, a job that ended while a
+ * Navette window had focus (the window's own toast says it), nor a short job the user watched: one that
+ * started while a window had focus and ended less than MIN_WATCHED_JOB_MS after it was started. A job
+ * started while no window had focus (menu-bar item, opened at login) always notifies.
  *
  * Text: the title is the site's name; the body one plain sentence built from the environment's name, the
  * run time, counts and a short reason. Never the result's own strings, nor the error's details: only the
@@ -17,7 +21,7 @@
  */
 import type { JobSnapshot } from '@navette/core';
 import { runtimeProblem } from '../shared/runtime-problem.js';
-import { isSyncResult, syncProblem } from '../shared/sync-view.js';
+import { isNothingToDo, isSyncResult, nothingToSyncText, syncProblem } from '../shared/sync-view.js';
 
 /** Kinds notified whatever their outcome (runtime.start: only when it failed). */
 export const NOTIFIED_JOB_KINDS: ReadonlySet<string> = new Set(['sync.pull', 'sync.push', 'site.deploy', 'site.adopt', 'site.create']);
@@ -149,6 +153,7 @@ function describe(job: JobSnapshot, site: NotifiedSite | undefined, home: string
     case 'sync.pull':
     case 'sync.push': {
       const pull = job.kind === 'sync.pull';
+      if (isNothingToDo(job)) return { outcome: 'succeeded', body: sentence(nothingToSyncText(pull ? 'pull' : 'push', envName)) };
       if (failed) return failure(pull ? `Pull from ${envName}` : `Push to ${envName}`);
       const done = pull ? `Pulled ${envName} into Local in ${took}` : `Pushed Local to ${envName} in ${took}`;
       const r = isSyncResult(job.result) ? job.result : undefined;

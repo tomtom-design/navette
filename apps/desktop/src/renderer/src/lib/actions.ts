@@ -3,7 +3,7 @@ import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { sameValue } from '../../../shared/same-value';
-import { isSyncResult } from '../../../shared/sync-view';
+import { isNothingToDo, isSyncResult, nothingToSyncText, syncDirectionOf } from '../../../shared/sync-view';
 import { whatsNewVersions } from '../../../shared/release-notes';
 import type { AppInfo, MenuCommand, ShellTarget, Site, SiteUrlTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
@@ -242,7 +242,11 @@ function onJobFinished(jobId: string): void {
     toast({ kind: 'success', title: job.title, ...(typeof url === 'string' ? { message: `Running at ${url.replace(/^https?:\/\//, '')}` } : {}) });
     return;
   }
-  if (job.status === 'failed') {
+  if (isNothingToDo(job)) {
+    // The destination already matched (T93, SYNC_NOTHING_TO_DO): nothing ran, an outcome rather than a failure.
+    const envName = s.sites.find((x) => x.id === siteId)?.environments.find((e) => e.id === job.meta?.envId)?.name;
+    toast({ kind: 'info', title: job.title, message: `${nothingToSyncText(syncDirectionOf(job.kind), envName)}.` });
+  } else if (job.status === 'failed') {
     // Docker down (T79): what to do rather than DDEV's words.
     toast({ kind: 'error', title: `${job.title} failed`, message: runtimeProblemHint(job.error?.code) ?? job.error?.message ?? 'See Activity for details.' }, 8000);
   } else if (job.status === 'succeeded' && job.kind.startsWith('sync.')) {

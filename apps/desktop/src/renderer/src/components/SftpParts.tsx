@@ -1,15 +1,34 @@
-import { AlertTriangle, CheckCircle2, CircleAlert, KeyRound, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CircleAlert, Info, KeyRound, ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
 import { missingWordPressParts, sftpProblem } from '../../../shared/sftp';
 import type { SftpHostKeyDetails, SftpProblem, SftpSecretMode, SftpTestView, SftpTrustTarget } from '../../../shared/sftp';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { Button, cx, Segmented, Spinner, TextField } from './ui';
 
-/** A problem in plain words: what happened, how to fix it, and the engine's own message as the detail. */
-export function ProblemBox({ problem, detail, className, ...data }: { problem: SftpProblem; detail?: string | undefined; className?: string; [data: `data-${string}`]: string }) {
+/**
+ * A problem in plain words: what happened, how to fix it, and the engine's own message as the detail. A
+ * `neutral` one is an outcome rather than an error (a sync with nothing to do): no red, a status, not an alert.
+ */
+export function ProblemBox({
+  problem,
+  detail,
+  className,
+  ...data
+}: {
+  problem: SftpProblem & { neutral?: boolean };
+  detail?: string | undefined;
+  className?: string;
+  [data: `data-${string}`]: string;
+}) {
+  const neutral = problem.neutral === true;
+  const Icon = neutral ? Info : AlertTriangle;
   return (
-    <div className={cx('flex items-start gap-2.5 rounded-[8px] bg-red-soft px-3 py-2.5 text-[12.5px] leading-snug', className)} role="alert" {...data}>
-      <AlertTriangle className="mt-px size-4 shrink-0 text-red" strokeWidth={2} />
+    <div
+      className={cx('flex items-start gap-2.5 rounded-[8px] px-3 py-2.5 text-[12.5px] leading-snug', neutral ? 'bg-fill' : 'bg-red-soft', className)}
+      role={neutral ? 'status' : 'alert'}
+      {...data}
+    >
+      <Icon className={cx('mt-px size-4 shrink-0', neutral ? 'text-fg-2' : 'text-red')} strokeWidth={2} />
       <div className="min-w-0">
         <div className="font-semibold">{problem.title}</div>
         <div className="mt-0.5 text-fg">{problem.fix}</div>

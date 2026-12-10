@@ -156,6 +156,7 @@ export function Checkbox({
   label,
   description,
   className,
+  ariaLabel,
 }: {
   checked: boolean;
   onChange: (v: boolean) => void;
@@ -163,6 +164,8 @@ export function Checkbox({
   label?: ReactNode;
   description?: ReactNode;
   className?: string;
+  /** Accessible name when the checkbox has no `label` (its title is drawn next to it). */
+  ariaLabel?: string;
 }) {
   return (
     <label className={cx('flex items-start gap-2', disabled && 'opacity-45', className)}>
@@ -170,6 +173,7 @@ export function Checkbox({
         type="button"
         role="checkbox"
         aria-checked={checked}
+        aria-label={ariaLabel}
         disabled={disabled}
         onClick={() => onChange(!checked)}
         className={cx(

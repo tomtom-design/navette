@@ -5,7 +5,7 @@ import { certificateDetailsOf } from '../../../shared/ftp';
 import type { JobLogHeader } from '../../../shared/job-logs';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { runtimeProblem } from '../../../shared/runtime-problem';
-import { syncProblem } from '../../../shared/sync-view';
+import { isNothingToDo, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
 import { openJobLog } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
@@ -120,8 +120,16 @@ export function ActivityDrawer() {
   );
 }
 
-function JobIcon({ job, className }: { job: Pick<JobSnapshot, 'status'>; className?: string }) {
+function JobIcon({ job, className }: { job: Pick<JobSnapshot, 'status'> & { error?: { code?: string | undefined } | undefined }; className?: string }) {
   const c = cx('size-4 shrink-0', className);
+  // A sync with nothing to do (T93): an outcome, not a failure.
+  if (isNothingToDo(job)) {
+    return (
+      <span className={cx(c, 'flex items-center justify-center rounded-full bg-fill-strong text-fg-2')} data-job-outcome="nothing-to-do">
+        <Check className="size-2.5" strokeWidth={3.5} />
+      </span>
+    );
+  }
   switch (job.status) {
     case 'queued':
       return <CircleDashed className={cx(c, 'text-fg-3')} strokeWidth={2} />;
@@ -223,7 +231,7 @@ function SavedJobDetail({ log }: { log: JobLogHeader }) {
             {statusText(log)}
             {log.durationMs !== undefined ? ` · ${duration(log.durationMs)}` : ''}
             {log.endedAt ? ` · ${relativeTime(log.endedAt)}` : ''}
-            {log.error ? ` · ${log.error.message}` : ''}
+            {log.error && !isNothingToDo(log) ? ` · ${log.error.message}` : ''}
           </div>
         </div>
         <Button size="sm" icon={FileText} onClick={() => openJobLog(log.jobId)} disabled={lines === null}>
@@ -298,10 +306,15 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   // where main holds what it saw).
   const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
   const envId = typeof job.meta?.envId === 'string' ? job.meta.envId : undefined;
-  const hostType = useStore((s) => s.sites.find((x) => x.id === siteId)?.environments.find((e) => e.id === envId)?.host.type);
+  const env = useStore((s) => s.sites.find((x) => x.id === siteId)?.environments.find((e) => e.id === envId));
   const hostKey = job.kind.startsWith('sync.') && job.error?.code === 'SFTP_HOSTKEY_MISMATCH' ? hostKeyDetailsOf(job.error) : undefined;
   const certificate = job.kind.startsWith('sync.') ? certificateDetailsOf(job.error) : undefined;
-  const problem = job.status === 'failed' ? (syncProblem(job.error?.code, hostType) ?? runtimeProblem(job.error?.code)) : undefined;
+  // A sync with nothing to do (T93) reads as a neutral outcome: "Nothing to push: staging already matches".
+  const problem =
+    job.status === 'failed'
+      ? (syncProblem(job.error?.code, env?.host.type, { direction: syncDirectionOf(job.kind), envName: env?.name }) ?? runtimeProblem(job.error?.code))
+      : undefined;
+  const nothingToDo = isNothingToDo(job);
 
   return (
     <>
@@ -313,7 +326,7 @@ function JobDetail({ job }: { job: JobSnapshot }) {
             {statusText(job)}
             {job.startedAt ? ` · ${duration(elapsed)}` : ''}
             {summary ? ` · ${summary}` : ''}
-            {job.error ? ` · ${job.error.message}` : ''}
+            {job.error && !nothingToDo ? ` · ${job.error.message}` : ''}
           </div>
         </div>
         {savedLog && (
@@ -382,7 +395,8 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   );
 }
 
-function statusText(job: Pick<JobSnapshot, 'status'>): string {
+function statusText(job: Pick<JobSnapshot, 'status'> & { error?: { code?: string | undefined } | undefined }): string {
+  if (isNothingToDo(job)) return 'Nothing changed';
   switch (job.status) {
     case 'queued':
       return 'Waiting for another operation on this site';

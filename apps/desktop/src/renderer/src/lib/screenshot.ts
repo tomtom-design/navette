@@ -864,6 +864,29 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await openFresh({ kind: 'settings', tab: 'runtime' });
     return waitFor(() => !!document.querySelector('[role="dialog"] [data-host-tools="ready"] [data-host-tool-dir]'));
   },
+  async 'push-nothing-to-do'() {
+    reset();
+    // Staging deploys the theme with GitHub Actions: Themes without the database leaves nothing to push (T93).
+    const site = await stageCodeDeploy({ production: true, staging: true });
+    const env = site?.environments.find((e) => e.name === 'staging');
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'push', envId: env.id });
+    if (!(await waitFor(() => !!document.querySelector('[role="dialog"] button[role="checkbox"][aria-label="Database"]')))) return false;
+    if (!clickIn('button[role="checkbox"][aria-label="Database"][aria-checked="true"]')) return false;
+    const themes = [...document.querySelectorAll<HTMLInputElement>('[role="dialog"] input[type="radio"][name="scope"]')].find((r) => r.closest('label')?.textContent?.trim() === 'Themes');
+    if (!themes) return false;
+    themes.click();
+    if (!(await waitFor(() => themes.checked && !!document.querySelector('[role="dialog"] button[role="checkbox"][aria-label="Database"][aria-checked="false"]')))) return false;
+    if (!clickButton('Preview Push')) return false;
+    return waitFor(
+      () =>
+        !!document.querySelector('[data-plan-empty="push"] [data-code-deployed]') &&
+        [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].some((b) => b.textContent?.trim() === 'Push to Staging' && b.disabled),
+      10_000,
+    );
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');

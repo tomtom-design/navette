@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ArrowUpFromLine,
   Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   Cloud,
@@ -31,6 +32,7 @@ import {
   backupDescription,
   blockerText,
   codeDeployedView,
+  emptyPlanView,
   excludePatterns,
   fileTotals,
   includedTables,
@@ -41,7 +43,7 @@ import {
   syncProblem,
   wpeApiLine,
 } from '../../../shared/sync-view';
-import type { WarningLevel } from '../../../shared/sync-view';
+import type { EmptyPlanView, WarningLevel } from '../../../shared/sync-view';
 import { openActivity, openSetup } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { bytes, capitalize, count, hostOf, plural } from '../lib/format';
@@ -265,6 +267,8 @@ export function SyncSheet({
   const dangerous = direction === 'push' && prot;
   const confirmed = !ready?.requiresConfirmation || phraseConfirmed(ready.confirmationPhrase, confirmation);
   const blocked = !!ready?.blockers.length;
+  // Core found nothing to do (T93): the preview says so and Push / Pull stays disabled.
+  const empty = ready ? emptyPlanView(ready) : undefined;
   const envs = site.environments;
   const starting = flow.phase === 'starting' || !!startJob;
 
@@ -497,6 +501,10 @@ export function SyncSheet({
             </span>
           ) : flow.phase === 'starting' ? (
             <span>The preview is built as soon as the site is running.</span>
+          ) : empty ? (
+            <span className="inline-flex items-center gap-1.5">
+              <CheckCheck className="size-3.5" strokeWidth={2} /> Both sides already match: nothing to {direction}.
+            </span>
           ) : ready?.requiresConfirmation ? (
             <ConfirmPhrase
               phrase={ready.confirmationPhrase ?? ''}
@@ -547,17 +555,19 @@ export function SyncSheet({
             <Button size="lg" onClick={() => flowCtl.reset()} disabled={running}>
               Back
             </Button>
-            <Button
-              size="lg"
-              variant={direction === 'pull' ? 'primary' : dangerous ? 'danger' : 'push'}
-              icon={direction === 'pull' ? ArrowDownToLine : ArrowUpFromLine}
-              disabled={!ready || !confirmed || blocked}
-              title={blocked ? 'This plan has blocking problems (see the preview)' : undefined}
-              loading={running}
-              onClick={() => void run()}
-            >
-              {direction === 'pull' ? `Pull from ${capitalize(env?.name ?? '')}` : `Push to ${capitalize(env?.name ?? '')}`}
-            </Button>
+            {/* Wrapper: a disabled button shows no tooltip. */}
+            <span title={blocked ? 'This plan has blocking problems (see the preview)' : empty ? empty.reason : undefined} className="inline-flex">
+              <Button
+                size="lg"
+                variant={direction === 'pull' ? 'primary' : dangerous ? 'danger' : 'push'}
+                icon={direction === 'pull' ? ArrowDownToLine : ArrowUpFromLine}
+                disabled={!ready || !confirmed || blocked || !!empty}
+                loading={running}
+                onClick={() => void run()}
+              >
+                {direction === 'pull' ? `Pull from ${capitalize(env?.name ?? '')}` : `Push to ${capitalize(env?.name ?? '')}`}
+              </Button>
+            </span>
           </>
         )}
       </SheetFooter>
@@ -585,7 +595,7 @@ function OptionCard({
   return (
     <div className={cx('rounded-[10px] border bg-card p-3 shadow-[var(--card-shadow)] transition-colors', checked ? 'border-card-border' : 'border-card-border')}>
       <div className="mb-2.5 flex items-center gap-2">
-        <Checkbox checked={checked} onChange={onCheck} />
+        <Checkbox checked={checked} onChange={onCheck} ariaLabel={title} />
         <Icon className="size-4 text-fg-2" strokeWidth={1.8} />
         <span className="text-[13px] font-semibold">{title}</span>
       </div>
@@ -886,28 +896,21 @@ function PlanPreview({
     );
   }
 
+  const empty = emptyPlanView(plan);
+  if (empty) return <EmptyPlan plan={plan} view={empty} error={error} />;
+
   const f = plan.files;
   const totals = f ? fileTotals(f) : undefined;
   const changeCount = totals ? totals.add.count + totals.update.count + totals.delete.count : 0;
   const listed = f ? listedFiles(f) : [];
   const db = plan.db;
   const tables = db ? includedTables(db) : [];
-  const warnings = planWarnings(plan);
   const wpe = wpeApiLine(plan);
   const bridge = bridgeLine(plan);
   const code = codeDeployedView(plan);
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready>
-      {plan.blockers.length + warnings.length > 0 && (
-        <div className="mb-4 space-y-2">
-          {plan.blockers.map((b, i) => (
-            <Banner key={`b${i}`} level="danger" message={`Cannot run: ${blockerText(b)}`} />
-          ))}
-          {warnings.map((w, i) => (
-            <Banner key={i} level={w.level} message={w.message} />
-          ))}
-        </div>
-      )}
+      <PlanNotices plan={plan} />
 
       <div className="grid grid-cols-3 gap-2.5">
         <Tile icon={FilePlus} tone="green" label="New files" value={totals ? count(totals.add.count) : '—'} sub={totals ? bytes(totals.add.bytes) : 'Files not included'} />
@@ -1011,6 +1014,77 @@ function PlanPreview({
           )}
         </>
       )}
+
+      {error && <Banner level="danger" message={error} className="mt-4" />}
+    </div>
+  );
+}
+
+/** Blockers, then the plan's warnings (most severe first), above a preview. */
+function PlanNotices({ plan }: { plan: SyncPlan }) {
+  const warnings = planWarnings(plan);
+  if (plan.blockers.length + warnings.length === 0) return null;
+  return (
+    <div className="mb-4 space-y-2">
+      {plan.blockers.map((b, i) => (
+        <Banner key={`b${i}`} level="danger" message={`Cannot run: ${blockerText(b)}`} />
+      ))}
+      {warnings.map((w, i) => (
+        <Banner key={i} level={w.level} message={w.message} />
+      ))}
+    </div>
+  );
+}
+
+/**
+ * A preview core found nothing to do for (T93, `plan.planEmpty`): one sentence instead of the change list,
+ * then what was compared (files and their scope, the database left out, code GitHub deploys left out).
+ */
+function EmptyPlan({ plan, view, error }: { plan: SyncPlan; view: EmptyPlanView; error?: string | undefined }) {
+  const code = view.leftOut;
+  return (
+    <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready data-plan-empty={plan.direction}>
+      <PlanNotices plan={plan} />
+
+      <div className="flex flex-col items-center px-6 pt-5 pb-1 text-center" role="status">
+        <div className="mb-3 flex size-11 items-center justify-center rounded-[12px] bg-green-soft text-green">
+          <CheckCheck className="size-6" strokeWidth={2} />
+        </div>
+        <div className="max-w-[560px] text-[14px] leading-[19px] font-semibold text-balance" data-plan-empty-title>
+          {view.title}
+        </div>
+        <div className="mt-1.5 max-w-[500px] text-[12.5px] leading-snug text-pretty text-fg-2">{view.detail}</div>
+      </div>
+
+      <Section title="Compared" right="Dry run · nothing was changed">
+        {view.compared.map((c) => (
+          <div key={c.label} className="flex items-start gap-2.5 border-t border-sep px-3.5 py-2 first:border-t-0" data-compared={c.label}>
+            {c.label === 'Files' ? (
+              <Files className="mt-px size-3.5 shrink-0 text-fg-2" strokeWidth={2} />
+            ) : (
+              <Database className="mt-px size-3.5 shrink-0 text-fg-2" strokeWidth={2} />
+            )}
+            <span className="w-[68px] shrink-0 text-[12.5px] font-medium">{c.label}</span>
+            <div className="min-w-0 flex-1">
+              <div className={cx('text-[12.5px]', c.label === 'Files' ? 'selectable font-mono text-[11.5px] leading-[18px]' : 'text-fg-2')}>{c.value}</div>
+              {c.detail && <div className="mt-0.5 text-[11.5px] text-fg-2">{c.detail}</div>}
+            </div>
+          </div>
+        ))}
+        {code && (
+          <div className="flex items-start gap-2.5 border-t border-sep px-3.5 py-2" data-code-deployed>
+            <GitBranch className="mt-px size-3.5 shrink-0 text-fg-2" strokeWidth={2} />
+            <span className="w-[68px] shrink-0 text-[12.5px] font-medium">Left out</span>
+            <div className="min-w-0 flex-1">
+              <div className="selectable font-mono text-[11.5px] leading-[18px]">{code.paths.join('  ')}</div>
+              <div className="mt-0.5 text-[11.5px] leading-snug text-fg-2">
+                {code.text} from <span className="selectable font-mono text-[11px]">{code.repo}</span> ({code.branch}): use Deploy on the environment.
+              </div>
+            </div>
+          </div>
+        )}
+        {plan.files && <Excludes excludes={excludePatterns(plan.files)} />}
+      </Section>
 
       {error && <Banner level="danger" message={error} className="mt-4" />}
     </div>

@@ -203,6 +203,46 @@ test('start-then-pull: a stopped site starts, then the preview is built', async 
   await expect(toolbar(page, 'Stop')).toBeVisible();
 });
 
+test('nothing to push: the empty preview says so and Push stays disabled; run anyway, it ends as a neutral outcome (T93)', async ({ page }) => {
+  await ensureRuntime(page, 'running');
+  await toolbar(page, 'Push').click();
+  const sheet = page.getByRole('dialog', { name: `Push ${SITE}` });
+  await sheet.getByRole('button', { name: /^Staging/ }).click();
+  // Files only, in a folder where the demo site has no change.
+  const db = sheet.getByRole('checkbox', { name: 'Database' });
+  await db.click();
+  await expect(db).toHaveAttribute('aria-checked', 'false');
+  await sheet.getByRole('radio', { name: 'Custom paths…' }).check();
+  await sheet.getByPlaceholder(/my-theme/).fill('wp-content/mu-plugins');
+  await sheet.getByRole('button', { name: 'Preview Push' }).click();
+
+  await expect(sheet.getByText('Nothing to push: staging already matches for wp-content/mu-plugins', { exact: true })).toBeVisible();
+  await expect(sheet.getByText('Not included', { exact: true })).toBeVisible();
+  // Core's own warning line is not repeated under the sentence.
+  await expect(sheet.getByText('Nothing to push: staging already matches', { exact: true })).toHaveCount(0);
+  const push = sheet.getByRole('button', { name: 'Push to Staging' });
+  await expect(push).toBeDisabled();
+  await expect(sheet.locator('span[title="Nothing to push: staging already matches"]')).toContainText('Push to Staging');
+  await sheet.getByRole('button', { name: 'Close' }).first().click();
+  await expect(sheet).toBeHidden();
+
+  // The same plan run anyway (core refuses it before anything): Activity shows it neutral, not as a failure.
+  const sites = await bridge<Array<{ id: string; name: string; environments: Array<{ id: string; name: string }> }>>(page, 'sites.list', []);
+  const site = sites.find((s) => s.name === SITE)!;
+  const envId = site.environments.find((e) => e.name === 'staging')!.id;
+  const plan = await bridge<{ id: string; planEmpty?: boolean }>(page, 'sync.plan', [{ siteId: site.id, envId, direction: 'push', files: { paths: ['wp-content/mu-plugins'] } }]);
+  expect(plan.planEmpty).toBe(true);
+  await bridge(page, 'sync.execute', [plan.id]);
+  await sidebar(page).getByRole('button', { name: 'Activity (⌘J)' }).click();
+  const activity = page.getByRole('region', { name: 'Activity' });
+  await activity.getByRole('button', { name: /^Push Local → staging/ }).first().click();
+  await expect(activity.getByRole('status').filter({ hasText: 'Nothing to push: staging already matches' })).toBeVisible();
+  await expect(activity.getByText(/^Nothing changed/)).toBeVisible();
+  await expect(activity.getByRole('alert')).toHaveCount(0);
+  await activity.getByRole('button', { name: 'Close (⌘J)' }).click();
+  await expect(activity).toBeHidden();
+});
+
 test('activity drawer lists jobs with their log', async ({ page }) => {
   await ensureRuntime(page, 'running');
   await toolbar(page, 'Restart (⌥⌘R)').click();

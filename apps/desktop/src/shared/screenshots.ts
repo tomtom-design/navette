@@ -99,6 +99,9 @@ export const SCREENSHOT_SCENES = [
   'remove-from-navette',
   // Node and npm (T94): Settings › Runtime with the node and npm main found in the host command PATH (fixture values).
   'settings-runtime',
+  // Nothing to push (T93): a files-only push of Themes to a staging whose theme GitHub deploys finds nothing to
+  // send; the preview says so (what was compared, the theme left out) and Push stays disabled.
+  'push-nothing-to-do',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

@@ -10,7 +10,7 @@ import type { ReactNode } from 'react';
 import { LOG_READ_MAX_LINES } from '../../../shared/job-logs';
 import type { JobLogHeader, JobLogLevel, JobLogLine, JobLogView } from '../../../shared/job-logs';
 import { runtimeProblem } from '../../../shared/runtime-problem';
-import { syncProblem } from '../../../shared/sync-view';
+import { isNothingToDo, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
 import { ApiError, api, errorMessage } from '../lib/api';
 import { capitalize, clockTime, count, duration, plural, shortDate } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
@@ -235,23 +235,24 @@ export function LogViewerSheet({ jobId }: { jobId: string }) {
 }
 
 function StatusTile({ header }: { header: JobLogHeader | undefined }) {
-  const status = header?.status;
-  const Icon = status === 'succeeded' ? Check : status === 'failed' ? XCircle : Ban;
+  // A sync with nothing to do (T93): neutral, not a failure.
+  const status = header && isNothingToDo(header) ? 'nothing-to-do' : header?.status;
+  const Icon = status === 'succeeded' || status === 'nothing-to-do' ? Check : status === 'failed' ? XCircle : Ban;
   return (
     <div
       className={cx(
-        'flex size-9 shrink-0 items-center justify-center rounded-[9px] text-white shadow-[0_1px_2px_rgb(0_0_0/0.15)]',
-        status === 'succeeded' ? 'bg-green-dot' : status === 'failed' ? 'bg-red-dot' : 'bg-fill-strong text-fg-2',
+        'flex size-9 shrink-0 items-center justify-center rounded-[9px] shadow-[0_1px_2px_rgb(0_0_0/0.15)]',
+        status === 'succeeded' ? 'bg-green-dot text-white' : status === 'failed' ? 'bg-red-dot text-white' : 'bg-fill-strong text-fg-2',
       )}
     >
-      <Icon className="size-[18px]" strokeWidth={status === 'succeeded' ? 2.6 : 2} />
+      <Icon className="size-[18px]" strokeWidth={status === 'succeeded' || status === 'nothing-to-do' ? 2.6 : 2} />
     </div>
   );
 }
 
 /** `Atelier Nord · Staging · Failed Dec 9 at 14:30 · 12s` */
 function subtitle(h: JobLogHeader): string {
-  const outcome = h.status === 'succeeded' ? 'Finished' : h.status === 'failed' ? 'Failed' : 'Cancelled';
+  const outcome = isNothingToDo(h) ? 'Nothing changed' : h.status === 'succeeded' ? 'Finished' : h.status === 'failed' ? 'Failed' : 'Cancelled';
   const when = h.endedAt ? ` ${shortDate(h.endedAt).replace(/, \d{4}$/, '')} at ${clockTime(h.endedAt).slice(0, 5)}` : '';
   return [h.site, h.environment ? capitalize(h.environment) : undefined, `${outcome}${when}`, h.durationMs !== undefined ? duration(h.durationMs) : undefined]
     .filter(Boolean)
@@ -260,8 +261,9 @@ function subtitle(h: JobLogHeader): string {
 
 function ErrorBox({ header }: { header: JobLogHeader }) {
   const error = header.error!;
-  const problem = syncProblem(error.code) ?? runtimeProblem(error.code);
-  if (problem) return <ProblemBox className="mt-3" problem={problem} detail={error.message} />;
+  const problem = syncProblem(error.code, undefined, { direction: syncDirectionOf(header.kind), envName: header.environment }) ?? runtimeProblem(error.code);
+  // Nothing to do (neutral): its title already says what core's message says.
+  if (problem) return <ProblemBox className="mt-3" problem={problem} detail={isNothingToDo(header) ? undefined : error.message} />;
   return (
     <div className="mt-3 flex items-start gap-2.5 rounded-[8px] bg-red-soft px-3 py-2 text-[12.5px] leading-snug" role="alert">
       <AlertTriangle className="mt-px size-4 shrink-0 text-red" strokeWidth={2} />
