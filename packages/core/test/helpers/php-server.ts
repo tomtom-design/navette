@@ -6,6 +6,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
+import { livePidsInGroup } from './process-group.js';
 
 export const PHP_BIN = ['/opt/homebrew/bin/php', '/usr/local/bin/php', '/usr/bin/php'].find((p) => spawnSync(p, ['-v']).status === 0);
 
@@ -19,6 +20,15 @@ export interface PhpServerHandle {
 
 /** Process groups started here that have not been confirmed stopped yet (the `exit` fallback below). */
 const trackedGroups = new Set<number>();
+
+/**
+ * Resolves once the direct child's own `exit` event has fired, keyed by pid (== pgid, see
+ * {@link PhpServerHandle}). The php parent is spawned by us, so until Node reaps it (i.e. until this
+ * fires) it stays a zombie of its own: `ps` will list it (and sometimes still-exiting workers, flagged
+ * `E`, see {@link livePidsInGroup}) for a little while after the group was signalled dead. stopPhpServer
+ * waits on this too, not just on `ps`, so it never returns before our own child is actually gone.
+ */
+const childExited = new Map<number, Promise<void>>();
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -56,6 +66,14 @@ async function waitForGroupExit(pgid: number, timeoutMs: number): Promise<void> 
 }
 
 /**
+ * Bound for stopPhpServer's final confirmation, after SIGKILL is already sent: this is not normal
+ * teardown lag (that's what the SIGTERM/SIGKILL waits above are for), just the gap between "signalled"
+ * and "`ps` and Node agree it's actually gone". Past this, something is stuck and we'd rather fail loud
+ * than hang.
+ */
+const STOP_CONFIRM_TIMEOUT_MS = 10_000;
+
+/**
  * Starts `php -S 127.0.0.1:<free port> <extraArgs>` detached (its own process group), waits until
  * `readyPath` (default `/index.php`) answers, and returns its handle. `extraArgs` go before `-S`
  * (e.g. `-d auto_prepend_file=...`) and `tailArgs` after it (e.g. `-t <docroot>`).
@@ -79,7 +97,15 @@ export async function startPhpServer(
   const pid = child.pid;
   if (pid === undefined) throw new Error('php -S did not start (no pid)');
   trackedGroups.add(pid);
-  child.once('exit', () => trackedGroups.delete(pid));
+  childExited.set(
+    pid,
+    new Promise<void>((resolve) => {
+      child.once('exit', () => {
+        trackedGroups.delete(pid);
+        resolve();
+      });
+    }),
+  );
   const url = `http://127.0.0.1:${port}`;
   const readyPath = opts.readyPath ?? '/index.php';
   for (let i = 0; i < 100; i++) {
@@ -95,8 +121,14 @@ export async function startPhpServer(
 
 /**
  * Stops the whole process group started by {@link startPhpServer}: SIGTERM, a short bounded wait,
- * SIGKILL (ignoring ESRCH: it may already be gone), another short wait, then confirms the group is
- * gone. Safe to call more than once, and safe to call on a handle whose start failed partway.
+ * SIGKILL (ignoring ESRCH: it may already be gone), then a bounded wait (about
+ * {@link STOP_CONFIRM_TIMEOUT_MS}) until the group is *really* empty — both:
+ *  - our own direct child's `exit` event has fired (Node has reaped it: until then it is itself a
+ *    zombie, since the php parent is our child);
+ *  - `ps -g <pgid>` lists nothing but defunct (`Z`) entries — those are already dead, just not yet
+ *    reaped by their parent (often launchd, once SIGKILL reparents them); see {@link livePidsInGroup}.
+ * Throws, naming the pids and `ps` states still outstanding, if the bound expires. Safe to call more
+ * than once, and safe to call on a handle whose start failed partway.
  */
 export async function stopPhpServer(handle: PhpServerHandle): Promise<void> {
   const { pgid } = handle;
@@ -111,9 +143,28 @@ export async function stopPhpServer(handle: PhpServerHandle): Promise<void> {
   } catch (err) {
     if (!isAlreadyGone(err)) throw err;
   }
-  await waitForGroupExit(pgid, 1500);
+
+  const exited = childExited.get(pgid) ?? Promise.resolve();
+  let childReaped = false;
+  void exited.then(() => {
+    childReaped = true;
+  });
+
+  const deadline = Date.now() + STOP_CONFIRM_TIMEOUT_MS;
+  let remaining = livePidsInGroup(pgid);
+  while ((remaining.length > 0 || !childReaped) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 25));
+    remaining = livePidsInGroup(pgid);
+  }
+
   trackedGroups.delete(pgid);
-  if (groupAlive(pgid)) throw new Error(`php server process group ${pgid} survived SIGKILL`);
+  if (remaining.length > 0 || !childReaped) {
+    const detail = remaining.length > 0 ? remaining.map((p) => `${p.pid}(${p.stat})`).join(', ') : 'none';
+    const childNote = childReaped ? '' : `; our own direct child (pid ${pgid}) is not yet reaped`;
+    throw new Error(
+      `php server process group ${pgid} still has processes after stop, ${STOP_CONFIRM_TIMEOUT_MS}ms after SIGKILL: ${detail}${childNote}`,
+    );
+  }
 }
 
 /** See {@link groupAlive}: ESRCH (no such process) or EPERM (pid recycled onto one we don't own). */

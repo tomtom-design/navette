@@ -6,22 +6,21 @@
  * CPU). startPhpServer spawns detached (its own process group) and stopPhpServer signals the whole
  * group, so this proves nothing of it survives.
  */
-import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { PHP_BIN, startPhpServer, stopPhpServer } from './helpers/php-server.js';
 import type { PhpServerHandle } from './helpers/php-server.js';
+import { livePidsInGroup } from './helpers/process-group.js';
 
-/** PIDs currently in a process group, as `ps` sees them (empty once the group is fully gone). */
+/**
+ * PIDs currently in a process group, as `ps` sees them, minus defunct (`Z`) ones: shared with
+ * stopPhpServer itself (php-server.ts) so this test applies the exact same "already dead" rule — under
+ * load, a pid lingers as a zombie for a little while after it is really gone, and that is not a leftover.
+ */
 function pidsInGroup(pgid: number): number[] {
-  const r = spawnSync('ps', ['-o', 'pid=', '-g', String(pgid)], { encoding: 'utf8' });
-  return r.stdout
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map(Number);
+  return livePidsInGroup(pgid).map((p) => p.pid);
 }
 
 function groupAlive(pgid: number): boolean {
