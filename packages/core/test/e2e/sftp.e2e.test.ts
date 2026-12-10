@@ -210,6 +210,39 @@ describe.skipIf(!E2E)('SFTP transport e2e (sftp-wp <-> sftp local stand-in)', ()
     expect(again.files!.counts).toMatchObject({ add: 0, update: 0, delete: 0 });
   });
 
+  it('a public URL on the www alias of the home host: no blocker, the bridge goes through the home origin (plan and execute)', async () => {
+    // The fake's home URL is http://localhost:8082; www.localhost resolves to the loopback too.
+    const WWW_URL = REMOTE_URL.replace('//', '//www.');
+    const www: Environment = { ...env, id: 'env-sftp-www', name: 'staging-www', host: { ...(env.host as SftpHost), publicUrl: WWW_URL } };
+    const wwwSite = SiteSchema.parse({ ...site, environments: [...site.environments, www] });
+    const urls: string[] = [];
+    const recording: typeof fetch = (input, init) => {
+      urls.push(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      return fetch(input, init);
+    };
+    const d: SyncDeps = { ...deps(www, { fetch: recording }), site: wwwSite };
+    const ctx = createTestContext();
+    const plan = await planSync(request(www, 'pull', { db: { mode: 'tables', include: ['wp_options'] } }), d, ctx);
+    expect(plan.blockers).toEqual([]);
+    expect(plan.detectedPublicUrl).toEqual({ url: REMOTE_URL, relation: 'www-alias' });
+    expect(ctx.lines.some((l) => l.startsWith('[info] ') && /the same site .* through http:\/\/localhost:8082/.test(l))).toBe(true);
+    // The probe found the home URL through the public URL; every bridge request after it went to the home origin.
+    const switched = urls.findIndex((u) => u.startsWith(`${REMOTE_URL}/`));
+    expect(switched).toBeGreaterThan(0);
+    expect(urls.slice(0, switched).filter((u) => !u.startsWith(`${WWW_URL}/`))).toEqual([]);
+    expect(urls.slice(switched).filter((u) => !u.startsWith(`${REMOTE_URL}/`))).toEqual([]);
+
+    // A fresh session (executeSync): the plan carries the origin, the www host is never used.
+    urls.length = 0;
+    const result = await executeSync(plan, ctx, d);
+    expect(result.verification.ok).toBe(true);
+    expect(result.db?.tables).toBe(1);
+    expect(urls.length).toBeGreaterThan(0);
+    expect(urls.filter((u) => !u.startsWith(`${REMOTE_URL}/`))).toEqual([]);
+    expect(await remoteLeftovers()).toEqual([]);
+    expect((await local.wp(['option', 'get', 'home'])).stdout.trim()).toBe(LOCAL_URL);
+  });
+
   it('pushes local changes (files + DB) with a pre-push backup', async () => {
     const ctx = createTestContext();
     await local.wp(['post', 'create', '--post_status=publish', '--post_title=Pushed Over SFTP Post', `--post_content=See ${LOCAL_URL}/about/`]);

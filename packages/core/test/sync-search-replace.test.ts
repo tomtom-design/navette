@@ -132,6 +132,95 @@ describe('buildSearchReplacePairs', () => {
   });
 });
 
+describe('buildSearchReplacePairs: homeAlias (www/apex alias, T106 item 5)', () => {
+  it('pull, remote home on www, public URL on the apex: both forms become the local URL, no stray www. left over', () => {
+    // Simon's scenario: remote home https://www.example.com, public URL https://example.com.
+    const pairs = buildSearchReplacePairs(
+      { home: 'https://www.example.com', homeAlias: 'https://example.com' },
+      { home: 'https://example.ddev.site:8443' },
+    );
+    const content = 'a https://www.example.com/x b https://example.com/y c';
+    expect(applyPairs(content, pairs)).toBe('a https://example.ddev.site:8443/x b https://example.ddev.site:8443/y c');
+    expect(applyPairs(content, pairs)).not.toMatch(/www\./);
+  });
+
+  it('pull, remote home on the apex, public URL on www: both forms still become the local URL (alias either way)', () => {
+    // The DB bridge found the site on the bare host; the configured public URL is the www form.
+    const pairs = buildSearchReplacePairs(
+      { home: 'https://acme.com', homeAlias: 'https://www.acme.com' },
+      { home: 'https://acme.ddev.site:8443' },
+    );
+    const content = 'a https://acme.com/x b https://www.acme.com/y c //www.acme.com/z d';
+    expect(applyPairs(content, pairs)).toBe('a https://acme.ddev.site:8443/x b https://acme.ddev.site:8443/y c //acme.ddev.site:8443/z d');
+    expect(applyPairs(content, pairs)).not.toMatch(/www\./);
+  });
+
+  it('orders the longer (www.<host>) pair before the shorter <host> one, whichever side is the alias', () => {
+    // home longer than the alias
+    const a = buildSearchReplacePairs({ home: 'https://www.example.com', homeAlias: 'https://example.com' }, { home: 'https://x.test' });
+    const aHostPairs = a.filter((p) => p.boundary === 'host');
+    expect(aHostPairs[0]!.from).toContain('www.example.com');
+    expect(aHostPairs.at(-1)!.from).not.toContain('www.');
+    expect(aHostPairs).toHaveLength(12); // every urlPairs() variant (6), for each of the 2 hosts
+
+    // alias longer than home: same split, reversed which host is `home`
+    const b = buildSearchReplacePairs({ home: 'https://example.com', homeAlias: 'https://www.example.com' }, { home: 'https://x.test' });
+    const bHostPairs = b.filter((p) => p.boundary === 'host');
+    expect(bHostPairs[0]!.from).toContain('www.example.com');
+    expect(bHostPairs.at(-1)!.from).not.toContain('www.');
+
+    // The two hosts never actually overlap at the literal level (every pattern requires an immediate
+    // `//` or scheme prefix right before the host, and that prefix is directly followed by `www.` for the
+    // long form), so a run's one-pass marker protection (wpSearchReplacePasses) would catch a reversed
+    // order too. Still: proved here, the module sorts longest-source-first as the same convention it
+    // already uses for `home` vs `siteurl` (never relying on that protection to paper over a wrong order).
+    const reversed = [...aHostPairs].reverse();
+    const content = 'https://www.example.com/x https://example.com/y';
+    expect(applyPairs(content, reversed)).toBe(applyPairs(content, aHostPairs));
+    expect(applyPairs(content, aHostPairs)).toBe('https://x.test/x https://x.test/y');
+  });
+
+  it('WordPress in its own directory: only the alias host is taken from the public URL, the paths come from home and siteurl', () => {
+    // remote root .../wp, public URL https://example.com/wp, home https://www.example.com, siteurl https://www.example.com/wp
+    const pairs = buildSearchReplacePairs(
+      { home: 'https://www.example.com', siteUrl: 'https://www.example.com/wp', homeAlias: 'https://example.com/wp' },
+      { home: 'https://example.ddev.site:8443', siteUrl: 'https://example.ddev.site:8443/wp' },
+    );
+    expect(pairs).toContainEqual({ from: '//example.com', to: '//example.ddev.site:8443', boundary: 'host' });
+    expect(pairs).toContainEqual({ from: '//example.com/wp', to: '//example.ddev.site:8443/wp', boundary: 'host' });
+    const content =
+      'a https://example.com/about b https://example.com/wp/wp-content/uploads/a.jpg c https://www.example.com/wp/x d https://www.example.com/y e';
+    expect(applyPairs(content, pairs)).toBe(
+      'a https://example.ddev.site:8443/about b https://example.ddev.site:8443/wp/wp-content/uploads/a.jpg c https://example.ddev.site:8443/wp/x d https://example.ddev.site:8443/y e',
+    );
+
+    // no siteurl mapping (local siteurl = home): the alias host maps like home, the /wp segment is kept
+    const homeOnly = buildSearchReplacePairs(
+      { home: 'https://www.example.com', homeAlias: 'https://example.com/wp' },
+      { home: 'https://x.test' },
+    );
+    expect(applyPairs('a https://example.com/about b https://example.com/wp/c.jpg', homeOnly)).toBe('a https://x.test/about b https://x.test/wp/c.jpg');
+  });
+
+  it('home in a subdirectory: the alias keeps the home path (the common case, public URL path = home path)', () => {
+    const pairs = buildSearchReplacePairs({ home: 'https://www.example.com/blog', homeAlias: 'https://example.com/blog' }, { home: 'https://x.test' });
+    expect(applyPairs('a https://example.com/blog/p b https://www.example.com/blog/q', pairs)).toBe('a https://x.test/p b https://x.test/q');
+  });
+
+  it('adds no pair when there is no alias, or the alias host equals home (nothing to add)', () => {
+    const none = buildSearchReplacePairs({ home: 'https://example.com' }, { home: 'https://x.test' });
+    const sameHost = buildSearchReplacePairs({ home: 'https://example.com', homeAlias: 'http://example.com' }, { home: 'https://x.test' });
+    // homeAlias repeating home's host adds nothing beyond the scheme-only pair home already generates.
+    expect(sameHost).toEqual(none);
+  });
+
+  it('never used on the destination side: homeAlias on `to` is ignored (push always targets the canonical home/siteurl)', () => {
+    const pairs = buildSearchReplacePairs({ home: 'https://x.test' }, { home: 'https://www.example.com', homeAlias: 'https://example.com' });
+    expect(pairs.every((p) => !p.to.includes('example.com') || p.to.includes('www.'))).toBe(true);
+    expect(applyPairs('https://x.test/a', pairs)).toBe('https://www.example.com/a');
+  });
+});
+
 describe('wpSearchReplacePasses', () => {
   it('turns a run of host-boundary pairs into one regex marking pass plus literal passes', () => {
     const passes = wpSearchReplacePasses(

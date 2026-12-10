@@ -171,6 +171,13 @@ export interface Transport {
   dbImport(srcFile: string, ctx: JobContext): Promise<void>;
   /** Flush object/page caches after a push. Returns warnings (never throws for missing cache commands). */
   flushCaches(ctx: JobContext): Promise<string[]>;
+  /**
+   * SFTP/FTP (DB bridge) only: reach the bridge through `url` instead of the host's public URL; undefined
+   * restores the public URL. `url` must be the public URL's host or its www alias (bridgeSiteCheck's
+   * `bridgeUrl`), else SYNC_BAD_REQUEST. Per transport instance, never stored in the registry: the sync
+   * engine sets it from the plan (contract sync-public-url-alias).
+   */
+  setBridgeUrl?(url: string | undefined): void;
   /** Close the connection (ssh master). Safe to call more than once. */
   close(): Promise<void>;
 }

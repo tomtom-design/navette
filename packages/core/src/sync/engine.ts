@@ -10,11 +10,13 @@ import { NavetteError, serializeError } from '../errors.js';
 import type { Job, JobContext, JobManager } from '../jobs/index.js';
 import { parseDbSizeJson, PROBE_PHP, parseProbeOutput, stripTrailingSlash } from '../transports/ssh/ssh-transport.js';
 import { createTransport } from '../transports/index.js';
-import { ftpHomeHostBlocker } from '../transports/ftp/ftp-transport.js';
-import { sftpHomeHostBlocker } from '../transports/sftp/sftp-transport.js';
+import { ftpEndpointLabel } from '../transports/ftp/ftp-transport.js';
+import { sftpEndpointLabel } from '../transports/sftp/sftp-transport.js';
+import { bridgeSiteCheck } from '../transports/shared/remote-checks.js';
+import type { BridgeSiteCheck } from '../transports/shared/remote-checks.js';
 import type { DbTableInfo, FileChange, FileChangeSet, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
 import { environmentNeedsInstall, HttpUrlSchema, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
-import type { SyncRequest } from '../types/index.js';
+import type { Environment, SyncRequest } from '../types/index.js';
 import { exec, ExecError } from '../util/exec.js';
 import { newId } from '../util/ids.js';
 import { translatedDumpFor } from '../util/sql-collations.js';
@@ -116,14 +118,23 @@ export class SyncSession {
     const remoteInfo = await ctx.step(`Connect to ${env.name}`, () => transport.probe(ctx));
     const localInfo = await ctx.step('Read local site', () => probeLocal(local, ctx));
 
-    // SFTP / FTP: the DB bridge must have reached the site of the environment's public URL.
-    const bridgeBlocker =
-      env.host.type === 'sftp'
-        ? sftpHomeHostBlocker(env.host, remoteInfo.home)
-        : env.host.type === 'ftp'
-          ? ftpHomeHostBlocker(env.host, remoteInfo.home)
-          : undefined;
-    if (bridgeBlocker) blockers.push(bridgeBlocker);
+    // SFTP / FTP: the DB bridge must have reached the site of the environment's public URL. Its www alias
+    // is the same site: the bridge is then reached through the home's host (this plan and its execute).
+    // A genuine mismatch blocks a plan with a database step, and a files-only push to a protected
+    // environment; any other files-only plan gets a files-worded warning (siteMismatchNote).
+    let detectedPublicUrl: SyncPlan['detectedPublicUrl'];
+    const siteCheck = bridgeSiteCheckFor(env, remoteInfo.home);
+    if (siteCheck) {
+      transport.setBridgeUrl?.(siteCheck.relation === 'www-alias' ? siteCheck.bridgeUrl : undefined);
+      if (siteCheck.relation === 'www-alias') {
+        ctx.info(siteCheck.message);
+        detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'www-alias' };
+      } else if (siteCheck.relation === 'mismatch') {
+        const note = siteMismatchNote(siteCheck, direction, request.db !== undefined, env);
+        (note.blocks ? blockers : warnings).push(note.message);
+        if (siteCheck.detectedUrl !== undefined) detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'mismatch' };
+      }
+    }
 
     if (env.url && stripTrailingSlash(env.url) !== remoteInfo.home) {
       warnings.push(`Configured URL ${env.url} differs from the remote home URL ${remoteInfo.home}; using ${remoteInfo.home}`);
@@ -157,6 +168,14 @@ export class SyncSession {
       if (files.counts.delete > 0) warnings.push(`${files.counts.delete} file(s) will be DELETED on ${dest}`);
     }
 
+    // Pull only: the remote's verified www alias (SFTP/FTP, `detectedPublicUrl.relation === 'www-alias'`)
+    // may also appear in content, on either host — add it as a search-replace source too (T106 item 5).
+    // Never a guess: only the alias the DB bridge's own site check already confirmed is this site.
+    const homeAlias =
+      direction === 'pull' && siteCheck?.relation === 'www-alias' && (env.host.type === 'sftp' || env.host.type === 'ftp')
+        ? env.host.publicUrl
+        : undefined;
+
     let db: DbPlan | undefined;
     if (request.db) {
       const reqDb = request.db;
@@ -166,7 +185,9 @@ export class SyncSession {
         const from = direction === 'pull' ? remote : localInfo;
         const to = direction === 'pull' ? localInfo : remote;
         const pairs = buildSearchReplacePairs(
-          { home: from.url, siteUrl: from.siteUrl, absPath: from.absPath },
+          { home: from.url, siteUrl: from.siteUrl, absPath: from.absPath, ...(homeAlias ? { homeAlias } : {}) },
+          // Push target is always the remote's canonical home/siteurl (`to.url`/`to.siteUrl`, i.e.
+          // remoteInfo.home): never the environment's publicUrl, which may be the www-alias form.
           { home: to.url, siteUrl: to.siteUrl, absPath: to.absPath },
         );
         const dbPlan = toDbPlan(reqDb, tables, pairs, warnings);
@@ -222,6 +243,7 @@ export class SyncSession {
       planEmpty,
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
+    if (detectedPublicUrl) plan.detectedPublicUrl = detectedPublicUrl;
     const wpeApi = planWpeApi(direction, env, this.deps.wpeApi);
     if (wpeApi) plan.wpeApi = wpeApi;
     if (files) plan.files = files;
@@ -255,6 +277,9 @@ export class SyncSession {
     const started = this.now();
     const direction = plan.direction;
     const transport = this.getTransport();
+    // The bridge URL the plan used (www alias of the public URL), re-checked against the live environment:
+    // set before the preflight probe, so a fresh transport never goes through the other host.
+    transport.setBridgeUrl?.(planBridgeUrl(plan, env));
     const backups: SyncBackup[] = [];
     const warnings: string[] = [...plan.warnings];
     const historyId = newId('sync');
@@ -292,6 +317,12 @@ export class SyncSession {
         }
         if (plan.db && remoteInfo.tablePrefix !== localInfo.tablePrefix) {
           throw new NavetteError('SYNC_BLOCKED', 'Table prefix mismatch between local and remote');
+        }
+        // The site check against the live environment (never trust a plan to lower it: e.g. protected since).
+        const liveSite = bridgeSiteCheckFor(env, remoteInfo.home);
+        if (liveSite?.relation === 'mismatch') {
+          const note = siteMismatchNote(liveSite, direction, plan.db !== undefined, env);
+          if (note.blocks) throw new NavetteError('SYNC_BLOCKED', `Sync blocked: ${note.message}`);
         }
         ctx.info(`${direction === 'pull' ? 'Pulling' : 'Pushing'} ${describeScope(plan)} ${direction === 'pull' ? 'from' : 'to'} ${env.name} (${transport.label})`);
         return { remoteInfo, localInfo };
@@ -464,7 +495,10 @@ export class SyncSession {
       if (!verification.ok) warnings.push('Verification failed: check the site');
 
       // 6. Remember the remote home on an environment without a URL (never fails the sync) ----------
-      storedEnvUrl = await this.storeEnvUrl(remoteInfo.home, ctx, warnings);
+      // Never a home the site check says is another site's (a files-only sync onto a mismatch).
+      if (bridgeSiteCheckFor(env, remoteInfo.home)?.relation !== 'mismatch') {
+        storedEnvUrl = await this.storeEnvUrl(remoteInfo.home, ctx, warnings);
+      }
     } catch (err) {
       failure = err;
       throw err;
@@ -604,6 +638,46 @@ export class SyncSession {
       return { name, ok: false, detail: `GET ${url}/ failed: ${msg}` };
     }
   }
+}
+
+/** SFTP / FTP: the DB bridge's site check of `remoteHome` against the environment's public URL. */
+function bridgeSiteCheckFor(env: Environment, remoteHome: string): BridgeSiteCheck | undefined {
+  if (env.host.type === 'sftp') return bridgeSiteCheck(sftpEndpointLabel(env.host), env.host.publicUrl, remoteHome);
+  if (env.host.type === 'ftp') return bridgeSiteCheck(ftpEndpointLabel(env.host), env.host.publicUrl, remoteHome);
+  return undefined;
+}
+
+/**
+ * Where a genuine mismatch of the DB bridge's site check goes: a blocker for a plan with a database step
+ * (the bridge may reach another site's database) and for a files-only push to a protected environment
+ * (files would be written there); a files-worded warning for any other files-only plan.
+ */
+function siteMismatchNote(
+  check: Extract<BridgeSiteCheck, { relation: 'mismatch' }>,
+  direction: 'pull' | 'push',
+  withDb: boolean,
+  env: Environment,
+): { blocks: boolean; message: string } {
+  if (withDb) return { blocks: true, message: check.message };
+  if (direction === 'push') return { blocks: isEnvironmentProtected(env), message: check.filesPushMessage };
+  return { blocks: false, message: check.filesPullMessage };
+}
+
+/**
+ * The URL execute reaches the DB bridge through: the www alias the plan found (`detectedPublicUrl`),
+ * recomputed from the live environment and the plan's remote home URL (the preflight then checks that
+ * home again). Undefined: the public URL. SYNC_PLAN_STALE when the public URL no longer is the home's
+ * host nor its www alias.
+ */
+function planBridgeUrl(plan: SyncPlan, env: Environment): string | undefined {
+  if (plan.detectedPublicUrl?.relation !== 'www-alias') return undefined;
+  const check = bridgeSiteCheckFor(env, plan.remote.url);
+  if (check?.relation === 'www-alias') return check.bridgeUrl;
+  if (check?.relation === 'same') return undefined;
+  throw new NavetteError(
+    'SYNC_PLAN_STALE',
+    `The public URL of ${env.name} changed since the plan: it is no longer the site of ${plan.detectedPublicUrl.url}: plan again`,
+  );
 }
 
 // ---------------------------------------------------------------------------

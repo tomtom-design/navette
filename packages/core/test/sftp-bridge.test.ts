@@ -630,6 +630,77 @@ describe.skipIf(!PHP_BIN)('SftpTransport bridge cleanup (fake SFTP + php -S)', (
     });
   });
 
+  describe('www alias: the bridge reached through the home host (setBridgeUrl)', () => {
+    /** Every URL requested; requests under `from` reach the php -S host, any other fails (no network). */
+    const recording = (from: string): { urls: string[]; fetch: typeof fetch } => {
+      const urls: string[] = [];
+      return {
+        urls,
+        fetch: (input, init) => {
+          const url = input as string;
+          urls.push(url);
+          return url.startsWith(`${from}/`) ? fetch(host.url + url.slice(from.length), init) : Promise.reject(new TypeError('fetch failed (test: unreachable)'));
+        },
+      };
+    };
+    const remote = (publicUrl: string, f: typeof fetch, hostExtra: Partial<SftpHost> = {}): SftpTransport =>
+      new SftpTransport(
+        { ...env, host: { ...(env.host as SftpHost), publicUrl, ...hostExtra } },
+        { home, secretResolver: { resolve: () => Promise.resolve('x') }, openSession: () => Promise.resolve(host.session()), fetch: f },
+      );
+
+    it('every bridge request (server clock, ping, action, cleanup) goes to the bridge URL, public URL path kept; undefined restores the public URL', async () => {
+      const rec = recording('http://www.wp.example.test/site');
+      const t = remote('http://wp.example.test/site', rec.fetch, { allowInsecureHttp: true });
+      const ctx = createTestContext();
+      try {
+        t.setBridgeUrl('http://www.wp.example.test/site');
+        await expect(t.dbTables(ctx)).rejects.toMatchObject({ code: 'BRIDGE_DB_CONNECT_FAILED' }); // reached the bridge
+        expect(rec.urls.length).toBeGreaterThanOrEqual(3);
+        for (const u of rec.urls) expect(u).toMatch(/^http:\/\/www\.wp\.example\.test\/site\//);
+        expect(ctx.lines.join('\n')).toMatch(/http:\/\/www\.wp\.example\.test\/site is plain HTTP \(allowed for this host\)/);
+
+        t.setBridgeUrl(undefined);
+        rec.urls.length = 0;
+        await expect(t.dbTables(ctx)).rejects.toMatchObject({ code: 'BRIDGE_UNREACHABLE' }); // the recorder only forwards www
+        expect(rec.urls.length).toBeGreaterThan(0);
+        for (const u of rec.urls) expect(u).toMatch(/^http:\/\/wp\.example\.test\/site\//);
+      } finally {
+        await t.close();
+      }
+      expect(await host.extraFiles()).toEqual([]);
+      expect(t.leftoverBridges).toEqual([]);
+    });
+
+    it('the public URL rule applies to the URL actually used: plain HTTP there is refused without the opt-in', async () => {
+      const rec = recording('http://www.wp.example.test');
+      const t = remote('https://wp.example.test', rec.fetch);
+      const ctx = createTestContext();
+      try {
+        t.setBridgeUrl('http://www.wp.example.test');
+        await expect(t.dbTables(ctx)).rejects.toMatchObject({ code: 'SFTP_INSECURE_HTTP', message: expect.stringMatching(/public URL http:\/\/www\.wp\.example\.test of staging is plain HTTP/) });
+      } finally {
+        await t.close();
+      }
+      expect(rec.urls).toEqual([]);
+      expect(await host.extraFiles()).toEqual([]);
+    });
+
+    it('refuses a bridge URL that is neither the public URL host nor its www alias', async () => {
+      const t = remote('https://wp.example.test', fetch);
+      try {
+        for (const u of ['https://other.example.test', 'https://shop.wp.example.test', 'https://www.wp.example.test:8443', 'not a url']) {
+          expect(() => t.setBridgeUrl(u), u).toThrow(expect.objectContaining({ code: 'SYNC_BAD_REQUEST' }));
+        }
+        t.setBridgeUrl('https://www.wp.example.test');
+        t.setBridgeUrl('https://wp.example.test');
+        t.setBridgeUrl(undefined);
+      } finally {
+        await t.close();
+      }
+    });
+  });
+
   it('ignores a Date header more than 1 h off; removes a bridge whose expiry does not match the server clock', async () => {
     const dateOff =
       (seconds: number): typeof fetch =>

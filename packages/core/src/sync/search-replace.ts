@@ -2,12 +2,19 @@
  * Search-replace pairs between two copies of a site (serialization-safe `wp search-replace`, applied
  * IN ORDER; wpSearchReplacePasses turns them into WP-CLI invocations).
  *
- * For each URL mapping (home, and siteurl when it differs) we emit:
+ * For each URL mapping (home, siteurl when it differs, and the source's verified www alias when given
+ * as `homeAlias`) we emit:
  *   1. the other scheme(s) of the source host → destination URL (`http://src` → `https://dst`), so
  *      every link ends up on the destination's scheme;
  *   2. JSON-escaped (`https:\/\/src`) and URL-encoded (`https%3A%2F%2Fsrc`) equivalents;
  *   3. protocol-relative `//src` → `//dst` (also covers the same-scheme `https://src` → `https://dst`).
  * plus the absolute filesystem path (ABSPATH) when it differs, plain and JSON-escaped.
+ *
+ * `homeAlias` (see `SiteLocation`) lets a pull cover content on either `www.<host>` or the bare `<host>`
+ * when they are the same site (the source's verified www alias): both forms get every variant above,
+ * the home and siteurl paths on the alias host mapped to the same destinations as on `home`. Mappings are sorted longest-source-first, so `www.<host>`
+ * is always replaced before the shorter `<host>` (else `<host>` would match inside `www.<host>` first
+ * and leave a stray `www.` in front of the destination host — see the "longer host wins" test).
  *
  * URL pairs are host-boundary pairs (`boundary: 'host'`): `//acme.com` rewrites `//acme.com/x`,
  * `//acme.com:8443`, `//acme.com"`, `//acme.com\/` or a value ending in `//acme.com`, never
@@ -56,6 +63,20 @@ export interface SiteLocation {
   siteUrl?: string;
   /** ABSPATH as seen by PHP, e.g. `/sites/acme` or `/var/www/html`. */
   absPath?: string;
+  /**
+   * Another host for the same site as `home`: its verified www alias (`www.<host>` vs `<host>`, see
+   * `publicUrlRelation` in transports/shared/remote-checks.ts). Content may reference either host
+   * interchangeably (e.g. a WordPress `home` on `www.acme.com` with some content still linking the bare
+   * `acme.com`, or vice versa): pairs are added mapping this host too, in every variant `home` gets. Only
+   * its host is used: `home` (and `siteUrl` when it differs) are mapped again on that host, each with its
+   * own path and destination (the alias URL's path may be the WordPress directory, not the home's). Only
+   * honoured on `from` (the alias is a source-side ambiguity; the
+   * destination is always `home`/`siteUrl`, never guessed). The caller must have already verified the
+   * relation itself — sync/engine.ts only sets this from the DB bridge's `www-alias` site check — an
+   * unverified guess (always trying `www.<host>` or the bare host) could rewrite content to point at a
+   * host that was never confirmed to be this site.
+   */
+  homeAlias?: string;
 }
 
 export interface BuildPairsOptions {
@@ -82,6 +103,11 @@ export function parseSiteUrl(url: string): ParsedUrl {
   const pathPart = u.pathname.replace(/\/+$/, '');
   return { scheme: u.protocol === 'https:' ? 'https' : 'http', rest: `${u.host}${pathPart}` };
 }
+
+/** `host[:port]` of a ParsedUrl `rest`. */
+const hostOf = (rest: string): string => rest.split('/', 1)[0]!;
+/** `/path` of a ParsedUrl `rest` ('' at the root). */
+const pathOf = (rest: string): string => rest.slice(hostOf(rest).length);
 
 const jsonEscape = (s: string): string => s.replace(/\//g, '\\/');
 const urlEncode = (s: string): string => encodeURIComponent(s);
@@ -133,7 +159,20 @@ export function buildSearchReplacePairs(
       mappings.push({ from: fs, to: ts });
     }
   }
-  // Most specific (longest) source first: `//src/wp` must win over `//src`.
+  if (from.homeAlias) {
+    // Only the alias HOST is taken: each existing mapping (home, and siteurl when it differs) gets the same
+    // mapping on the alias host, with its own path. The alias URL's path is not the home's when WordPress
+    // lives in its own directory (public URL https://example.com/wp, home https://www.example.com).
+    const aliasHost = hostOf(parseSiteUrl(from.homeAlias).rest);
+    for (const m of [...mappings]) {
+      const rest = aliasHost + pathOf(m.from.rest);
+      // Same source as an existing mapping already (nothing to add).
+      if (!mappings.some((x) => x.from.rest === rest)) mappings.push({ from: { scheme: m.from.scheme, rest }, to: m.to });
+    }
+  }
+  // Most specific (longest) source first: `//src/wp` must win over `//src`, and `//www.src` over `//src`
+  // (host-boundary matching would otherwise let the shorter host's pass fire first and leave `www.` on
+  // the destination — see wpSearchReplacePasses, which runs a mapping's pairs in this array order).
   mappings.sort((a, b) => b.from.rest.length - a.from.rest.length);
 
   const raw: SearchReplacePair[] = [];

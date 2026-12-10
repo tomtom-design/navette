@@ -65,23 +65,133 @@ export function checkBridgePublicUrl(
   return true;
 }
 
+function parseUrl(u: string): URL | undefined {
+  try {
+    return new URL(u);
+  } catch {
+    return undefined;
+  }
+}
+
+const isHttp = (u: URL): boolean => u.protocol === 'http:' || u.protocol === 'https:';
+
 /**
- * Plan blocker when the WordPress the bridge found (its home URL) is not the site of the environment's
- * public URL: the bridge would read or overwrite another site's database (a wp-config.php serving
- * several environments, a docroot shared between sites, a wrong root or URL in the settings).
+ * Origin of the remote home URL as reported (detectedUrl): in https when either URL is https, never
+ * downgraded to http because the home URL says so (desktop's "Use <url>" saves it as the public URL).
+ */
+function detectedOrigin(home: URL, pub: URL | undefined): string {
+  const u = new URL(home.origin);
+  if (pub?.protocol === 'https:') u.protocol = 'https:';
+  return u.origin;
+}
+
+/** Hostnames (already lowercase in a parsed URL) that differ only by one leading `www.`, either way. */
+function isWwwPair(a: string, b: string): boolean {
+  return a === `www.${b}` || b === `www.${a}`;
+}
+
+/**
+ * How the WordPress the bridge found (its home URL) relates to the environment's public URL (pure, the
+ * alias rule of contract sync-public-url-alias):
+ * - `same`: same host and port (case-insensitive, scheme ignored);
+ * - `www-alias`: `host` vs `www.` + `host`, either way, same port, http(s) only (a scheme difference
+ *   alone does not break it);
+ * - `mismatch`: anything else (another subdomain or domain, another port, an invalid URL).
+ */
+export function publicUrlRelation(publicUrl: string, remoteHome: string): 'same' | 'www-alias' | 'mismatch' {
+  const pub = parseUrl(publicUrl);
+  const home = parseUrl(remoteHome);
+  if (!pub || !home) return 'mismatch';
+  if (pub.host.toLowerCase() === home.host.toLowerCase()) return 'same';
+  if (isHttp(pub) && isHttp(home) && pub.port === home.port && isWwwPair(pub.hostname, home.hostname)) return 'www-alias';
+  return 'mismatch';
+}
+
+/** Result of the DB bridge's site check (see bridgeSiteCheck). */
+export type BridgeSiteCheck =
+  | { relation: 'same' }
+  | {
+      relation: 'www-alias';
+      /** Origin of the remote home URL (host + port, no path), in https when either URL is https. */
+      detectedUrl: string;
+      /**
+       * Base URL the bridge is reached through: the public URL with the home's host (and path kept), in
+       * https when either URL is https (never downgraded to http because the home URL says so).
+       */
+      bridgeUrl: string;
+      /** The INFO line for the job log. */
+      message: string;
+    }
+  | {
+      relation: 'mismatch';
+      /** Origin of the remote home URL, in https when either URL is https; absent when it is not a valid http(s) URL. */
+      detectedUrl?: string;
+      /** Blocker text for a plan with a database step (the DB bridge may reach another site's database). */
+      message: string;
+      /**
+       * Text for a files-only push: files would be written (and deleted) in that WordPress root. Blocker
+       * on a protected environment, warning otherwise (see the sync engine).
+       */
+      filesPushMessage: string;
+      /** Warning for a files-only pull: the files come from that WordPress root. */
+      filesPullMessage: string;
+    };
+
+/**
+ * The DB bridge's site check (pure): did the bridge reach the site of the environment's public URL? A
+ * mismatch means the bridge may read or overwrite another site's database (a wp-config.php serving
+ * several environments, a docroot shared between sites, a wrong root or URL in the settings). `host` vs
+ * `www.host` is the same site: the bridge is then reached through the home's host (see `bridgeUrl`).
+ */
+export function bridgeSiteCheck(endpointLabel: string, publicUrl: string, remoteHome: string): BridgeSiteCheck {
+  const pub = parseUrl(publicUrl);
+  const home = parseUrl(remoteHome);
+  if (!pub || !home) {
+    const invalid = `The remote home URL "${remoteHome}" is not a valid URL`;
+    return {
+      relation: 'mismatch',
+      ...(home && isHttp(home) ? { detectedUrl: detectedOrigin(home, pub) } : {}),
+      message: `${invalid}: cannot check that the DB bridge reached the right site`,
+      filesPushMessage: `${invalid}: cannot check that the files go to the site of this environment's public URL`,
+      filesPullMessage: `${invalid}: cannot check that the files come from the site of this environment's public URL`,
+    };
+  }
+  const expected = pub.host.toLowerCase();
+  const actual = home.host.toLowerCase();
+  const relation = publicUrlRelation(publicUrl, remoteHome);
+  if (relation === 'same') return { relation };
+  if (relation === 'www-alias') {
+    const bridge = new URL(pub.href);
+    if (home.protocol === 'https:') bridge.protocol = 'https:';
+    bridge.hostname = home.hostname; // same port (alias rule)
+    const bridgeUrl = bridge.href.replace(/\/+$/, '');
+    return {
+      relation,
+      detectedUrl: detectedOrigin(home, pub),
+      bridgeUrl,
+      message:
+        `The WordPress found at ${endpointLabel} has its home URL on ${actual} and this environment's public URL is on ${expected}: ` +
+        `the same site (with and without www). The DB bridge is reached through ${bridgeUrl}`,
+    };
+  }
+  const found = `The WordPress found at ${endpointLabel} has its home URL on ${actual}, but this environment's public URL is on ${expected}`;
+  const check = 'which may belong to another site or environment (wrong remote root or public URL). Check that the remote root and the public URL point at the same site';
+  return {
+    relation,
+    ...(isHttp(home) ? { detectedUrl: detectedOrigin(home, pub) } : {}),
+    message:
+      `${found}. ` +
+      'The DB bridge may be reading the database of another site or environment (wp-config.php shared by several environments, wrong remote root or public URL): fix the environment settings so both point at the same site',
+    filesPushMessage: `${found}: files will be written (and deleted, if the plan deletes) in that WordPress root, ${check}`,
+    filesPullMessage: `${found}: the files come from that WordPress root, ${check}`,
+  };
+}
+
+/**
+ * Plan blocker text when the WordPress the bridge found is not the site of the environment's public URL
+ * (bridgeSiteCheck's mismatch); undefined for the same site or its www alias.
  */
 export function bridgeHomeHostBlocker(endpointLabel: string, publicUrl: string, remoteHome: string): string | undefined {
-  let expected: string;
-  let actual: string;
-  try {
-    expected = new URL(publicUrl).host.toLowerCase();
-    actual = new URL(remoteHome).host.toLowerCase();
-  } catch {
-    return `The remote home URL "${remoteHome}" is not a valid URL: cannot check that the DB bridge reached the right site`;
-  }
-  if (expected === actual) return undefined;
-  return (
-    `The WordPress found at ${endpointLabel} has its home URL on ${actual}, but this environment's public URL is on ${expected}. ` +
-    'The DB bridge may be reading the database of another site or environment (wp-config.php shared by several environments, wrong remote root or public URL): fix the environment settings so both point at the same site'
-  );
+  const check = bridgeSiteCheck(endpointLabel, publicUrl, remoteHome);
+  return check.relation === 'mismatch' ? check.message : undefined;
 }

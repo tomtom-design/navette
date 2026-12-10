@@ -11,8 +11,10 @@
  * (bridge-journal.ts), with the temp name they are uploaded under, before the upload starts and until their
  * deletion is verified; leftovers (a dropped upload's temp file included) are deleted on the next connection.
  *
- * The bridge is reached over the environment's public URL: plain `http:` is refused except for loopback
- * hosts, or when the host sets `allowInsecureHttp` (never for a protected environment).
+ * The bridge is reached over the environment's public URL, or over its www alias when the remote home URL
+ * is on it (setBridgeUrl, set by the sync engine from the plan): plain `http:` is refused for the URL
+ * actually used except for loopback hosts, or when the host sets `allowInsecureHttp` (never for a
+ * protected environment).
  *
  * Subclasses (SftpTransport, FtpTransport) open the session (host key / TLS checks, login) and provide
  * the remote tree; error codes carry their protocol prefix (`SFTP_DISCONNECTED`, `FTP_INSECURE_HTTP`...).
@@ -50,7 +52,7 @@ import type { BridgeFile } from './bridge.js';
 import { BridgeJournal, processAlive } from './bridge-journal.js';
 import type { BridgeJournalEntry } from './bridge-journal.js';
 import { bridgeStateFileName } from './bridge-php.js';
-import { checkBridgePublicUrl, remoteJoin } from './remote-checks.js';
+import { checkBridgePublicUrl, publicUrlRelation, remoteJoin } from './remote-checks.js';
 import { frameStatements, sqlChunks } from './sql-split.js';
 import { assertNoNameCollisions, localNameRules, nameFold } from './local-names.js';
 import type { LocalNameRules } from './local-names.js';
@@ -204,6 +206,8 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
   private skew: number | undefined;
   private bridgeMode: number | undefined;
   private warnedHttp = false;
+  /** The public URL's www alias the bridge is reached through instead of the public URL (setBridgeUrl). */
+  private bridgeUrlOverride: string | undefined;
   private swept = false;
   /** Bridges currently on the remote (removed in `finally`; `close()` retries any leftover). */
   private readonly live = new Map<string, DeployedBridge>();
@@ -463,8 +467,21 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
   // DB bridge lifecycle
   // -------------------------------------------------------------------------
 
+  /** Base URL of the bridge requests: the public URL, or its www alias (setBridgeUrl). */
   private publicUrl(): string {
-    return stripTrailingSlash(this.host.publicUrl);
+    return this.bridgeUrlOverride ?? stripTrailingSlash(this.host.publicUrl);
+  }
+
+  setBridgeUrl(url: string | undefined): void {
+    if (url !== undefined && publicUrlRelation(this.host.publicUrl, url) === 'mismatch') {
+      throw new NavetteError(
+        'SYNC_BAD_REQUEST',
+        `The DB bridge is only reached through the public URL ${this.host.publicUrl} or its www alias, not ${url}`,
+      );
+    }
+    const next = url === undefined ? undefined : stripTrailingSlash(url);
+    if (next !== this.bridgeUrlOverride) this.warnedHttp = false; // the plain-HTTP warning names the URL used
+    this.bridgeUrlOverride = next;
   }
 
   /** Short form of a bridge path for messages (the random name is not printed in full). */
@@ -504,12 +521,17 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     return skew;
   }
 
-  /** Plain HTTP only for loopback hosts, or when the host allows it explicitly (never for a protected environment). */
+  /**
+   * The URL actually used (public URL or its www alias): plain HTTP only for loopback hosts, or when the host
+   * allows it explicitly (never for a protected environment).
+   */
   private checkPublicUrl(ctx: JobContext): void {
-    if (!checkBridgePublicUrl(this.host, { protected: this.protectedEnv, envName: this.envName }, this.protocol.insecureHttpCode)) return;
+    const url = this.bridgeUrlOverride ?? this.host.publicUrl;
+    const target = { publicUrl: url, allowInsecureHttp: this.host.allowInsecureHttp };
+    if (!checkBridgePublicUrl(target, { protected: this.protectedEnv, envName: this.envName }, this.protocol.insecureHttpCode)) return;
     if (!this.warnedHttp) {
       this.warnedHttp = true;
-      ctx.warn(`${this.host.publicUrl} is plain HTTP (allowed for this host): the database travels unencrypted`);
+      ctx.warn(`${url} is plain HTTP (allowed for this host): the database travels unencrypted`);
     }
   }
 

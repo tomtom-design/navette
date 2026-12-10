@@ -44,12 +44,20 @@ export class FakeTransport implements Transport {
     { name: 'wp_posts', bytes: 200 },
   ];
   failImport = false;
+  /** URL the DB bridge is reached through (setBridgeUrl; undefined = the public URL). */
+  bridgeUrl: string | undefined;
+  /** DB-bridge operations with the bridge URL each one used. */
+  bridgeCalls: Array<[string, string | undefined]> = [];
+  setBridgeUrl(url: string | undefined): void {
+    this.bridgeUrl = url;
+  }
   connect(): Promise<void> {
     this.calls.push('connect');
     return Promise.resolve();
   }
   probe(_ctx: JobContext, opts?: { refresh?: boolean }): Promise<RemoteSiteInfo> {
     this.calls.push(opts?.refresh ? 'probe:refresh' : 'probe');
+    this.bridgeCalls.push([opts?.refresh ? 'probe:refresh' : 'probe', this.bridgeUrl]);
     return Promise.resolve({ ...this.info });
   }
   planFiles(spec: FileTransferSpec): Promise<FileChangeSet> {
@@ -72,22 +80,26 @@ export class FakeTransport implements Transport {
   }
   dbTables(): Promise<DbTableInfo[]> {
     this.calls.push('dbTables');
+    this.bridgeCalls.push(['dbTables', this.bridgeUrl]);
     return Promise.resolve(this.tables);
   }
   /** Replace the dump content written by dbExport. */
   dumpOverride: string | undefined;
   async dbExport(destFile: string): Promise<void> {
     this.calls.push(`dbExport:${path.basename(destFile)}`);
+    this.bridgeCalls.push(['dbExport', this.bridgeUrl]);
     await writeFile(destFile, gzipSync(this.dumpOverride ?? DUMP));
   }
   async dbImport(srcFile: string): Promise<void> {
     this.calls.push('dbImport');
+    this.bridgeCalls.push(['dbImport', this.bridgeUrl]);
     this.imported = await readFile(srcFile, 'utf8');
     if (this.failImport) throw new Error('import failed');
   }
   imported = '';
   flushCaches(): Promise<string[]> {
     this.calls.push('flushCaches');
+    this.bridgeCalls.push(['flushCaches', this.bridgeUrl]);
     return Promise.resolve([]);
   }
   close(): Promise<void> {

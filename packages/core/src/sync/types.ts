@@ -101,6 +101,17 @@ export interface SyncPlan {
   warnings: string[];
   /** Problems that make execution impossible (prefix mismatch, multisite DB...). */
   blockers: string[];
+  /**
+   * SFTP/FTP (contract sync-public-url-alias): the site the DB bridge found when its home URL is not on
+   * the host of the environment's public URL. `url` is the origin of the remote home URL (e.g.
+   * https://www.example.com), in https when either the public URL or the home URL is https (never
+   * downgraded to http). `www-alias`: `host` vs `www.host`, the same site: no blocker, the bridge is
+   * reached through the home's host (plan and execute), INFO line in the job log. `mismatch`: blocker for a
+   * plan with a database step and for a files-only push to a protected environment (re-checked against
+   * the live environment at execute); a files-worded warning for any other files-only plan. A sync never
+   * stores a mismatched home as the environment's URL.
+   */
+  detectedPublicUrl?: { url: string; relation: 'www-alias' | 'mismatch' };
   requiresConfirmation: boolean;
   /** Exact text to type when `requiresConfirmation` (WP Engine install name, else the site slug). */
   confirmationPhrase?: string;

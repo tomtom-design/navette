@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireSiteLock,
+  applyPairs,
   assertConfirmed,
   confirmationPhrase,
   executeSync,
@@ -342,6 +343,206 @@ describe('executeSync', () => {
     const result = await executeSync(plan, createTestContext(), deps('env-stg', { httpStatus: () => Promise.resolve(500) }));
     expect(result.verification.ok).toBe(false);
     expect(result.warnings).toContain('Verification failed: check the site');
+  });
+});
+
+describe('the DB bridge site check: www alias and mismatch (sync-public-url-alias)', () => {
+  // The fake remote's home URL is https://acme.com.
+  const sftpHost = (publicUrl: string) => ({
+    type: 'sftp' as const,
+    host: 'files.acme.com',
+    user: 'u',
+    root: '/public_html',
+    secretRef: 'keychain:navette.sftp/u@files.acme.com:22',
+    publicUrl,
+  });
+  const ftpHost = (publicUrl: string) => ({ ...sftpHost(publicUrl), type: 'ftp' as const });
+  const bridged = (host: ReturnType<typeof sftpHost> | ReturnType<typeof ftpHost>, extra: { protected?: boolean } = {}): SyncDeps => {
+    const env = { id: 'env-bridged', name: 'bridged', host, ...extra };
+    const s2 = SiteSchema.parse({ ...site, environments: [...site.environments, env] });
+    return deps('env-stg', { site: s2, env: s2.environments.find((e) => e.id === 'env-bridged')! });
+  };
+  const req = (direction: 'pull' | 'push', what: { files?: boolean; db?: boolean }) => ({
+    siteId: site.id,
+    envId: 'env-bridged',
+    direction,
+    ...(what.files ? { files: { paths: ['wp-content/themes/acme'] } } : {}),
+    ...(what.db ? { db: { mode: 'full' as const } } : {}),
+  });
+  const ALIAS_INFO = /home URL on acme\.com and this environment's public URL is on www\.acme\.com: the same site .* through https:\/\/acme\.com/;
+  const MISMATCH = /home URL on acme\.com, but this environment's public URL is on staging\.acme\.com/;
+
+  for (const [kind, host] of [
+    ['SFTP', sftpHost],
+    ['FTP', ftpHost],
+  ] as const) {
+    it(`${kind}: www alias + DB step: no blocker, an INFO line, detectedPublicUrl, and the bridge goes through the home origin (plan and execute)`, async () => {
+      const d = bridged(host('https://www.acme.com'));
+      const ctx = createTestContext();
+      const plan = await planSync(req('pull', { files: true, db: true }), d, ctx);
+      expect(plan.blockers).toEqual([]);
+      expect(plan.warnings.join('\n')).not.toMatch(/home URL on/);
+      expect(plan.detectedPublicUrl).toEqual({ url: 'https://acme.com', relation: 'www-alias' });
+      expect(ctx.lines.filter((l) => ALIAS_INFO.test(l)).map((l) => l.slice(0, 7))).toEqual(['[info] ']);
+      // probe (which found the home URL) went through the public URL; the table list through the home origin
+      expect(transport.bridgeCalls).toEqual([
+        ['probe', undefined],
+        ['dbTables', 'https://acme.com'],
+      ]);
+      expect(JSON.parse(JSON.stringify(plan))).toEqual(plan);
+
+      // execute on a fresh transport (desktop: the pooled session may have been closed): the plan carries the origin
+      transport.bridgeUrl = undefined;
+      transport.bridgeCalls = [];
+      const result = await executeSync(plan, createTestContext(), d);
+      expect(result.verification.ok).toBe(true);
+      expect(transport.bridgeCalls).toEqual([
+        ['probe:refresh', 'https://acme.com'],
+        ['dbExport', 'https://acme.com'],
+      ]);
+    });
+  }
+
+  it('www alias + pull: search-replace covers both the home host and the public URL alias, longer host first (T106 item 5)', async () => {
+    // Home (as the bridge found it) is the bare host; the configured public URL is the www form.
+    const d = bridged(sftpHost('https://www.acme.com'));
+    const plan = await planSync(req('pull', { db: true }), d, createTestContext());
+    const hostPairs = plan.db!.searchReplace.filter((p) => p.boundary === 'host');
+    // the longer (www.) host's pairs run before the bare host's: see search-replace.ts's mapping sort
+    expect(hostPairs[0]!.from).toContain('www.acme.com');
+    expect(hostPairs.some((p) => p.from === '//www.acme.com')).toBe(true);
+    expect(hostPairs.some((p) => p.from === '//acme.com')).toBe(true);
+    const content = 'a https://www.acme.com/x b https://acme.com/y c //www.acme.com/z d //acme.com/w e';
+    expect(applyPairs(content, plan.db!.searchReplace)).toBe(
+      'a https://acme.ddev.site:8443/x b https://acme.ddev.site:8443/y c //acme.ddev.site:8443/z d //acme.ddev.site:8443/w e',
+    );
+    expect(applyPairs(content, plan.db!.searchReplace)).not.toMatch(/www\./);
+  });
+
+  it('mismatch + pull: no alias pair for the unrelated public URL, even with a DB step planned', async () => {
+    const d = bridged(sftpHost('https://staging.acme.com'));
+    const plan = await planSync(req('pull', { db: true }), d, createTestContext());
+    expect(plan.detectedPublicUrl).toEqual({ url: 'https://acme.com', relation: 'mismatch' });
+    expect(plan.db!.searchReplace.some((p) => p.from.includes('staging.acme.com') || p.to.includes('staging.acme.com'))).toBe(false);
+  });
+
+  it('www alias + push: the pre-push backup, the import, the cache flush and the verify probe go through the home origin', async () => {
+    const d = bridged(sftpHost('https://www.acme.com'));
+    const plan = await planSync(req('push', { db: true }), d, createTestContext());
+    expect(plan.blockers).toEqual([]);
+    // push targets the remote's canonical home (its siteurl/home), never the public URL's www-alias form
+    expect(plan.db!.searchReplace.some((p) => p.to.includes('www.acme.com'))).toBe(false);
+    expect(plan.db!.searchReplace).toContainEqual({ from: '//acme.ddev.site:8443', to: '//acme.com', boundary: 'host' });
+    transport.bridgeUrl = undefined;
+    transport.bridgeCalls = [];
+    await executeSync(plan, createTestContext(), d);
+    expect(transport.bridgeCalls.map(([op, url]) => `${op}@${url}`)).toEqual([
+      'probe:refresh@https://acme.com',
+      'dbExport@https://acme.com',
+      'dbImport@https://acme.com',
+      'flushCaches@https://acme.com',
+      'probe:refresh@https://acme.com',
+    ]);
+  });
+
+  it('execute re-checks the alias against the live environment: a public URL that no longer matches makes the plan stale', async () => {
+    const plan = await planSync(req('pull', { db: true }), bridged(sftpHost('https://www.acme.com')), createTestContext());
+    await expect(executeSync(plan, createTestContext(), bridged(sftpHost('https://staging.acme.com')))).rejects.toMatchObject({ code: 'SYNC_PLAN_STALE' });
+    // public URL now the home's own host ("Use https://acme.com"): the plain public URL is the bridge URL
+    transport.bridgeUrl = 'https://stale.example';
+    transport.bridgeCalls = [];
+    await executeSync(plan, createTestContext(), bridged(sftpHost('https://acme.com')));
+    expect(transport.bridgeCalls[0]).toEqual(['probe:refresh', undefined]);
+  });
+
+  it('a plan with no alias resets the bridge URL to the public URL, and adds no alias search-replace pair', async () => {
+    transport.bridgeUrl = 'https://stale.example';
+    const plan = await planSync(req('pull', { db: true }), bridged(sftpHost('https://acme.com')), createTestContext());
+    expect(plan.detectedPublicUrl).toBeUndefined();
+    expect(transport.bridgeCalls.at(-1)).toEqual(['dbTables', undefined]);
+    expect(plan.db!.searchReplace.filter((p) => p.boundary === 'host').some((p) => /www\./.test(p.from))).toBe(false); // no alias added
+  });
+
+  it('mismatch + DB step: the blocker as today, plus detectedPublicUrl with relation mismatch', async () => {
+    const d = bridged(sftpHost('https://staging.acme.com'));
+    for (const what of [{ db: true }, { files: true, db: true }]) {
+      const plan = await planSync(req('push', what), d, createTestContext());
+      expect(plan.blockers).toHaveLength(1);
+      expect(plan.blockers[0]).toMatch(MISMATCH);
+      expect(plan.warnings.join('\n')).not.toMatch(MISMATCH);
+      expect(plan.detectedPublicUrl).toEqual({ url: 'https://acme.com', relation: 'mismatch' });
+      await expect(executeSync(plan, createTestContext(), d)).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
+    }
+  });
+
+  it('mismatch + files-only pull: a files-worded warning, not a blocker; the plan executes', async () => {
+    const d = bridged(ftpHost('https://staging.acme.com'));
+    const plan = await planSync(req('pull', { files: true }), d, createTestContext());
+    expect(plan.blockers).toEqual([]);
+    const lines = plan.warnings.filter((w) => MISMATCH.test(w));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/the files come from that WordPress root/);
+    expect(lines[0]).not.toMatch(/DB bridge|database/);
+    expect(plan.detectedPublicUrl).toEqual({ url: 'https://acme.com', relation: 'mismatch' });
+    const result = await executeSync(plan, createTestContext(), d);
+    expect(result.verification.ok).toBe(true);
+    expect(transport.calls).toContain('transferFiles:pull');
+  });
+
+  it('mismatch + files-only push (not protected): its own files-worded warning, not the DB text; the plan executes', async () => {
+    const d = bridged(sftpHost('https://staging.acme.com'));
+    const plan = await planSync(req('push', { files: true }), d, createTestContext());
+    expect(plan.blockers).toEqual([]);
+    const lines = plan.warnings.filter((w) => MISMATCH.test(w));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/files will be written \(and deleted, if the plan deletes\) in that WordPress root/);
+    expect(lines[0]).not.toMatch(/DB bridge|database/);
+    expect(plan.detectedPublicUrl).toEqual({ url: 'https://acme.com', relation: 'mismatch' });
+    await executeSync(plan, createTestContext(), d);
+    expect(transport.calls).toContain('transferFiles:push');
+  });
+
+  it('mismatch + files-only push to a protected environment: blocked (files wording), execute refuses', async () => {
+    for (const d of [bridged(sftpHost('https://staging.acme.com'), { protected: true }), bridged(ftpHost('https://staging.acme.com'), { protected: true })]) {
+      const plan = await planSync(req('push', { files: true }), d, createTestContext());
+      expect(plan.blockers).toHaveLength(1);
+      expect(plan.blockers[0]).toMatch(MISMATCH);
+      expect(plan.blockers[0]).toMatch(/files will be written/);
+      expect(plan.warnings.join('\n')).not.toMatch(MISMATCH);
+      await expect(executeSync(plan, createTestContext(), { ...d, confirmation: 'acme' })).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
+    }
+    expect(transport.calls).not.toContain('transferFiles:push');
+    // a files-only pull from that protected environment writes only locally: a warning, as above
+    const pull = await planSync(req('pull', { files: true }), bridged(sftpHost('https://staging.acme.com'), { protected: true }), createTestContext());
+    expect(pull.blockers).toEqual([]);
+  });
+
+  it('execute re-checks a files-only push against the live environment: protected since the plan + mismatch is blocked', async () => {
+    const plan = await planSync(req('push', { files: true }), bridged(sftpHost('https://staging.acme.com')), createTestContext());
+    expect(plan.blockers).toEqual([]);
+    const live = bridged(sftpHost('https://staging.acme.com'), { protected: true });
+    await expect(executeSync(plan, createTestContext(), { ...live, confirmation: 'acme' })).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
+    expect(transport.calls).not.toContain('transferFiles:push');
+  });
+
+  it('mismatch: a sync never stores the mismatched home URL on an environment without a URL', async () => {
+    const d = bridged(sftpHost('https://staging.acme.com'));
+    const registry = new SiteRegistry({ dataDir: path.join(dir, 'data') });
+    await registry.addSite(d.site);
+    const withRegistry = { ...d, registry };
+    const plan = await planSync(req('pull', { files: true }), withRegistry, createTestContext());
+    const result = await executeSync(plan, createTestContext(), withRegistry);
+    expect(result.storedEnvUrl).toBeUndefined();
+    expect((await registry.requireSite(site.id)).environments.find((e) => e.id === 'env-bridged')!.url).toBeUndefined();
+  });
+
+  it('SSH / WP Engine environments: no site check, no detectedPublicUrl', async () => {
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    expect(plan.detectedPublicUrl).toBeUndefined();
+    expect(transport.bridgeCalls).toEqual([
+      ['probe', undefined],
+      ['dbTables', undefined],
+    ]);
   });
 });
 
