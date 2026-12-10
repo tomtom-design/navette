@@ -67,6 +67,10 @@ export interface TemplateResult {
   steps: TemplateStepResult[];
   /** `<docroot>/wp-content/themes/<slug>`. */
   themeDir: string;
+  /** Copied from the template (site-templates contract): absent when the template has none. */
+  notes?: string;
+  /** Copied from the template: absent when the template has none. Not present on a TEMPLATE_STEP_FAILED error's details. */
+  manualSteps?: string[];
 }
 
 export interface TemplateInputs {
@@ -662,7 +666,7 @@ async function apply(site: Site, tpl: SiteTemplate, inputs: TemplateInputs, ctx:
     if (!tpl.activate.theme && tpl.activate.plugins.length === 0) skip('activate', 'nothing to activate');
     else await step('activate', () => activate(site, inputs.slug, tpl, ctx, opts));
 
-    return { steps: ordered(), themeDir };
+    return { steps: ordered(), themeDir, ...(tpl.notes ? { notes: tpl.notes } : {}), ...(tpl.manualSteps?.length ? { manualSteps: tpl.manualSteps } : {}) };
   } catch (err) {
     if (partialTheme) {
       // A half-copied theme is not worth keeping (and would block a retry); only the folder this job created.

@@ -108,6 +108,31 @@ describe('SiteTemplateSchema', () => {
       'Theme Name: Acme $& Co (acme) at https://acme.ddev.site {other}',
     );
   });
+
+  it('notes and manualSteps are optional, trimmed (manualSteps) and limited; old templates without them still parse', () => {
+    expect(parseSiteTemplate(valid()).notes).toBeUndefined();
+    expect(parseSiteTemplate(valid()).manualSteps).toBeUndefined();
+
+    const t = parseSiteTemplate({ ...valid(), notes: 'Ask the client for the logo file.', manualSteps: ['  Point the DNS at the new host.  ', 'Turn on the CDN'] });
+    expect(t.notes).toBe('Ask the client for the logo file.');
+    expect(t.manualSteps).toEqual(['Point the DNS at the new host.', 'Turn on the CDN']);
+
+    expect(parseSiteTemplate({ ...valid(), notes: 'x'.repeat(4000) }).notes).toHaveLength(4000);
+    expect(() => parseSiteTemplate({ ...valid(), notes: 'x'.repeat(4001) })).toThrow(expect.objectContaining({ code: 'TEMPLATE_INVALID' }));
+
+    expect(parseSiteTemplate({ ...valid(), manualSteps: Array.from({ length: 50 }, (_, i) => `step ${i}`) }).manualSteps).toHaveLength(50);
+    const bad: Array<[string, Partial<SiteTemplateInput>]> = [
+      ['manualSteps', { manualSteps: Array.from({ length: 51 }, (_, i) => `step ${i}`) }],
+      ['manualSteps', { manualSteps: [''] }],
+      ['manualSteps', { manualSteps: ['   '] }],
+      ['manualSteps', { manualSteps: ['x'.repeat(501)] }],
+    ];
+    for (const [field, over] of bad) {
+      const r = SiteTemplateSchema.safeParse({ ...valid(), ...over });
+      expect(r.success, JSON.stringify(over)).toBe(false);
+      expect(r.error?.issues[0]?.path[0]).toBe(field);
+    }
+  });
 });
 
 describe('TemplateStore', () => {
@@ -154,6 +179,16 @@ describe('TemplateStore', () => {
     const store = new TemplateStore(path.join(base, 'data'));
     await Promise.all(['a', 'b', 'c', 'd'].map((id) => store.put(starterTemplate('/r.git', { id }))));
     expect((await store.list()).map((t) => t.id).sort()).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('parses an old store written before notes/manualSteps existed', async () => {
+    const store = new TemplateStore(path.join(base, 'data'));
+    const { notes: _n, manualSteps: _m, ...old } = starterTemplate('/repos/starter.git');
+    await mkdir(path.dirname(store.filePath), { recursive: true });
+    await writeFile(store.filePath, JSON.stringify({ schemaVersion: 1, templates: [old] }));
+    const t = await store.get('starter');
+    expect(t?.notes).toBeUndefined();
+    expect(t?.manualSteps).toBeUndefined();
   });
 });
 
@@ -448,6 +483,32 @@ describe('applyTemplate', () => {
     await expect(applyTemplate(s.site, { ...s.template, themePath: '../x' }, inputs, testCtx(), s.opts)).rejects.toMatchObject({ code: 'TEMPLATE_INVALID' });
     expect(await readdir(s.tmp)).toEqual([]);
     expect(await readdir(path.join(s.site.docroot, 'wp-content', 'themes'))).toEqual(['twentytwentyfive']);
+  });
+
+  it('TemplateResult carries notes/manualSteps from the template on success', async () => {
+    const withExtras = { notes: 'Ask the client for brand colors.', manualSteps: ['Point DNS at the new host.', 'Turn on the CDN.'] };
+    const s = await setup(withExtras);
+    const res = await applyTemplate(s.site, s.template, inputs, testCtx(), s.opts);
+    expect(res.notes).toBe(withExtras.notes);
+    expect(res.manualSteps).toEqual(withExtras.manualSteps);
+  });
+
+  it('TemplateResult omits notes/manualSteps when the template has none', async () => {
+    const noExtras = await setup();
+    const res = await applyTemplate(noExtras.site, noExtras.template, inputs, testCtx(), noExtras.opts);
+    expect(res.notes).toBeUndefined();
+    expect(res.manualSteps).toBeUndefined();
+  });
+
+  it('a TEMPLATE_STEP_FAILED does not carry notes/manualSteps (desktop reads them from the template it ran)', async () => {
+    const failing = await setup({
+      notes: 'Ask the client for brand colors.',
+      manualSteps: ['Point DNS at the new host.'],
+      commands: [['navette-no-such-tool']],
+    });
+    const err = await failure(applyTemplate(failing.site, failing.template, inputs, testCtx(), failing.opts));
+    expect(err.details).not.toHaveProperty('notes');
+    expect(err.details).not.toHaveProperty('manualSteps');
   });
 
   it('as a job: kind site.template, step-start titles in order, result serializable', async () => {

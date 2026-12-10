@@ -111,6 +111,10 @@ export const SiteTemplateSchema = z.object({
     theme: z.boolean(),
     plugins: z.array(PluginNameSchema).max(200),
   }),
+  /** Free-form notes about the template, shown by `navette templates show` (plain text, e.g. what it is for). */
+  notes: z.string().max(4000).optional(),
+  /** Steps a person must still do by hand after the template runs; printed at the end of `navette new --template`. */
+  manualSteps: z.array(z.string().trim().min(1).max(500)).max(50).optional(),
 });
 /** A validated template (defaults applied). */
 export type SiteTemplate = z.infer<typeof SiteTemplateSchema>;

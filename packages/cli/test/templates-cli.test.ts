@@ -124,6 +124,23 @@ describe('navette templates', () => {
     expect(await new TemplateStore(dataDir).list()).toEqual([]);
   });
 
+  it('show prints notes and manualSteps when the template has them', async () => {
+    const { id: _id, ...noId } = starterTemplate('/repos/starter.git', {
+      name: 'Agency Starter',
+      notes: 'Ask the client for brand colors before applying.',
+      manualSteps: ['Point DNS at the new host.', 'Turn on the CDN.'],
+    });
+    const file = await templateFile(noId);
+    expect(await runCli(['templates', 'add', file], memoryIO())).toBe(0);
+
+    const io = memoryIO();
+    expect(await runCli(['templates', 'show', 'agency-starter'], io)).toBe(0);
+    expect(JSON.parse(io.stdout())).toMatchObject({
+      notes: 'Ask the client for brand colors before applying.',
+      manualSteps: ['Point DNS at the new host.', 'Turn on the CDN.'],
+    });
+  });
+
   it('add refuses an invalid template, listing the problem', async () => {
     const io = memoryIO();
     expect(await runCli(['templates', 'add', await templateFile({ ...starterTemplate('/r.git'), themePath: '../escape' })], io)).toBe(1);
@@ -171,6 +188,17 @@ describe('navette new --template', () => {
     expect(await readdir(tmp)).toEqual([]);
   });
 
+  it('prints the manual steps at the end, after the template applied', async () => {
+    await storeTemplate({ manualSteps: ['Point DNS at the new host.', 'Turn on the CDN.'] });
+    const io = memoryIO();
+    pending = runCli([...NEW_ARGS, '--template', 'starter'], io);
+    expect(await pending).toBe(0);
+    const out = io.stdout();
+    expect(out).toContain('Template Starter (starter): applied');
+    expect(out.indexOf('Manual steps:')).toBeGreaterThan(out.indexOf('Template Starter (starter): applied'));
+    expect(out).toContain('Manual steps:\n  1. Point DNS at the new host.\n  2. Turn on the CDN.');
+  });
+
   it('a failed step: exit 1, the failed step named, the site kept and usable', async () => {
     await storeTemplate({ commands: [['navette-no-such-tool', 'install']] });
     const io = memoryIO();
@@ -186,13 +214,16 @@ describe('navette new --template', () => {
   });
 
   it('--json carries the template result', async () => {
-    await storeTemplate({ commands: [] });
+    await storeTemplate({ commands: [], notes: 'Ask the client for brand colors.', manualSteps: ['Point DNS at the new host.'] });
     const io = memoryIO();
     pending = runCli([...NEW_ARGS, '--template', 'starter', '--json'], io);
     expect(await pending).toBe(0);
-    const out = JSON.parse(io.stdout()) as { site: { slug: string }; template: { id: string; ok: boolean; steps: Array<{ id: string; status: string }> } };
+    const out = JSON.parse(io.stdout()) as {
+      site: { slug: string };
+      template: { id: string; ok: boolean; steps: Array<{ id: string; status: string }>; notes?: string; manualSteps?: string[] };
+    };
     expect(out.site.slug).toBe('my-blog');
-    expect(out.template).toMatchObject({ id: 'starter', ok: true });
+    expect(out.template).toMatchObject({ id: 'starter', ok: true, notes: 'Ask the client for brand colors.', manualSteps: ['Point DNS at the new host.'] });
     expect(out.template.steps.find((s) => s.id === 'commands')?.status).toBe('skipped');
   });
 

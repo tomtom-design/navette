@@ -194,6 +194,7 @@ export function registerNewSiteCommands(program: Command, io: CliIO): void {
       else {
         created();
         io.out(formatTemplateSteps(tpl, applied.steps));
+        if (applied.manualSteps?.length) io.out(formatManualSteps(applied.manualSteps));
       }
     });
 
@@ -317,6 +318,13 @@ export function formatTemplateSteps(t: SiteTemplate, steps: TemplateStepResult[]
   const failed = steps.find((s) => s.status === 'failed');
   const out = [`Template ${t.name} (${t.id}): ${failed ? `failed at "${failed.id}"` : 'applied'}`];
   for (const s of steps) out.push(`  ${STEP_MARK[s.status].padEnd(6)} ${TEMPLATE_STEPS[s.id]}${s.detail ? `: ${s.detail.split('\n')[0] ?? ''}` : ''}`);
+  return out.join('\n');
+}
+
+/** The template's manual steps, printed after `formatTemplateSteps` once the template has applied. */
+export function formatManualSteps(steps: string[]): string {
+  const out = ['', 'Manual steps:'];
+  steps.forEach((s, i) => out.push(`  ${i + 1}. ${s}`));
   return out.join('\n');
 }
 
