@@ -57,6 +57,7 @@ const METHOD_TABLE = {
   'environments.testFtp': true,
   'environments.trustFtpCertificate': true,
   'environments.saveFtpPassword': true,
+  'environments.bridgeLeftovers': true,
   'sites.list': true,
   'sites.get': true,
   'sites.update': true,

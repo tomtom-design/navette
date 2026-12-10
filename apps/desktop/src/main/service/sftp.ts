@@ -26,6 +26,7 @@ import type { Environment, EnvironmentInput, JobSnapshot, SerializedError, SftpH
 import { z } from 'zod';
 import { connectionSecretOf, secretErrorDetails } from '../../shared/op-ref.js';
 import { syncSafetyDetails } from '../../shared/sync-safety.js';
+import { withTransportDetails } from '../../shared/transport-errors.js';
 import {
   hostKeyDetailsOf,
   isInsecurePublicUrl,
@@ -402,7 +403,9 @@ export function sanitize(err: unknown, fallbackCode: string, secret: string): Na
  * names of SYNC_NAME_COLLISION, the file of SYNC_BACKUP_FAILED, T81). Other details stay in main.
  */
 export function rendererJobError(e: SerializedError | undefined, fallbackCode: string, fallbackMessage: string): NavetteError {
-  const details = hostKeyDetailsOf(e) ?? secretErrorDetails(e) ?? syncSafetyDetails(e);
+  // T109: FTP_DATA_UNREACHABLE's security and SYNC_STEP_TIMEOUT's step, validated, for the plain words; kept next to
+  // the password source when the error carries both.
+  const details = hostKeyDetailsOf(e) ?? syncSafetyDetails(e) ?? withTransportDetails(secretErrorDetails(e), e);
   return new NavetteError(e?.code ?? fallbackCode, e?.message ?? fallbackMessage, details ? { details: { ...details } } : undefined);
 }
 

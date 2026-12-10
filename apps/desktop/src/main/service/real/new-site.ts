@@ -18,6 +18,7 @@ import type {
 } from '@navette/core';
 import type { NewSiteBackend, NewSitePlanInput, NewSiteRunInput } from '../backends.js';
 import { transportOptions } from './sync.js';
+import type { TransportDataOptions } from './sync.js';
 
 /** The core functions this adapter calls (fakes in tests). */
 export interface CoreNewSiteApi {
@@ -36,6 +37,8 @@ export class CoreNewSiteBackend implements NewSiteBackend {
     core: Partial<CoreNewSiteApi> = {},
     /** Pinned SFTP host keys (`<dataDir>/sftp_known_hosts.json`): a copy of an SFTP environment checks its key like a sync. */
     private readonly sftpKnownHostsFile?: string,
+    /** T109: the data dir for the other transport files (FTPS pins, DB bridge records, FTP mtimes), as a sync. */
+    private readonly data?: TransportDataOptions & { ftpTlsPinsFile?: string },
   ) {
     this.core = { ...CORE, ...core };
   }
@@ -53,8 +56,14 @@ export class CoreNewSiteBackend implements NewSiteBackend {
       runtime: this.runtime,
       registry: opts.registry,
       sitesRoot: opts.sitesRoot,
-      // The clone's pull connects like a sync: Navette's own key for environments in `navette` identity mode, Navette's SFTP pins.
-      ...transportOptions(opts.sshIdentity, this.sftpKnownHostsFile),
+      // The clone's pull connects like a sync: Navette's own key for environments in `navette` identity mode, Navette's SFTP
+      // and FTPS pins, and its data dir for the DB bridge records (T109).
+      ...transportOptions(
+        opts.sshIdentity,
+        this.sftpKnownHostsFile,
+        this.data?.ftpTlsPinsFile,
+        this.data ? { dataDir: this.data.dataDir, migrateFromHome: this.data.migrateFromHome } : undefined,
+      ),
     });
   }
 }

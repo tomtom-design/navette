@@ -1,11 +1,12 @@
 /*
  * Sync safety outcomes in plain words (T81, over engine T62): names this Mac's disk would merge
  * (SYNC_NAME_COLLISION), a destination file that could not be backed up (SYNC_BACKUP_FAILED), the changes a
- * sync skipped because they were not (or no longer) what the preview showed (core's "Skipped …" result and
- * history warnings), and the preview's "remote folder listed empty" warning (local files would be deleted).
+ * sync skipped because they were not (or no longer) what the preview showed (core's structured `skipped` list
+ * since T110, CONTRACTS.md#sync-skipped-structured; the "Skipped …" result and history warnings of older entries),
+ * and the preview's "remote folder listed empty" warning (local files would be deleted).
  * Pure, type-only imports: shared by main, the renderer and the tests.
  */
-import type { SyncPlan } from '@navette/core';
+import type { SkippedFileChange, SyncPlan } from '@navette/core';
 
 /** Core: names on one side that this Mac's disk stores as one file (details `{ paths: string[][] }`); nothing was changed. */
 export const SYNC_NAME_COLLISION = 'SYNC_NAME_COLLISION';
@@ -74,10 +75,14 @@ export function syncSafetyDetails(err: ErrorLike): { paths: string[][] } | { pat
 
 /**
  * Why core skipped a change: `unplanned` not in the preview; `changed` / `gone` since the preview; `exists` the
- * destination has something the preview did not (never backed up); `new-file` a new file the destination has now;
- * `unchanged` an update the destination already had.
+ * destination has something the preview did not (never backed up); `new-file` a new file the destination has now
+ * (core's `exists` for an add or update); `blocked` a deletion held back because a write of the same sync was
+ * skipped (SSH; structured list only); `unchanged` an update the destination already had.
  */
-export type SkippedReason = 'unplanned' | 'changed' | 'gone' | 'exists' | 'new-file' | 'unchanged';
+export type SkippedReason = 'unplanned' | 'changed' | 'gone' | 'exists' | 'new-file' | 'blocked' | 'unchanged';
+
+/** Display order of the groups ("not in the preview" first, "already up to date" last). */
+const SKIPPED_ORDER: readonly SkippedReason[] = ['unplanned', 'changed', 'gone', 'exists', 'new-file', 'blocked', 'unchanged'];
 
 export interface SkippedItem {
   /** What the sync would have done (absent for new files: always an add). */
@@ -87,9 +92,9 @@ export interface SkippedItem {
 
 export interface SkippedGroup {
   reason: SkippedReason;
-  /** All the changes of this reason (core lists at most 20 of them in the warning, every one in the job log). */
+  /** All the changes of this reason (core lists at most 20 of them in the warning, every one in its structured list). */
   count: number;
-  /** The ones core listed. */
+  /** The ones core listed (from the structured list: all of them, up to SKIPPED_ITEMS_MAX). */
   items: SkippedItem[];
   /** "3 changes skipped (not in the preview)". */
   title: string;
@@ -99,6 +104,8 @@ export interface SkippedGroup {
 
 /** Items shown before "and N more" (the list is expandable to what core listed). */
 export const SKIPPED_SHOWN = 8;
+/** Items a group keeps from core's structured list (main sends them to the renderer with each history entry). */
+export const SKIPPED_ITEMS_MAX = 500;
 
 const VERB = { adding: 'add', updating: 'update', deleting: 'delete' } as const;
 const MORE = /, … \((\d+) more in the job log\)$/;
@@ -133,6 +140,11 @@ function titleOf(reason: SkippedReason, count: number): Pick<SkippedGroup, 'titl
       return { title: `${n(count, 'change', 'changes')} skipped (the destination changed since the preview)`, hint: 'Never backed up, so never overwritten. Preview again to include them.' };
     case 'new-file':
       return { title: `${n(count, 'new file', 'new files')} skipped (already on the destination)`, hint: 'Never backed up, so never overwritten. Preview again to replace them.' };
+    case 'blocked':
+      return {
+        title: `${n(count, 'deletion', 'deletions')} held back (the source changed during the sync)`,
+        hint: 'A file this sync would have written was skipped, so deleting these could lose the only copy of a renamed file. Run the sync again once the source has settled.',
+      };
     case 'unchanged':
       return { title: `${n(count, 'update', 'updates')} skipped (already up to date)` };
   }
@@ -160,12 +172,63 @@ export function parseSkippedWarning(message: string): SkippedGroup | undefined {
   return undefined;
 }
 
-/** The changes a sync skipped, one group per reason, "not in the preview" first; [] when it skipped none. */
+/**
+ * The changes a sync skipped from core's "Skipped …" warnings (entries written before T110 have no structured
+ * list), one group per reason, "not in the preview" first; [] when it skipped none.
+ */
 export function skippedChanges(warnings: readonly string[] | undefined): SkippedGroup[] {
-  const order: SkippedReason[] = ['unplanned', 'changed', 'gone', 'exists', 'new-file', 'unchanged'];
-  return (warnings ?? [])
-    .flatMap((w) => parseSkippedWarning(w) ?? [])
-    .sort((a, b) => order.indexOf(a.reason) - order.indexOf(b.reason));
+  return (warnings ?? []).flatMap((w) => parseSkippedWarning(w) ?? []).sort(byReason);
+}
+
+const byReason = (a: SkippedGroup, b: SkippedGroup) => SKIPPED_ORDER.indexOf(a.reason) - SKIPPED_ORDER.indexOf(b.reason);
+
+const ACTIONS: ReadonlySet<string> = new Set(['add', 'update', 'delete']);
+const CORE_REASONS: ReadonlySet<string> = new Set<SkippedFileChange['reason']>(['unplanned', 'exists', 'gone', 'changed', 'unchanged', 'blocked']);
+
+/** Core's structured list (SyncResult / SyncHistoryEntry `skipped`), its well-formed entries; undefined when absent (an older entry). */
+export function structuredSkipped(value: unknown): SkippedFileChange[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter(
+    (s): s is SkippedFileChange =>
+      typeof s === 'object' &&
+      s !== null &&
+      typeof (s as SkippedFileChange).path === 'string' &&
+      (s as SkippedFileChange).path.length > 0 &&
+      ACTIONS.has((s as SkippedFileChange).action) &&
+      CORE_REASONS.has((s as SkippedFileChange).reason),
+  );
+}
+
+/** Core's reason as a group: its `exists` for an add or update is a new file the destination has now. */
+function reasonOf(s: SkippedFileChange): SkippedReason {
+  return s.reason === 'exists' && s.action !== 'delete' ? 'new-file' : s.reason;
+}
+
+/** The groups of core's structured list (T110): every change, in plain words per reason. */
+export function skippedGroupsOf(list: readonly SkippedFileChange[]): SkippedGroup[] {
+  const by = new Map<SkippedReason, SkippedFileChange[]>();
+  for (const s of list) {
+    const reason = reasonOf(s);
+    const group = by.get(reason);
+    if (group) group.push(s);
+    else by.set(reason, [s]);
+  }
+  return [...by.entries()]
+    .map(([reason, changes]): SkippedGroup => {
+      // New files are always adds: the row says "New" (as the warnings' bare paths do).
+      const items = changes.slice(0, SKIPPED_ITEMS_MAX).map((s): SkippedItem => (reason === 'new-file' ? { path: s.path } : { action: s.action, path: s.path }));
+      return { reason, count: changes.length, items, ...titleOf(reason, changes.length) };
+    })
+    .sort(byReason);
+}
+
+/**
+ * What a finished pull or push (its result or history entry) skipped: core's structured `skipped` when the
+ * entry has it (T110), else its "Skipped …" warnings (older entries); [] when it skipped none.
+ */
+export function syncSkippedGroups(entry: { skipped?: unknown; warnings?: readonly string[] | undefined }): SkippedGroup[] {
+  const list = structuredSkipped(entry.skipped);
+  return list ? skippedGroupsOf(list) : skippedChanges(entry.warnings);
 }
 
 /** How many changes were skipped in all. */

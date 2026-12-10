@@ -409,6 +409,9 @@ describe('site updates: real backend options', () => {
         ssh: { identity: { publicKeyPath: '~/k/navette.pub' } },
         sftp: { knownHostsFile: '/data/sftp_known_hosts.json' },
         ftp: { tlsPinsFile: '/data/ftp_tls_pins.json' },
+        // T109: the data dir for the transports' files; no ~/.navette copy unless the launch allows it.
+        dataDir: '/data',
+        migrateFromHome: false,
       },
     });
 

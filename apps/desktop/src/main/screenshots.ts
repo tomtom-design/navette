@@ -63,6 +63,12 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'sync-skipped': { NAVETTE_DEMO_SYNC: 'skipped' },
   'recent-syncs-skipped': { NAVETTE_DEMO_SYNC: 'skipped' },
   'sync-listed-empty': { NAVETTE_DEMO_SYNC: 'listed-empty' },
+  // T109: the DB bridge never answers (SYNC_STEP_TIMEOUT call-bridge); two DB bridges left on each SFTP/FTP server.
+  'sync-step-timeout': { NAVETTE_DEMO_SYNC: 'step-timeout' },
+  'job-log-preview': { NAVETTE_DEMO_SYNC: 'step-timeout' },
+  'env-bridge-leftovers': { NAVETTE_DEMO_SYNC: 'bridge-leftovers' },
+  // Demo FTP: the login works, the passive data ports never answer (FTP_DATA_UNREACHABLE).
+  'env-ftp-data-unreachable': { NAVETTE_DEMO_FTP: 'data-unreachable' },
 };
 
 /**

@@ -35,8 +35,10 @@ import {
   excludePatterns,
   fileTotals,
   includedTables,
+  isPlanOutOfDate,
   listedFiles,
   planBlockers,
+  planOutOfDateNote,
   planWarnings,
   bridgeLine,
   plainFtpLine,
@@ -47,7 +49,7 @@ import {
 import type { EmptyPlanView, PublicUrlView, WarningLevel } from '../../../shared/sync-view';
 import { listedEmptyView } from '../../../shared/sync-safety';
 import { openActivity, openSetup } from '../lib/actions';
-import { api, errorMessage } from '../lib/api';
+import { api, ApiError, errorMessage } from '../lib/api';
 import { bytes, capitalize, count, hostOf, plural } from '../lib/format';
 import { localReadiness, StartThenPlan } from '../lib/start-then-plan';
 import type { StartThenPlanState } from '../lib/start-then-plan';
@@ -147,6 +149,8 @@ export function SyncSheet({
   const [running, setRunning] = useState(false);
   /** Execution error (preview errors live in the flow state). */
   const [error, setError] = useState<string>();
+  /** The preview was refused as out of date when run (PLAN_EXPIRED, SYNC_PLAN_STALE…): why, over the new one (T109). */
+  const [staleNote, setStaleNote] = useState<string>();
   const [confirmation, setConfirmation] = useState('');
   /** "Use <url>" of a www alias (T107): saving the environment, or why it was not saved. */
   const [urlSaving, setUrlSaving] = useState(false);
@@ -196,7 +200,7 @@ export function SyncSheet({
   const hostKey = hostKeyDetailsOf(planFlowError);
   const certificate = certificateDetailsOf(planFlowError);
   // Core's safety refusals (T81) list what they found: the names this Mac would merge, the file not backed up.
-  const planProblem = syncProblem(planFlowError?.code, env?.host.type, { direction, envName: env?.name, details: planFlowError?.details });
+  const planProblem = syncProblem(planFlowError?.code, env?.host.type, { direction, envName: env?.name, details: planFlowError?.details, message: planFlowError?.message });
 
   // A preview holds an SSH session on the engine side: drop it when it is replaced or the sheet
   // closes without running it.
@@ -252,6 +256,7 @@ export function SyncSheet({
     if (!r || !canPreview) return;
     setError(undefined);
     setUrlError(undefined);
+    setStaleNote(undefined);
     setConfirmation('');
     const buildPlan = () => api.sync.plan(r);
     await (start ? flowCtl.startAndPlan(buildPlan) : flowCtl.preview(buildPlan));
@@ -268,8 +273,15 @@ export function SyncSheet({
       openActivity(job.id);
     } catch (err) {
       executedPlan.current = undefined;
-      setError(errorMessage(err));
       setRunning(false);
+      // Out of date (expired, gone, or stale for core: URL, backup point, file list): nothing ran, so preview again.
+      if (err instanceof ApiError && isPlanOutOfDate(err.code) && request() && canPreview) {
+        const note = planOutOfDateNote(err.code, err.message);
+        await preview();
+        if (sheetOpen.current) setStaleNote(note);
+        return;
+      }
+      setError(errorMessage(err));
     }
   };
 
@@ -524,8 +536,13 @@ export function SyncSheet({
               data-sync-problem={OP_ACCOUNT_REQUIRED}
             />
           ) : planProblem ? (
-            // The colliding names replace core's message (it lists the same names, fewer of them).
-            <ProblemBox className="mt-4" problem={planProblem} detail={planProblem.collisions ? undefined : planError} data-sync-problem={planFlowError?.code ?? ''}>
+            // The colliding names replace core's message (it lists the same names, fewer of them); so does a step timeout's title.
+            <ProblemBox
+              className="mt-4"
+              problem={planProblem}
+              detail={planProblem.collisions || planProblem.replacesMessage ? undefined : planError}
+              data-sync-problem={planFlowError?.code ?? ''}
+            >
               {hasProblemDetails(planProblem) && <SyncProblemDetails problem={planProblem} />}
             </ProblemBox>
           ) : (
@@ -545,6 +562,7 @@ export function SyncSheet({
           siteName={site.name}
           plainFtp={!!plainFtpLine(env)}
           error={error}
+          staleNote={staleNote}
           publicUrl={{ view: publicUrl, saving: urlSaving, error: urlError, disabled: running, onUse: () => void applyAnsweringUrl(), onEdit: editEnvironment }}
         />
       )}
@@ -928,6 +946,7 @@ function PlanPreview({
   siteName,
   plainFtp,
   error,
+  staleNote,
   publicUrl,
 }: {
   plan?: SyncPlan;
@@ -939,6 +958,8 @@ function PlanPreview({
   /** The environment is plain FTP: the warning line. */
   plainFtp: boolean;
   error?: string;
+  /** This preview replaces one refused as out of date when run (T109): why, first thing. */
+  staleNote?: string | undefined;
   publicUrl: PublicUrlNoticeProps;
 }) {
   const planLine = useStore((s) => {
@@ -968,7 +989,7 @@ function PlanPreview({
   }
 
   const empty = emptyPlanView(plan);
-  if (empty) return <EmptyPlan plan={plan} view={empty} error={error} publicUrl={publicUrl} />;
+  if (empty) return <EmptyPlan plan={plan} view={empty} error={error} staleNote={staleNote} publicUrl={publicUrl} />;
 
   const f = plan.files;
   const totals = f ? fileTotals(f) : undefined;
@@ -982,7 +1003,8 @@ function PlanPreview({
   // The server listed a source folder as empty (T81): local files would be deleted, first thing in the preview.
   const listedEmpty = listedEmptyView(plan);
   return (
-    <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready>
+    <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready={plan.id}>
+      {staleNote && <Banner level="info" message={staleNote} className="mb-3" data-plan-stale />}
       {listedEmpty && <ListedEmptyCallout view={listedEmpty} className="mb-2" />}
       <PlanNotices plan={plan} publicUrl={publicUrl} />
 
@@ -1202,10 +1224,23 @@ function UrlCell({ label, url, ...data }: { label: string; url: string; [data: `
  * A preview core found nothing to do for (T93, `plan.planEmpty`): one sentence instead of the change list,
  * then what was compared (files and their scope, the database left out, code GitHub deploys left out).
  */
-function EmptyPlan({ plan, view, error, publicUrl }: { plan: SyncPlan; view: EmptyPlanView; error?: string | undefined; publicUrl: PublicUrlNoticeProps }) {
+function EmptyPlan({
+  plan,
+  view,
+  error,
+  staleNote,
+  publicUrl,
+}: {
+  plan: SyncPlan;
+  view: EmptyPlanView;
+  error?: string | undefined;
+  staleNote?: string | undefined;
+  publicUrl: PublicUrlNoticeProps;
+}) {
   const code = view.leftOut;
   return (
-    <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready data-plan-empty={plan.direction}>
+    <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready={plan.id} data-plan-empty={plan.direction}>
+      {staleNote && <Banner level="info" message={staleNote} className="mb-3" data-plan-stale />}
       <PlanNotices plan={plan} publicUrl={publicUrl} />
 
       <div className="flex flex-col items-center px-6 pt-5 pb-1 text-center" role="status">
@@ -1253,10 +1288,11 @@ function EmptyPlan({ plan, view, error, publicUrl }: { plan: SyncPlan; view: Emp
   );
 }
 
-export function Banner({ level, message, className }: { level: WarningLevel; message: string; className?: string }) {
+export function Banner({ level, message, className, ...rest }: { level: WarningLevel; message: string; className?: string } & Record<`data-${string}`, unknown>) {
   const Icon = level === 'danger' ? AlertOctagon : level === 'warn' ? AlertTriangle : Info;
   return (
     <div
+      {...rest}
       className={cx(
         'flex items-start gap-2.5 rounded-[8px] px-3 py-2 text-[12.5px] leading-snug',
         level === 'danger' && 'bg-red-soft text-fg',

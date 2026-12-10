@@ -177,7 +177,8 @@ export function LogViewerSheet({ jobId }: { jobId: string }) {
           <div className="px-5 pb-4">
             <div
               ref={bodyRef}
-              className="scroll-thin selectable h-[min(500px,calc(100vh-330px))] min-h-[160px] overflow-y-auto rounded-[8px] border border-card-border bg-log py-1.5 font-mono text-[11.5px] leading-[19px]"
+              // A failed job's box (up to four lines with a step timeout's server, T109) takes room from the lines, never the footer.
+              className={`scroll-thin selectable ${header?.error ? 'h-[min(500px,calc(100vh-390px))]' : 'h-[min(500px,calc(100vh-330px))]'} min-h-[160px] overflow-y-auto rounded-[8px] border border-card-border bg-log py-1.5 font-mono text-[11.5px] leading-[19px]`}
               data-log-body
             >
               {shown.length === 0 ? (
@@ -261,9 +262,11 @@ function subtitle(h: JobLogHeader): string {
 
 function ErrorBox({ header }: { header: JobLogHeader }) {
   const error = header.error!;
-  const problem = syncProblem(error.code, undefined, { direction: syncDirectionOf(header.kind), envName: header.environment }) ?? runtimeProblem(error.code);
+  const problem =
+    syncProblem(error.code, undefined, { direction: syncDirectionOf(header.kind), envName: header.environment, message: error.message, details: error.details }) ??
+    runtimeProblem(error.code);
   // Nothing to do (neutral): its title already says what core's message says.
-  if (problem) return <ProblemBox className="mt-3" problem={problem} detail={isNothingToDo(header) ? undefined : error.message} />;
+  if (problem) return <ProblemBox className="mt-3" problem={problem} detail={isNothingToDo(header) || ('replacesMessage' in problem && problem.replacesMessage === true) ? undefined : error.message} />;
   return (
     <div className="mt-3 flex items-start gap-2.5 rounded-[8px] bg-red-soft px-3 py-2 text-[12.5px] leading-snug" role="alert">
       <AlertTriangle className="mt-px size-4 shrink-0 text-red" strokeWidth={2} />

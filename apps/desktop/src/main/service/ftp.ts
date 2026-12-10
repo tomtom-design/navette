@@ -40,6 +40,7 @@ import type {
 } from '../../shared/ftp.js';
 import { connectionSecretOf, secretErrorDetails } from '../../shared/op-ref.js';
 import { isInsecurePublicUrl, isKeychainPart, isSftpHostName, isSftpRoot, isSftpUser, sftpHostProblem } from '../../shared/sftp.js';
+import { withTransportDetails } from '../../shared/transport-errors.js';
 import type { BackendKind } from '../../shared/types.js';
 import type { FtpBackend } from './backends.js';
 import type { FtpTestHost } from './ftp-core.js';
@@ -311,8 +312,9 @@ export class FtpEnvironments {
     if (snap.status === 'cancelled') return new NavetteError('CANCELLED', 'The connection test was cancelled.');
     if (e && certificateDetailsOf(e)) return this.certificateError(e, siteId, host, port, message);
     // The 1Password accounts to choose from, and what the test used as the password (T97): checked, never a value.
-    const secretDetails = secretErrorDetails(e);
-    return new NavetteError(e?.code ?? 'FTP_TEST_FAILED', message, secretDetails ? { details: { ...secretDetails } } : undefined);
+    // FTP_DATA_UNREACHABLE (T109): its security, for the plain words; kept next to the password source.
+    const details = withTransportDetails(secretErrorDetails(e), e);
+    return new NavetteError(e?.code ?? 'FTP_TEST_FAILED', message, details ? { details: { ...details } } : undefined);
   }
 
   /** Remember the certificate (host and port from main's own host, not from the error) and hand out a trust id. */

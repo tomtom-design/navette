@@ -1,4 +1,5 @@
 import {
+  bridgeEndpointKey,
   bridgeSiteCheck,
   buildFilterRules,
   buildSearchReplacePairs,
@@ -20,6 +21,8 @@ import {
   serializeError,
   sftpEndpointLabel,
   SYNC_PLAN_VERSION,
+  SYNC_STEP_TIMEOUTS_MS,
+  syncStepTimeoutError,
   toDbPlan,
   WPE_PURGE_CACHE_TYPES,
 } from '@navette/core';
@@ -33,6 +36,7 @@ import type {
   RuntimeSiteStatus,
   Site,
   SiteRegistry,
+  SkippedFileChange,
   SyncDirection,
   SyncEndpointInfo,
   SshIdentitySettings,
@@ -40,6 +44,7 @@ import type {
   SyncPlan,
   SyncResult,
 } from '@navette/core';
+import { redactedBridgePath } from '../../../shared/sync-view.js';
 import type { SyncBackend, SyncPlanInput } from '../backends.js';
 import { demoFileChanges, demoTables, int, rng } from './fixtures.js';
 import type { DemoTable } from './fixtures.js';
@@ -66,14 +71,40 @@ export const DEMO_SYNC_HOME_ENV = 'NAVETTE_DEMO_SYNC_HOME';
  *  - `skipped`: the run skips changes that were not what the preview showed (core's "Skipped …" result and
  *    history warnings): files that changed after the preview, and one previewed update that changed since;
  *  - `listed-empty`: a pull with Delete extraneous files finds a remote folder listed empty, so its local files
- *    would be deleted (core's preview warning).
+ *    would be deleted (core's preview warning);
+ *  - `step-timeout` (T109): the preview hangs past a step's own timeout (SYNC_STEP_TIMEOUT, core's message and
+ *    details): the DB bridge's answer on an SFTP/FTP server when the preview has a database step, else the file
+ *    listing; the WordPress probe of a database-only preview over SSH;
+ *  - `wpe-backup-timeout` (T109): a push to WP Engine never sees its backup point finish (SYNC_STEP_TIMEOUT, step
+ *    `wpe-backup-point`), before anything is written;
+ *  - `bridge-leftovers` (T109): each SFTP/FTP environment's server has two DB bridges an earlier run could not
+ *    delete (core's pendingBridgeLeftovers), until a preview connects to it and deletes them (core's log lines);
+ *  - `plan-stale` (T109): the run's preflight finds the server's home URL changed since the preview
+ *    (SYNC_PLAN_STALE, core's wording), before anything is written: Activity offers a new preview.
  * Unset (or another value): none of these.
  */
 export const DEMO_SYNC_SCENARIO_ENV = 'NAVETTE_DEMO_SYNC';
 
-export type DemoSyncScenario = 'name-collision' | 'backup-failed' | 'skipped' | 'listed-empty';
+export type DemoSyncScenario =
+  | 'name-collision'
+  | 'backup-failed'
+  | 'skipped'
+  | 'listed-empty'
+  | 'step-timeout'
+  | 'wpe-backup-timeout'
+  | 'bridge-leftovers'
+  | 'plan-stale';
 
-const DEMO_SYNC_SCENARIOS: readonly DemoSyncScenario[] = ['name-collision', 'backup-failed', 'skipped', 'listed-empty'];
+const DEMO_SYNC_SCENARIOS: readonly DemoSyncScenario[] = [
+  'name-collision',
+  'backup-failed',
+  'skipped',
+  'listed-empty',
+  'step-timeout',
+  'wpe-backup-timeout',
+  'bridge-leftovers',
+  'plan-stale',
+];
 
 /** The scenario NAVETTE_DEMO_SYNC picks; undefined when unset or unknown. */
 export function demoSyncScenario(env: NodeJS.ProcessEnv): DemoSyncScenario | undefined {
@@ -136,6 +167,8 @@ export class DemoSync implements SyncBackend {
   /** The user's real Navette data dir: the demo stores no URL there. */
   private readonly realDataDir: string;
   private readonly env: NodeJS.ProcessEnv;
+  /** Servers (bridgeEndpointKey) whose leftover DB bridges a preview deleted (NAVETTE_DEMO_SYNC=bridge-leftovers), until reset. */
+  private readonly cleanedBridges = new Set<string>();
 
   constructor(opts: DemoSyncOptions = {}) {
     this.speed = opts.speed ?? 1;
@@ -159,23 +192,49 @@ export class DemoSync implements SyncBackend {
     return Promise.resolve((this.historyBySite.get(site.id) ?? []).slice(0, limit));
   }
 
+  /**
+   * Core's pendingBridgeLeftovers, simulated (NAVETTE_DEMO_SYNC=bridge-leftovers): two fictional bridges on each
+   * SFTP/FTP server until a preview connects to it. Never reads a file.
+   */
+  bridgeLeftovers(env: Environment): Promise<Array<{ path: string; recordedAt: string }>> {
+    const key = demoBridgeKey(env);
+    if (!key || demoSyncScenario(this.env) !== 'bridge-leftovers' || this.cleanedBridges.has(key)) return Promise.resolve([]);
+    return Promise.resolve(demoLeftoverBridges(env, this.now()));
+  }
+
+  /** Screenshot mode's reset before each theme pass: the leftover bridges are back. */
+  reset(): void {
+    this.cleanedBridges.clear();
+  }
+
   async plan(input: SyncPlanInput, ctx: JobContext): Promise<SyncPlan> {
     const { request, site, env } = input;
     const d = (ms: number) => sleep(ms * this.speed, ctx.signal);
     const direction = request.direction;
     const label = hostLabel(env);
+    // Core's transport label (the endpoint of its log lines and of SYNC_STEP_TIMEOUT).
+    const endpoint = endpointLabel(env);
+    const bridgedHost = env.host.type === 'sftp' || env.host.type === 'ftp';
     const seed = `${site.id}:${env.id}:${direction}`;
     const warnings: string[] = [];
+    const scenario = demoSyncScenario(this.env);
 
     const remote = await ctx.step(`Connect to ${env.name}`, async () => {
       await this.sshPreflight?.(env, input.sshIdentity);
       await this.sftpPreflight?.(env);
       await this.ftpPreflight?.(env);
       const bridged = env.host.type === 'sftp' || env.host.type === 'ftp';
+      if (bridged) ctx.info(`Connecting to ${endpoint}`);
       ctx.log('info', bridged ? `connect ${label} (demo)` : `ssh -o BatchMode=yes ${label} (demo)`, { stream: 'system' });
       // Core's FtpTransport warns once per job on a plain FTP host.
       if (env.host.type === 'ftp' && env.host.security === 'plain') ctx.warn(PLAIN_FTP_WARNING);
       await d(350);
+      // Core deletes the bridges an earlier run left on this server at any successful connection (T108 item 6).
+      const key = demoBridgeKey(env);
+      if (key && scenario === 'bridge-leftovers' && !this.cleanedBridges.has(key)) {
+        for (const b of demoLeftoverBridges(env, this.now())) ctx.warn(`Deleted a DB bridge left behind by an earlier run on ${endpoint} (${redactedBridgePath(b.path)})`);
+        this.cleanedBridges.add(key);
+      }
       ctx.log('info', 'WordPress 6.9.1 · PHP 8.2.29 · wp-cli 2.12.0', { stream: 'stdout' });
       return remoteEndpoint(env, demoServerHome(env, this.env[DEMO_SYNC_HOME_ENV]?.trim()) ?? input.remoteUrlHint);
     });
@@ -191,7 +250,8 @@ export class DemoSync implements SyncBackend {
     });
 
     // SFTP / FTP, as core's engine: the DB bridge must reach the public URL's site. Its www alias is the same site
-    // (INFO line); a genuine mismatch blocks a plan with a database step and is a warning for files only.
+    // (INFO line); a genuine mismatch blocks a plan with a database step and, files only (engine v2's
+    // siteMismatchNote, files-worded), a push to a protected environment; any other files-only plan warns.
     const blockers: string[] = [];
     let detectedPublicUrl: SyncPlan['detectedPublicUrl'];
     const siteCheck = bridgeSiteCheckOf(env, remote.url);
@@ -199,7 +259,12 @@ export class DemoSync implements SyncBackend {
       ctx.info(siteCheck.message);
       detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'www-alias' };
     } else if (siteCheck?.relation === 'mismatch') {
-      (request.db ? blockers : warnings).push(siteCheck.message);
+      const note = request.db
+        ? { blocks: true, message: siteCheck.message }
+        : direction === 'push'
+          ? { blocks: isEnvironmentProtected(env), message: siteCheck.filesPushMessage }
+          : { blocks: false, message: siteCheck.filesPullMessage };
+      (note.blocks ? blockers : warnings).push(note.message);
       if (siteCheck.detectedUrl !== undefined) detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'mismatch' };
     }
     // Core's note when the Site URL is not the remote home (only NAVETTE_DEMO_SYNC_HOME makes them differ here).
@@ -210,9 +275,11 @@ export class DemoSync implements SyncBackend {
     let files: FilePlan | undefined;
     if (request.files) {
       const req = request.files;
-      const scenario = demoSyncScenario(this.env);
       files = await ctx.step('Compare files (dry run)', async () => {
+        if (bridgedHost) ctx.info(`Listing files on ${endpoint}`);
         await d(600);
+        // T109: the listing (SFTP/FTP) or rsync's dry run (SSH) hangs past its timeout (files only over SFTP/FTP).
+        if (scenario === 'step-timeout' && (!bridgedHost || !request.db)) throw demoStepTimeout('list', endpoint);
         const paths = normalizeSelectedPaths(req.paths);
         // Core refuses before any write when names on the server would be one file here (T62).
         if (scenario === 'name-collision') throw demoNameCollision(site, label, paths);
@@ -237,6 +304,7 @@ export class DemoSync implements SyncBackend {
           if (c.action !== 'delete') bytesByAction[c.action] += c.bytes;
         }
         const bytes = bytesByAction.add + bytesByAction.update;
+        if (bridgedHost) ctx.info(`Listed ${scanned.toLocaleString('en-US')} entries on ${endpoint}`);
         ctx.info(`${scanned.toLocaleString('en-US')} files compared: ${counts.add} new, ${counts.update} changed, ${counts.delete} to delete`);
         const order = { delete: 0, update: 1, add: 2 } as const;
         const sorted = [...changes].sort((a, b) => order[a.action] - order[b.action] || a.path.localeCompare(b.path));
@@ -260,7 +328,24 @@ export class DemoSync implements SyncBackend {
     if (request.db) {
       const reqDb = request.db;
       db = await ctx.step('Inspect database', async () => {
+        // SFTP/FTP: the plan reads the tables through the temporary DB bridge (core's plan log lines, T108).
+        if (bridgedHost) {
+          ctx.info(`Uploading the DB bridge to ${endpoint}`);
+          await d(250);
+          ctx.info(`DB bridge uploaded (${demoBridgeName(env, 'plan').slice(0, 4)}…, expires ${new Date(this.now() + 900_000).toISOString()})`);
+          ctx.info('Calling the DB bridge: tables');
+        }
         await d(450);
+        if (scenario === 'step-timeout') {
+          // T109: the bridge's answer (SFTP/FTP), or WP-CLI's (SSH), never comes; core removes the bridge on a new connection.
+          if (bridgedHost) {
+            ctx.info('Removing the DB bridge over a new connection');
+            await d(200);
+            ctx.info('DB bridge removed');
+          }
+          throw demoStepTimeout(bridgedHost ? 'call-bridge' : 'probe', endpoint);
+        }
+        if (bridgedHost) ctx.info('DB bridge removed');
         const tables = demoTables(site.id, `${env.id}:${direction}`).map(({ name, bytes }) => ({ name, bytes }));
         const [from, to] = direction === 'pull' ? [remote, local] : [local, remote];
         const pairs = buildSearchReplacePairs(
@@ -357,7 +442,7 @@ export class DemoSync implements SyncBackend {
       const scratch = registry && !isPathInside(registry.dataDir, this.realDataDir) ? registry : undefined;
       const stored = await storeEnvUrl(plan, scratch, ctx, result.warnings);
       if (stored) result.storedEnvUrl = stored;
-      record('succeeded', { backups: result.backups, warnings: result.warnings });
+      record('succeeded', { backups: result.backups, warnings: result.warnings, ...(result.skipped ? { skipped: result.skipped } : {}) });
       return result;
     } catch (err) {
       const e = serializeError(err);
@@ -378,6 +463,12 @@ export class DemoSync implements SyncBackend {
     await ctx.step('Preflight', async () => {
       ctx.log('info', `ssh -o BatchMode=yes ${env.label} 'wp option get home'`, { stream: 'system' });
       await d(500);
+      if (demoSyncScenario(this.env) === 'plan-stale') {
+        // Core's preflight (T109 demo): the server answers with another home since the preview.
+        const home = demoChangedHome(plan.remote.url);
+        ctx.log('info', home, { stream: 'stdout' });
+        throw new NavetteError('SYNC_PLAN_STALE', `Remote home URL changed since the plan (${plan.remote.url} → ${home}): plan again`);
+      }
       ctx.log('info', plan.remote.url, { stream: 'stdout' });
       ctx.info(`${pull ? 'Pulling' : 'Pushing'} ${pull ? 'from' : 'to'} ${env.name} (${env.label})`);
     });
@@ -425,10 +516,13 @@ export class DemoSync implements SyncBackend {
         ctx.info(`Requesting a WP Engine backup point of ${install}`);
         await d(500);
         const id = `${int(r, 10_000_000, 99_999_999)}`;
-        for (const status of ['requested', 'in_progress', 'completed']) {
+        // T109 (engine T111): a backup point that never finishes is the `wpe-backup-point` step's timeout, before anything is written.
+        const statuses = scenario === 'wpe-backup-timeout' ? ['requested', 'in_progress'] : ['requested', 'in_progress', 'completed'];
+        for (const status of statuses) {
           ctx.info(`WP Engine backup point ${id} on ${install}: ${status}`);
           await d(status === 'completed' ? 100 : 1100);
         }
+        if (scenario === 'wpe-backup-timeout') throw syncStepTimeoutError('wpe-backup-point', SYNC_STEP_TIMEOUTS_MS['wpe-backup-point'], install);
         ctx.info(`WP Engine backup point ${id} of ${install} completed`);
         return { kind: 'wpe-backup-point' as const, name: id, description: `WP Engine backup point of ${install} before the push` };
       });
@@ -527,6 +621,8 @@ export class DemoSync implements SyncBackend {
       historyId,
       demo: true,
     };
+    // Core's structured list (T110), from which its "Skipped …" warnings above are built.
+    if (skipped?.skipped.length) result.skipped = skipped.skipped;
     if (plan.files) {
       const counts = { ...plan.files.counts };
       if (skipped?.changed) counts.update = Math.max(0, counts.update - 1);
@@ -588,10 +684,11 @@ export function demoBackupFailed(plan: SyncPlan, listed: readonly FileChange[]):
 }
 
 /**
- * NAVETTE_DEMO_SYNC=skipped: what core's engine reports (skippedWarnings, sync/engine.ts) when files changed after
- * the preview: three changes not in it (fictional files) and the first previewed update, changed since.
+ * NAVETTE_DEMO_SYNC=skipped: what core's engine reports when files changed after the preview: three changes not in
+ * it (fictional files) and the first previewed update, changed since. Its structured list (`skipped`, T110) and the
+ * "Skipped …" warnings built from it (skippedWarnings, sync/engine.ts).
  */
-export function demoSkipped(plan: SyncPlan, listed: readonly FileChange[]): { warnings: string[]; log: string[]; changed?: FileChange } {
+export function demoSkipped(plan: SyncPlan, listed: readonly FileChange[]): { warnings: string[]; log: string[]; skipped: SkippedFileChange[]; changed?: FileChange } {
   const selected = plan.files?.paths ?? [];
   const unplanned = demoPathsIn(
     selected,
@@ -607,7 +704,60 @@ export function demoSkipped(plan: SyncPlan, listed: readonly FileChange[]): { wa
     ...(changed ? [`Skipped 1 previewed change(s) that changed since the preview (preview again to include them): updating ${changed.path}`] : []),
     `Skipped ${unplanned.length} change(s) not in the preview (the files changed since; preview again to include them): ${unplanned.map((p) => `adding ${p}`).join(', ')}`,
   ];
-  return { warnings, log, ...(changed ? { changed } : {}) };
+  const skipped: SkippedFileChange[] = [
+    ...(changed ? [{ path: changed.path, action: 'update' as const, kind: changed.kind, reason: 'changed' as const }] : []),
+    ...unplanned.map((path) => ({ path, action: 'add' as const, kind: 'file' as const, reason: 'unplanned' as const })),
+  ];
+  return { warnings, log, skipped, ...(changed ? { changed } : {}) };
+}
+
+/** Core's transport label of an environment: the endpoint of its log lines and of SYNC_STEP_TIMEOUT (`sftp://user@host/root`…). */
+export function endpointLabel(env: Environment): string {
+  if (env.host.type === 'sftp') return sftpEndpointLabel(env.host);
+  if (env.host.type === 'ftp') return ftpEndpointLabel(env.host);
+  return hostLabel(env);
+}
+
+/** NAVETTE_DEMO_SYNC=step-timeout: core's SYNC_STEP_TIMEOUT of `step` with its default timeout (message and details). */
+export function demoStepTimeout(step: 'list' | 'call-bridge' | 'probe', endpoint: string): NavetteError {
+  return syncStepTimeoutError(step, SYNC_STEP_TIMEOUTS_MS[step], endpoint);
+}
+
+/** `plan-stale`: the home the server answers with at run time, the preview's on its www alias (or without it). */
+export function demoChangedHome(home: string): string {
+  try {
+    const u = new URL(home);
+    u.hostname = u.hostname.startsWith('www.') ? u.hostname.slice(4) : `www.${u.hostname}`;
+    return u.href.replace(/\/+$/, '');
+  } catch {
+    return `${home}-moved`;
+  }
+}
+
+/** The key of an SFTP/FTP server in core's bridge record (host + port + user + root); undefined for SSH hosts. */
+export function demoBridgeKey(env: Environment): string | undefined {
+  const h = env.host;
+  if (h.type === 'sftp') return bridgeEndpointKey({ host: h.host, port: h.port ?? 22, user: h.user, root: h.root });
+  if (h.type === 'ftp') return bridgeEndpointKey({ host: h.host, port: h.port ?? (h.security === 'ftps-implicit' ? 990 : 21), user: h.user, root: h.root });
+  return undefined;
+}
+
+/** A fictional bridge file name (32 hex characters, stable per environment and purpose). */
+export function demoBridgeName(env: Environment, purpose: string): string {
+  const r = rng(`${demoBridgeKey(env) ?? env.id}:${purpose}`);
+  let out = '';
+  while (out.length < 32) out += Math.floor(r() * 16).toString(16);
+  return out;
+}
+
+/** NAVETTE_DEMO_SYNC=bridge-leftovers: two bridges recorded two days and five hours before `now`, oldest first. */
+export function demoLeftoverBridges(env: Environment, now: number): Array<{ path: string; recordedAt: string }> {
+  if (env.host.type !== 'sftp' && env.host.type !== 'ftp') return [];
+  const root = env.host.root.replace(/\/+$/, '');
+  return [
+    { path: `${root}/${demoBridgeName(env, 'leftover-1')}.php`, recordedAt: new Date(now - 2 * 86_400_000).toISOString() },
+    { path: `${root}/${demoBridgeName(env, 'leftover-2')}.php`, recordedAt: new Date(now - 5 * 3_600_000).toISOString() },
+  ];
 }
 
 /** NAVETTE_DEMO_SYNC=listed-empty: a remote uploads folder listed empty, and the local files under it a pull would delete. */

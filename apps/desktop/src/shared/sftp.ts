@@ -219,6 +219,8 @@ export function sftpSecretProblem(
 export interface SftpProblem {
   title: string;
   fix: string;
+  /** The title and fix already say everything core's message does (T109): the message is not shown under them. */
+  replacesMessage?: true;
 }
 
 /** The fields of a connection test that WordPress needs, in display order. */
@@ -343,10 +345,13 @@ export function hostKeyDetailsOf(err: { code?: string | undefined; details?: Rec
  * any other blocker.
  */
 export function homeHostBlockerText(blocker: string): string | undefined {
-  const m = /has its home URL on (\S+), but this environment's public URL is on (\S+?)\.\s/.exec(blocker);
+  // The database's text ("… is on <host>. The DB bridge …"), and since engine v2 a files-only plan's own
+  // ("…: files will be written …" for a push, "…: the files come from …" for a pull).
+  const m = /has its home URL on (\S+), but this environment's public URL is on (\S+?)(?:\.\s|:\s+(files will be written|the files come from)\b)/.exec(blocker);
   if (!m) return undefined;
-  return (
-    `The WordPress in this root belongs to ${m[1]}, not to ${m[2]} (the public URL). Navette won’t touch a database that may be another site’s: ` +
-    'fix the WordPress root or the public URL in the environment’s settings so both point at the same site.'
-  );
+  const site = `The WordPress in this root belongs to ${m[1]}, not to ${m[2]} (the public URL).`;
+  const fix = 'fix the WordPress root or the public URL in the environment’s settings so both point at the same site.';
+  if (m[3] === 'files will be written') return `${site} The files would be written (and deleted, if the plan deletes) in another site’s folder: ${fix}`;
+  if (m[3] === 'the files come from') return `${site} These files may be another site’s: ${fix}`;
+  return `${site} Navette won’t touch a database that may be another site’s: ${fix}`;
 }

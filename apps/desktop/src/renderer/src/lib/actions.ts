@@ -62,9 +62,13 @@ export async function bootstrap(): Promise<void> {
         break;
       case 'sites-changed':
         void refreshSites();
+        // An environment added or edited: its server's record may list DB bridges (T109).
+        if (getState().selectedSiteId) void loadBridgeLeftovers(getState().selectedSiteId!);
         break;
       case 'history-changed':
         void loadHistory(e.siteId);
+        // A sync connected: it removed the bridges an earlier run left, or left one more (T109).
+        void loadBridgeLeftovers(e.siteId);
         break;
       case 'theme-changed':
         setState((s) => ({ themes: { ...s.themes, [e.info.siteId]: e.info } }));
@@ -104,6 +108,12 @@ export async function bootstrap(): Promise<void> {
         runCommand(e.command, e);
         break;
     }
+  });
+
+  // T109: the shown site's leftover DB bridges again when the window comes back (a local file read in main, never a connection).
+  window.addEventListener('focus', () => {
+    const siteId = getState().selectedSiteId;
+    if (siteId) void loadBridgeLeftovers(siteId);
   });
 
   const [info, settings, sites, replay, setup, update] = await Promise.all([
@@ -147,6 +157,7 @@ export function selectSite(id: string): void {
   void loadHistory(id);
   void loadHints(id);
   void loadWpePrimaryDomains(id);
+  void loadBridgeLeftovers(id);
 }
 
 /** Saved job logs (T70: Show Log, the Activity drawer's earlier jobs); best effort. Logs saved meanwhile (events) win. */
@@ -218,12 +229,32 @@ export async function loadWpePrimaryDomains(siteId: string): Promise<void> {
   }
 }
 
+/**
+ * T109: the DB bridges an earlier run left on the site's SFTP/FTP servers (the environment cards' line). Main reads
+ * its local record only (never connects), so this is cheap to ask again after a sync, preview or test, and on focus.
+ */
+export async function loadBridgeLeftovers(siteId: string): Promise<void> {
+  try {
+    const leftovers = await api.environments.bridgeLeftovers(siteId);
+    setState((s) => (sameValue(s.bridgeLeftovers[siteId], leftovers) ? {} : { bridgeLeftovers: { ...s.bridgeLeftovers, [siteId]: leftovers } }));
+  } catch {
+    // best effort: no line
+  }
+}
+
+/** Jobs that connect to an environment's server, and so may remove (or leave) a DB bridge (T109). */
+function connectsToServer(kind: string): boolean {
+  return kind.startsWith('sync.') || kind.startsWith('sftp.') || kind.startsWith('ftp.');
+}
+
 function onJobFinished(jobId: string): void {
   const job = getState().jobs[jobId];
   if (!job || job.status === 'queued' || job.status === 'running') return;
+  const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
+  // Previews, table lists and connection tests included (background jobs).
+  if (siteId && connectsToServer(job.kind)) void loadBridgeLeftovers(siteId);
   if (isBackgroundJob(job)) return;
   const s = getState();
-  const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
   // A deploy (or redeploy) started a GitHub Actions run: Recent Syncs lists it.
   if (job.kind === 'site.deploy' && siteId) void loadDeployRuns(siteId);
   // T78: a finished check is the site's report now (its result; else main's cache, unchanged by a cancel).

@@ -258,6 +258,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'environments.testFtp': z.tuple([IdSchema, FtpDraftSchema, FtpTestOptionsSchema.optional()]),
   'environments.trustFtpCertificate': z.tuple([IdSchema, FtpTrustTargetSchema, FtpTrustOptionsSchema]),
   'environments.saveFtpPassword': z.tuple([FtpPasswordInputSchema]),
+  // T109: the DB bridges an earlier run left on the site's SFTP/FTP servers, from the local record. The site id only.
+  'environments.bridgeLeftovers': id,
   'sites.list': none,
   'sites.get': id,
   'sites.update': z.tuple([IdSchema, SiteUpdateSchema]),

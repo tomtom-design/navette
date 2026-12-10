@@ -8,8 +8,8 @@
  * Built only from the job events main receives, which core has already redacted (every secret given to
  * the job or registered with `addSecret` is masked in log lines, progress messages and errors): never
  * from raw process output. Files are written atomically (core's atomicWriteFile), mode 0600 in a 0700
- * folder; the newest `keep` files (200) are kept, none older than `maxAgeMs` (30 days), checked after
- * every write and at launch. A write that fails is logged, never reported to the job.
+ * folder; the newest `keep` files (200) are kept, of which at most `keepPreviews` (50) previews, none older than
+ * `maxAgeMs` (30 days), checked after every write and at launch. A write that fails is logged, never reported to the job.
  *
  * The renderer names a log by its job id only (`logs.read`, `logs.reveal`, `logs.copy`): the id → file
  * map stays here, read from the headers of the files found.
@@ -20,9 +20,15 @@ import { atomicWriteFile, isNotFound, NavetteError, TERMINAL_JOB_STATUSES } from
 import type { JobEvent, SerializedError } from '@navette/core';
 import { LOG_READ_MAX_BYTES, LOG_READ_MAX_LINES, LOGGED_JOB_KINDS } from '../../shared/job-logs.js';
 import type { JobLogHeader, JobLogLevel, JobLogLine, JobLogStatus, JobLogView } from '../../shared/job-logs.js';
+import { transportErrorDetails } from '../../shared/transport-errors.js';
 import type { NavetteService } from '../../shared/types.js';
 
 export const JOB_LOG_KEEP = 200;
+/**
+ * Saved previews (T109) kept, newest first: previews run often (a changed option builds a new one), so they never
+ * push a pull or push log out of the JOB_LOG_KEEP newest.
+ */
+export const JOB_LOG_KEEP_PREVIEWS = 50;
 export const JOB_LOG_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 /** Lines kept per job while it runs (a longer log keeps its end and says how many lines went). */
 export const JOB_LOG_MAX_LINES = 50_000;
@@ -31,6 +37,8 @@ export const JOB_LOG_COPY_MAX_BYTES = 16 * 1024 * 1024;
 
 /** `20261209-143012-acme-blog-pull-job_0123456789ab.log` */
 export const JOB_LOG_NAME_RE = /^\d{8}-\d{6}-[a-z0-9-]+-[a-z]+-[A-Za-z0-9_-]+\.log$/;
+/** A saved preview's file name (`…-preview-<job id>.log`; core's job ids hold no `-`). */
+const PREVIEW_LOG_RE = new RegExp(`-${LOGGED_JOB_KINDS['sync.plan']!.word}-[A-Za-z0-9_]+\\.log$`);
 const SEPARATOR = '-'.repeat(72);
 const HEAD_BYTES = 32 * 1024;
 /** Leftovers of an interrupted atomic write (`.<name>.<pid>.<hex>.tmp`) older than this go at the next prune. */
@@ -63,6 +71,8 @@ export interface JobLogStoreOptions {
   /** A log was saved (main tells the renderer: Show Log appears). */
   onSaved?: (header: JobLogHeader) => void;
   keep?: number;
+  /** Saved previews kept (default JOB_LOG_KEEP_PREVIEWS), within `keep`. */
+  keepPreviews?: number;
   maxAgeMs?: number;
   maxLinesPerJob?: number;
 }
@@ -89,12 +99,14 @@ export class JobLogStore {
   private dirReady = false;
   private readonly now: () => number;
   private readonly keep: number;
+  private readonly keepPreviews: number;
   private readonly maxAgeMs: number;
   private readonly maxLines: number;
 
   constructor(private readonly opts: JobLogStoreOptions) {
     this.now = opts.now ?? Date.now;
     this.keep = opts.keep ?? JOB_LOG_KEEP;
+    this.keepPreviews = opts.keepPreviews ?? JOB_LOG_KEEP_PREVIEWS;
     this.maxAgeMs = opts.maxAgeMs ?? JOB_LOG_MAX_AGE_MS;
     this.maxLines = opts.maxLinesPerJob ?? JOB_LOG_MAX_LINES;
   }
@@ -170,7 +182,7 @@ export class JobLogStore {
     return entry ? path.join(this.opts.dir, entry.file) : undefined;
   }
 
-  /** Delete logs beyond the newest `keep` and older than `maxAgeMs` (at launch, and after each write). */
+  /** Delete logs beyond the newest `keep` (previews: `keepPreviews`) and older than `maxAgeMs` (at launch, and after each write). */
   prune(): Promise<void> {
     return this.serial(() => this.pruneNow()).catch((err: unknown) => this.warn(`could not prune ${this.opts.dir}: ${messageOf(err)}`));
   }
@@ -267,7 +279,7 @@ export class JobLogStore {
       ...(log.startedAt !== undefined ? { startedAt: log.startedAt } : {}),
       endedAt,
       ...(log.startedAt !== undefined ? { durationMs: Math.max(0, endedAt - log.startedAt) } : {}),
-      ...(error && status !== 'succeeded' ? { error: { ...(error.code ? { code: error.code } : {}), message: oneLine(error.message) } } : {}),
+      ...(error && status !== 'succeeded' ? { error: headerError(error) } : {}),
     };
     const name = `${fileStamp(info.createdAt)}-${fileSlug(siteSlug ?? siteName ?? 'site')}-${word.word}-${jobId}.log`;
     if (!JOB_LOG_NAME_RE.test(name)) throw new Error(`unexpected log file name ${name}`);
@@ -339,7 +351,14 @@ export class JobLogStore {
       logs.push({ name, mtime });
     }
     logs.sort((a, b) => b.mtime - a.mtime || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
-    const gone = logs.filter((l, i) => i >= this.keep || now - l.mtime > this.maxAgeMs);
+    // Newest first: too old, a preview beyond the newest `keepPreviews` (T109), then anything beyond the `keep` kept.
+    let previews = 0;
+    let kept = 0;
+    const gone = logs.filter((l) => {
+      const drop = now - l.mtime > this.maxAgeMs || (PREVIEW_LOG_RE.test(l.name) && ++previews > this.keepPreviews) || kept >= this.keep;
+      if (!drop) kept++;
+      return drop;
+    });
     for (const l of gone) {
       try {
         await unlink(path.join(this.opts.dir, l.name));
@@ -425,6 +444,7 @@ function headerText(h: JobLogHeader, slug: string | undefined): string {
     ['Ended', h.endedAt !== undefined ? isoLocal(h.endedAt) : undefined],
     ['Duration', h.durationMs !== undefined ? seconds(h.durationMs) : undefined],
     ['Error', h.error ? (h.error.code ? `${h.error.code}: ${h.error.message}` : h.error.message) : undefined],
+    ['Details', h.error?.details ? JSON.stringify(h.error.details) : undefined],
   ];
   const lines = ['Navette job log', ...rows.flatMap(([k, v]) => (v === undefined ? [] : [`${`${k}:`.padEnd(13)}${v}`]))];
   return `${lines.join('\n')}\n${SEPARATOR}\n`;
@@ -458,8 +478,25 @@ export function parseHeader(head: string): JobLogHeader | undefined {
     ...(startedAt !== undefined ? { startedAt } : {}),
     ...(endedAt !== undefined ? { endedAt } : {}),
     ...(startedAt !== undefined && endedAt !== undefined ? { durationMs: Math.max(0, endedAt - startedAt) } : {}),
-    ...(err ? { error: code ? { code: code[1]!, message: code[2]! } : { message: err } } : {}),
+    ...(err ? { error: code ? { code: code[1]!, message: code[2]!, ...savedDetails(code[1]!, fields.get('Details')) } : { message: err } } : {}),
   };
+}
+
+/** A failed job's error for its header: code, one-line message, and the details the app words in plain language (T109). */
+function headerError(error: SerializedError): NonNullable<JobLogHeader['error']> {
+  const details = transportErrorDetails(error);
+  return { ...(error.code ? { code: error.code } : {}), message: oneLine(error.message), ...(details ? { details: { ...details } } : {}) };
+}
+
+/** The header's Details row, validated again (a hand-edited or older file: none). */
+function savedDetails(code: string, raw: string | undefined): { details?: Record<string, unknown> } {
+  if (!raw) return {};
+  try {
+    const details = transportErrorDetails({ code, details: JSON.parse(raw) as Record<string, unknown> });
+    return details ? { details: { ...details } } : {};
+  } catch {
+    return {};
+  }
 }
 
 export function parseLine(raw: string): JobLogLine {

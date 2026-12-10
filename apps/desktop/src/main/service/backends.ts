@@ -107,6 +107,11 @@ export interface SyncBackend {
   history(site: Site, limit: number): Promise<SyncHistoryEntry[]>;
   /** Forget a plan that will not run (closes its SSH session). */
   discard?(planId: string): Promise<void>;
+  /**
+   * T109: the DB bridges an earlier run left on this SFTP/FTP environment's server and could not confirm as deleted
+   * (core's pendingBridgeLeftovers, oldest first). Read-only, from the local record in the data dir: never connects.
+   */
+  bridgeLeftovers?(env: Environment): Promise<Array<{ path: string; recordedAt: string }>>;
   /** Close open sessions (app quit). */
   dispose?(): Promise<void>;
 }

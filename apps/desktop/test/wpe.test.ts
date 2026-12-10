@@ -527,6 +527,7 @@ describe('real sync backend: WP Engine client in the session deps', () => {
       shell: new FakeShell(),
       local: { dataDir: fx.localDir, logsDir: false },
       app: { name: 'Navette', version: '0.0.0-test', electron: '', isDev: true, screenshotMode: false },
+      jobLogs: false, // previews are saved logs since T109: none written into the fixture removed after the test
     });
     const tables = (envId: string) => service.sync.tables({ siteId: 'site_acme', envId, direction: 'push' });
 

@@ -114,7 +114,7 @@ describe('job log writer', () => {
   it('saves succeeded and cancelled jobs of the logged kinds only', async () => {
     const h = await harness();
     const ok = await h.run('runtime.start', (ctx) => Promise.resolve(ctx.info('started')), { meta: { siteId: 'site_acme' }, title: 'Start Acme Corp' });
-    await h.run('sync.plan', (ctx) => Promise.resolve(ctx.info('planning')));
+    await h.run('sync.tables', (ctx) => Promise.resolve(ctx.info('listing tables')));
     await h.run('wpe.test', (ctx) => Promise.resolve(ctx.info('testing')));
     const cancelled = h.manager.enqueue(
       'sync.push',
@@ -332,11 +332,17 @@ describe('logs over IPC and the service', () => {
     await t.service.hub.manager.get(job.id)!.done;
     await t.service.dispose(); // waits for the log to be written
 
-    const saved = events.find((e): e is Extract<ServiceEvent, { type: 'job-log-saved' }> => e.type === 'job-log-saved');
+    const saved = events.find((e): e is Extract<ServiceEvent, { type: 'job-log-saved' }> => e.type === 'job-log-saved' && e.log.jobId === job.id);
     expect(saved?.log).toMatchObject({ jobId: job.id, kind: 'sync.pull', site: 'Acme', environment: 'staging', status: 'succeeded', title: 'Pull staging → Local · Acme' });
+    // T109: its preview's log is saved too.
+    const preview = events.find((e): e is Extract<ServiceEvent, { type: 'job-log-saved' }> => e.type === 'job-log-saved' && e.log.kind === 'sync.plan');
+    expect(preview?.log).toMatchObject({ kind: 'sync.plan', operation: 'Preview', site: 'Acme', environment: 'staging', status: 'succeeded', title: 'Preview pull from staging' });
     const dir = path.join(t.fx.dataDir, 'logs', 'jobs');
-    const files = await readdir(dir);
-    expect(files).toEqual([expect.stringMatching(new RegExp(`^\\d{8}-\\d{6}-acme-pull-${job.id}\\.log$`))]);
+    const files = (await readdir(dir)).sort();
+    expect(files).toEqual([
+      expect.stringMatching(new RegExp(`^\\d{8}-\\d{6}-acme-preview-${preview!.log.jobId}\\.log$`)),
+      expect.stringMatching(new RegExp(`^\\d{8}-\\d{6}-acme-pull-${job.id}\\.log$`)),
+    ]);
 
     const history = await t.service.sync.history('site_acme');
     expect(history[0]?.jobId).toBe(job.id); // Recent Syncs' row names its log by job id
@@ -344,12 +350,12 @@ describe('logs over IPC and the service', () => {
     const view = await t.service.logs.read(job.id);
     expect(view!.lines.some((l) => l.text.includes('acmestg@acmestg.ssh.wpengine.net'))).toBe(true);
     expect(view!.lines.some((l) => l.text.startsWith('>f'))).toBe(true);
-    expect(await t.service.logs.list()).toEqual([saved!.log]);
+    expect(await t.service.logs.list()).toEqual([saved!.log, preview!.log]);
     // Nothing the renderer gets names a path.
     expect(JSON.stringify([view, await t.service.logs.list(), saved])).not.toContain(t.fx.dataDir);
 
     await t.service.logs.reveal(job.id);
-    expect(t.shell.calls).toContainEqual(['reveal', path.join(dir, files[0]!)]);
+    expect(t.shell.calls).toContainEqual(['reveal', path.join(dir, files[1]!)]);
     expect(await t.service.logs.copy(job.id)).toEqual({ lines: expect.any(Number) });
     expect(copied[0]).toContain(`Job:         ${job.id}`);
   });

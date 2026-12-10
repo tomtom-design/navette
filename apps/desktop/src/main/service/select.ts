@@ -53,8 +53,13 @@ export function backendFromEnv(env: NodeJS.ProcessEnv = process.env): BackendSel
 
 export interface BackendDeps {
   listSites: () => Promise<Site[]>;
-  /** Navette data dir (sync backups, history, locks). */
+  /** Navette data dir (sync backups, history, locks; the SFTP/FTP transports' pins and bridge records, T109). */
   dataDir: string;
+  /**
+   * T109: let core copy, once, the transport files of `~/.navette` into `dataDir` (TransportOptions.migrateFromHome).
+   * Only a launch a person made on the default data dir (launch-mode.ts migratesTransportFilesFromHome). Default false.
+   */
+  migrateFromHome?: boolean;
   /** Demo delay multiplier (0 = instant). */
   demoSpeed?: number;
   /** Demo launch states by site id (screenshot mode's synthetic sites). Default: a mix seeded from the site list. */
@@ -80,6 +85,8 @@ export function createBackends(
     const runtime = new DdevRuntime({ listSites: deps.listSites });
     // SFTP host keys are pinned in Navette's data dir (never ~/.ssh), for syncs, copies and connection tests alike.
     const knownHostsFile = sftpKnownHostsFile(deps.dataDir);
+    // T109: every transport core builds for the app keeps its files (pins, bridge records, FTP mtimes) in Navette's data dir, like the CLI.
+    const transportData = { dataDir: deps.dataDir, migrateFromHome: deps.migrateFromHome === true };
     return {
       backends: {
         kind: 'real',
@@ -89,12 +96,13 @@ export function createBackends(
           localTarget: (site) => runtime.localTarget(site),
           sftpKnownHostsFile: knownHostsFile,
           ftpTlsPinsFile: ftpTlsPinsFile(deps.dataDir),
+          migrateFromHome: transportData.migrateFromHome,
         }),
         setup: new CoreSetupBackend(runtime),
         // PHP / database / local URL edits: snapshot first; the admin dialog only for non-ddev.site hostnames.
         runtimeEdit: new CoreRuntimeEditBackend(runtime),
         // New site: a folder in the sites folder, DDEV, then wordpress.org or a full pull of an environment.
-        newSite: new CoreNewSiteBackend(runtime, {}, knownHostsFile),
+        newSite: new CoreNewSiteBackend(runtime, {}, knownHostsFile, { ...transportData, ftpTlsPinsFile: ftpTlsPinsFile(deps.dataDir) }),
         // 1Password (`op read`), Keychain (`security`) and the WP Engine API: only when an action needs them.
         wpe: createRealWpeBackend(),
         // Settings > Connections: stats the .pub / agent socket, fingerprints a Navette-owned .pub.
@@ -112,7 +120,13 @@ export function createBackends(
         // Site templates (T76): core's TemplateStore in the data dir; git and the template's commands only when the user asks.
         templates: new CoreTemplateBackend(runtime, deps.dataDir),
         // Updates report (T78): read-only WP-CLI locally (never starts a site) and over SSH with the sync path's identity and pins.
-        updates: new CoreUpdatesBackend({ dataDir: deps.dataDir, runtime, sftpKnownHostsFile: knownHostsFile, ftpTlsPinsFile: ftpTlsPinsFile(deps.dataDir) }),
+        updates: new CoreUpdatesBackend({
+          dataDir: deps.dataDir,
+          runtime,
+          sftpKnownHostsFile: knownHostsFile,
+          ftpTlsPinsFile: ftpTlsPinsFile(deps.dataDir),
+          migrateFromHome: transportData.migrateFromHome,
+        }),
       },
     };
   }
@@ -135,18 +149,19 @@ export function createBackends(
   const templates = new DemoTemplates(speed);
   // Fictional plugins and themes, a cached report from the day before; never WP-CLI nor a connection.
   const updates = new DemoUpdates({ runtime, setupState: (site) => setup.state(site), ...speed });
+  // Previews need the local site running, as with the real engine.
+  const sync = new DemoSync({
+    ...speed,
+    localStatus: (site) => runtime.status(site),
+    sshPreflight: (env, settings) => sshIdentity.preflight(env, settings),
+    sftpPreflight: (env) => sftp.preflight(env),
+    ftpPreflight: (env) => ftp.preflight(env),
+  });
   return {
     backends: {
       kind: 'demo',
       runtime,
-      // Previews need the local site running, as with the real engine.
-      sync: new DemoSync({
-        ...speed,
-        localStatus: (site) => runtime.status(site),
-        sshPreflight: (env, settings) => sshIdentity.preflight(env, settings),
-        sftpPreflight: (env) => sftp.preflight(env),
-        ftpPreflight: (env) => ftp.preflight(env),
-      }),
+      sync,
       // Setup states and the adopt job are simulated in memory (nothing copied, registry untouched).
       setup,
       // Plans with core's rules, simulated jobs; results live in memory (no disk, DDEV, /etc/hosts or registry).
@@ -174,6 +189,8 @@ export function createBackends(
       deleteSite.reset();
       templates.reset();
       updates.reset();
+      // T109: the simulated leftover DB bridges are back (NAVETTE_DEMO_SYNC=bridge-leftovers).
+      sync.reset();
       return newSite.reset();
     },
   };

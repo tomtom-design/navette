@@ -17,7 +17,18 @@ import type { JobLogHeader } from '../../../shared/job-logs';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import type { UpdateState, UpdateStatus } from '../../../shared/updates';
 import { compareVersions, normalizeReleaseNotes } from '../../../shared/release-notes';
-import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadSiteIcon, loadSiteUpdates, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
+import {
+  clearWpeSuggestions,
+  loadBridgeLeftovers,
+  loadDeployRuns,
+  loadHints,
+  loadHistory,
+  loadSiteIcon,
+  loadSiteUpdates,
+  loadWpePrimaryDomains,
+  refreshSites,
+  selectSite,
+} from './actions';
 import { api } from './api';
 import { bundledReleaseNotes } from './changelog';
 import { setPathAliases } from './format';
@@ -123,7 +134,7 @@ async function ensureStopped(site: Site): Promise<boolean> {
 async function show(site: Site | undefined): Promise<void> {
   if (!site) return;
   selectSite(site.id);
-  await Promise.all([loadHistory(site.id), loadHints(site.id), loadWpePrimaryDomains(site.id), loadSiteIcon(site.id)]);
+  await Promise.all([loadHistory(site.id), loadHints(site.id), loadWpePrimaryDomains(site.id), loadSiteIcon(site.id), loadBridgeLeftovers(site.id)]);
   // The theme card loads on its own: wait until it has an answer. The header's site icon (T58), if any, is drawn.
   await waitFor(() => !!document.querySelector('[data-theme-card]:not([data-theme-card="loading"])'), 4000);
   await waitFor(() => getState().siteIcons[site.id] === null || iconsDrawn('main [data-site-icon] img', 1), 2000);
@@ -1165,6 +1176,44 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await show(site);
     await openFresh({ kind: 'job-log', jobId: latestLog('site.runtime', site, 'failed')!.jobId });
     return waitFor(() => !!document.querySelector('[data-job-log="ready"]') && !!document.querySelector('[role="dialog"] [role="alert"]'));
+  },
+  async 'sync-step-timeout'() {
+    reset();
+    // Main sets NAVETTE_DEMO_SYNC=step-timeout: Studio Pivot's SFTP server takes the DB bridge but it never answers.
+    const site = shotSite('sftp');
+    const env = site?.environments.find((e) => e.host.type === 'sftp');
+    if (!site || !env) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id, autoPreview: true });
+    const until = '[role="dialog"] [data-sync-problem="SYNC_STEP_TIMEOUT"]';
+    if (!(await waitFor(() => !!document.querySelector(until), 10_000))) return false;
+    document.querySelector(until)?.scrollIntoView({ block: 'end' });
+    await wait(450); // smooth scroll to the box
+    return true;
+  },
+  async 'job-log-preview'() {
+    // The sync-step-timeout scene's failed preview, saved (T109); run alone, that scene runs first.
+    const site = shotSite('sftp');
+    if (!site) return false;
+    if (!latestLog('sync.plan', site, 'failed') && !(await scenes['sync-step-timeout']())) return false;
+    if (!(await waitFor(() => !!latestLog('sync.plan', site, 'failed'), 4000))) return false;
+    reset();
+    await show(site);
+    await openFresh({ kind: 'job-log', jobId: latestLog('sync.plan', site, 'failed')!.jobId });
+    return waitFor(() => !!document.querySelector('[data-job-log="ready"]') && !!document.querySelector('[role="dialog"] [role="alert"]'));
+  },
+  'env-ftp-data-unreachable'() {
+    // Main sets NAVETTE_DEMO_FTP=data-unreachable: the login works, the passive data ports never answer.
+    return ftpEnvScene(() => (clickButton('Test Connection') ? '[data-ftp-test="error"]' : undefined));
+  },
+  async 'env-bridge-leftovers'() {
+    reset();
+    // Main sets NAVETTE_DEMO_SYNC=bridge-leftovers: core's record lists two DB bridges on Studio Pivot's servers.
+    const site = shotSite('sftp');
+    if (!site) return false;
+    await show(site);
+    return waitFor(() => !!document.querySelector('main [data-bridge-leftovers]'));
   },
 };
 

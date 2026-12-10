@@ -1,8 +1,9 @@
-import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, GitBranch, Lock, MoreHorizontal, Rocket, Server, ShieldOff } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpFromLine, ExternalLink, FileWarning, GitBranch, Lock, MoreHorizontal, Rocket, Server, ShieldOff } from 'lucide-react';
 import { useState } from 'react';
 import { deployNoun } from '../../../shared/deploy';
 import { ftpDefaultPort, ftpHostOf, ftpSecurityLabel } from '../../../shared/ftp';
 import { isInferredSiteUrl, siteUrlOf, siteUrlSourceNote } from '../../../shared/site-url';
+import { bridgeLeftoversLine } from '../../../shared/sync-view';
 import type { Environment, EnvironmentHints, Site, SyncHistoryItem } from '../../../shared/types';
 import { openDeploy, openSync, siteLinkHandlers } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
@@ -80,6 +81,8 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
   const urlInferred = isInferredSiteUrl(url.source);
   const detail = hostDetail(env);
   const plainFtp = isPlainFtp(env);
+  // T109: DB bridges an earlier run could not confirm as deleted on this server (core removes them at the next connection).
+  const leftovers = useStore((s) => s.bridgeLeftovers[site.id]?.[env.id]);
 
   return (
     <div
@@ -119,6 +122,17 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
             </>
           )}
         </div>
+        {leftovers && (
+          <div
+            className="mt-1 flex items-start gap-1.5 text-[12px] leading-snug text-orange"
+            title={`Navette couldn’t confirm that these were deleted:\n${leftovers.paths.join('\n')}${leftovers.count > leftovers.paths.length ? '\n…' : ''}`}
+            data-bridge-leftovers={leftovers.count}
+          >
+            <FileWarning className="mt-px size-3.5 shrink-0" strokeWidth={1.8} />
+            {/* The whole sentence (it wraps on a narrow card): what is left, and that nothing needs doing. */}
+            <span className="min-w-0">{bridgeLeftoversLine(leftovers.count)}</span>
+          </div>
+        )}
         {url.url && !needsInstall && (
           <button
             {...siteLinkHandlers(() => (url.url ? { kind: 'url', siteId: site.id, url: url.url } : undefined))}

@@ -130,9 +130,10 @@ test('a demo pull’s saved log: Show Log in Recent Syncs, search, Copy and Reve
     .poll(async () => (await bridge<Array<{ id: string; status: string }>>(page, 'jobs.list', [])).find((j) => j.id === job.id)?.status, { timeout: 30_000 })
     .toBe('succeeded');
 
-  // Saved as <YYYYMMDD-HHMMSS>-atelier-nord-pull-<job id>.log, mode 0600 in a 0700 folder.
-  await expect.poll(logFiles).toEqual([expect.stringMatching(new RegExp(`^\\d{8}-\\d{6}-atelier-nord-pull-${job.id}\\.log$`))]);
-  const [file] = await logFiles();
+  // Saved as <YYYYMMDD-HHMMSS>-atelier-nord-pull-<job id>.log, mode 0600 in a 0700 folder; its preview too (T109).
+  const pullLog = new RegExp(`^\\d{8}-\\d{6}-atelier-nord-pull-${job.id}\\.log$`);
+  await expect.poll(async () => (await logFiles()).sort()).toEqual([expect.stringMatching(/^\d{8}-\d{6}-atelier-nord-preview-job_\w+\.log$/), expect.stringMatching(pullLog)]);
+  const file = (await logFiles()).find((f) => pullLog.test(f));
   expect((await stat(path.join(scratch!.dataDir, 'logs', 'jobs', file!))).mode & 0o777).toBe(0o600);
   expect((await stat(path.join(scratch!.dataDir, 'logs', 'jobs'))).mode & 0o777).toBe(0o700);
 
@@ -225,6 +226,8 @@ test('after a relaunch: the pull is under Earlier in Activity, its log opens; a 
   const activity = page.getByRole('region', { name: 'Activity' });
   const earlier = activity.getByRole('group', { name: 'Earlier' });
   await expect(earlier.getByRole('button', { name: startsWith(pull!.title) })).toBeVisible();
+  // Its preview's log is saved but, having succeeded, not listed (a failed one would be: T109).
+  await expect(earlier.getByRole('button')).toHaveCount(1);
   await earlier.getByRole('button').first().click();
   await expect(activity.getByText(/^Finished · /)).toBeVisible();
   await expect(activity.getByText(/Finished$/).last()).toBeVisible(); // its saved lines, in the drawer

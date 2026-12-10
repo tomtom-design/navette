@@ -60,6 +60,7 @@ import { DELETE_SITE_JOB_KIND, deleteNameConfirmed, deleteSteps } from '../../sh
 import type { DeletePlanMode, DeleteSitePlanView, RemoveReason } from '../../shared/delete-site.js';
 import type {
   AppInfo,
+  BridgeLeftoversView,
   ImportApplyResult,
   MenuCommand,
   NavetteService,
@@ -78,8 +79,8 @@ import { checkTrashFolder } from './delete-guard.js';
 import { deleteSiteFlow, folderGuardInput, removeFromNavetteFlow } from './delete-site.js';
 import type { FolderContext } from './delete-site.js';
 import type { ChooseFile } from './connections.js';
-import { isSyncResult } from '../../shared/sync-view.js';
-import { skippedChanges } from '../../shared/sync-safety.js';
+import { bridgeLeftoversView, isSyncResult } from '../../shared/sync-view.js';
+import { syncSkippedGroups } from '../../shared/sync-safety.js';
 import { activeSiteJobs, runtimeToggle } from '../../shared/site-jobs.js';
 import type { RuntimeToggle } from '../../shared/site-jobs.js';
 import { Emitter } from './emitter.js';
@@ -290,9 +291,12 @@ function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
   };
 }
 
-/** A pull or push's changes skipped because they were not what the preview showed (T81: core's "Skipped …" warnings). */
+/**
+ * A pull or push's changes skipped because they were not what the preview showed (T81): core's structured list
+ * (T110), else the "Skipped …" warnings of an entry written before it.
+ */
 function skippedOf(h: SyncHistoryEntry): Pick<SyncHistoryItem, 'skipped'> {
-  const skipped = skippedChanges(h.warnings);
+  const skipped = syncSkippedGroups(h);
   return skipped.length ? { skipped } : {};
 }
 
@@ -1236,6 +1240,20 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         return ftp.trust(await requireSite(siteId), target);
       },
       saveFtpPassword: (input) => ftp.savePassword(input),
+      // T109: a local file read per SFTP/FTP environment (never a connection); best effort per environment.
+      bridgeLeftovers: async (siteId) => {
+        const site = await requireSite(siteId);
+        const out: Record<string, BridgeLeftoversView> = {};
+        if (!sync.bridgeLeftovers) return out;
+        const bridged = site.environments.filter((e) => e.host.type === 'sftp' || e.host.type === 'ftp');
+        await Promise.all(
+          bridged.map(async (env) => {
+            const view = bridgeLeftoversView(await sync.bridgeLeftovers!(env).catch(() => []));
+            if (view) out[env.id] = view;
+          }),
+        );
+        return out;
+      },
     },
 
     sites: {

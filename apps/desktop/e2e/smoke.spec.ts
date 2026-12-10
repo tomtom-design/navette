@@ -775,6 +775,118 @@ test('sync preview: names this Mac would merge refuse it, each group listed in m
   await resetUi(page);
 });
 
+test('transport follow-ups: leftover DB bridges on the card until a preview connects; a step timeout in plain words, its preview log in Activity (demo, T109)', async ({ page, navette }) => {
+  await openSite(page);
+  const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
+  const HOST = 'files.ateliernord-t109.example';
+  type StoredEnv = { id: string; host: { host?: string } };
+  const storedEnv = async () =>
+    (await bridge<Array<{ id: string; environments: StoredEnv[] }>>(page, 'sites.list', [])).find((s) => s.id === siteId)?.environments.find((e) => e.host.host === HOST);
+  const demoSync = (mode: string | undefined) =>
+    navette.app.evaluate((_electron, m) => {
+      if (m === undefined) delete process.env.NAVETTE_DEMO_SYNC;
+      else process.env.NAVETTE_DEMO_SYNC = m;
+    }, mode);
+  const host = { type: 'sftp', host: HOST, user: 'ateliernord', root: '/var/www/ateliernord', secretRef: 'op://Private/Atelier Nord SFTP/password', publicUrl: 'https://dev.ateliernord.example' };
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  try {
+    // Core's record lists two bridges on that server (demo switch, read by main on each call): the card says so.
+    await demoSync('bridge-leftovers');
+    await bridge(page, 'sites.update', [siteId, { addEnvironments: [{ name: 'development', host }] }]);
+    expect((await storedEnv())?.id).toBeTruthy();
+    await openSite(page);
+    const line = main(page).locator('[data-bridge-leftovers]');
+    await expect(line).toHaveText('2 leftover DB bridges on the server: removed at the next connection');
+    await expect(line).toHaveAttribute('title', /^Navette couldn’t confirm that these were deleted:\n\/var\/www\/ateliernord\/[0-9a-f]{4}….php\n/);
+
+    // A preview connects: core deletes them, the line goes.
+    await ensureRuntime(page, 'running');
+    await toolbar(page, 'Pull').click();
+    await sheet.getByRole('button', { name: /^Development/ }).click();
+    await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+    await expect(line).toHaveCount(0);
+    await sheet.getByRole('button', { name: 'Close' }).first().click();
+    await expect(sheet).toBeHidden();
+
+    // The DB bridge never answers: the step in plain words and the server, core's message not repeated.
+    await demoSync('step-timeout');
+    await toolbar(page, 'Pull').click();
+    await sheet.getByRole('button', { name: /^Development/ }).click();
+    await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+    const problem = sheet.locator('[data-sync-problem="SYNC_STEP_TIMEOUT"]');
+    await expect(problem).toContainText(`Timed out after 60 s while waiting for the database bridge to answer (sftp://ateliernord@${HOST}/var/www/ateliernord)`);
+    await expect(problem).toContainText('PHP on the server took too long to answer.');
+    await expect(problem.getByText(/calling the DB bridge on/)).toHaveCount(0);
+    await sheet.getByRole('button', { name: 'Close' }).first().click();
+    await expect(sheet).toBeHidden();
+
+    // The failed preview is in Activity, its saved log one click away (T70 + T109).
+    await sidebar(page).getByRole('button', { name: 'Activity (⌘J)' }).click();
+    const activity = page.getByRole('region', { name: 'Activity' });
+    await activity.getByRole('button', { name: /^Preview pull from development/i }).first().click();
+    await activity.getByRole('button', { name: 'Show Log', exact: true }).click();
+    const viewer = page.getByRole('dialog', { name: 'Job Log' });
+    await expect(viewer.locator('[data-job-log="ready"]')).toBeAttached();
+    await expect(viewer.getByText('Uploading the DB bridge to', { exact: false }).first()).toBeVisible();
+    await expect(viewer.getByRole('alert')).toContainText('Timed out after 60 s while waiting for the database bridge to answer');
+    await viewer.getByRole('button', { name: 'Done' }).click();
+    await expect(viewer).toBeHidden();
+    await resetUi(page);
+
+    // Running a preview core finds stale (SYNC_PLAN_STALE: the public URL changed since the plan): nothing ran, a
+    // new preview is built and says why, like an expired one. Execute answered in main (webContents.ipc wins).
+    await demoSync(undefined);
+    await toolbar(page, 'Pull').click();
+    await sheet.getByRole('button', { name: /^Development/ }).click();
+    await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+    const firstPlan = await sheet.locator('[data-plan-ready]').getAttribute('data-plan-ready');
+    await navette.app.evaluate(({ BrowserWindow }) => {
+      const calls: string[] = [];
+      (globalThis as { __e2eExecuteCalls?: string[] }).__e2eExecuteCalls = calls;
+      BrowserWindow.getAllWindows()[0]!.webContents.ipc.handle('navette:sync.execute', (_event, planId: unknown) => {
+        calls.push(String(planId));
+        const message = 'The public URL of development changed since the plan: it is no longer the site of https://dev.ateliernord.example: plan again';
+        return { ok: false, error: { name: 'NavetteError', code: 'SYNC_PLAN_STALE', message } };
+      });
+    });
+    await sheet.getByRole('button', { name: 'Pull from Development' }).click();
+    const note = sheet.locator('[data-plan-stale]');
+    await expect(note).toHaveText(
+      'That preview was out of date (The public URL of development changed since the plan: it is no longer the site of https://dev.ateliernord.example), so nothing ran. Navette built a new one: check it before you run it.',
+    );
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+    expect(await sheet.locator('[data-plan-ready]').getAttribute('data-plan-ready')).not.toBe(firstPlan);
+    expect(await navette.app.evaluate(() => (globalThis as { __e2eExecuteCalls?: string[] }).__e2eExecuteCalls ?? [])).toEqual([firstPlan]);
+    await expect(sheet.getByRole('button', { name: 'Pull from Development' })).toBeEnabled();
+    await expect(sheet.getByRole('alert').filter({ hasText: 'SYNC_PLAN_STALE' })).toHaveCount(0);
+    await navette.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.webContents.ipc.removeHandler('navette:sync.execute'));
+
+    // Core finds it stale once the run started (its preflight: the server's home changed): the failed job in
+    // Activity says so in plain words and offers a new preview, which opens the sheet on it.
+    await demoSync('plan-stale');
+    await sheet.getByRole('button', { name: 'Pull from Development' }).click();
+    await expect(sheet).toBeHidden();
+    const stale = activity.locator('[data-job-problem="SYNC_PLAN_STALE"]');
+    await expect(stale).toContainText('This preview is out of date');
+    await expect(activity).toContainText(/Remote home URL changed since the plan \(https:\/\/dev\.ateliernord\.example → https:\/\/www\.dev\.ateliernord\.example\): plan again/);
+    await demoSync(undefined);
+    await stale.getByRole('button', { name: 'Preview Again' }).click();
+    await expect(activity).toBeHidden();
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+    await expect(sheet.getByRole('button', { name: 'Pull from Development' })).toBeEnabled();
+  } finally {
+    await navette.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.webContents.ipc.removeHandler('navette:sync.execute'));
+    await demoSync(undefined);
+  }
+  // Leave the shared app state as found.
+  await resetUi(page);
+  const envId = (await storedEnv())?.id;
+  if (envId) await bridge(page, 'sites.update', [siteId, { removeEnvironments: [envId] }]);
+  expect(await storedEnv()).toBeUndefined();
+});
+
 test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {
   await sidebar(page).getByRole('button', { name: 'New Site… (⌘N)' }).click();
   const sheet = page.getByRole('dialog', { name: 'New Site' });

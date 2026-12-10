@@ -151,6 +151,14 @@ export const SCREENSHOT_SCENES = [
   'site-updates',
   'site-updates-unavailable',
   'updates-overview',
+  // Transport follow-ups (T109, engine T108/T111): Studio Pivot's pull preview stopped by a step's own timeout (the DB
+  // bridge never answered: the step in plain words and the server), its saved preview log (Activity › Show Log), an
+  // FTPS host whose transfer ports a firewall blocks (Test Connection), and the SFTP environment card's line for DB
+  // bridges an earlier run left on the server.
+  'sync-step-timeout',
+  'job-log-preview',
+  'env-ftp-data-unreachable',
+  'env-bridge-leftovers',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

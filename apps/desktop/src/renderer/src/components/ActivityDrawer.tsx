@@ -2,12 +2,13 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, Ban, Check, CircleDashed, Copy, FileText, Inbox, Loader2, MinusCircle, X, XCircle } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { certificateDetailsOf } from '../../../shared/ftp';
+import { isListedSavedLog } from '../../../shared/job-logs';
 import type { JobLogHeader } from '../../../shared/job-logs';
 import { OP_ACCOUNT_REQUIRED, opAccountsOf } from '../../../shared/op-ref';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { runtimeProblem } from '../../../shared/runtime-problem';
-import { isNothingToDo, isSyncResult, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
-import { skippedChanges } from '../../../shared/sync-safety';
+import { isNothingToDo, isPlanOutOfDate, isSyncResult, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
+import { syncSkippedGroups } from '../../../shared/sync-safety';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
 import { openJobLog } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
@@ -45,7 +46,8 @@ export function ActivityDrawer() {
       filter === 'active'
         ? []
         : Object.values(savedLogs)
-            .filter((h) => !jobsMap[h.jobId])
+            // T109: an earlier launch's previews only when they failed, like their live jobs.
+            .filter((h) => !jobsMap[h.jobId] && isListedSavedLog(h))
             .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))
             .slice(0, EARLIER_MAX),
     [savedLogs, jobsMap, filter],
@@ -315,12 +317,14 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   // A sync with nothing to do (T93) reads as a neutral outcome: "Nothing to push: staging already matches".
   const problem =
     job.status === 'failed'
-      ? (syncProblem(job.error?.code, env?.host.type, { direction: syncDirectionOf(job.kind), envName: env?.name, details: job.error?.details }) ??
+      ? (syncProblem(job.error?.code, env?.host.type, { direction: syncDirectionOf(job.kind), envName: env?.name, details: job.error?.details, message: job.error?.message }) ??
         runtimeProblem(job.error?.code))
       : undefined;
   const nothingToDo = isNothingToDo(job);
-  // A finished pull or push that left changes out because they were not what the preview showed (T81).
-  const skipped = useMemo(() => (job.status === 'succeeded' && job.kind.startsWith('sync.') && isSyncResult(job.result) ? skippedChanges(job.result.warnings) : []), [job]);
+  /** A sync refused as out of date (SYNC_PLAN_STALE, T109): its direction, for "Preview Again". */
+  const previewAgainDirection = job.status === 'failed' && isPlanOutOfDate(job.error?.code) ? syncDirectionOf(job.kind) : undefined;
+  // A finished pull or push that left changes out because they were not what the preview showed (T81; core's structured list since T110).
+  const skipped = useMemo(() => (job.status === 'succeeded' && job.kind.startsWith('sync.') && isSyncResult(job.result) ? syncSkippedGroups(job.result) : []), [job]);
 
   return (
     <>
@@ -367,6 +371,21 @@ function JobDetail({ job }: { job: JobSnapshot }) {
         problem && (
           <ProblemBox className="mx-4 mb-2 shrink-0" problem={problem} data-job-problem={job.error?.code ?? ''}>
             {hasProblemDetails(problem) && <SyncProblemDetails problem={problem} />}
+            {/* Out of date (SYNC_PLAN_STALE, T109): a new preview of the same direction and environment, like the sync sheet. */}
+            {previewAgainDirection && siteId && envId && (
+              <Button
+                size="sm"
+                className="mt-2"
+                onClick={() =>
+                  setState((s) => ({
+                    activity: { ...s.activity, open: false },
+                    sheet: { kind: 'sync', siteId, envId, direction: previewAgainDirection, autoPreview: true },
+                  }))
+                }
+              >
+                Preview Again
+              </Button>
+            )}
           </ProblemBox>
         )
       )}

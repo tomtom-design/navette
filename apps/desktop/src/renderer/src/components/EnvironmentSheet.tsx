@@ -8,7 +8,7 @@ import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPor
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
 import { connectionSecretOf, OP_ACCOUNT_REQUIRED, opAccountsOf, withOpAccount } from '../../../shared/op-ref';
 import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
-import type { SftpDraft, SftpSecretMode } from '../../../shared/sftp';
+import type { SftpDraft, SftpProblem, SftpSecretMode } from '../../../shared/sftp';
 import { siteUrlPatch, siteUrlPrefill } from '../../../shared/site-url';
 import { sshIdentityOf, withSshIdentity } from '../../../shared/ssh-identity';
 import type { EnvSshIdentity, SshIdentityMode } from '../../../shared/ssh-identity';
@@ -298,7 +298,8 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
         setFtpOutcome({ kind: 'certificate', code, details });
         return;
       }
-      setFtpOutcome(failedTest(err, ftpProblem(code, typed ? undefined : secretMode)));
+      // FTP_DATA_UNREACHABLE (T109): its details name the security; the form's choice otherwise.
+      setFtpOutcome(failedTest(err, ftpProblem(code, typed ? undefined : secretMode, { details: err instanceof ApiError ? err.details : undefined, security })));
     }
   };
 
@@ -855,14 +856,15 @@ function CodeDeploySection({
  * A failed SFTP or FTP test: several 1Password accounts signed in (the accounts to choose from, when core
  * listed them), or the problem in plain words with what the test used as the password.
  */
-function failedTest(err: unknown, problem: { title: string; fix: string } | undefined): SecretTestOutcome {
+function failedTest(err: unknown, problem: SftpProblem | undefined): SecretTestOutcome {
   const e = err instanceof ApiError ? err : undefined;
   if (e?.code === OP_ACCOUNT_REQUIRED) return { kind: 'op-account', accounts: opAccountsOf(e), detail: errorMessage(err) };
   const secret = connectionSecretOf(e?.details?.secret);
   return {
     kind: 'error',
     problem: problem ?? { title: 'The connection test failed', fix: 'Check the fields, then test again.' },
-    detail: errorMessage(err),
+    // FTP_DATA_UNREACHABLE (T109): its plain words already say what core's message says.
+    ...(problem?.replacesMessage ? {} : { detail: errorMessage(err) }),
     ...(secret ? { secret } : {}),
   };
 }

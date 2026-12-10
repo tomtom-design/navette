@@ -160,14 +160,41 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 190 PNGs = 95 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 198 PNGs = 99 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 
 The run ends with `[screenshots] N/M scenes ready` and exits 1 when a scene did not report ready (listed in that line and logged as "did not report ready"; it is still captured as it was). Narrow a run with `NAVETTE_SCREENSHOT_ONLY=runtime-,site` (scene-name prefixes) and `NAVETTE_SCREENSHOT_THEMES=light`.
 Guard: `e2e/screenshots.spec.ts` (in `pnpm --filter desktop e2e`) runs the light pass on an empty and on an e2e-seeded scratch dir at once (about 90 s, invisible) and fails unless every scene is ready. A new scene stages its own site and state (pick a `SHOT_SITES` role or add one) and returns true only once that state is on screen.
 
+## Demo switches (error paths without a server)
+
+The demo engines read these from main's `process.env` on each call, so a test flips them with
+`navette.app.evaluate(() => { process.env.NAVETTE_DEMO_SYNC = 'step-timeout'; })` and deletes them in a `finally`
+(screenshot scenes set theirs in `SCENE_ENV`, `src/main/screenshots.ts`). Each engine's header comment lists its values.
+
+- `NAVETTE_DEMO_SYNC`: `name-collision`, `backup-failed`, `skipped` (core's structured `skipped` list and its warnings),
+  `listed-empty`; T109: `step-timeout` (SYNC_STEP_TIMEOUT: the DB bridge never answers on SFTP/FTP with a database step,
+  the listing otherwise, the WordPress probe over SSH), `wpe-backup-timeout` (a push to WP Engine stops at its backup
+  point) and `bridge-leftovers` (two DB bridges recorded on each SFTP/FTP server: the environment card's orange
+  "2 leftover DB bridges on the server: removed at the next connection" line, `[data-bridge-leftovers]`, until a
+  preview connects there; `sync.reset()` with the demo reset brings them back), `plan-stale` (the run's preflight finds
+  the server's home changed: SYNC_PLAN_STALE, Activity's "Preview Again" reopens the sheet on a new preview; a run
+  main refuses as expired, PLAN_EXPIRED, rebuilds the preview in the sheet with a `[data-plan-stale]` note).
+- `NAVETTE_DEMO_FTP`: `self-signed`, `cert-changed`, …; T109: `data-unreachable` (FTP_DATA_UNREACHABLE after the
+  login, Test Connection and previews; also any host containing "firewalled").
+- `NAVETTE_DEMO_SFTP`, `NAVETTE_DEMO_OP`, `NAVETTE_DEMO_SSH_IDENTITY`, `NAVETTE_DEMO_DEPLOY`, `NAVETTE_DEMO_ADMIN_LOGIN`,
+  `NAVETTE_DEMO_SYNC_HOME`: see `src/main/service/demo/*.ts`.
+
+Previews are saved job logs too (T109, kind `sync.plan`, file `…-<slug>-preview-<job id>.log`, the newest 50 kept
+apart from the 200): a failed one is in Activity with Show Log, a succeeded one is saved but not listed under Earlier.
+
 ## Gotchas
+
+- **Agent launches never copy `~/.navette`.** Core's transports keep their files (pins, DB bridge records, FTP times)
+  in the data dir; only a launch Simon makes on the default data dir migrates his `~/.navette` files once
+  (`migratesTransportFilesFromHome`, `src/main/launch-mode.ts`): background, e2e and screenshot launches, and any
+  launch with `NAVETTE_DATA_DIR` set, never do.
 
 - **Rebuild after changes.** The driver and e2e run `dist/`, not the sources: `pnpm --filter desktop build`.
 - **Native menu shortcuts don't fire from `press`:** ⌘K, ⌘J and ⌘, belong to the app menu. Click the buttons instead ("Activity (⌘J)", "Settings (⌘,)").

@@ -9,6 +9,7 @@ import type { FtpHost, FtpSecurity, FtpTlsUntrustedReason, Host } from '@navette
 import type { ConnectionSecret } from './op-ref.js';
 import { isKeychainPart, remoteCommonProblem, sftpHostProblem } from './sftp.js';
 import type { SftpHostFields, SftpProblem, SftpSecretMode } from './sftp.js';
+import { FTP_DATA_UNREACHABLE, ftpDataUnreachableDetailsOf, ftpDataUnreachableProblem } from './transport-errors.js';
 
 export type { FtpHost, FtpSecurity };
 
@@ -230,12 +231,23 @@ export function certName(dn: string | undefined): string | undefined {
 // Errors as plain sentences
 // ---------------------------------------------------------------------------
 
+/** What else an FTP error's words may depend on. */
+export interface FtpProblemExtra {
+  /** The error's details (FTP_DATA_UNREACHABLE: `security`). */
+  details?: Record<string, unknown> | undefined;
+  /** The security of the environment or the form, when the error's details do not say (FTP_DATA_UNREACHABLE). */
+  security?: FtpSecurity | undefined;
+}
+
 /**
  * Title and fix for an FTP_* / BRIDGE_* / SECRET_* code (undefined for any other code). `source`: where
  * the password lives, when known (tailors the "not found" fix).
  */
-export function ftpProblem(code: string | undefined, source?: SftpSecretMode): SftpProblem | undefined {
+export function ftpProblem(code: string | undefined, source?: SftpSecretMode, extra: FtpProblemExtra = {}): SftpProblem | undefined {
   switch (code) {
+    case FTP_DATA_UNREACHABLE:
+      // T109: the login worked, the passive data ports did not answer (plain FTP: no "encrypted").
+      return ftpDataUnreachableProblem(ftpDataUnreachableDetailsOf({ code, details: extra.details })?.security ?? extra.security);
     case 'FTP_AUTH_FAILED':
       return { title: 'The FTP server refused the login', fix: 'Check the user and the password, then test again.' };
     case 'FTP_CONNECT_FAILED':

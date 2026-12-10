@@ -1,5 +1,5 @@
 /*
- * Saved job logs (T70): main writes every finished sync, deploy, setup, new-site, template, runtime and updates (T78) job to
+ * Saved job logs (T70): main writes every finished sync, preview, deploy, setup, new-site, template, runtime and updates (T78) job to
  * `<dataDir>/logs/jobs/*.log` from its already-redacted events (src/main/service/job-logs.ts). The
  * renderer names a log by its job id only: it never gets nor sends a path.
  */
@@ -8,6 +8,9 @@
 export const LOGGED_JOB_KINDS: Readonly<Record<string, { word: string; label: string }>> = {
   'sync.pull': { word: 'pull', label: 'Pull' },
   'sync.push': { word: 'push', label: 'Push' },
+  // T109: a pull or push preview (core's plan job: connect, listing, DB bridge upload, call and removal), so the log of
+  // a preview that failed or timed out is still there later. Kept apart in the rotation (JOB_LOG_KEEP_PREVIEWS).
+  'sync.plan': { word: 'preview', label: 'Preview' },
   'site.deploy': { word: 'deploy', label: 'Deploy' },
   'site.adopt': { word: 'setup', label: 'Set Up' },
   'site.create': { word: 'create', label: 'New Site' },
@@ -25,6 +28,14 @@ export const LOGGED_JOB_KINDS: Readonly<Record<string, { word: string; label: st
 
 export function isLoggedJobKind(kind: string): boolean {
   return Object.hasOwn(LOGGED_JOB_KINDS, kind);
+}
+
+/**
+ * Previews run whenever a sync sheet's options change: in the Activity drawer, like their live jobs (shown only when
+ * they fail), the saved preview logs of earlier launches are listed only when the preview failed (T109).
+ */
+export function isListedSavedLog(header: Pick<JobLogHeader, 'kind' | 'status'>): boolean {
+  return header.kind !== 'sync.plan' || header.status === 'failed';
 }
 
 /** `logs.read` answers at most this many lines (the end of the log)… */
@@ -52,7 +63,11 @@ export interface JobLogHeader {
   startedAt?: number;
   endedAt?: number;
   durationMs?: number;
-  error?: { code?: string; message: string };
+  /**
+   * `details`: only the validated ones the app words in plain language (T109: SYNC_STEP_TIMEOUT's step, seconds and
+   * endpoint, FTP_DATA_UNREACHABLE's host, port and security), kept so a saved log's error reads like the live one.
+   */
+  error?: { code?: string; message: string; details?: Record<string, unknown> };
 }
 
 export interface JobLogLine {

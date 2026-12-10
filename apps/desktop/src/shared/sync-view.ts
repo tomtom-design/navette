@@ -6,7 +6,9 @@ import { deployNoun } from './deploy.js';
 import { ftpProblem, PLAIN_FTP_WARNING } from './ftp.js';
 import { homeHostBlockerText, sftpProblem } from './sftp.js';
 import type { SftpProblem } from './sftp.js';
-import { backupFailedPath, isListedEmptyWarning, nameCollisionGroups, skippedChanges, skippedCount, SYNC_BACKUP_FAILED, SYNC_NAME_COLLISION } from './sync-safety.js';
+import type { BridgeLeftoversView } from './types.js';
+import { backupFailedPath, isListedEmptyWarning, nameCollisionGroups, skippedCount, SYNC_BACKUP_FAILED, SYNC_NAME_COLLISION, syncSkippedGroups } from './sync-safety.js';
+import { stepTimeoutProblem, SYNC_STEP_TIMEOUT, WPE_BACKUP_TIMEOUT, wpeBackupTimeoutProblem } from './transport-errors.js';
 
 /**
  * Core's error when a plan with nothing to do is run (CONTRACTS.md#sync-empty-plan): thrown before any
@@ -201,7 +203,7 @@ export function publicUrlView(plan: SyncPlan, env: Environment | undefined): Pub
     publicUrl,
     detectedUrl: d.url,
     title: `${blocks ? 'Cannot run: the' : 'The'} WordPress in this folder answers at another address`,
-    detail: `${blocks ? 'Navette won’t touch a database that may be another site’s.' : 'These files may be another site’s.'} Check the server folder, then edit the environment so both point at the same site.`,
+    detail: `${blocks ? (plan.db ? 'Navette won’t touch a database that may be another site’s.' : 'Navette won’t write files to a protected environment whose folder may be another site’s.') : 'These files may be another site’s.'} Check the server folder, then edit the environment so both point at the same site.`,
     action: 'Edit Environment',
   };
 }
@@ -214,6 +216,30 @@ export function bridgeLine(plan: SyncPlan): string | undefined {
 }
 
 /** A preview to or from a plain-FTP environment: the warning line (the password and files travel unencrypted). */
+/** Remote paths a BridgeLeftoversView carries at most (the card's tooltip). */
+export const BRIDGE_LEFTOVER_PATHS_MAX = 20;
+
+/**
+ * A DB bridge's path as core's log lines show it: its folder and the first four characters of its random name
+ * (`/public_html/3f9a….php`). The full name is what reaches the bridge: it never leaves main.
+ */
+export function redactedBridgePath(p: string): string {
+  const cut = p.lastIndexOf('/') + 1;
+  return `${p.slice(0, cut)}${p.slice(cut).replace(/\.php$/, '').slice(0, 4)}….php`;
+}
+
+/** The card's view of core's pendingBridgeLeftovers (T109; oldest first, paths redacted); undefined when there are none. */
+export function bridgeLeftoversView(list: ReadonlyArray<{ path: string; recordedAt: string }>): BridgeLeftoversView | undefined {
+  if (list.length === 0) return undefined;
+  const since = list.map((b) => b.recordedAt).sort()[0]!;
+  return { count: list.length, paths: list.slice(0, BRIDGE_LEFTOVER_PATHS_MAX).map((b) => redactedBridgePath(b.path)), since };
+}
+
+/** The environment card's line (T109): "2 leftover DB bridges on the server: removed at the next connection". */
+export function bridgeLeftoversLine(count: number): string {
+  return `${count.toLocaleString('en-US')} leftover DB ${count === 1 ? 'bridge' : 'bridges'} on the server: removed at the next connection`;
+}
+
 export function plainFtpLine(env: { host: { type: string; security?: unknown } } | undefined): string | undefined {
   return env?.host.type === 'ftp' && env.host.security === 'plain' ? PLAIN_FTP_WARNING : undefined;
 }
@@ -225,20 +251,27 @@ export interface SyncProblem extends SftpProblem {
   collisions?: string[][];
   /** SYNC_BACKUP_FAILED: the file that could not be backed up (core's `details.path`), shown under the fix. */
   file?: string;
+  /** A shorter title without addresses (SYNC_STEP_TIMEOUT: no endpoint), for notifications. */
+  short?: string;
+  /** The preview is out of date (PLAN_EXPIRED, PLAN_NOT_FOUND, SYNC_PLAN_STALE): the answer is a new preview. */
+  previewAgain?: true;
 }
 
 /** What names the outcome of a sync job: its direction and environment, when known. */
 export interface SyncProblemContext {
   direction?: SyncDirection | undefined;
   envName?: string | undefined;
-  /** The error's details (SYNC_NAME_COLLISION's colliding names, SYNC_BACKUP_FAILED's file). */
+  /** The error's details (SYNC_NAME_COLLISION's colliding names, SYNC_BACKUP_FAILED's file, SYNC_STEP_TIMEOUT's step, FTP_DATA_UNREACHABLE's security). */
   details?: Record<string, unknown> | undefined;
+  /** Core's message (SYNC_STEP_TIMEOUT of a step this app has no words for: shown as the title). */
+  message?: string | undefined;
 }
 
 /**
- * Title and fix of a failed preview or sync over SFTP or FTP (SFTP_*, FTP_*, BRIDGE_*, SECRET_*), of a sync
- * core refused for its safety (SYNC_NAME_COLLISION, SYNC_BACKUP_FAILED: nothing was changed), or of a sync that
- * had nothing to do (SYNC_NOTHING_TO_DO: neutral, worded from `context`); undefined for other codes.
+ * Title and fix of a failed preview or sync over SFTP or FTP (SFTP_*, FTP_*, BRIDGE_*, SECRET_*), of a step that
+ * timed out on any transport (SYNC_STEP_TIMEOUT, T109; WPE_BACKUP_TIMEOUT of older entries), of a sync core
+ * refused for its safety (SYNC_NAME_COLLISION, SYNC_BACKUP_FAILED: nothing was changed), or of a sync that had
+ * nothing to do (SYNC_NOTHING_TO_DO: neutral, worded from `context`); undefined for other codes.
  * `hostType`: the environment's (names the protocol in the bridge fixes).
  */
 export function syncProblem(code: string | undefined, hostType?: string, context: SyncProblemContext = {}): SyncProblem | undefined {
@@ -247,7 +280,38 @@ export function syncProblem(code: string | undefined, hostType?: string, context
   }
   if (code === SYNC_NAME_COLLISION) return nameCollisionProblem(context);
   if (code === SYNC_BACKUP_FAILED) return backupFailedProblem(context);
-  return hostType === 'ftp' ? ftpProblem(code) : (sftpProblem(code) ?? ftpProblem(code));
+  if (code === SYNC_STEP_TIMEOUT) return stepTimeoutProblem({ code, message: context.message, details: context.details });
+  if (code === WPE_BACKUP_TIMEOUT) return wpeBackupTimeoutProblem();
+  if (isPlanOutOfDate(code)) {
+    // Core's (or main's) message says what changed: it stays on screen.
+    return {
+      title: 'This preview is out of date',
+      fix: 'Something changed since the preview (see below). Preview again, check the new preview, then run it.',
+      previewAgain: true,
+    };
+  }
+  const extra = { details: context.details };
+  return hostType === 'ftp' ? ftpProblem(code, undefined, extra) : (sftpProblem(code) ?? ftpProblem(code, undefined, extra));
+}
+
+/**
+ * A preview that can no longer run as it is (T109, CONTRACTS.md#ftp-real-host-followups): main's PLAN_EXPIRED and
+ * PLAN_NOT_FOUND, and core's SYNC_PLAN_STALE (home URL, public URL, WP Engine backup point or file list changed since
+ * the plan). The sync sheet treats them all alike: it previews again.
+ */
+export const PLAN_OUT_OF_DATE_CODES: readonly string[] = ['PLAN_EXPIRED', 'PLAN_NOT_FOUND', 'SYNC_PLAN_STALE'];
+
+export function isPlanOutOfDate(code: string | undefined): boolean {
+  return code !== undefined && PLAN_OUT_OF_DATE_CODES.includes(code);
+}
+
+/**
+ * The sync sheet's note over the new preview it built because running the old one was refused as out of date.
+ * SYNC_PLAN_STALE says what changed (core's reason, without its "plan again").
+ */
+export function planOutOfDateNote(code: string | undefined, message: string | undefined): string {
+  const reason = code === 'SYNC_PLAN_STALE' ? message?.replace(/[:.;]?\s*(?:plan|preview) again\.?\s*$/i, '').trim() : undefined;
+  return `That preview was out of date${reason ? ` (${reason})` : ''}, so nothing ran. Navette built a new one: check it before you run it.`;
 }
 
 /** SYNC_NAME_COLLISION (T81): why, that nothing changed, what to rename; the groups when core sent them. */
@@ -451,7 +515,7 @@ export function describeSyncResult(r: SyncResult & { demo?: boolean }, envName?:
   const pull = r.direction === 'pull';
   const where = envName ? ` ${pull ? 'from' : 'to'} ${envName}` : '';
   // Changes left out because they were not (or no longer) what the preview showed (T81); updates already up to date are no news.
-  const skipped = skippedCount(skippedChanges(r.warnings).filter((g) => g.reason !== 'unchanged'));
+  const skipped = skippedCount(syncSkippedGroups(r).filter((g) => g.reason !== 'unchanged'));
   const skippedNotice = skipped ? ` · ${skipped.toLocaleString('en-US')} ${skipped === 1 ? 'change' : 'changes'} skipped` : '';
   const demoNotice = r.demo ? ' · Demo backend: nothing was copied/changed' : '';
   return `${pull ? 'Pulled' : 'Pushed'} ${parts.join(', ') || 'nothing'}${where}${r.verification.ok ? '' : ' · verification failed'}${skippedNotice}${demoNotice}`;

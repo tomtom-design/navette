@@ -9,7 +9,9 @@
  *  - a root containing "missing": the root does not exist; containing "empty": it exists but is not WordPress;
  *    `/` (the FTP account's home): it exists, isn't WordPress, and WordPress is found in `/public_html`
  *    (`root.suggestedRoots`, T99); a root containing "account": in `<root>/public_html` and `<root>/www`;
- *  - after the login, the listing's data connection (FTPS only), when NAVETTE_DEMO_FTP says so or the host
+ *  - after the login, the listing's data connection: `data-unreachable` / a host containing "firewalled" (T109):
+ *    FTP_DATA_UNREACHABLE, plain FTP included (no passive data port answers; core's message and details
+ *    `{ host, port, security }`); FTPS only, when NAVETTE_DEMO_FTP says so or the host
  *    names it: `session-reuse` / a host containing "noreuse": FTP_TLS_SESSION_REUSE (the server requires
  *    TLS session reuse the connection could not give, details `{ reply }`); `data-mismatch` / a host
  *    containing "intercepted": FTP_TLS_DATA_MISMATCH (the data connection presents another certificate
@@ -30,7 +32,7 @@
  * (`details.secret`): never the value.
  */
 import { createHash } from 'node:crypto';
-import { NavetteError, parseSecretRef, SecretError } from '@navette/core';
+import { ftpDataUnreachable, NavetteError, parseSecretRef, SecretError } from '@navette/core';
 import type { ConnectionTestSecret, Environment } from '@navette/core';
 import { ftpHostOf, ftpPort } from '../../../shared/ftp.js';
 import type { FtpSecurity } from '../../../shared/ftp.js';
@@ -185,11 +187,16 @@ export class DemoFtp implements FtpBackend {
     return { ...base, trust: 'pinned', fingerprint256: actual };
   }
 
-  /** The listing's data connection (FTPS): core's FTP_TLS_SESSION_REUSE and FTP_TLS_DATA_MISMATCH, when asked for. */
+  /**
+   * The listing's data connection: core's FTP_DATA_UNREACHABLE (any security, T109), and over FTPS its
+   * FTP_TLS_SESSION_REUSE and FTP_TLS_DATA_MISMATCH, when asked for.
+   */
   private dataChannel(host: string, port: number, tls: FtpConnectionTest['tls']): void {
+    const mode = this.env[DEMO_FTP_ENV]?.trim();
+    // No passive data port answers (EPSV, then PASV): a fictional port of the server's passive range.
+    if (mode === 'data-unreachable' || /firewalled/i.test(host)) throw ftpDataUnreachable(host, 50_123, tls.security);
     if (tls.trust === 'none' || !tls.fingerprint256) return;
     const id = `${host}:${port}`;
-    const mode = this.env[DEMO_FTP_ENV]?.trim();
     if (mode === 'session-reuse' || /noreuse/i.test(host)) {
       throw new NavetteError('FTP_TLS_SESSION_REUSE', `${id}: the server requires TLS session reuse on data connections, which this connection could not provide`, {
         details: { reply: '425 Unable to build data connection: TLS session of data connection not resumed.' },

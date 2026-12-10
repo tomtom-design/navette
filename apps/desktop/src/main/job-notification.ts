@@ -118,7 +118,9 @@ export function spokenDuration(ms: number): string {
  */
 export function shortReason(error: JobSnapshot['error'], opts: { hostType?: string; home?: string } = {}): string | undefined {
   // SYNC_BACKUP_FAILED names its file (details.path, T81).
-  const known = runtimeProblem(error?.code)?.title ?? syncProblem(error?.code, opts.hostType, { details: error?.details })?.title;
+  const sync = syncProblem(error?.code, opts.hostType, { details: error?.details, message: error?.message });
+  // A step timeout's short title names no address (T109).
+  const known = runtimeProblem(error?.code)?.title ?? sync?.short ?? sync?.title;
   if (known) return known;
   const first = (error?.message ?? '')
     .split(/\r?\n/)

@@ -64,3 +64,18 @@ export function offersWhatsNew(mode: LaunchMode, env: NodeJS.ProcessEnv): boolea
   if (!mode.background) return true;
   return ON.has(env[NAVETTE_BACKGROUND_WHATS_NEW_ENV]?.trim().toLowerCase() ?? '');
 }
+
+/** Core's data dir override (`NAVETTE_DATA_DIR`): a scratch data dir (agents, e2e, screenshots, manual checks). */
+export const NAVETTE_DATA_DIR_ENV = 'NAVETTE_DATA_DIR';
+
+/**
+ * T109 (CONTRACTS.md#ftp-real-host-followups): whether core may copy, once, Navette's transport files of
+ * `~/.navette` (certificate and host key pins, DB bridge records, FTP modification times) into the data dir
+ * (`TransportOptions.migrateFromHome`). Only a launch a person made on the default data dir: never a background
+ * (agent, e2e) or screenshot launch, nor any launch with NAVETTE_DATA_DIR set, so a scratch data dir never
+ * receives the user's `~/.navette` files (the CLI's rule too).
+ */
+export function migratesTransportFilesFromHome(mode: LaunchMode, env: NodeJS.ProcessEnv): boolean {
+  if (mode.background || mode.screenshotDir) return false;
+  return !env[NAVETTE_DATA_DIR_ENV]?.trim();
+}

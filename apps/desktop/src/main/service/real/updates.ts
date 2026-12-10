@@ -18,6 +18,8 @@ export interface CoreUpdatesBackendOptions {
   sftpKnownHostsFile?: string;
   /** Pinned FTPS certificates (`<dataDir>/ftp_tls_pins.json`), as for syncs. */
   ftpTlsPinsFile?: string;
+  /** T109: let core copy, once, `~/.navette`'s transport files into `dataDir`, as for syncs (select.ts). Default false. */
+  migrateFromHome?: boolean;
   /** Core's report (tests inject a fake). */
   report?: (site: Site, opts: UpdatesReportOptions, ctx: JobContext) => Promise<UpdatesReport>;
 }
@@ -36,7 +38,11 @@ export class CoreUpdatesBackend implements UpdatesBackend {
       {
         dataDir: this.opts.dataDir,
         runtime: local,
-        ...transportOptions(input.sshIdentity, this.opts.sftpKnownHostsFile, this.opts.ftpTlsPinsFile),
+        // T109: the transports' own files (bridge records, FTP times) in the data dir too, like every sync session.
+        ...transportOptions(input.sshIdentity, this.opts.sftpKnownHostsFile, this.opts.ftpTlsPinsFile, {
+          dataDir: this.opts.dataDir,
+          migrateFromHome: this.opts.migrateFromHome === true,
+        }),
       },
       ctx,
     );

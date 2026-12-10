@@ -1,6 +1,7 @@
 import { useRef, useSyncExternalStore } from 'react';
 import type {
   AppInfo,
+  BridgeLeftoversView,
   JobEvent,
   JobSnapshot,
   RuntimeHealth,
@@ -140,6 +141,11 @@ export interface State {
    * `siteUrlOf`'s `wpe-primary-domain` source; never fetched per render.
    */
   wpePrimaryDomains: Record<string, Record<string, string>>;
+  /**
+   * T109: siteId → envId → the DB bridges left on that SFTP/FTP server (the environment card's line). Read from main's
+   * local record (never a connection) when the site is shown, after its syncs, previews and tests, and on window focus.
+   */
+  bridgeLeftovers: Record<string, Record<string, BridgeLeftoversView>>;
   /** Active theme per site (loaded with the site view). */
   themes: Record<string, SiteThemeInfo>;
   /**
@@ -197,6 +203,7 @@ let state: State = {
   deployRuns: {},
   hints: {},
   wpePrimaryDomains: {},
+  bridgeLeftovers: {},
   themes: {},
   siteIcons: {},
   wpeSuggestions: {},

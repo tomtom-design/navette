@@ -177,6 +177,7 @@ async function setup(behaviour: Behaviour = {}) {
     local: { dataDir: fx.localDir, logsDir: false },
     app: { name: 'Navette', version: '0.0.0-test', electron: '', isDev: true, screenshotMode: false },
     now: () => clock.now,
+    jobLogs: false, // previews are saved logs since T109: none written into the fixture removed after the test
   });
   const done = (jobId: string) => service.hub.manager.get(jobId)!.done;
   const events: ServiceEvent[] = [];

@@ -97,6 +97,8 @@ async function makeService(
     app: { name: 'Navette', version: '0.0.0-test', electron: '', isDev: true, screenshotMode: false },
     home,
     ...(opts.chooseFile ? { chooseFile: opts.chooseFile } : {}),
+    // Previews are saved logs since T109: none here (the fixture is removed right after each test).
+    jobLogs: false,
   });
   const events: unknown[] = [];
   service.onEvent((e) => events.push(e));
@@ -351,15 +353,17 @@ describe('real sync: the stored identity reaches core (TransportOptions.ssh.iden
       app: { name: 'Navette', version: '0.0.0-test', electron: '', isDev: true, screenshotMode: false },
       home,
       chooseFile: () => Promise.resolve(pub),
+      jobLogs: false, // previews are saved logs since T109: none written into the fixture removed after the test
     });
     const req = { siteId: 'site_acme', envId: 'env_stg', direction: 'pull' as const, db: { mode: 'full' as const } };
     await expect(service.sync.plan(req)).rejects.toMatchObject({ code: 'STOP' });
-    expect(sessions[0]!.deps.transportOptions).toEqual({ ssh: { identity: {} } });
+    // T109: the data dir for the transports' files; no ~/.navette migration unless the launch allows it (select.ts).
+    expect(sessions[0]!.deps.transportOptions).toEqual({ ssh: { identity: {} }, dataDir: fx.dataDir, migrateFromHome: false });
 
     await service.connections.chooseSshPublicKey();
     await expect(service.sync.plan(req)).rejects.toMatchObject({ code: 'STOP' });
     expect(sessions).toHaveLength(2);
-    expect(sessions[1]!.deps.transportOptions).toEqual({ ssh: { identity: { publicKeyPath: '~/k/navette.pub' } } });
+    expect(sessions[1]!.deps.transportOptions).toEqual({ ssh: { identity: { publicKeyPath: '~/k/navette.pub' } }, dataDir: fx.dataDir, migrateFromHome: false });
     await service.sync.tables({ siteId: 'site_acme', envId: 'env_stg', direction: 'pull' });
     expect(sessions).toHaveLength(2); // same settings: the table list reuses the preview's session
   });

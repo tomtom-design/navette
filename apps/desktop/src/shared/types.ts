@@ -246,6 +246,15 @@ export interface SiteUpdate {
   addEnvironments?: EnvironmentInput[];
 }
 
+/** DB bridges left on an SFTP/FTP server (T109, core's pendingBridgeLeftovers): the environment card's line. */
+export interface BridgeLeftoversView {
+  count: number;
+  /** Their remote paths, redacted like core's log lines (`/public_html/3f9a….php`), oldest first (at most BRIDGE_LEFTOVER_PATHS_MAX, shared/sync-view.ts). */
+  paths: string[];
+  /** When the oldest was recorded (ISO). */
+  since: string;
+}
+
 /** Read-only hints from Local's data for one environment (never applied automatically). */
 export interface EnvironmentHints {
   candidates: InstallCandidate[];
@@ -294,7 +303,7 @@ export interface SyncHistoryItem {
   scope?: { files: boolean; db: boolean };
   /**
    * Navette pulls and pushes: the changes the sync skipped because they were not (or no longer) what the preview
-   * showed, one group per reason, from core's "Skipped …" history warnings (T81, shared/sync-safety.ts). Absent: none.
+   * showed, one group per reason, from core's structured `skipped` (T110), else the "Skipped …" warnings of older entries (T81, shared/sync-safety.ts). Absent: none.
    */
   skipped?: SkippedGroup[];
   jobId?: string;
@@ -553,6 +562,11 @@ export interface NavetteService {
     trustFtpCertificate(siteId: string, target: FtpTrustTarget, opts: { confirmed: true }): Promise<FtpTrustResult>;
     /** Write the password to the login keychain (service navette.ftp, account <user>@<host>:<port>); returns its reference. */
     saveFtpPassword(input: FtpPasswordInput): Promise<FtpPasswordSaved>;
+    /**
+     * T109: envId → the DB bridges an earlier run could not confirm as deleted on that SFTP/FTP environment's server
+     * (removed at its next connection). Read from the local record only: never connects. Environments without any are absent.
+     */
+    bridgeLeftovers(siteId: string): Promise<Record<string, BridgeLeftoversView>>;
   };
   sites: {
     list(): Promise<Site[]>;

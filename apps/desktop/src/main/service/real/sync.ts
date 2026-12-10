@@ -5,7 +5,7 @@
  * the table picker, the preview and the execution of the same site + environment. Sessions are
  * closed after execute, when a preview is discarded, when idle, and on quit.
  */
-import { NavetteError, readSyncHistory, SyncSession } from '@navette/core';
+import { NavetteError, pendingBridgeLeftovers, readSyncHistory, SyncSession } from '@navette/core';
 import type {
   DbTableInfo,
   Environment,
@@ -40,6 +40,11 @@ export interface CoreSyncBackendOptions {
   sftpKnownHostsFile?: string;
   /** Pinned FTPS certificates (`<dataDir>/ftp_tls_pins.json`): FTP environments. */
   ftpTlsPinsFile?: string;
+  /**
+   * T109: let core copy, once, the transport files of `~/.navette` into `dataDir` (TransportOptions.migrateFromHome).
+   * Default false: only a launch a person made on the default data dir sets it (select.ts).
+   */
+  migrateFromHome?: boolean;
   createSession?: (deps: SyncDeps) => SyncSessionLike;
   /** Close sessions unused for this long (ms), default 5 min (the ssh master dies at 300 s anyway). */
   idleMs?: number;
@@ -61,19 +66,33 @@ interface PlanEntry {
   core: SyncPlan;
 }
 
-/** Core's TransportOptions for a session: Navette's SSH identity, its SFTP host key pins and its FTPS certificate pins. */
+/** Where the SFTP/FTP transports keep their files (T109, CONTRACTS.md#ftp-real-host-followups). */
+export interface TransportDataOptions {
+  /** Navette's data dir: default of the pins, the DB bridge records and the FTP modification times (as the CLI). */
+  dataDir: string;
+  /** Copy, once, the files of `~/.navette` the data dir does not have (only a launch a person made on the default data dir). */
+  migrateFromHome: boolean;
+}
+
+/**
+ * Core's TransportOptions for a session: Navette's SSH identity, its SFTP host key pins and its FTPS certificate
+ * pins (explicit files, still under the data dir), and the data dir itself for every other transport file (T109).
+ */
 export function transportOptions(
   sshIdentity: SshIdentitySettings | undefined,
   sftpKnownHostsFile: string | undefined,
   ftpTlsPinsFile?: string,
+  data?: TransportDataOptions,
 ): Pick<SyncDeps, 'transportOptions'> {
-  if (!sshIdentity && !sftpKnownHostsFile && !ftpTlsPinsFile) return {};
+  if (!sshIdentity && !sftpKnownHostsFile && !ftpTlsPinsFile && !data) return {};
   return {
     transportOptions: {
       ...(sshIdentity ? { ssh: { identity: sshIdentity } } : {}),
       ...(sftpKnownHostsFile ? { sftp: { knownHostsFile: sftpKnownHostsFile } } : {}),
       // The FTPS certificate pins Test Connection / Trust wrote (never core's ~/.navette default).
       ...(ftpTlsPinsFile ? { ftp: { tlsPinsFile: ftpTlsPinsFile } } : {}),
+      // T109: the bridge records and FTP mtimes (and any file not named above) in the data dir, never ~/.navette.
+      ...(data ? { dataDir: data.dataDir, migrateFromHome: data.migrateFromHome } : {}),
     },
   };
 }
@@ -130,6 +149,12 @@ export class CoreSyncBackend implements SyncBackend {
     return readSyncHistory(this.opts.dataDir, site.id, { limit });
   }
 
+  /** T109: core's record of the bridges left on an SFTP/FTP server, in the data dir the transports use (never connects). */
+  async bridgeLeftovers(env: Environment): Promise<Array<{ path: string; recordedAt: string }>> {
+    if (env.host.type !== 'sftp' && env.host.type !== 'ftp') return [];
+    return pendingBridgeLeftovers(env.host, { dataDir: this.opts.dataDir });
+  }
+
   async dispose(): Promise<void> {
     this.plans.clear();
     await Promise.all([...this.pool.keys()].map((k) => this.closeKey(k)));
@@ -163,7 +188,10 @@ export class CoreSyncBackend implements SyncBackend {
         ...(wpeApi ? { wpeApi: wpeApi.client } : {}),
         // Navette's own key for environments in `navette` identity mode (core preflights it: SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE);
         // SFTP hosts check their key against Navette's pins, FTPS hosts their certificate.
-        ...transportOptions(sshIdentity, this.opts.sftpKnownHostsFile, this.opts.ftpTlsPinsFile),
+        ...transportOptions(sshIdentity, this.opts.sftpKnownHostsFile, this.opts.ftpTlsPinsFile, {
+          dataDir: this.opts.dataDir,
+          migrateFromHome: this.opts.migrateFromHome === true,
+        }),
         // The main process's registry (T82): an environment without `url` gets the remote home after a
         // successful sync (core checks under the registry lock; SyncResult.storedEnvUrl tells the service).
         ...(registry ? { registry } : {}),

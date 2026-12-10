@@ -13,7 +13,7 @@ import { Broadcaster } from './broadcast.js';
 import { debugSwitches, packagedDebugGuard } from './debug.js';
 import { withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
-import { launchMode, loginShellPlan, offersWhatsNew } from './launch-mode.js';
+import { launchMode, loginShellPlan, migratesTransportFilesFromHome, offersWhatsNew } from './launch-mode.js';
 import { describeLoginPath, LoginPathCache, loginPathReader } from './login-path.js';
 import { buildAppMenu, contextMenuTemplate } from './menu.js';
 import { electronNotificationPort } from './notification-electron.js';
@@ -352,6 +352,8 @@ async function main(): Promise<void> {
   const created = createBackends(backend.kind, {
     listSites: () => svc.registry.listSites(),
     dataDir,
+    // T109: core copies ~/.navette's transport files into the data dir only for a launch a person made on the default data dir.
+    migrateFromHome: migratesTransportFilesFromHome(launch, process.env),
     ...(fixture ? { demoInitial: fixture.demo } : {}),
   });
   const { backends, warning } = created;

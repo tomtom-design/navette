@@ -25,11 +25,16 @@ const ftpHost: FtpHost = { type: 'ftp', host: 'ftp.harbor.example', user: 'harbo
 const sites = (envs: Environment[] = [sftpEnv()]) => (fx: Parameters<typeof siteInput>[0]) => [siteInput(fx, 'acme', envs)];
 const req = (db = true): SyncRequest => ({ siteId: 'site_acme', envId: 'env_sftp', direction: 'pull', files: { paths: ['wp-content'] }, ...(db ? { db: { mode: 'full' } } : {}) });
 
-/** Core's message of a site check (the INFO line of a www alias, the blocker or warning of another site). */
-function checkMessage(publicUrl: string, home: string): string {
+/**
+ * Core's message of a site check (the INFO line of a www alias, the blocker or warning of another site); `files`:
+ * another site's files-only text (engine v2: a push's or a pull's).
+ */
+function checkMessage(publicUrl: string, home: string, files?: 'push' | 'pull'): string {
   const check = bridgeSiteCheck(sftpEndpointLabel(sftpHost()), publicUrl, home);
   if (check.relation === 'same') throw new Error('expected a message');
-  return check.message;
+  if (!files) return check.message;
+  if (check.relation !== 'mismatch') throw new Error('expected another site');
+  return files === 'push' ? check.filesPushMessage : check.filesPullMessage;
 }
 
 /** A demo preview of the SFTP environment with the server's WordPress home as `mode` says (DEMO_SYNC_HOME_ENV). */
@@ -128,7 +133,33 @@ describe('what the preview shows per relation', () => {
     });
     expect(planWarnings(plan, view)).toEqual([]);
     expect(planWarnings(plan).map((w) => w.level)).toEqual(['warn', 'info']);
-    expect(planWarnings(plan)[0]!.message).toMatch(/^The WordPress in this root belongs to staging\.harbor\.example/);
+    expect(planWarnings(plan)[0]!.message).toBe(
+      'The WordPress in this root belongs to staging.harbor.example, not to harbor.example (the public URL). These files may be another site’s: fix the WordPress root or the public URL in the environment’s settings so both point at the same site.',
+    );
+  });
+
+  it('engine v2: another site, files-only push: blocked on a protected environment (files-worded), a warning elsewhere', async () => {
+    const pushReq = (envId: string): SyncRequest => ({ siteId: 'site_acme', envId, direction: 'push', files: { paths: ['wp-content'] } });
+    const staging = sftpEnv({ id: 'env_stg', name: 'staging' });
+    const t = await createTestService({ sites: sites([sftpEnv(), staging]), running: ['site_acme'], syncEnv: { [DEMO_SYNC_HOME_ENV]: 'other-site' } });
+    const prod = await t.service.sync.plan(pushReq('env_sftp'));
+    expect(prod.blockers).toEqual([checkMessage(BARE, STAGING, 'push')]);
+    const view = publicUrlView(prod, sftpEnv());
+    expect(view).toMatchObject({
+      relation: 'mismatch',
+      blocks: true,
+      title: 'Cannot run: the WordPress in this folder answers at another address',
+      detail: 'Navette won’t write files to a protected environment whose folder may be another site’s. Check the server folder, then edit the environment so both point at the same site.',
+    });
+    expect(planBlockers(prod, view)).toEqual([]);
+    expect(planBlockers(prod)).toEqual([
+      'The WordPress in this root belongs to staging.harbor.example, not to harbor.example (the public URL). The files would be written (and deleted, if the plan deletes) in another site’s folder: fix the WordPress root or the public URL in the environment’s settings so both point at the same site.',
+    ]);
+    await expect(t.service.sync.execute(prod.id, { confirmation: 'x' })).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
+    const stg = await t.service.sync.plan(pushReq('env_stg'));
+    expect(stg.blockers).toEqual([]);
+    expect(stg.warnings).toContain(checkMessage(BARE, STAGING, 'push'));
+    expect(publicUrlView(stg, staging)).toMatchObject({ relation: 'mismatch', blocks: false, detail: expect.stringMatching(/^These files may be another site’s\./) });
   });
 });
 
@@ -172,7 +203,7 @@ describe('demo previews (NAVETTE_DEMO_SYNC_HOME)', () => {
     await expect(t.service.sync.execute(plan.id)).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
     const files = await t.service.sync.plan(req(false));
     expect(files.blockers).toEqual([]);
-    expect(files.warnings).toContain(checkMessage(BARE, STAGING));
+    expect(files.warnings).toContain(checkMessage(BARE, STAGING, 'pull'));
     const { plan: unset } = await demoPlan(undefined);
     expect(unset.detectedPublicUrl).toBeUndefined();
     expect(unset.blockers).toEqual([]);
