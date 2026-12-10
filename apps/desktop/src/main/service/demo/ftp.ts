@@ -29,17 +29,20 @@
  *    included), an empty field, or a value with spaces around it (530: the login is refused).
  * Nothing is ever pinned by a connection: only pinCertificate (after the user's confirmation) pins. Like
  * core, a result says where the password came from (`secret`), and errors once it is known carry it
- * (`details.secret`): never the value.
+ * (`details.secret`): never the value. Like core's (T99), a test given its job logs one line per step (where the
+ * password came from, connect, TLS, login, listing, WordPress markers, suggested folders) and the error: the
+ * log main saves (T112). Fictional listings; never the password.
  */
 import { createHash } from 'node:crypto';
 import { ftpDataUnreachable, NavetteError, parseSecretRef, SecretError } from '@navette/core';
-import type { ConnectionTestSecret, Environment } from '@navette/core';
+import type { ConnectionTestSecret, Environment, JobContext } from '@navette/core';
 import { ftpHostOf, ftpPort } from '../../../shared/ftp.js';
 import type { FtpSecurity } from '../../../shared/ftp.js';
 import type { FtpBackend } from '../backends.js';
 import type { FtpConnectionTest, FtpConnectionTestOptions, FtpTestHost } from '../ftp-core.js';
 import { demoOpAccountCheck, demoOpRead, demoValueClass, withDemoSecret } from './op.js';
 import { sleep } from './sleep.js';
+import { demoMarkersLine, demoSecretLabel } from './test-log.js';
 
 export const DEMO_FTP_ENV = 'NAVETTE_DEMO_FTP';
 
@@ -70,28 +73,56 @@ export class DemoFtp implements FtpBackend {
     this.env = opts.env ?? process.env;
   }
 
-  async test(host: FtpTestHost, opts: FtpConnectionTestOptions): Promise<FtpConnectionTest> {
+  async test(host: FtpTestHost, opts: FtpConnectionTestOptions, ctx?: JobContext): Promise<FtpConnectionTest> {
+    const log = (line: string): void => ctx?.info(line);
+    ctx?.addSecret(opts.password);
+    try {
+      return await this.run(host, opts, log);
+    } catch (err) {
+      // Core's last line (T99).
+      const code = (err as { code?: unknown } | undefined)?.code;
+      ctx?.error(`Connection test failed: ${typeof code === 'string' ? `${code}: ` : ''}${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
+  }
+
+  private async run(host: FtpTestHost, opts: FtpConnectionTestOptions, log: (line: string) => void): Promise<FtpConnectionTest> {
     if (host.security === 'plain' && opts.protected) {
       throw new NavetteError('FTP_INSECURE', 'Plain FTP is refused for a protected environment: use FTPS');
     }
     await sleep(250 * this.speed, opts.signal);
     const secret: ConnectionTestSecret = opts.password ? { provider: 'typed', value: demoValueClass(opts.password) } : this.resolveSecret(host.secretRef);
+    log(`Password: ${demoSecretLabel(secret)}`);
     try {
-      const tls = await this.connect(host.host, ftpPort(host), host.security ?? 'ftps-explicit', opts.signal);
+      const port = ftpPort(host);
+      const security = host.security ?? 'ftps-explicit';
+      log(`Connecting to ${host.user}@${host.host}:${port} (${SECURITY_LABEL[security]})`);
+      const tls = await this.connect(host.host, port, security, opts.signal);
+      if (tls.trust === 'none') log('Plain FTP: nothing is encrypted');
+      else log(`${tls.protocol ?? 'TLS'}: certificate of ${host.host}:${port} ${tls.trust === 'ca' ? 'valid (system CAs)' : `matches the pinned fingerprint ${tls.fingerprint256}`}`);
       // A 1Password value with spaces around it (NAVETTE_DEMO_OP=padded) is not the server's password.
       if (/invalid/i.test(host.user) || opts.password === 'wrong-password' || (secret.provider === '1password' && secret.value !== 'ok')) {
         throw new NavetteError('FTP_AUTH_FAILED', `${endpoint(host)}: 530 Login incorrect`);
       }
+      log(`Logged in as ${host.user}`);
       await sleep(300 * this.speed, opts.signal);
-      this.dataChannel(host.host, ftpPort(host), tls);
+      this.dataChannel(host.host, port, tls);
       const root = host.root.replace(/\/+$/, '') || '/';
-      if (/missing/i.test(root)) return { tls, root: { path: root, exists: false, looksLikeWordPress: false, found: [] }, secret };
-      if (/empty/i.test(root)) return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] }, secret };
-      if (root === '/') return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/public_html'] }, secret };
-      if (/account/i.test(root)) {
-        return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: [`${root}/public_html`, `${root}/www`] }, secret };
+      const inspected = (r: FtpConnectionTest['root'], entries: number): FtpConnectionTest => {
+        log(`Listed ${root}: ${entries} entr${entries === 1 ? 'y' : 'ies'}`);
+        log(demoMarkersLine(root, r.found, r.looksLikeWordPress));
+        if (r.suggestedRoots) log(`WordPress found in ${r.suggestedRoots.join(', ')}`);
+        else if (!r.looksLikeWordPress) log(`No usual WordPress folder (${DOCROOT_NAMES.join(', ')}) in ${root}`);
+        return { tls, root: r, secret };
+      };
+      if (/missing/i.test(root)) {
+        log(`${root} does not exist`);
+        return { tls, root: { path: root, exists: false, looksLikeWordPress: false, found: [] }, secret };
       }
-      return { tls, root: { path: root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] }, secret };
+      if (/empty/i.test(root)) return inspected({ path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] }, 1);
+      if (root === '/') return inspected({ path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/public_html'] }, 6);
+      if (/account/i.test(root)) return inspected({ path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: [`${root}/public_html`, `${root}/www`] }, 7);
+      return inspected({ path: root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] }, 21);
     } catch (err) {
       throw withDemoSecret(err, secret);
     }
@@ -223,6 +254,10 @@ export class DemoFtp implements FtpBackend {
     return { provider: 'keychain', value: 'ok' };
   }
 }
+
+const SECURITY_LABEL: Record<FtpSecurity, string> = { 'ftps-explicit': 'FTPS explicit', 'ftps-implicit': 'FTPS implicit', plain: 'plain FTP' };
+/** Core's usual docroots (its log line names them). */
+const DOCROOT_NAMES = ['public_html', 'www', 'htdocs', 'httpdocs', 'html', 'web'];
 
 function endpoint(h: FtpTestHost): string {
   return `ftp://${h.user}@${h.host}:${ftpPort(h)}${h.root}`;

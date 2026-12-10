@@ -22,7 +22,7 @@ import { Badge, Button, cx, EmptyState, IconButton, Spinner } from './components
 import { bootstrap, openNewSite } from './lib/actions';
 import { errorMessage } from './lib/api';
 import { installDebugHook } from './lib/debug';
-import { dismissToast, setState, useStore } from './lib/store';
+import { closeOverSheet, dismissToast, setState, useStore } from './lib/store';
 import { installScreenshotDriver } from './lib/screenshot';
 
 export function App() {
@@ -31,6 +31,7 @@ export function App() {
   const sites = useStore((s) => s.sites);
   const site = useStore((s) => s.sites.find((x) => x.id === s.selectedSiteId));
   const sheet = useStore((s) => s.sheet);
+  const overSheet = useStore((s) => s.overSheet);
   const quickOpen = useStore((s) => s.quickOpen);
   const activityOpen = useStore((s) => s.activity.open);
   const sidebarHidden = useStore((s) => s.sidebarHidden);
@@ -135,6 +136,8 @@ export function App() {
       {sheet?.kind === 'update-notes' && <UpdateNotesSheet back={sheet.back} />}
       {sheet?.kind === 'site-updates' && <SiteUpdatesSheet key={sheet.siteId} siteId={sheet.siteId} {...(sheet.back ? { back: sheet.back } : {})} />}
       {sheet?.kind === 'updates-overview' && <UpdatesOverviewSheet />}
+      {/* Over the sheet above, which stays mounted with its edits (T112: a Test Connection's log over the environment sheet). */}
+      {sheet && overSheet?.kind === 'job-log' && <LogViewerSheet key={`over:${overSheet.jobId}`} jobId={overSheet.jobId} onClose={closeOverSheet} />}
       {quickOpen && !sheet && <QuickOpen />}
       <Toasts />
     </div>

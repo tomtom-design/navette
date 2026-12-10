@@ -60,6 +60,12 @@ export type Sheet =
   | { kind: 'updates-overview' };
 
 /**
+ * A sheet over the open one (T112), which stays mounted underneath, its unsaved edits untouched: a Test Connection's
+ * log over the environment sheet. Closing it (Done, Escape, a click outside) returns to that sheet as it was.
+ */
+export type OverSheet = { kind: 'job-log'; jobId: string };
+
+/**
  * The About sheet to open over `current`: over the window, or over Settings (closing goes back there,
  * on `settingsTab` when given). Undefined while any other sheet is open: About never discards a form
  * or a running job.
@@ -164,6 +170,8 @@ export interface State {
   search: string;
   sidebarHidden: boolean;
   sheet?: Sheet;
+  /** Over `sheet`, which it never replaces (T112); it goes when `sheet` changes or closes. */
+  overSheet?: OverSheet;
   /**
    * The open sheet holds edits not saved yet (T100: the environment form sets it). Menu and tray commands
    * that replace sheets (Settings…, Import from Local…, Check for Updates…) then leave it open.
@@ -223,7 +231,10 @@ export function getState(): State {
 
 export function setState(patch: Partial<State> | ((s: State) => Partial<State>)): void {
   const next = typeof patch === 'function' ? patch(state) : patch;
+  const prevSheet = state.sheet;
   state = { ...state, ...next };
+  // A sheet over another one belongs to it (T112): replaced or closed, the sheet below takes it along.
+  if (state.overSheet && state.sheet !== prevSheet && !('overSheet' in next)) state = { ...state, overSheet: undefined };
   for (const l of listeners) l();
 }
 
@@ -404,6 +415,24 @@ export function dismissToast(id: number): void {
 // ---------------------------------------------------------------------------
 // Derived helpers
 // ---------------------------------------------------------------------------
+
+/** Main saved (and announced) this job's log (T70): its Show Log buttons show; hidden otherwise (T112: a test without one). */
+export function hasSavedLog(s: Pick<State, 'jobLogs'>, jobId: string | undefined): boolean {
+  return !!jobId && Object.hasOwn(s.jobLogs, jobId);
+}
+
+/**
+ * A job's saved log over the open sheet (T112: Show Log in a Test Connection result), which stays as it is underneath;
+ * without a sheet, the log viewer itself.
+ */
+export function openLogOverSheet(jobId: string): void {
+  setState((s) => (s.sheet ? { overSheet: { kind: 'job-log', jobId } } : { sheet: { kind: 'job-log', jobId }, quickOpen: false }));
+}
+
+/** Close the sheet over the open one: back to that sheet, untouched. */
+export function closeOverSheet(): void {
+  setState({ overSheet: undefined });
+}
 
 /** The update status to show (a screenshot scene's staged one wins). */
 export function updateStatus(s: Pick<State, 'update' | 'updateOverride'>): UpdateStatus | undefined {

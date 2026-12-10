@@ -66,7 +66,7 @@ Seeded data: **Atelier Nord** (registry, running, set up, WP Engine production `
 | `press <key>` | Key in the page (`Escape`, `Enter`, `Tab`, `Meta+a`). | `drive press Escape` |
 | `wait <role> <name> [--gone] [--timeout ms]` | Waits until the element is visible (or hidden with `--gone`). The default timeout is 10 s. | `drive wait button "Start" --exact --timeout 20000` |
 | `screenshot <file.png>` | Captures the window (it is hidden, but still renders). | `drive screenshot "$SCRATCHPAD/push.png"` |
-| `state [key.path] [--json] [--full]` | Renderer store through the dev hook `window.__navetteDebug`. With no argument you get a summary (app, ui, sites with status and environments, jobs). With a key path you get JSON for it. Job logs are counted unless `--full`. | `drive state`, `drive state sheet`, `drive state jobs` |
+| `state [key.path] [--json] [--full]` | Renderer store through the dev hook `window.__navetteDebug`. With no argument you get a summary (app, ui, sites with status and environments, jobs). With a key path you get JSON for it. Job logs are counted unless `--full`. A log opened over a sheet (Test Connection's Show Log, T112) is `overSheet` (`over=` in the summary); Escape closes it first. | `drive state`, `drive state sheet`, `drive state jobs` |
 | `logs [--lines N]` | Tail of the main-process log (stdout and stderr of a launched app) plus the renderer console. CDP replays the messages kept for the page, exceptions included. | `drive logs --lines 20` |
 | `ipc <ns.method> [json]` | Calls the service through `window.navette`, the real preload bridge. It goes through ipcMain's trusted-sender check and the **same zod validation** as the UI. JSON is the argument array, or one bare argument. Prints the `IpcResult` envelope. | `drive ipc sites.list`, `drive ipc sites.theme '["site_…"]'`, `drive ipc import.applyLocal '[["e2eHarbor01"]]'` |
 | `quit [--keep]` | Launched app: SIGTERM, then cleanup. Attached: forgets the session, and the app keeps running. | `drive quit` |
@@ -160,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 198 PNGs = 99 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 200 PNGs = 100 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 

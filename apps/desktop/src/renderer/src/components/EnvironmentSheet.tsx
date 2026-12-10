@@ -6,6 +6,7 @@ import { envFormDirty, portAfterSwitch } from '../../../shared/env-form';
 import type { EnvFormDraft } from '../../../shared/env-form';
 import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem } from '../../../shared/ftp';
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
+import { testJobIdOf } from '../../../shared/job-logs';
 import { connectionSecretOf, OP_ACCOUNT_REQUIRED, opAccountsOf, withOpAccount } from '../../../shared/op-ref';
 import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
 import type { SftpDraft, SftpProblem, SftpSecretMode } from '../../../shared/sftp';
@@ -258,7 +259,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
     } catch (err) {
       const details = err instanceof ApiError ? hostKeyDetailsOf(err) : undefined;
       if (details?.testId) {
-        setTestOutcome({ kind: 'hostkey', details });
+        setTestOutcome({ kind: 'hostkey', details, jobId: testJobIdOf(err instanceof ApiError ? err : undefined) });
         return;
       }
       const code = err instanceof ApiError ? err.code : undefined;
@@ -295,7 +296,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
       const code = err instanceof ApiError ? err.code : undefined;
       const details = err instanceof ApiError ? certificateDetailsOf(err) : undefined;
       if (details?.testId && (code === 'FTP_TLS_UNTRUSTED' || code === 'FTP_TLS_PIN_MISMATCH')) {
-        setFtpOutcome({ kind: 'certificate', code, details });
+        setFtpOutcome({ kind: 'certificate', code, details, jobId: testJobIdOf(err instanceof ApiError ? err : undefined) });
         return;
       }
       // FTP_DATA_UNREACHABLE (T109): its details name the security; the form's choice otherwise.
@@ -614,7 +615,14 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
                   </Button>
                   {type === 'ftp' ? (
                     ftpOutcome.kind === 'certificate' ? (
-                      <CertificateTrust className="mt-2" siteId={site.id} code={ftpOutcome.code} details={ftpOutcome.details} onTrusted={(fp) => void testFtp(fp)} />
+                      <CertificateTrust
+                        className="mt-2"
+                        siteId={site.id}
+                        code={ftpOutcome.code}
+                        details={ftpOutcome.details}
+                        onTrusted={(fp) => void testFtp(fp)}
+                        logJobId={ftpOutcome.jobId}
+                      />
                     ) : (
                       <FtpTestResult outcome={ftpOutcome} onUseRoot={chooseRoot} onUseAccount={chooseAccount} footer={unsavedNote} />
                     )
@@ -625,6 +633,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
                       target={{ testId: testOutcome.details.testId! }}
                       details={testOutcome.details}
                       onTrusted={(approved) => void testSftp(approved)}
+                      logJobId={testOutcome.jobId}
                     />
                   ) : (
                     <SftpTestResult outcome={testOutcome} onUseRoot={chooseRoot} onUseAccount={chooseAccount} footer={unsavedNote} />
@@ -854,11 +863,13 @@ function CodeDeploySection({
 
 /**
  * A failed SFTP or FTP test: several 1Password accounts signed in (the accounts to choose from, when core
- * listed them), or the problem in plain words with what the test used as the password.
+ * listed them), or the problem in plain words with what the test used as the password; `jobId`: the test's
+ * job when main names it (T112: an FTP or SFTP test's saved log is its Show Log).
  */
 function failedTest(err: unknown, problem: SftpProblem | undefined): SecretTestOutcome {
   const e = err instanceof ApiError ? err : undefined;
-  if (e?.code === OP_ACCOUNT_REQUIRED) return { kind: 'op-account', accounts: opAccountsOf(e), detail: errorMessage(err) };
+  const jobId = testJobIdOf(e);
+  if (e?.code === OP_ACCOUNT_REQUIRED) return { kind: 'op-account', accounts: opAccountsOf(e), detail: errorMessage(err), ...(jobId ? { jobId } : {}) };
   const secret = connectionSecretOf(e?.details?.secret);
   return {
     kind: 'error',
@@ -866,6 +877,7 @@ function failedTest(err: unknown, problem: SftpProblem | undefined): SecretTestO
     // FTP_DATA_UNREACHABLE (T109): its plain words already say what core's message says.
     ...(problem?.replacesMessage ? {} : { detail: errorMessage(err) }),
     ...(secret ? { secret } : {}),
+    ...(jobId ? { jobId } : {}),
   };
 }
 

@@ -22,7 +22,7 @@ export default defineConfig({
     // favorites.spec.ts: its own app (its last test relaunches it on the same scratch data).
     // wpe-suggest.spec.ts: its own app (it saves demo WP Engine API references).
     // quit-guard.spec.ts: its own app (it ends by quitting it, T67).
-    // job-logs.spec.ts: its own app (its last test relaunches it on the same scratch data, T70).
+    // job-logs.spec.ts: its own app (its second test relaunches it on the same scratch data, T70; T112's tests run on that one).
     // notifications.spec.ts: its own app (it imports a site and scripts the recorded notifications' focus, T71).
     // release-notes.spec.ts: its own app (scripted "updated from 0.1.4" settings; its last test relaunches it, T88).
     // templates.spec.ts: its own app (it adds a template and creates sites from templates, T76).

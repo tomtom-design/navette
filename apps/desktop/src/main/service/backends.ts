@@ -254,8 +254,10 @@ export interface SftpBackend {
   /**
    * Core's read-only testSftpConnection (`knownHostsFile`: Navette's pins under its data dir, never
    * ~/.ssh). Throws core's typed SFTP_* / SECRET_* errors; the password is never in one.
+   * `ctx`: the `sftp.test` job (T112, core T114): one log line per step and the error (saved like other job logs),
+   * the password it resolves registered as a job secret.
    */
-  test(host: SftpTestHost, opts: SftpConnectionTestOptions): Promise<SftpConnectionTest>;
+  test(host: SftpTestHost, opts: SftpConnectionTestOptions, ctx?: JobContext): Promise<SftpConnectionTest>;
   /** Remove a pinned host key; resolves whether one existed. */
   forgetHostKey(knownHostsFile: string, host: string, port: number): Promise<boolean>;
   keychainSetPassword(service: string, account: string, password: string): Promise<void>;
@@ -274,8 +276,10 @@ export interface FtpBackend {
   /**
    * Core's read-only testFtpConnection (`tlsPinsFile`: Navette's pins under its data dir; nothing is
    * pinned by a test). Throws core's typed FTP_* / SECRET_* errors; the password is never in one.
+   * `ctx`: the `ftp.test` job (T112): one log line per step and the error (saved like other job logs), the
+   * password it resolves registered as a job secret.
    */
-  test(host: FtpTestHost, opts: FtpConnectionTestOptions): Promise<FtpConnectionTest>;
+  test(host: FtpTestHost, opts: FtpConnectionTestOptions, ctx?: JobContext): Promise<FtpConnectionTest>;
   /** Pin a certificate's SHA-256 fingerprint for `host:port` (after the user's explicit confirmation). */
   pinCertificate(tlsPinsFile: string, host: string, port: number, fingerprint256: string): Promise<void>;
   /** Remove the pin of `host:port`; resolves whether one existed. */

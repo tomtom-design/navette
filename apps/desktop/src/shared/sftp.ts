@@ -50,6 +50,8 @@ export interface SftpTestView {
   root: { path: string; exists: boolean; looksLikeWordPress: boolean; found: string[] };
   /** Where the password came from and what it looked like (T97): never the value. */
   secret?: ConnectionSecret;
+  /** The test's `sftp.test` job (T112): its saved log, once main announces it, is the result's Show Log. */
+  jobId?: string;
   demo?: boolean;
 }
 

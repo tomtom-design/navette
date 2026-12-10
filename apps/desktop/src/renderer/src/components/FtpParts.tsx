@@ -5,7 +5,7 @@ import { certName, ftpProblem, PLAIN_FTP_WARNING, shortDate, tlsReasonText } fro
 import type { FtpCertificateDetails, FtpTestView } from '../../../shared/ftp';
 import type { SftpSecretMode } from '../../../shared/sftp';
 import { ApiError, api, errorMessage } from '../lib/api';
-import { DemoNote, FailedTest, Line, RootLine, SecretStatus, TestingLine } from './SftpParts';
+import { DemoNote, FailedTest, Line, RootLine, SecretStatus, TestingLine, TestLogButton } from './SftpParts';
 import type { SecretTestOutcome } from './SftpParts';
 import { Button, cx } from './ui';
 
@@ -16,7 +16,8 @@ export type FtpTestOutcome =
   | { kind: 'testing'; source: SftpSecretMode; typed: boolean }
   /** `trusted`: the fingerprint the user just trusted (a different one now is worth saying). */
   | { kind: 'ok'; result: FtpTestView; user: string; host: string; port: number; trusted?: string }
-  | { kind: 'certificate'; code: FtpCertificateCode; details: FtpCertificateDetails }
+  /** `jobId`: the test's job (T112: Show Log once main saved its log). */
+  | { kind: 'certificate'; code: FtpCertificateCode; details: FtpCertificateDetails; jobId?: string | undefined }
   | SecretTestOutcome;
 
 const where = (host: string, port: number) => `${host}:${port}`;
@@ -26,19 +27,21 @@ const where = (host: string, port: number) => `${host}:${port}`;
  * (not the certificate trusted before, in red like a changed SFTP host key): what the server presents and
  * "Trust This Certificate…" / "Trust the New Certificate…" behind an explicit confirmation. Main pins the
  * fingerprint it saw (the renderer sends the id main issued, never a host nor a fingerprint), then
- * `onTrusted` runs (test again / preview again).
+ * `onTrusted` runs (test again / preview again). `logJobId`: the Test Connection that reported it (T112: Show Log).
  */
 export function CertificateTrust({
   siteId,
   code,
   details,
   onTrusted,
+  logJobId,
   className,
 }: {
   siteId: string;
   code: FtpCertificateCode;
   details: FtpCertificateDetails;
   onTrusted?: (fingerprint256: string) => void;
+  logJobId?: string | undefined;
   className?: string;
 }) {
   const [confirming, setConfirming] = useState(false);
@@ -138,9 +141,12 @@ export function CertificateTrust({
               </div>
             </div>
           ) : (
-            <Button size="sm" className="mt-2.5" icon={ShieldCheck} onClick={() => setConfirming(true)}>
-              {changed ? 'Trust the New Certificate…' : 'Trust This Certificate…'}
-            </Button>
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <Button size="sm" icon={ShieldCheck} onClick={() => setConfirming(true)}>
+                {changed ? 'Trust the New Certificate…' : 'Trust This Certificate…'}
+              </Button>
+              <TestLogButton jobId={logJobId} />
+            </div>
           )}
           {error && <div className="mt-1.5 text-[11.5px] text-red">{error}</div>}
         </div>
@@ -203,6 +209,7 @@ export function FtpTestResult({
       )}
       <RootLine root={r.root} onUseRoot={onUseRoot} />
       {r.demo && <DemoNote />}
+      <TestLogButton jobId={r.jobId} className="mt-1.5 ml-6" />
       {footer}
     </div>
   );

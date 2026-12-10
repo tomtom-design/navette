@@ -85,6 +85,8 @@ export interface FtpTestView {
   root: { path: string; exists: boolean; looksLikeWordPress: boolean; found: string[]; suggestedRoots?: string[] };
   /** Where the password came from and what it looked like (T97): never the value. */
   secret?: ConnectionSecret;
+  /** The test's `ftp.test` job (T112): its saved log, once main announces it, is the result's Show Log. */
+  jobId?: string;
   demo?: boolean;
 }
 

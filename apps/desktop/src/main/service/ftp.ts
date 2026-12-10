@@ -207,7 +207,8 @@ export class FtpEnvironments {
   /**
    * Connect read-only (core's testFtpConnection: nothing written on the server, nothing pinned) as a
    * hidden, cancellable job: it may wait for Touch ID (1Password) or a Keychain prompt. The typed password
-   * is a job secret.
+   * is a job secret. Core logs each step to the job, whose log main saves (T112): the result's `jobId`, a
+   * failed test's `details.testJobId`.
    */
   async test(site: Site, draft: FtpDraft, o: FtpTestOptions = {}): Promise<FtpTestView> {
     const backend = this.backend();
@@ -239,18 +240,22 @@ export class FtpEnvironments {
         ...(password ? { secrets: [password] } : {}),
       },
       (ctx) =>
-        backend.test(host, {
-          tlsPinsFile: this.tlsPinsFile,
-          protected: draft.protected,
-          ...(password ? { password } : {}),
-          signal: ctx.signal,
-        }),
+        backend.test(
+          host,
+          {
+            tlsPinsFile: this.tlsPinsFile,
+            protected: draft.protected,
+            ...(password ? { password } : {}),
+            signal: ctx.signal,
+          },
+          ctx,
+        ),
     );
     const snap = await job.done;
-    if (snap.status !== 'succeeded' || job.result === undefined) throw this.testError(snap, site.id, draft.host, port, password);
+    if (snap.status !== 'succeeded' || job.result === undefined) throw this.testError(snap, job.id, site.id, draft.host, port, password);
     const r = job.result;
     const secret = connectionSecretOf(r.secret);
-    return { tls: r.tls, root: r.root, ...(secret ? { secret } : {}), ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
+    return { tls: r.tls, root: r.root, ...(secret ? { secret } : {}), jobId: job.id, ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
   }
 
   /**
@@ -305,27 +310,33 @@ export class FtpEnvironments {
     return ftpKeychainRef(draft.user, draft.host, ftpPort(draft));
   }
 
-  /** A failed test as code + plain message; an untrusted or changed certificate keeps its details and a trust id. */
-  private testError(snap: JobSnapshot, siteId: string, host: string, port: number, password: string | undefined): NavetteError {
+  /**
+   * A failed test as code + plain message; an untrusted or changed certificate keeps its details and a trust id.
+   * `details.testJobId`: the test's job, whose saved log is the result's Show Log (T112).
+   */
+  private testError(snap: JobSnapshot, testJobId: string, siteId: string, host: string, port: number, password: string | undefined): NavetteError {
     const e: SerializedError | undefined = snap.error;
     const message = createRedactor(password ? [password] : [])(e?.message ?? 'The connection test failed');
-    if (snap.status === 'cancelled') return new NavetteError('CANCELLED', 'The connection test was cancelled.');
-    if (e && certificateDetailsOf(e)) return this.certificateError(e, siteId, host, port, message);
+    if (snap.status === 'cancelled') return new NavetteError('CANCELLED', 'The connection test was cancelled.', { details: { testJobId } });
+    if (e && certificateDetailsOf(e)) return this.certificateError(e, siteId, host, port, message, testJobId);
     // The 1Password accounts to choose from, and what the test used as the password (T97): checked, never a value.
     // FTP_DATA_UNREACHABLE (T109): its security, for the plain words; kept next to the password source.
     const details = withTransportDetails(secretErrorDetails(e), e);
-    return new NavetteError(e?.code ?? 'FTP_TEST_FAILED', message, details ? { details: { ...details } } : undefined);
+    return new NavetteError(e?.code ?? 'FTP_TEST_FAILED', message, { details: { ...details, testJobId } });
   }
 
-  /** Remember the certificate (host and port from main's own host, not from the error) and hand out a trust id. */
-  private certificateError(e: SerializedError, siteId: string, host: string, port: number, message: string): NavetteError {
+  /**
+   * Remember the certificate (host and port from main's own host, not from the error) and hand out a trust id;
+   * `testJobId`: a test's job (a preview's certificate has none here).
+   */
+  private certificateError(e: SerializedError, siteId: string, host: string, port: number, message: string, testJobId?: string): NavetteError {
     const cert = certificateDetailsOf(e)!;
     this.sweep();
     while (this.seen.size >= 20) this.seen.delete(this.seen.keys().next().value!);
     const testId = newId('ftptest');
     this.seen.set(testId, { siteId, host, port, fingerprint256: cert.fingerprint256, replaces: e.code === 'FTP_TLS_PIN_MISMATCH', expiresAt: this.opts.now() + SEEN_TTL_MS });
     const details: FtpCertificateDetails = { ...cert, host, port, testId };
-    return new NavetteError(e.code!, message, { details: { ...details } });
+    return new NavetteError(e.code!, message, { details: { ...details, ...(testJobId ? { testJobId } : {}) } });
   }
 
   private sweep(): void {

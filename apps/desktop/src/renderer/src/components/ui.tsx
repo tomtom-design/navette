@@ -1,6 +1,6 @@
 import { Check, Loader2, X } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
-import { useEffect, useRef } from 'react';
+import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from 'react';
 
 export function cx(...parts: Array<string | false | null | undefined>): string {
@@ -302,6 +302,31 @@ export function EmptyState({ icon: Icon, title, children, actions }: { icon: Luc
 // Sheet (modal attached to the top of the window, like a macOS sheet)
 // ---------------------------------------------------------------------------
 
+/**
+ * Open sheets, bottom first (T112: a job log over the environment sheet). Only the top one takes Escape and the
+ * focus; the ones below are inert (no focus, no clicks) and keep their state until they are on top again.
+ */
+const openSheets: string[] = [];
+const sheetListeners = new Set<() => void>();
+
+function changeSheets(change: () => void): void {
+  change();
+  for (const l of sheetListeners) l();
+}
+
+function subscribeSheets(l: () => void): () => void {
+  sheetListeners.add(l);
+  return () => sheetListeners.delete(l);
+}
+
+/** The sheet `id` is open with another one over it. */
+function useCovered(id: string): boolean {
+  return useSyncExternalStore(subscribeSheets, () => {
+    const at = openSheets.indexOf(id);
+    return at !== -1 && at < openSheets.length - 1;
+  });
+}
+
 export function Sheet({
   onClose,
   children,
@@ -316,29 +341,46 @@ export function Sheet({
   label: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const covered = useCovered(id);
   // Callers may pass a new onClose on every render: nothing below depends on its identity.
   const onCloseRef = useRef(onClose);
   useEffect(() => {
     onCloseRef.current = onClose;
   });
+  /** Opened over another sheet: the control that opened it (its Show Log), focused again when it closes. */
+  const opener = useRef<HTMLElement | undefined>(undefined);
   useEffect(() => {
+    if (openSheets.length > 0 && !opener.current && document.activeElement instanceof HTMLElement) opener.current = document.activeElement;
+    changeSheets(() => openSheets.push(id));
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      // Escape closes the top sheet only: the one below keeps its form and its own question (T112).
+      if (e.key === 'Escape' && openSheets.at(-1) === id) {
         e.preventDefault();
         onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      changeSheets(() => {
+        const at = openSheets.indexOf(id);
+        if (at !== -1) openSheets.splice(at, 1);
+      });
+      // Once the sheet below is no longer inert (its next render).
+      const back = opener.current;
+      if (back) setTimeout(() => back.isConnected && !back.closest('[inert]') && back.focus({ preventScroll: true }), 0);
+    };
+  }, [id]);
   // Focus the designated control (enabled), else the dialog itself (no stray focus ring on the first
   // button): when the sheet opens, then only while no control in it has the focus (its control was
   // removed or disabled by a phase change). A field being typed in keeps focus and caret through
-  // every re-render (T46: the folder name lost them on each keystroke and plan).
+  // every re-render (T46: the folder name lost them on each keystroke and plan). A sheet under another
+  // one leaves the focus to it.
   const opened = useRef(false);
   useEffect(() => {
     const root = ref.current;
-    if (!root) return;
+    if (!root || covered) return;
     const active = document.activeElement;
     if (opened.current && active && active !== document.body && active !== root) return;
     opened.current = true;
@@ -346,7 +388,11 @@ export function Sheet({
     if (target !== active) target.focus({ preventScroll: true });
   });
   return (
-    <div className="anim-fade fixed inset-0 z-40 flex items-start justify-center bg-[var(--overlay)] pt-[46px]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div
+      className="anim-fade fixed inset-0 z-40 flex items-start justify-center bg-[var(--overlay)] pt-[46px]"
+      inert={covered}
+      onMouseDown={(e) => e.target === e.currentTarget && onClose()}
+    >
       <div
         ref={ref}
         tabIndex={-1}

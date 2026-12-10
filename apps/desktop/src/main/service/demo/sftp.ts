@@ -15,14 +15,17 @@
  *    included), an empty field, or a value with spaces around it (the login is refused);
  *  - otherwise it connects: the first connection to a host pins its key (`new`), later ones find it (`known`).
  * Like core, a result says where the password came from (`secret`), and errors once it is known carry it
- * (`details.secret`): never the value.
+ * (`details.secret`): never the value. Like core's (T114), a test given its job logs one line per step (public URL,
+ * where the password came from, connect, host key, login, WordPress markers) and the error: the log main saves (T112).
+ * Never the password.
  */
 import { createHash } from 'node:crypto';
 import { NavetteError, parseSecretRef, SecretError } from '@navette/core';
-import type { ConnectionTestSecret, Environment, SftpConnectionTest, SftpConnectionTestOptions, SftpTestHost } from '@navette/core';
+import type { ConnectionTestSecret, Environment, JobContext, SftpConnectionTest, SftpConnectionTestOptions, SftpTestHost } from '@navette/core';
 import type { SftpBackend } from '../backends.js';
 import { demoOpAccountCheck, demoOpRead, demoValueClass, withDemoSecret } from './op.js';
 import { sleep } from './sleep.js';
+import { demoMarkersLine, demoSecretLabel } from './test-log.js';
 
 export const DEMO_SFTP_ENV = 'NAVETTE_DEMO_SFTP';
 
@@ -50,20 +53,49 @@ export class DemoSftp implements SftpBackend {
     this.env = opts.env ?? process.env;
   }
 
-  async test(host: SftpTestHost, opts: SftpConnectionTestOptions): Promise<SftpConnectionTest> {
+  async test(host: SftpTestHost, opts: SftpConnectionTestOptions, ctx?: JobContext): Promise<SftpConnectionTest> {
+    const log = (line: string): void => ctx?.info(line);
+    ctx?.addSecret(opts.password);
+    try {
+      return await this.run(host, opts, log);
+    } catch (err) {
+      // Core's last line (T114).
+      const code = (err as { code?: unknown } | undefined)?.code;
+      ctx?.error(`Connection test failed: ${typeof code === 'string' ? `${code}: ` : ''}${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
+  }
+
+  private async run(host: SftpTestHost, opts: SftpConnectionTestOptions, log: (line: string) => void): Promise<SftpConnectionTest> {
+    // Main refused a plain-http public URL that is not allowed before the job (as core would).
+    log(`Public URL: ${host.publicUrl}${/^http:/i.test(host.publicUrl) ? ' (plain http, allowed for this host)' : ''}`);
     await sleep(250 * this.speed, opts.signal);
     const secret: ConnectionTestSecret = opts.password ? { provider: 'typed', value: demoValueClass(opts.password) } : this.resolveSecret(host.secretRef);
+    log(`Password: ${demoSecretLabel(secret)}`);
     try {
-      const pinned = await this.connect(host.host, host.port ?? 22, opts.signal);
+      const port = host.port ?? 22;
+      log(`Connecting to ${host.user}@${host.host}:${port}`);
+      const pinned = await this.connect(host.host, port, opts.signal);
       // A 1Password value with spaces around it (NAVETTE_DEMO_OP=padded) is not the server's password.
       if (/invalid/i.test(host.user) || opts.password === 'wrong-password' || (secret.provider === '1password' && secret.value !== 'ok')) {
         throw new NavetteError('SFTP_AUTH_FAILED', `${endpoint(host)}: authentication failed (check the password)`);
       }
+      // As core: once the session is open (key checked, login accepted), the pin first (on first use), then the key.
+      if (pinned.pinned === 'new') log(`Pinned the host key of [${host.host}]:${port} on first use (${pinned.fingerprint})`);
+      log(`Host key ${pinned.fingerprint}: ${pinned.pinned === 'new' ? 'pinned on first use' : 'matches the pinned key'}`);
+      log(`Logged in as ${host.user}`);
       await sleep(300 * this.speed, opts.signal);
       const root = host.root.replace(/\/+$/, '') || '/';
-      if (/missing/i.test(root)) return { hostKey: pinned, root: { path: root, exists: false, looksLikeWordPress: false, found: [] }, secret };
-      if (/empty/i.test(root)) return { hostKey: pinned, root: { path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] }, secret };
-      return { hostKey: pinned, root: { path: root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] }, secret };
+      const inspected = (r: SftpConnectionTest['root']): SftpConnectionTest => {
+        log(demoMarkersLine(root, r.found, r.looksLikeWordPress));
+        return { hostKey: pinned, root: r, secret };
+      };
+      if (/missing/i.test(root)) {
+        log(`${root} does not exist`);
+        return { hostKey: pinned, root: { path: root, exists: false, looksLikeWordPress: false, found: [] }, secret };
+      }
+      if (/empty/i.test(root)) return inspected({ path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] });
+      return inspected({ path: root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] });
     } catch (err) {
       throw withDemoSecret(err, secret);
     }

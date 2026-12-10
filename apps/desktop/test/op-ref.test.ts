@@ -262,7 +262,7 @@ describe('main and the demo backends (NAVETTE_DEMO_OP)', () => {
   it('Test Connection: the accounts to choose from, then the account that answered; IPC sends the details', async () => {
     const t = await createTestService({ sites, sftpEnv: { NAVETTE_DEMO_OP: 'accounts' }, ftpEnv: { NAVETTE_DEMO_OP: 'accounts' } });
     const err = await rejectsWith(t.service.environments.testSftp('site_acme', sftpDraft()), 'SECRET_OP_ACCOUNT_REQUIRED');
-    expect(err.details).toEqual({ accounts: [...DEMO_OP_ACCOUNTS] });
+    expect(err.details).toEqual({ accounts: [...DEMO_OP_ACCOUNTS], testJobId: expect.stringMatching(/^job_\w+$/) }); // T112: the test's job
     expect(opAccountProblem(opAccountsOf(err)).fix).toMatch(/^Choose the account/);
     const viaIpc = await dispatch(t.service, 'environments.testSftp', ['site_acme', sftpDraft(), {}]);
     expect(viaIpc).toMatchObject({ ok: false, error: { code: 'SECRET_OP_ACCOUNT_REQUIRED', details: { accounts: ['studio', 'my.1password.com'] } } });
@@ -294,13 +294,13 @@ describe('main and the demo backends (NAVETTE_DEMO_OP)', () => {
 
     const padded = await createTestService({ sites, sftpEnv: { NAVETTE_DEMO_OP: 'padded' }, ftpEnv: { NAVETTE_DEMO_OP: 'padded' } });
     const auth = await rejectsWith(padded.service.environments.testSftp('site_acme', sftpDraft(`${REF}?account=studio`)), 'SFTP_AUTH_FAILED');
-    expect(auth.details).toEqual({ secret: { provider: '1password', account: 'studio', value: 'surrounding-whitespace' } });
+    expect(auth.details).toEqual({ secret: { provider: '1password', account: 'studio', value: 'surrounding-whitespace' }, testJobId: expect.stringMatching(/^job_\w+$/) });
     const ftpAuth = await rejectsWith(padded.service.environments.testFtp('site_acme', ftpDraft()), 'FTP_AUTH_FAILED');
-    expect(ftpAuth.details).toEqual({ secret: { provider: '1password', value: 'surrounding-whitespace' } });
+    expect(ftpAuth.details).toEqual({ secret: { provider: '1password', value: 'surrounding-whitespace' }, testJobId: expect.stringMatching(/^job_\w+$/) }); // T112: the test's job
 
     const empty = await createTestService({ sites, sftpEnv: { NAVETTE_DEMO_OP: 'empty' } });
     const notFound = await rejectsWith(empty.service.environments.testSftp('site_acme', sftpDraft()), 'SECRET_NOT_FOUND');
-    expect(notFound.details).toEqual({ secret: { provider: '1password', value: 'empty' } });
+    expect(notFound.details).toEqual({ secret: { provider: '1password', value: 'empty' }, testJobId: expect.stringMatching(/^job_\w+$/) });
     expect(notFound.message).toMatch(/is empty: nothing was sent to the server/);
   });
 

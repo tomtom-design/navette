@@ -298,7 +298,8 @@ describe('Test Connection on the demo backend', () => {
     const mismatch = await rejectsWith(test({ host: 'intercepted.lighthouse.example' }), 'FTP_TLS_DATA_MISMATCH');
     // Never offered for trusting: no certificate details, no trust id; only what the test used as the password (T105).
     expect(certificateDetailsOf(mismatch)).toBeUndefined();
-    expect(mismatch.details).toEqual({ secret: { provider: '1password', value: 'ok' } });
+    // …and the test's job, whose saved log is its Show Log (T112).
+    expect(mismatch.details).toEqual({ secret: { provider: '1password', value: 'ok' }, testJobId: expect.stringMatching(/^job_\w+$/) });
     // Plain FTP has no data-connection TLS to check.
     expect((await test({ host: 'intercepted.lighthouse.example', security: 'plain', allowInsecureFtp: true })).tls.trust).toBe('none');
   });

@@ -8,8 +8,9 @@
  * Built only from the job events main receives, which core has already redacted (every secret given to
  * the job or registered with `addSecret` is masked in log lines, progress messages and errors): never
  * from raw process output. Files are written atomically (core's atomicWriteFile), mode 0600 in a 0700
- * folder; the newest `keep` files (200) are kept, of which at most `keepPreviews` (50) previews, none older than
- * `maxAgeMs` (30 days), checked after every write and at launch. A write that fails is logged, never reported to the job.
+ * folder; the newest `keep` files (200) are kept, of which at most `keepPreviews` (50) previews, plus at most `keepTests`
+ * (50) connection tests outside that count (T112: they never push another log out), none older than `maxAgeMs` (30 days),
+ * checked after every write and at launch. A write that fails is logged, never reported to the job.
  *
  * The renderer names a log by its job id only (`logs.read`, `logs.reveal`, `logs.copy`): the id → file
  * map stays here, read from the headers of the files found.
@@ -29,6 +30,11 @@ export const JOB_LOG_KEEP = 200;
  * push a pull or push log out of the JOB_LOG_KEEP newest.
  */
 export const JOB_LOG_KEEP_PREVIEWS = 50;
+/**
+ * Saved connection tests (T112: FTP and SFTP together) kept, newest first, apart from JOB_LOG_KEEP: a form tested again and again never pushes
+ * a sync, preview or any other log out.
+ */
+export const JOB_LOG_KEEP_TESTS = 50;
 export const JOB_LOG_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 /** Lines kept per job while it runs (a longer log keeps its end and says how many lines went). */
 export const JOB_LOG_MAX_LINES = 50_000;
@@ -39,6 +45,8 @@ export const JOB_LOG_COPY_MAX_BYTES = 16 * 1024 * 1024;
 export const JOB_LOG_NAME_RE = /^\d{8}-\d{6}-[a-z0-9-]+-[a-z]+-[A-Za-z0-9_-]+\.log$/;
 /** A saved preview's file name (`…-preview-<job id>.log`; core's job ids hold no `-`). */
 const PREVIEW_LOG_RE = new RegExp(`-${LOGGED_JOB_KINDS['sync.plan']!.word}-[A-Za-z0-9_]+\\.log$`);
+/** A saved connection test's file name (`…-test-<job id>.log`, T112): FTP and SFTP tests share the word, and the cap. */
+const TEST_LOG_RE = new RegExp(`-${LOGGED_JOB_KINDS['ftp.test']!.word}-[A-Za-z0-9_]+\\.log$`);
 const SEPARATOR = '-'.repeat(72);
 const HEAD_BYTES = 32 * 1024;
 /** Leftovers of an interrupted atomic write (`.<name>.<pid>.<hex>.tmp`) older than this go at the next prune. */
@@ -73,6 +81,8 @@ export interface JobLogStoreOptions {
   keep?: number;
   /** Saved previews kept (default JOB_LOG_KEEP_PREVIEWS), within `keep`. */
   keepPreviews?: number;
+  /** Saved connection tests kept (default JOB_LOG_KEEP_TESTS), outside `keep`. */
+  keepTests?: number;
   maxAgeMs?: number;
   maxLinesPerJob?: number;
 }
@@ -100,6 +110,7 @@ export class JobLogStore {
   private readonly now: () => number;
   private readonly keep: number;
   private readonly keepPreviews: number;
+  private readonly keepTests: number;
   private readonly maxAgeMs: number;
   private readonly maxLines: number;
 
@@ -107,6 +118,7 @@ export class JobLogStore {
     this.now = opts.now ?? Date.now;
     this.keep = opts.keep ?? JOB_LOG_KEEP;
     this.keepPreviews = opts.keepPreviews ?? JOB_LOG_KEEP_PREVIEWS;
+    this.keepTests = opts.keepTests ?? JOB_LOG_KEEP_TESTS;
     this.maxAgeMs = opts.maxAgeMs ?? JOB_LOG_MAX_AGE_MS;
     this.maxLines = opts.maxLinesPerJob ?? JOB_LOG_MAX_LINES;
   }
@@ -182,7 +194,7 @@ export class JobLogStore {
     return entry ? path.join(this.opts.dir, entry.file) : undefined;
   }
 
-  /** Delete logs beyond the newest `keep` (previews: `keepPreviews`) and older than `maxAgeMs` (at launch, and after each write). */
+  /** Delete logs beyond the newest `keep` (previews: `keepPreviews`; tests: `keepTests`, apart) and older than `maxAgeMs` (at launch, and after each write). */
   prune(): Promise<void> {
     return this.serial(() => this.pruneNow()).catch((err: unknown) => this.warn(`could not prune ${this.opts.dir}: ${messageOf(err)}`));
   }
@@ -351,11 +363,15 @@ export class JobLogStore {
       logs.push({ name, mtime });
     }
     logs.sort((a, b) => b.mtime - a.mtime || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
-    // Newest first: too old, a preview beyond the newest `keepPreviews` (T109), then anything beyond the `keep` kept.
+    // Newest first: too old, a connection test beyond the newest `keepTests` (T112, never counted in `keep`), a preview
+    // beyond the newest `keepPreviews` (T109), then anything beyond the `keep` kept.
     let previews = 0;
+    let tests = 0;
     let kept = 0;
     const gone = logs.filter((l) => {
-      const drop = now - l.mtime > this.maxAgeMs || (PREVIEW_LOG_RE.test(l.name) && ++previews > this.keepPreviews) || kept >= this.keep;
+      if (now - l.mtime > this.maxAgeMs) return true;
+      if (TEST_LOG_RE.test(l.name)) return ++tests > this.keepTests;
+      const drop = (PREVIEW_LOG_RE.test(l.name) && ++previews > this.keepPreviews) || kept >= this.keep;
       if (!drop) kept++;
       return drop;
     });

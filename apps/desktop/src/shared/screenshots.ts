@@ -159,6 +159,10 @@ export const SCREENSHOT_SCENES = [
   'job-log-preview',
   'env-ftp-data-unreachable',
   'env-bridge-leftovers',
+  // Test Connection's Show Log (T112): an FTPS staging being added on Studio Pivot (nothing saved), its test failed on the
+  // transfer ports; the test's saved log (password source, connect, TLS, login, then the error) opens over the
+  // environment sheet, which keeps the form as typed underneath (Done or Escape goes back to it).
+  'env-ftp-test-log',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

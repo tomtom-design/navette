@@ -642,7 +642,14 @@ describe('connection test errors keep every detail', () => {
     };
     const err = await t.service.environments.testFtp('site_acme', draft).catch((e: unknown) => e as NavetteError);
     expect(err).toMatchObject({ code: 'FTP_DATA_UNREACHABLE' });
-    expect((err as NavetteError).details).toEqual({ secret: { provider: '1password', value: 'ok' }, host: 'ftp.lighthouse.example', port: 50_123, security: 'plain' });
+    expect((err as NavetteError).details).toEqual({
+      secret: { provider: '1password', value: 'ok' },
+      host: 'ftp.lighthouse.example',
+      port: 50_123,
+      security: 'plain',
+      // The test's job, for Show Log (T112).
+      testJobId: expect.any(String) as unknown,
+    });
     // The plain words then drop "encrypted".
     expect(ftpProblem('FTP_DATA_UNREACHABLE', 'op', { details: (err as NavetteError).details })?.fix).toContain('passive port range for FTP, or');
   });

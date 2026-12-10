@@ -1207,6 +1207,14 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     // Main sets NAVETTE_DEMO_FTP=data-unreachable: the login works, the passive data ports never answer.
     return ftpEnvScene(() => (clickButton('Test Connection') ? '[data-ftp-test="error"]' : undefined));
   },
+  async 'env-ftp-test-log'() {
+    // Main sets NAVETTE_DEMO_FTP=data-unreachable: the test fails after the login; its log, once saved, over the sheet.
+    const button = '[data-ftp-test="error"] [data-test-log]';
+    if (!(await ftpEnvScene(() => (clickButton('Test Connection') ? button : undefined)))) return false;
+    if (!clickIn(button)) return false;
+    const over = () => document.querySelectorAll('[role="dialog"]').length === 2 && document.querySelector('[role="dialog"][aria-label="Job Log"]');
+    return waitFor(() => !!over() && !!document.querySelector('[data-job-log="ready"] [role="alert"]') && !!document.querySelector('[data-log-line="error"]'));
+  },
   async 'env-bridge-leftovers'() {
     reset();
     // Main sets NAVETTE_DEMO_SYNC=bridge-leftovers: core's record lists two DB bridges on Studio Pivot's servers.

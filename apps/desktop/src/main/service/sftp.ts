@@ -265,7 +265,8 @@ export class SftpEnvironments {
 
   /**
    * Connect read-only (core's testSftpConnection) as a hidden, cancellable job: it may wait for Touch ID
-   * (1Password) or a Keychain prompt. The typed password is a job secret.
+   * (1Password) or a Keychain prompt. The typed password is a job secret. Core logs each step to the job (T114),
+   * whose log main saves (T112): the result's `jobId`, a failed test's `details.testJobId`.
    */
   async test(site: Site, draft: SftpDraft, o: SftpTestOptions = {}): Promise<SftpTestView> {
     const backend = this.backend();
@@ -295,18 +296,22 @@ export class SftpEnvironments {
         ...(password ? { secrets: [password] } : {}),
       },
       (ctx) =>
-        backend.test(host, {
-          knownHostsFile: this.knownHostsFile,
-          protected: draft.protected,
-          ...(password ? { password } : {}),
-          signal: ctx.signal,
-        }),
+        backend.test(
+          host,
+          {
+            knownHostsFile: this.knownHostsFile,
+            protected: draft.protected,
+            ...(password ? { password } : {}),
+            signal: ctx.signal,
+          },
+          ctx,
+        ),
     );
     const snap = await job.done;
-    if (snap.status !== 'succeeded' || job.result === undefined) throw this.testError(snap, site.id, draft.host, port, password);
+    if (snap.status !== 'succeeded' || job.result === undefined) throw this.testError(snap, job.id, site.id, draft.host, port, password);
     const r = job.result;
     const secret = connectionSecretOf(r.secret);
-    return { hostKey: r.hostKey, root: r.root, ...(secret ? { secret } : {}), ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
+    return { hostKey: r.hostKey, root: r.root, ...(secret ? { secret } : {}), jobId: job.id, ...(this.opts.kind === 'demo' ? { demo: true } : {}) };
   }
 
   /** Forget the pinned key of a saved environment's host, or of a host a recent test of this site saw mismatching. */
@@ -363,11 +368,14 @@ export class SftpEnvironments {
     return sftpKeychainRef(draft.user, draft.host, draft.port ?? SFTP_DEFAULT_PORT);
   }
 
-  /** A failed test as code + plain message; a host key mismatch keeps its fingerprints and a trust target. */
-  private testError(snap: JobSnapshot, siteId: string, host: string, port: number, password: string | undefined): NavetteError {
+  /**
+   * A failed test as code + plain message; a host key mismatch keeps its fingerprints and a trust target.
+   * `details.testJobId`: the test's job, whose saved log is the result's Show Log (T112).
+   */
+  private testError(snap: JobSnapshot, testJobId: string, siteId: string, host: string, port: number, password: string | undefined): NavetteError {
     const e: SerializedError | undefined = snap.error;
     const message = createRedactor(password ? [password] : [])(e?.message ?? 'The connection test failed');
-    if (snap.status === 'cancelled') return new NavetteError('CANCELLED', 'The connection test was cancelled.');
+    if (snap.status === 'cancelled') return new NavetteError('CANCELLED', 'The connection test was cancelled.', { details: { testJobId } });
     const hk = hostKeyDetailsOf(e);
     if (hk && e?.code === 'SFTP_HOSTKEY_MISMATCH') {
       this.sweep();
@@ -375,12 +383,12 @@ export class SftpEnvironments {
       const testId = newId('sftptest');
       this.mismatches.set(testId, { siteId, host, port, expiresAt: this.opts.now() + MISMATCH_TTL_MS });
       const details: SftpHostKeyDetails = { ...hk, host, port, testId };
-      return new NavetteError(e.code, message, { details: { ...details } });
+      return new NavetteError(e.code, message, { details: { ...details, testJobId } });
     }
-    if (hk) return new NavetteError(e!.code!, message, { details: { ...hk, host, port } });
+    if (hk) return new NavetteError(e!.code!, message, { details: { ...hk, host, port, testJobId } });
     // The 1Password accounts to choose from, and what the test used as the password (T97): checked, never a value.
     const secretDetails = secretErrorDetails(e);
-    return new NavetteError(e?.code ?? 'SFTP_TEST_FAILED', message, secretDetails ? { details: { ...secretDetails } } : undefined);
+    return new NavetteError(e?.code ?? 'SFTP_TEST_FAILED', message, { details: { ...secretDetails, testJobId } });
   }
 
   private sweep(): void {

@@ -3,10 +3,12 @@
  * Show Log, also for jobs of an earlier launch). Asked by job id only (`logs.read`: its last 5,000 lines);
  * Copy and Reveal in Finder run in main (`logs.copy`, `logs.reveal`), which holds the file's path.
  * Search filters the lines (or only highlights them, "All Lines") as you type; ⌘F focuses it.
+ * Over another sheet (T112: a Test Connection's log over the environment sheet), `onClose` closes only the log.
  */
 import { AlertTriangle, Ban, Check, Copy, FileX2, FolderSearch, Search, X, XCircle } from 'lucide-react';
 import { Fragment, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { FTP_TEST_JOB_KIND } from '../../../shared/ftp';
 import { LOG_READ_MAX_LINES } from '../../../shared/job-logs';
 import type { JobLogHeader, JobLogLevel, JobLogLine, JobLogView } from '../../../shared/job-logs';
 import { runtimeProblem } from '../../../shared/runtime-problem';
@@ -33,7 +35,7 @@ const LEVEL_TAG: Record<JobLogLevel, string> = {
 
 const GONE = 'This log is no longer available.';
 
-export function LogViewerSheet({ jobId }: { jobId: string }) {
+export function LogViewerSheet({ jobId, onClose }: { jobId: string; /** Over another sheet: close only this one (default: close the sheet). */ onClose?: () => void }) {
   const saved = useStore((s) => s.jobLogs[jobId]);
   const [view, setView] = useState<JobLogView | null | undefined>(undefined);
   const [loadError, setLoadError] = useState<string>();
@@ -43,7 +45,7 @@ export function LogViewerSheet({ jobId }: { jobId: string }) {
   const [copying, setCopying] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
-  const close = () => setState({ sheet: undefined });
+  const close = onClose ?? (() => setState({ sheet: undefined }));
 
   const gone = () => {
     setView(null);
@@ -262,8 +264,10 @@ function subtitle(h: JobLogHeader): string {
 
 function ErrorBox({ header }: { header: JobLogHeader }) {
   const error = header.error!;
+  // An FTP Test Connection (T112): its codes in FTP's words, as the form says them.
+  const hostType = header.kind === FTP_TEST_JOB_KIND ? 'ftp' : undefined;
   const problem =
-    syncProblem(error.code, undefined, { direction: syncDirectionOf(header.kind), envName: header.environment, message: error.message, details: error.details }) ??
+    syncProblem(error.code, hostType, { direction: syncDirectionOf(header.kind), envName: header.environment, message: error.message, details: error.details }) ??
     runtimeProblem(error.code);
   // Nothing to do (neutral): its title already says what core's message says.
   if (problem) return <ProblemBox className="mt-3" problem={problem} detail={isNothingToDo(header) || ('replacesMessage' in problem && problem.replacesMessage === true) ? undefined : error.message} />;

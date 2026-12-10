@@ -67,8 +67,9 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'sync-step-timeout': { NAVETTE_DEMO_SYNC: 'step-timeout' },
   'job-log-preview': { NAVETTE_DEMO_SYNC: 'step-timeout' },
   'env-bridge-leftovers': { NAVETTE_DEMO_SYNC: 'bridge-leftovers' },
-  // Demo FTP: the login works, the passive data ports never answer (FTP_DATA_UNREACHABLE).
+  // Demo FTP: the login works, the passive data ports never answer (FTP_DATA_UNREACHABLE); T112: that test's saved log.
   'env-ftp-data-unreachable': { NAVETTE_DEMO_FTP: 'data-unreachable' },
+  'env-ftp-test-log': { NAVETTE_DEMO_FTP: 'data-unreachable' },
 };
 
 /**

@@ -4,7 +4,9 @@
  * highlights; Copy and Reveal in Finder run in main, which a background launch records instead
  * (globalThis.__navetteEffects, src/main/desktop-effects.ts): the clipboard and Finder are never touched.
  * After a relaunch on the same data the Activity drawer lists the pull under "Earlier" with its saved lines;
- * a deleted log shows its plain note. Its own app on its own scratch data (the last test relaunches it).
+ * a deleted log shows its plain note. Its own app on its own scratch data (the second test relaunches it).
+ * T112: a failed FTP Test Connection's Show Log opens its saved log over the environment sheet; Escape and Done return
+ * to the draft as typed, without the Discard question. An SFTP test's too (core T114), failed and then good.
  */
 import { readdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -248,5 +250,150 @@ test('after a relaunch: the pull is under Earlier in Activity, its log opens; a 
   await sheet.getByRole('button', { name: 'Done' }).click();
   await expect(sheet).toBeHidden();
   await expect(earlier).toHaveCount(0);
+  await resetUi(page);
+});
+
+test('Test Connection’s Show Log opens the test’s log over the environment sheet; Escape returns to the draft as typed, nothing asked (T112)', async () => {
+  test.setTimeout(60_000);
+  const { app: electron, page } = app();
+  await openSite(page);
+  await main(page).getByRole('button', { name: 'Add Environment' }).first().click();
+  const sheet = page.locator('[role="dialog"][aria-label="Add environment"]');
+  await expect(sheet).toBeVisible();
+  // A draft: an FTP staging typed in, nothing saved.
+  await sheet.getByRole('radio', { name: 'FTP', exact: true }).click();
+  await sheet.getByRole('textbox', { name: 'Host name' }).fill('ftp.ateliernord.example');
+  await sheet.getByRole('textbox', { name: 'User' }).fill('ateliernord');
+  await sheet.getByRole('textbox', { name: 'WordPress root' }).fill('/public_html');
+  await sheet.getByRole('textbox', { name: 'Public URL' }).fill('https://staging.ateliernord.example');
+  await sheet.getByRole('radio', { name: 'Keychain' }).click();
+  await sheet.getByLabel('Password', { exact: true }).fill('demo-only-password');
+
+  // The login works, the transfer ports never answer (demo switch, read by main on each call).
+  await electron.evaluate(() => {
+    process.env.NAVETTE_DEMO_FTP = 'data-unreachable';
+  });
+  const failed = sheet.locator('[data-ftp-test="error"]');
+  try {
+    await sheet.getByRole('button', { name: 'Test Connection' }).click();
+    await expect(failed).toContainText('transfer ports can’t be reached');
+  } finally {
+    await electron.evaluate(() => {
+      delete process.env.NAVETTE_DEMO_FTP;
+    });
+  }
+  // Show Log once main saved the test's log (<stamp>-atelier-nord-test-<job id>.log).
+  const show = failed.getByRole('button', { name: 'Show Log' });
+  await expect(show).toBeVisible();
+  const jobId = (await show.getAttribute('data-test-log'))!;
+  expect(jobId).toMatch(/^job_\w+$/);
+  await expect.poll(async () => (await logFiles()).filter((f) => f.endsWith(`-atelier-nord-test-${jobId}.log`))).toHaveLength(1);
+
+  const prompt = page.getByRole('alertdialog', { name: 'Discard changes?' });
+  const log = viewer(page);
+  for (const closeWith of ['Escape', 'Done'] as const) {
+    await show.click();
+    await expect(log.locator('[data-job-log="ready"]')).toBeAttached();
+    await expect(log.getByText(/^Test FTP connection to ftp\.ateliernord\.example$/)).toBeVisible();
+    await expect(log.locator('[data-log-line]').filter({ hasText: 'Logged in as ateliernord' })).toHaveCount(1);
+    await expect(log.locator('[data-log-line="error"]').first()).toContainText('Connection test failed: FTP_DATA_UNREACHABLE');
+    await expect(log.locator('[data-log-body]')).not.toContainText('demo-only-password');
+    // Over the environment sheet, which is still there underneath.
+    await expect(page.locator('[role="dialog"]')).toHaveCount(2);
+    await expect(sheet).toBeAttached();
+    if (closeWith === 'Escape') await page.keyboard.press('Escape');
+    else await log.getByRole('button', { name: 'Done' }).click();
+    await expect(log).toBeHidden();
+    // Back to the draft as typed: no question, no other sheet, the result still there, the focus back on Show Log.
+    await expect(prompt).toHaveCount(0);
+    await expect(page.locator('[role="dialog"]')).toHaveCount(1);
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByRole('textbox', { name: 'Host name' })).toHaveValue('ftp.ateliernord.example');
+    await expect(sheet.getByRole('textbox', { name: 'WordPress root' })).toHaveValue('/public_html');
+    await expect(sheet.getByLabel('Password', { exact: true })).toHaveValue('demo-only-password');
+    await expect(sheet.getByRole('radio', { name: 'FTP', exact: true })).toBeChecked();
+    await expect(failed).toBeVisible();
+    await expect(show).toBeFocused();
+  }
+
+  // The form is the top sheet again: it takes edits, and Escape on it asks before discarding them.
+  await sheet.getByRole('textbox', { name: 'User' }).fill('ateliernord-stg');
+  await expect(failed).toHaveCount(0); // a changed field makes the result stale (and its Show Log goes with it)
+  await page.keyboard.press('Escape');
+  await expect(prompt).toBeVisible();
+  await prompt.getByRole('button', { name: 'Discard' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(main(page).getByText('ftp.ateliernord.example')).toHaveCount(0);
+  await resetUi(page);
+});
+
+test('an SFTP Test Connection’s Show Log, failed then good: its log over the sheet, the draft kept (T112, core T114)', async () => {
+  test.setTimeout(60_000);
+  const { page } = app();
+  await openSite(page);
+  await main(page).getByRole('button', { name: 'Add Environment' }).first().click();
+  const sheet = page.locator('[role="dialog"][aria-label="Add environment"]');
+  await expect(sheet).toBeVisible();
+  // A draft: an SFTP staging typed in, nothing saved; the demo server refuses the password "wrong-password".
+  await sheet.getByRole('radio', { name: 'SFTP only', exact: true }).click();
+  await sheet.getByRole('textbox', { name: 'Host name' }).fill('sftp.ateliernord.example');
+  await sheet.getByRole('textbox', { name: 'User' }).fill('ateliernord');
+  await sheet.getByRole('textbox', { name: 'WordPress root' }).fill('/var/www/staging');
+  await sheet.getByRole('textbox', { name: 'Public URL' }).fill('https://staging.ateliernord.example');
+  await sheet.getByRole('radio', { name: 'Keychain' }).click();
+  await sheet.getByLabel('Password', { exact: true }).fill('wrong-password');
+
+  const failed = sheet.locator('[data-sftp-test="error"]');
+  await sheet.getByRole('button', { name: 'Test Connection' }).click();
+  await expect(failed).toBeVisible();
+  const show = failed.getByRole('button', { name: 'Show Log' });
+  await expect(show).toBeVisible();
+  const jobId = (await show.getAttribute('data-test-log'))!;
+  expect(jobId).toMatch(/^job_\w+$/);
+  // Saved like an FTP test's (<stamp>-atelier-nord-test-<job id>.log).
+  await expect.poll(async () => (await logFiles()).filter((f) => f.endsWith(`-atelier-nord-test-${jobId}.log`))).toHaveLength(1);
+
+  const prompt = page.getByRole('alertdialog', { name: 'Discard changes?' });
+  const log = viewer(page);
+  await show.click();
+  await expect(log.locator('[data-job-log="ready"]')).toBeAttached();
+  await expect(log.getByText(/^Test SFTP connection to sftp\.ateliernord\.example$/)).toBeVisible();
+  await expect(log.locator('[data-log-line]').filter({ hasText: 'Connecting to ateliernord@sftp.ateliernord.example:22' })).toHaveCount(1);
+  await expect(log.locator('[data-log-line="error"]').first()).toContainText('Connection test failed: SFTP_AUTH_FAILED');
+  await expect(log.locator('[data-log-body]')).not.toContainText('wrong-password');
+  await expect(page.locator('[role="dialog"]')).toHaveCount(2);
+  await page.keyboard.press('Escape');
+  await expect(log).toBeHidden();
+  await expect(prompt).toHaveCount(0);
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByRole('textbox', { name: 'Host name' })).toHaveValue('sftp.ateliernord.example');
+  await expect(sheet.getByLabel('Password', { exact: true })).toHaveValue('wrong-password');
+  await expect(show).toBeFocused();
+
+  // The right password: a good result has its Show Log too (host key, login, WordPress markers).
+  await sheet.getByLabel('Password', { exact: true }).fill('demo-only-password');
+  const ok = sheet.locator('[data-sftp-test="ok"]');
+  await sheet.getByRole('button', { name: 'Test Connection' }).click();
+  await expect(ok).toBeVisible();
+  const showOk = ok.getByRole('button', { name: 'Show Log' });
+  await expect(showOk).toBeVisible();
+  expect(await showOk.getAttribute('data-test-log')).not.toBe(jobId);
+  await showOk.click();
+  await expect(log.locator('[data-job-log="ready"]')).toBeAttached();
+  await expect(log.locator('[data-log-line]').filter({ hasText: /Host key SHA256:\S+: (pinned on first use|matches the pinned key)$/ })).toHaveCount(1);
+  await expect(log.locator('[data-log-line]').filter({ hasText: 'Logged in as ateliernord' })).toHaveCount(1);
+  await expect(log.locator('[data-log-line="error"]')).toHaveCount(0);
+  await expect(log.locator('[data-log-body]')).not.toContainText('demo-only-password');
+  await log.getByRole('button', { name: 'Done' }).click();
+  await expect(log).toBeHidden();
+  await expect(prompt).toHaveCount(0);
+  await expect(ok).toBeVisible();
+  await expect(showOk).toBeFocused();
+
+  await page.keyboard.press('Escape');
+  await expect(prompt).toBeVisible();
+  await prompt.getByRole('button', { name: 'Discard' }).click();
+  await expect(sheet).toBeHidden();
+  await expect(main(page).getByText('sftp.ateliernord.example')).toHaveCount(0);
   await resetUi(page);
 });

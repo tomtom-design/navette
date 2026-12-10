@@ -253,7 +253,7 @@ function summarizeState(s: DebugState): string {
   if (i) out.push(`app: ${i.name} ${i.version} · electron ${i.electron} · backend ${i.backend}${i.isDev ? ' · dev' : ''} · data ${i.dataDir}`);
   const selected = s.sites.find((x) => x.id === s.selectedSiteId);
   out.push(
-    `ui: site=${selected ? selected.slug : '-'} · sheet=${s.sheet ? JSON.stringify(s.sheet) : '-'} · activity=${s.activity.open ? `open${s.activity.jobId ? ` (${s.activity.jobId})` : ''}` : 'closed'} · quickOpen=${s.quickOpen}`,
+    `ui: site=${selected ? selected.slug : '-'} · sheet=${s.sheet ? JSON.stringify(s.sheet) : '-'}${s.overSheet ? ` · over=${JSON.stringify(s.overSheet)}` : ''} · activity=${s.activity.open ? `open${s.activity.jobId ? ` (${s.activity.jobId})` : ''}` : 'closed'} · quickOpen=${s.quickOpen}`,
   );
   out.push(`sites (${s.sites.length}${s.sitesLoaded ? '' : ', loading'}):`);
   for (const site of s.sites) {

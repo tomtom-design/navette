@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, CircleAlert, FolderCheck, Info, KeyRound, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CircleAlert, FileText, FolderCheck, Info, KeyRound, ShieldAlert } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
@@ -8,24 +8,28 @@ import { missingWordPressParts, sftpProblem } from '../../../shared/sftp';
 import type { SftpHostKeyDetails, SftpProblem, SftpSecretMode, SftpTestView, SftpTrustTarget } from '../../../shared/sftp';
 import type { Environment } from '../../../shared/types';
 import { ApiError, api, errorMessage } from '../lib/api';
+import { hasSavedLog, openLogOverSheet, useStore } from '../lib/store';
 import { Button, cx, Segmented, Spinner, TextField } from './ui';
 
 /**
  * A problem in plain words: what happened, how to fix it, and the engine's own message as the detail. A
  * `neutral` one is an outcome rather than an error (a sync with nothing to do): no red, a status, not an alert.
- * `children`: more lines between the fix and the detail (what a connection test used as the password).
+ * `children`: more lines between the fix and the detail (what a connection test used as the password); `after`: below
+ * the detail, unwrapped (a test's Show Log, T112).
  */
 export function ProblemBox({
   problem,
   detail,
   className,
   children,
+  after,
   ...data
 }: {
   problem: SftpProblem & { neutral?: boolean };
   detail?: string | undefined;
   className?: string;
   children?: ReactNode;
+  after?: ReactNode;
   [data: `data-${string}`]: string;
 }) {
   const neutral = problem.neutral === true;
@@ -42,6 +46,7 @@ export function ProblemBox({
         <div className="mt-0.5 text-fg">{problem.fix}</div>
         {children && <div className="mt-1.5">{children}</div>}
         {detail && <div className="selectable mt-1 text-[11.5px] break-words text-fg-2">{detail}</div>}
+        {after}
       </div>
     </div>
   );
@@ -181,18 +186,21 @@ export function SecretStatus({ secret, tone = 'ok' }: { secret: ConnectionSecret
  * SFTP_HOSTKEY_MISMATCH: the key trusted before vs the one the server presents now, and "Trust the New
  * Key…" behind an explicit confirmation. Main forgets the pin (the renderer sends ids only); the next
  * connection trusts and pins the server's key, then `onTrusted` runs (test again / preview again).
+ * `logJobId`: the Test Connection that reported it (T112: Show Log).
  */
 export function HostKeyChanged({
   siteId,
   target,
   details,
   onTrusted,
+  logJobId,
   className,
 }: {
   siteId: string;
   target: SftpTrustTarget;
   details: SftpHostKeyDetails;
   onTrusted?: (approved: string) => void;
+  logJobId?: string | undefined;
   className?: string;
 }) {
   const [confirming, setConfirming] = useState(false);
@@ -250,9 +258,12 @@ export function HostKeyChanged({
               </div>
             </div>
           ) : (
-            <Button size="sm" className="mt-2.5" icon={KeyRound} onClick={() => setConfirming(true)}>
-              Trust the New Key…
-            </Button>
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <Button size="sm" icon={KeyRound} onClick={() => setConfirming(true)}>
+                Trust the New Key…
+              </Button>
+              <TestLogButton jobId={logJobId} />
+            </div>
           )}
           {error && <div className="mt-1.5 text-[11.5px] text-red">{error}</div>}
         </div>
@@ -264,16 +275,18 @@ export function HostKeyChanged({
 /**
  * A connection test that failed on the 1Password account (SECRET_OP_ACCOUNT_REQUIRED, `accounts`: core's
  * list) or after reading the password (`secret`: what it used), shared by the SFTP and FTP results.
+ * `jobId`: the test's job (T112: Show Log once main saved its log).
  */
 export type SecretTestOutcome =
-  | { kind: 'op-account'; accounts?: string[] | undefined; detail?: string }
-  | { kind: 'error'; problem: SftpProblem; detail?: string; secret?: ConnectionSecret | undefined };
+  | { kind: 'op-account'; accounts?: string[] | undefined; detail?: string; jobId?: string | undefined }
+  | { kind: 'error'; problem: SftpProblem; detail?: string; secret?: ConnectionSecret | undefined; jobId?: string | undefined };
 
 export type SftpTestOutcome =
   | { kind: 'idle' }
   | { kind: 'testing'; source: SftpSecretMode; typed: boolean }
   | { kind: 'ok'; result: SftpTestView; user: string; host: string; port: number; approved?: string }
-  | { kind: 'hostkey'; details: SftpHostKeyDetails }
+  /** `jobId`: the test's job (T112: Show Log once main saved its log). */
+  | { kind: 'hostkey'; details: SftpHostKeyDetails; jobId?: string | undefined }
   | SecretTestOutcome;
 
 /**
@@ -290,12 +303,31 @@ export function FailedTest({
   test: 'data-sftp-test' | 'data-ftp-test';
 }) {
   if (outcome.kind === 'op-account') {
-    return <OpAccountChoice className="mt-2" accounts={outcome.accounts} onChoose={onUseAccount} detail={outcome.detail} {...{ [test]: 'op-account' }} />;
+    return (
+      <>
+        <OpAccountChoice className="mt-2" accounts={outcome.accounts} onChoose={onUseAccount} detail={outcome.detail} {...{ [test]: 'op-account' }} />
+        <TestLogButton jobId={outcome.jobId} className="mt-1.5" />
+      </>
+    );
   }
   return (
-    <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} {...{ [test]: 'error' }}>
+    <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} after={<TestLogButton jobId={outcome.jobId} className="mt-2" />} {...{ [test]: 'error' }}>
       {outcome.secret && <SecretStatus secret={outcome.secret} tone="neutral" />}
     </ProblemBox>
+  );
+}
+
+/**
+ * Show Log in a Test Connection result (T112), once main saved that test's log (core logs each step of an FTP test, T99,
+ * and of an SFTP one, T114). The log opens over the sheet: closing it returns to the form as it was.
+ */
+export function TestLogButton({ jobId, className }: { jobId: string | undefined; className?: string }) {
+  const saved = useStore((s) => hasSavedLog(s, jobId));
+  if (!saved || !jobId) return null;
+  return (
+    <Button size="sm" icon={FileText} className={className} onClick={() => openLogOverSheet(jobId)} data-test-log={jobId}>
+      Show Log
+    </Button>
   );
 }
 
@@ -343,6 +375,7 @@ export function SftpTestResult({
       </Line>
       <RootLine root={r.root} onUseRoot={onUseRoot} />
       {r.demo && <DemoNote />}
+      <TestLogButton jobId={r.jobId} className="mt-1.5 ml-6" />
       {footer}
     </div>
   );
