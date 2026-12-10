@@ -22,13 +22,16 @@
  * remote file of an export through a file. Two commands legitimately say nothing for long and get a fixed
  * ceiling instead: the rsync dry run of a plan (silent while it compares unchanged files: a push itemizes
  * only changes, a pull first builds the whole file list), SSH_DRY_RUN_CEILING_MS; and the remote
- * `wp db import`, past the point of no return, at least SSH_IMPORT_MIN_CEILING_MS (sshImportBudgetMs). A
- * dead link still fails within about a minute: ssh's own keepalive (ServerAliveInterval 15 s,
- * ServerAliveCountMax 4, SSH_DEFAULT_OPTIONS) ends the connection. A timeout kills the ssh/rsync child (its
- * process group) and fails with SYNC_STEP_TIMEOUT; one past the import's point of no return says the
- * database may be partially imported (details.importStarted; the engine adds its backup). The master that
- * child used may be stuck: cleanup (remote temp files) reuses it only once a round trip over it answers,
- * else the master is stopped and cleanup opens a fresh connection.
+ * `wp db import`, past the point of no return, at least SSH_IMPORT_MIN_CEILING_MS (sshImportBudgetMs). Both
+ * log a heartbeat line every minute (heartbeat.ts: "Still comparing files (12 min)…"); the dry run stays
+ * cancellable, and has no ceiling when the `list` step has none (stepTimeoutsMs.list = 0). A dead link
+ * still fails within about a minute: ssh's own keepalive (ServerAliveInterval 15 s, ServerAliveCountMax 4,
+ * SSH_DEFAULT_OPTIONS) ends the connection. A timeout kills the ssh/rsync child (its process group) and
+ * fails with SYNC_STEP_TIMEOUT. Whatever ends the remote import once it started (its ceiling, a dropped link,
+ * the ssh client killed, WP-CLI's own error) says the database may be partially imported
+ * (details.importStarted; the engine adds its backup). The master that child used may be stuck: cleanup
+ * (remote temp files) reuses it only once a round trip over it answers, else the master is stopped and
+ * cleanup opens a fresh connection.
  */
 import { randomBytes } from 'node:crypto';
 import { access, lstat, mkdir, rm, stat, writeFile } from 'node:fs/promises';
@@ -45,6 +48,7 @@ import { createDumpSink, sanitizeDumpFile } from '../../util/sql-dump.js';
 import { compileFilters } from '../shared/filter.js';
 import { isStepTimeout, StepTimer, SYNC_STEP_TIMEOUTS_MS } from '../shared/step-timeout.js';
 import type { SyncStepName } from '../shared/step-timeout.js';
+import { SSH_HEARTBEAT_MS, startHeartbeat } from './heartbeat.js';
 import { localNameRules, nameFold } from '../shared/local-names.js';
 import type { LocalNameRules } from '../shared/local-names.js';
 import type {
@@ -137,12 +141,18 @@ export interface SshTransportOptions {
   /** Per-step timeouts in ms (default SSH_STEP_TIMEOUTS_MS; 0: none). */
   stepTimeoutsMs?: Partial<Record<SyncStepName, number>>;
   /**
-   * Fixed ceiling of the rsync dry run of a plan (a `list` step), in ms (default SSH_DRY_RUN_CEILING_MS;
-   * 0: none). Not an inactivity countdown: the dry run is silent while it compares unchanged files.
+   * Fixed ceiling of the rsync dry run of a plan (a `list` step), in ms (default SSH_DRY_RUN_CEILING_MS, or
+   * none when the `list` step has no timeout; 0: none). Not an inactivity countdown: the dry run is silent
+   * while it compares unchanged files.
    */
   dryRunCeilingMs?: number;
   /** Least ceiling of the remote `wp db import`, in ms (default SSH_IMPORT_MIN_CEILING_MS; see sshImportBudgetMs). */
   importMinCeilingMs?: number;
+  /**
+   * Interval of the heartbeat lines logged while the dry run or the remote import runs (default
+   * SSH_HEARTBEAT_MS, a minute; 0: none).
+   */
+  heartbeatMs?: number;
 }
 
 /**
@@ -195,12 +205,14 @@ interface StepRun {
   touch: () => void;
 }
 
-/** How a step runs (SshTransport.inStep): `cancellable` (default true), another budget `ms`, `idle`. */
+/** How a step runs (SshTransport.inStep): `cancellable` (default true), another budget `ms`, `idle`, `heartbeat`. */
 interface StepOptions {
   cancellable?: boolean;
   ms?: number;
   /** false: `ms` is a fixed ceiling that progress does not restart (StepTimer.enter). */
   idle?: boolean;
+  /** What the step does, for its heartbeat lines while it runs ("comparing files": `Still comparing files (12 min)…`). */
+  heartbeat?: string;
 }
 
 const MARK_JSON = 'NAVETTE_JSON:';
@@ -365,17 +377,24 @@ export class SshTransport implements Transport {
    * Run `work` as the named step (step-timeout.ts): its countdown starts now; `touch` restarts it (steps
    * that count inactivity); a timeout aborts `signal` (exec kills the ssh/rsync process group) and fails
    * with SYNC_STEP_TIMEOUT. Not `cancellable`: the job's cancel does not reach it. `ms`: another budget;
-   * `idle: false`: a fixed ceiling, whatever the step (StepTimer.enter).
+   * `idle: false`: a fixed ceiling, whatever the step (StepTimer.enter); `heartbeat`: an info line every
+   * heartbeatMs while it runs.
    */
   private async inStep<T>(step: SyncStepName, ctx: JobContext | undefined, work: (s: StepRun) => Promise<T>, opts: StepOptions = {}): Promise<T> {
     const timer = new StepTimer(this.label, opts.cancellable === false ? undefined : ctx?.signal);
     timer.enter(step, opts.ms ?? this.stepMs(step), opts.idle !== undefined ? { idle: opts.idle } : {});
+    const what = opts.heartbeat;
+    const stopHeartbeat =
+      what !== undefined && ctx
+        ? startHeartbeat((m) => ctx.info(m), this.opts.heartbeatMs ?? SSH_HEARTBEAT_MS, (elapsed) => `Still ${what} (${elapsed})…`)
+        : undefined;
     try {
       return await timer.race(work({ signal: timer.signal, touch: () => timer.touch() }));
     } catch (err) {
       if (isStepTimeout(err)) this.suspect = true;
       throw err;
     } finally {
+      stopHeartbeat?.();
       timer.dispose();
     }
   }
@@ -387,7 +406,7 @@ export class SshTransport implements Transport {
     ctx: JobContext | undefined,
     opts: Partial<ExecOptions> & StepOptions = {},
   ): Promise<ExecResult> {
-    const { cancellable, ms, idle, ...rest } = opts;
+    const { cancellable, ms, idle, heartbeat, ...rest } = opts;
     return this.inStep(
       step,
       ctx,
@@ -401,7 +420,12 @@ export class SshTransport implements Transport {
             rest.onData?.(n, stream);
           },
         }),
-      { ...(cancellable !== undefined ? { cancellable } : {}), ...(ms !== undefined ? { ms } : {}), ...(idle !== undefined ? { idle } : {}) },
+      {
+        ...(cancellable !== undefined ? { cancellable } : {}),
+        ...(ms !== undefined ? { ms } : {}),
+        ...(idle !== undefined ? { idle } : {}),
+        ...(heartbeat !== undefined ? { heartbeat } : {}),
+      },
     );
   }
 
@@ -633,8 +657,9 @@ export class SshTransport implements Transport {
       itemizeUnchanged: pullFold !== undefined,
     });
     try {
-      // The `list` step with a fixed ceiling (SSH_DRY_RUN_CEILING_MS), not an inactivity countdown: the dry
-      // run prints nothing while it compares unchanged files. A dead link is ended by ssh's keepalive.
+      // The `list` step with a fixed ceiling (dryRunCeilingMs), not an inactivity countdown: the dry run prints
+      // nothing while it compares unchanged files (a heartbeat line every minute says it still runs). A dead
+      // link is ended by ssh's keepalive. Cancellable, like every step of a plan.
       await this.rsyncStep(
         'list',
         args,
@@ -648,7 +673,7 @@ export class SshTransport implements Transport {
             if (pullFold && entry) entries.push(entry);
           },
         },
-        { ms: this.opts.dryRunCeilingMs ?? SSH_DRY_RUN_CEILING_MS, idle: false },
+        { ms: this.dryRunCeilingMs(), idle: false, heartbeat: 'comparing files' },
       );
     } catch (err) {
       throw this.rsyncError(err, 'File comparison (dry run) failed');
@@ -662,6 +687,16 @@ export class SshTransport implements Transport {
     const folded = await foldPullChanges(changes, entries, fold, localSpelling(spec.localRoot, fold), this.label);
     this.pullSpelling = { localRoot: spec.localRoot, sourceOf: folded.sourceOf };
     return summarizeChanges(folded.changes);
+  }
+
+  /**
+   * Fixed ceiling of the rsync dry run: `dryRunCeilingMs` when set, else SSH_DRY_RUN_CEILING_MS, or none (0)
+   * when the `list` step itself has no timeout (stepTimeoutsMs.list = 0, or not finite).
+   */
+  private dryRunCeilingMs(): number {
+    if (this.opts.dryRunCeilingMs !== undefined) return this.opts.dryRunCeilingMs;
+    const list = this.stepMs('list');
+    return list > 0 && Number.isFinite(list) ? SSH_DRY_RUN_CEILING_MS : 0;
   }
 
   /**
@@ -1226,8 +1261,10 @@ export class SshTransport implements Transport {
   /**
    * The `db-import` step: the upload counts time without progress (`--progress`); the remote `wp db import`
    * says nothing while it runs, so it gets a fixed ceiling of at least 6 h that grows with the dump
-   * (sshImportBudgetMs). A timeout there is past the point of no return: SYNC_STEP_TIMEOUT says the database
-   * may be partially imported (`details.importStarted`).
+   * (sshImportBudgetMs) and a heartbeat line every minute. Whatever ends the import once it started is past
+   * the point of no return and says the database may be partially imported (`details.importStarted`, see
+   * importInterrupted): its ceiling (SYNC_STEP_TIMEOUT), a dropped link or a killed ssh client, WP-CLI's own
+   * error (DB_IMPORT_FAILED).
    */
   async dbImport(srcFile: string, ctx: JobContext): Promise<void> {
     await this.connect(ctx);
@@ -1251,20 +1288,54 @@ export class SshTransport implements Transport {
           cancellable: false,
           ms: sshImportBudgetMs(this.stepMs('db-import'), bytes, this.opts.importMinCeilingMs),
           idle: false,
+          heartbeat: 'importing the database on the remote',
         });
       } catch (err) {
-        if (!isStepTimeout(err)) throw err;
-        ctx.warn(`The import may still be running on ${this.label}: check the site before syncing again`);
-        // Past the point of no return: never a bare timeout (the engine adds the database backup).
-        throw new NavetteError(
-          'SYNC_STEP_TIMEOUT',
-          `${err.message}. The database on ${this.label} may be partially imported (the import may also still be running): check the site before syncing again`,
-          { cause: err, details: { ...err.details, importStarted: true } },
-        );
+        // Past the point of no return: never a bare error (the engine adds the database backup).
+        throw this.importInterrupted(err, ctx);
       }
     } finally {
       await this.removeRemote(remoteFile, ctx);
     }
+  }
+
+  /**
+   * The error of a remote `wp db import` that did not finish once started (dbImport): the database may be
+   * partially imported (`details.importStarted`; the engine adds the database backup). Its ceiling: the
+   * SYNC_STEP_TIMEOUT with that report. ssh ending on its own failure (exit 255: the link dropped and the
+   * keepalive ended it) or killed (no exit code): DB_IMPORT_FAILED, and the import may also still be running
+   * (the master is checked before cleanup reuses it). WP-CLI's own error (any other exit code):
+   * DB_IMPORT_FAILED. An error that never ran the command (ssh could not start, the transport closed) as is.
+   */
+  private importInterrupted(err: unknown, ctx: JobContext): unknown {
+    const partial = `The database on ${this.label} may be partially imported`;
+    const stillRunning = `The import may still be running on ${this.label}: check the site before syncing again`;
+    if (isStepTimeout(err)) {
+      ctx.warn(stillRunning);
+      return new NavetteError('SYNC_STEP_TIMEOUT', `${err.message}. ${partial} (the import may also still be running): check the site before syncing again`, {
+        cause: err,
+        details: { ...err.details, importStarted: true },
+      });
+    }
+    if (!(err instanceof ExecError) || err.code === 'EXEC_SPAWN_FAILED') return err;
+    const exitCode = err.result?.exitCode ?? null;
+    const stderr = err.result?.stderr.trim().split('\n').at(-1)?.trim() ?? '';
+    if (exitCode === null || exitCode === 255 || err.code !== 'EXEC_NONZERO') {
+      this.suspect = true;
+      ctx.warn(stillRunning);
+      const signal = err.result?.signal;
+      const how = exitCode === 255 ? `ssh exit code 255${stderr ? `: ${stderr}` : ''}` : exitCode === null && signal ? `ssh ended by ${signal}` : firstLine(err);
+      return new NavetteError(
+        'DB_IMPORT_FAILED',
+        `The ssh connection to ${this.label} ended during the database import (${how}). ${partial} (the import may also still be running): check the site before syncing again`,
+        { cause: err, details: { importStarted: true } },
+      );
+    }
+    return new NavetteError(
+      'DB_IMPORT_FAILED',
+      `The database import on ${this.label} failed (exit code ${exitCode}${stderr ? `: ${stderr}` : ''}). ${partial}: check the site before syncing again`,
+      { cause: err, details: { importStarted: true } },
+    );
   }
 
   async flushCaches(ctx: JobContext): Promise<string[]> {

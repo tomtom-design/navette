@@ -140,12 +140,13 @@ describe('exec', () => {
   });
 
   it('escalates to SIGKILL after the grace period on timeout', async () => {
-    const p = exec(NODE, ['-e', 'process.on("SIGTERM", () => {}); console.log("x"); setInterval(() => {}, 1000)'], {
-      timeoutMs: 300,
-      killGraceMs: 200,
-    });
+    // A shell that ignores SIGTERM from its first command (the ignore survives `exec`): ready within ms, so a
+    // 2 s timeout cannot reach it first, however loaded the machine (a node child needed more than the 0.3 s
+    // it had under load, and died of the SIGTERM before it set its handler).
+    const p = exec('/bin/sh', ['-c', "trap '' TERM; echo x; exec sleep 600"], { timeoutMs: 2_000, killGraceMs: 200 });
     const err = (await p.catch((e: unknown) => e)) as ExecError;
     expect(err.code).toBe('EXEC_TIMEOUT');
+    expect(err.result?.stdout).toBe('x\n'); // it ignored SIGTERM before the timeout
     expect(err.result?.signal).toBe('SIGKILL');
   });
 

@@ -88,16 +88,25 @@ const shown = (changes: readonly FileChange[]): string[] => changes.map((c) => `
 let pending: Promise<unknown> | undefined;
 
 /**
+ * Budget of each `slowIt` test (T116): about a hundred times its usual run (under 1 s), so a machine many
+ * times slower than usual cannot time it out; vitest.config.js's 20 s left only about twenty times.
+ */
+const SLOW_TEST_MS = 90_000;
+
+/**
  * `it`, shadowed inside a describe whose tests spawn real rsync/ssh (the fake gateway) child processes:
  * the whole test's promise is tracked in `pending` so a hook can wait for it even if the test itself
- * timed out (the timeout itself comes from vitest.config.js, not here), before touching files it may
- * still be writing.
+ * timed out (its own timeout: SLOW_TEST_MS), before touching files it may still be writing.
  */
 function slowIt(name: string, fn: () => Promise<void>): void {
-  it(name, () => {
-    pending = fn();
-    return pending;
-  });
+  it(
+    name,
+    () => {
+      pending = fn();
+      return pending;
+    },
+    SLOW_TEST_MS,
+  );
 }
 
 describe.skipIf(!RSYNC || !PHP)('SSH apply of a previewed plan (fake gateway, real rsync)', () => {

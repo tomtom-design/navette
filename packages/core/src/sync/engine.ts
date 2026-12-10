@@ -16,7 +16,7 @@ import { bridgeSiteCheck } from '../transports/shared/remote-checks.js';
 import type { BridgeSiteCheck } from '../transports/shared/remote-checks.js';
 import { StepTimer, SYNC_STEP_TIMEOUTS_MS } from '../transports/shared/step-timeout.js';
 import type { SyncStepName } from '../transports/shared/step-timeout.js';
-import type { DbTableInfo, FileChange, FileChangeSet, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
+import type { DbTableInfo, FileChange, FileChangeSet, FileTransferResult, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
 import { environmentNeedsInstall, HttpUrlSchema, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
 import type { Environment, SyncRequest } from '../types/index.js';
 import { exec, ExecError } from '../util/exec.js';
@@ -127,8 +127,9 @@ export class SyncSession {
 
     // SFTP / FTP: the DB bridge must have reached the site of the environment's public URL. Its www alias
     // is the same site: the bridge is then reached through the home's host (this plan and its execute).
-    // A genuine mismatch blocks a plan with a database step, and a files-only push to a protected
-    // environment; any other files-only plan gets a files-worded warning (siteMismatchNote).
+    // A genuine mismatch blocks a plan with a database step, a files-only push that deletes (any
+    // environment) and a files-only push to a protected environment; any other files-only plan gets a
+    // files-worded warning (siteMismatchNote).
     let detectedPublicUrl: SyncPlan['detectedPublicUrl'];
     const siteCheck = bridgeSiteCheckFor(env, remoteInfo.home);
     if (siteCheck) {
@@ -137,7 +138,7 @@ export class SyncSession {
         ctx.info(siteCheck.message);
         detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'www-alias' };
       } else if (siteCheck.relation === 'mismatch') {
-        const note = siteMismatchNote(siteCheck, direction, request.db !== undefined, env);
+        const note = siteMismatchNote(siteCheck, direction, { withDb: request.db !== undefined, deletes: request.files?.delete === true }, env);
         (note.blocks ? blockers : warnings).push(note.message);
         if (siteCheck.detectedUrl !== undefined) detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'mismatch' };
       }
@@ -330,7 +331,7 @@ export class SyncSession {
         // The site check against the live environment (never trust a plan to lower it: e.g. protected since).
         const liveSite = bridgeSiteCheckFor(env, remoteInfo.home);
         if (liveSite?.relation === 'mismatch') {
-          const note = siteMismatchNote(liveSite, direction, plan.db !== undefined, env);
+          const note = siteMismatchNote(liveSite, direction, { withDb: plan.db !== undefined, deletes: plan.files?.delete === true }, env);
           if (note.blocks) throw new NavetteError('SYNC_BLOCKED', `Sync blocked: ${note.message}`);
         }
         ctx.info(`${direction === 'pull' ? 'Pulling' : 'Pushing'} ${describeScope(plan)} ${direction === 'pull' ? 'from' : 'to'} ${env.name} (${transport.label})`);
@@ -429,13 +430,21 @@ export class SyncSession {
           warnings.push('Skipped deletion(s): source changed during the sync: run it again');
         }
         const total = candidates.reduce((n, c) => n + (allowed[c.action].has(c.path) ? c.bytes : 0), 0);
-        // The engine's own list first: a transfer that fails still leaves it in the history entry (next to
-        // the "Skipped deletion(s)" warning above); the transport's own entries join it once it returns.
+        // The engine's own list first: a transfer that fails still leaves it in the history entry, with the
+        // same warnings and job-log lines as on success (T116); the transport's own entries join it once it
+        // returns.
         skippedChanges = mergeSkipped(leftOut, []);
-        const res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total, allowed }));
+        const dest = direction === 'pull' ? 'the local site' : env.name;
+        let res: FileTransferResult;
+        try {
+          res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total, allowed }));
+        } catch (err) {
+          if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, dest, ctx));
+          throw err;
+        }
         warnings.push(...res.warnings);
         skippedChanges = mergeSkipped(leftOut, res.skipped ?? []);
-        if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, direction === 'pull' ? 'the local site' : env.name, ctx));
+        if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, dest, ctx));
         resultFiles = { counts: res.counts, bytes: res.bytes };
       }
 
@@ -677,19 +686,25 @@ function bridgeSiteCheckFor(env: Environment, remoteHome: string): BridgeSiteChe
 
 /**
  * Where a genuine mismatch of the DB bridge's site check goes: a blocker for a plan with a database step
- * (the bridge may reach another site's database) and for a files-only push to a protected environment
- * (files would be written there); a files-worded warning for any other files-only plan.
+ * (the bridge may reach another site's database), for a files-only push that deletes, on any environment
+ * (files would be deleted in a WordPress root that may be another site's: never only a warning, T116), and
+ * for a files-only push to a protected environment (files would be written there); a files-worded warning
+ * for any other files-only plan.
  */
 function siteMismatchNote(
   check: Extract<BridgeSiteCheck, { relation: 'mismatch' }>,
   direction: 'pull' | 'push',
-  withDb: boolean,
+  plan: { withDb: boolean; deletes: boolean },
   env: Environment,
 ): { blocks: boolean; message: string } {
-  if (withDb) return { blocks: true, message: check.message };
+  if (plan.withDb) return { blocks: true, message: check.message };
+  if (direction === 'push' && plan.deletes) return { blocks: true, message: `${check.filesPushMessage}. ${MISMATCH_DELETES_REFUSED}` };
   if (direction === 'push') return { blocks: isEnvironmentProtected(env), message: check.filesPushMessage };
   return { blocks: false, message: check.filesPullMessage };
 }
+
+/** Appended to the files-push text of a site mismatch when the push deletes (siteMismatchNote). */
+const MISMATCH_DELETES_REFUSED = 'A push that deletes files is refused there, on any environment: fix the environment settings, or push without deleting';
 
 /**
  * The URL execute reaches the DB bridge through: the www alias the plan found (`detectedPublicUrl`),
@@ -753,9 +768,10 @@ function shortReason(err: unknown): string {
 }
 
 /**
- * A push import that failed once the remote import had started (`details.importStarted`: SSH's timeout past
- * the point of no return) may have left the destination database partially imported: the error then names
- * the database backup taken before the push (same code, `details.backup`). Any other error as is.
+ * A push import that failed once the remote import had started (`details.importStarted`: SSH, whatever ended
+ * its import past the point of no return: the ceiling, a dropped link, WP-CLI's error) may have left the
+ * destination database partially imported: the error then names the database backup taken before the push
+ * (same code, `details.backup`). Any other error as is.
  */
 function withDbBackup(err: unknown, backups: readonly SyncBackup[]): unknown {
   const backup = backups.find((b) => b.kind === 'remote-db')?.path;

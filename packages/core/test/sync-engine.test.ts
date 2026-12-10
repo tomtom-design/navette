@@ -306,6 +306,36 @@ describe('executeSync', () => {
     ]);
   });
 
+  it('T116: a transfer that fails still gives every left-out change recorded in the history its warning and job-log line', async () => {
+    transport.changes = [
+      { path: 'wp-content/themes/acme/new.php', action: 'add', kind: 'file', bytes: 20 },
+      { path: 'wp-content/themes/acme/style.css', action: 'update', kind: 'file', bytes: 10 },
+    ];
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', files: { paths: [], delete: false } }, deps('env-stg'), createTestContext());
+    // Between plan and execute: the previewed add's source vanished (left out as changed) and a file nobody
+    // previewed appeared (left out as unplanned); then the transfer times out.
+    transport.changes = [
+      { path: 'wp-content/themes/acme/style.css', action: 'update', kind: 'file', bytes: 10 },
+      { path: 'wp-content/themes/acme/extra.php', action: 'add', kind: 'file', bytes: 5 },
+    ];
+    const stalled = syncStepTimeoutError('transfer', 120_000, transport.label);
+    vi.spyOn(transport, 'transferFiles').mockRejectedValueOnce(stalled);
+    const ctx = createTestContext();
+    await expect(executeSync(plan, ctx, deps('env-stg'))).rejects.toBe(stalled);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'failed', error: { code: 'SYNC_STEP_TIMEOUT' } });
+    expect(entry!.skipped).toEqual([
+      { path: 'wp-content/themes/acme/new.php', action: 'add', kind: 'file', reason: 'changed' },
+      { path: 'wp-content/themes/acme/extra.php', action: 'add', kind: 'file', reason: 'unplanned' },
+    ]);
+    // The same wording as a sync that succeeds: one warning per reason, one job-log line per change.
+    const warnings = entry!.warnings.join('\n');
+    expect(warnings).toMatch(/Skipped 1 previewed change\(s\) that changed since the preview .*: adding wp-content\/themes\/acme\/new\.php/);
+    expect(warnings).toMatch(/Skipped 1 change\(s\) not in the preview .*: adding wp-content\/themes\/acme\/extra\.php/);
+    expect(ctx.lines).toContain('[warn] Skipped adding wp-content/themes/acme/new.php: it changed since the preview');
+    expect(ctx.lines).toContain('[warn] Skipped adding wp-content/themes/acme/extra.php: not in the preview');
+  });
+
   it('T110: omits skipped from the result and the history entry when nothing was left out', async () => {
     const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', files: { paths: [], delete: true } }, deps('env-stg'), createTestContext());
     const result = await executeSync(plan, createTestContext(), deps('env-stg'));
@@ -589,6 +619,34 @@ describe('the DB bridge site check: www alias and mismatch (sync-public-url-alia
     // a files-only pull from that protected environment writes only locally: a warning, as above
     const pull = await planSync(req('pull', { files: true }), bridged(sftpHost('https://staging.acme.com'), { protected: true }), createTestContext());
     expect(pull.blockers).toEqual([]);
+  });
+
+  it('T116: mismatch + files-only push WITH deletes: refused on any environment (files wording, the deletes named), execute refuses', async () => {
+    const withDelete = { ...req('push', { files: true }), files: { paths: ['wp-content/themes/acme'], delete: true } };
+    for (const d of [bridged(sftpHost('https://staging.acme.com')), bridged(ftpHost('https://staging.acme.com'))]) {
+      const plan = await planSync(withDelete, d, createTestContext());
+      expect(plan.blockers).toHaveLength(1);
+      expect(plan.blockers[0]).toMatch(MISMATCH);
+      expect(plan.blockers[0]).toMatch(/files will be written/);
+      expect(plan.blockers[0]).toMatch(/A push that deletes files is refused there, on any environment: fix the environment settings, or push without deleting/);
+      expect(plan.warnings.join('\n')).not.toMatch(MISMATCH);
+      await expect(executeSync(plan, createTestContext(), d)).rejects.toMatchObject({ code: 'SYNC_BLOCKED', message: expect.stringMatching(/^Sync blocked: .*refused there/) });
+    }
+    expect(transport.calls).not.toContain('transferFiles:push');
+    // without deletes, the same unprotected push still only warns (above); a pull with deletes writes only locally: a warning
+    const pull = await planSync({ ...withDelete, direction: 'pull' as const }, bridged(sftpHost('https://staging.acme.com')), createTestContext());
+    expect(pull.blockers).toEqual([]);
+  });
+
+  it('T116: execute re-checks a files-only push with deletes against the live environment: a mismatch since the plan is refused', async () => {
+    const withDelete = { ...req('push', { files: true }), files: { paths: ['wp-content/themes/acme'], delete: true } };
+    const plan = await planSync(withDelete, bridged(sftpHost('https://acme.com')), createTestContext());
+    expect(plan.blockers).toEqual([]);
+    await expect(executeSync(plan, createTestContext(), bridged(sftpHost('https://staging.acme.com')))).rejects.toMatchObject({
+      code: 'SYNC_BLOCKED',
+      message: expect.stringMatching(/refused there, on any environment/),
+    });
+    expect(transport.calls).not.toContain('transferFiles:push');
   });
 
   it('execute re-checks a files-only push against the live environment: protected since the plan + mismatch is blocked', async () => {
