@@ -342,6 +342,8 @@ export function formatPlan(plan: SyncPlan): string {
   lines.push(`  from  ${plan.direction === 'pull' ? remote : local}`);
   lines.push(`  to    ${plan.direction === 'pull' ? local : remote}`);
   if (plan.env.protected) lines.push(`  ${plan.env.name} is PROTECTED`);
+  // Contract T120: plain FTP is shown up front, apart from the ordinary warnings.
+  for (const w of plan.securityWarnings ?? []) lines.push(`  SECURITY WARNING: ${w.message}`);
 
   const f = plan.files;
   if (f) {

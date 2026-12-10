@@ -9,13 +9,13 @@
  */
 import { NavetteError } from '../../errors.js';
 import type { Job, JobContext, JobManager } from '../../jobs/index.js';
-import type { FtpHost } from '../../types/index.js';
+import type { FtpHost, SecurityWarning } from '../../types/index.js';
 import { connectionTestPassword, inspectWordPressRoot, redactSecret, untilAborted, withConnectionTestBudget, withSecretDetails } from '../shared/connection-test.js';
 import type { ConnectionTestSecret, RootInspection, RootListEntry, RootStat } from '../shared/connection-test.js';
 import { errMessage } from '../shared/tree.js';
 import { FtpCommandError, FtpSession } from './ftp-client.js';
 import type { FtpSecurity, FtpTlsInfo } from './ftp-tls.js';
-import { checkFtpPublicUrl, checkFtpSecurity, ftpPort, normalizeFtpRoot } from './ftp-transport.js';
+import { checkFtpPublicUrl, checkFtpSecurity, ftpPort, normalizeFtpRoot, plainFtpSecurityWarnings, warnPlainFtpOnce } from './ftp-transport.js';
 
 /** Job kind of enqueueFtpConnectionTest. */
 export const FTP_TEST_JOB_KIND = 'ftp.test';
@@ -26,7 +26,10 @@ export type FtpTestHost = Omit<FtpHost, 'secretRef'> & { secretRef?: string };
 export interface FtpConnectionTestOptions {
   /** Pinned certificates (the file the transport uses: desktop's data dir). Read only. */
   tlsPinsFile: string;
-  /** Whether the environment is protected (production): plain FTP and plain HTTP are then never allowed. */
+  /**
+   * Whether the environment is protected (production): plain HTTP is then never allowed. Plain FTP only
+   * needs the host's opt-in (`allowInsecureFtp`), protected or not (T120).
+   */
   protected: boolean;
   /** Password typed in the form; when empty, `host.secretRef` is resolved instead. Never logged or returned. */
   password?: string;
@@ -40,6 +43,8 @@ export interface FtpConnectionTest {
   root: RootInspection;
   /** What was used as the password (provider, 1Password account, value class: never the value). */
   secret?: ConnectionTestSecret;
+  /** Contract T120: `[{ code: 'PLAIN_FTP', message: PLAIN_FTP_WARNING }]` for plain FTP, absent otherwise. */
+  securityWarnings?: SecurityWarning[];
 }
 
 const SECURITY_LABEL: Record<FtpSecurity, string> = { 'ftps-explicit': 'FTPS explicit', 'ftps-implicit': 'FTPS implicit', plain: 'plain FTP' };
@@ -87,15 +92,16 @@ function refused(endpoint: string, p: string, err: unknown, what: 'list' | 'show
  * Test an FTP environment without changing anything: connect, check the certificate (FTPS), log in, list
  * the root, and look for WordPress in it (or in the usual docroots below it: `root.suggestedRoots`).
  *
- * Before connecting: FTP_UNSAFE_ROOT, FTP_INSECURE (plain FTP on a protected environment, or without
- * `allowInsecureFtp`) and FTP_INSECURE_HTTP. Password: `opts.password` when not empty, else
+ * Before connecting: FTP_UNSAFE_ROOT, FTP_INSECURE (plain FTP without `allowInsecureFtp`, on any
+ * environment; with it, protected ones included, the result carries `securityWarnings` and the job log one
+ * WARN line) and FTP_INSECURE_HTTP. Password: `opts.password` when not empty, else
  * `host.secretRef` read fresh, bypassing the secret cache (its `SECRET_*` errors propagate; an empty
  * value is SECRET_NOT_FOUND with `details.secret`), else SECRET_REF_INVALID.
  *
  * Errors: FTP_TLS_UNTRUSTED / FTP_TLS_PIN_MISMATCH (details per the contract), FTP_TLS_DATA_MISMATCH (never
  * pinnable), FTP_TLS_UNSUPPORTED, FTP_TLS_PINS_INVALID, FTP_AUTH_FAILED, FTP_CONNECT_FAILED (also on
  * timeout and abort), FTP_DATA_UNREACHABLE (no passive data connection could be opened for the listing:
- * details `{ host, port, security }`), FTP_LIST_UNSUPPORTED, FTP_LIST_FAILED (also a refusal other than a per-path 550 while
+ * details `{ host, port, security, hint? }`), FTP_LIST_UNSUPPORTED, FTP_LIST_FAILED (also a refusal other than a per-path 550 while
  * listing or looking at the root and its markers: details `{ path, reply }` with the server's reply); once
  * the password is known they carry `details.secret` (the result's `secret`). A missing root is a result
  * (`exists: false`). The password never appears in an error, in the result or in the log.
@@ -110,8 +116,10 @@ export async function testFtpConnection(host: FtpTestHost, opts: FtpConnectionTe
   const o: FtpConnectionTestOptions = { ...opts, ...(signal ? { signal } : {}) };
   try {
     const root = normalizeFtpRoot(host.root);
-    checkFtpSecurity(host, { protected: o.protected });
+    const plain = checkFtpSecurity(host);
     checkFtpPublicUrl(host, { protected: o.protected });
+    if (plain && ctx) warnPlainFtpOnce(ctx);
+    const securityWarnings = plainFtpSecurityWarnings(host);
     const port = ftpPort(host);
     const endpoint = `${host.user}@${host.host}:${port}`;
     const security = host.security ?? 'ftps-explicit';
@@ -164,7 +172,7 @@ export async function testFtpConnection(host: FtpTestHost, opts: FtpConnectionTe
           }
         };
         const rootInfo = await untilAborted(inspectWordPressRoot(root, statMaybe, { list, log }), budgetSignal, 'FTP_CONNECT_FAILED');
-        return { tls: { ...session.tls }, root: rootInfo, secret };
+        return { tls: { ...session.tls }, root: rootInfo, secret, ...(securityWarnings ? { securityWarnings } : {}) };
       } catch (err) {
         throw withSecretDetails(redactSecret(err, password), secret);
       } finally {

@@ -17,7 +17,7 @@
  * FTP_LIST_FAILED (a listing the server reported as successful but that failed or is incomplete: details
  * `{path, reply}`), FTP_TLS_SESSION_REUSE (a transfer refused with 425/522 after a data connection that did
  * not resume the control session: details `{reply}`), FTP_DATA_UNREACHABLE (no passive data connection
- * could be opened, EPSV then PASV, each within its own short timeout: details `{host, port, security}`; the
+ * could be opened, EPSV then PASV, each within its own short timeout: details `{host, port, security, hint?}`; the
  * session then fails its later transfers at once); a missing path is an error with code ENOENT
  * (isMissingError); other server refusals are FtpCommandError. The password is only sent by basic-ftp for
  * the login and never appears in an error (a server reply quoted in an error has it redacted).
@@ -116,14 +116,16 @@ export const FTP_DATA_CONNECT_TIMEOUT_MS = 15_000;
 /**
  * FTP_DATA_UNREACHABLE (contract ftp-real-host-followups): the login worked, but no passive data connection
  * could be opened (refused, or no answer in time), usually because a firewall blocks the passive port range.
- * Details `{ host, port, security }`: the address and port last tried.
+ * Details `{ host, port, security, hint? }`: the address and port last tried; under FTPS `hint:
+ * 'plain-ftp-possible'` (T120: the UI may suggest plain FTP as the user's explicit choice). Nothing ever
+ * retries without TLS.
  */
 export function ftpDataUnreachable(host: string, port: number, security: FtpSecurity, cause?: unknown): NavetteError {
   const over = security === 'plain' ? 'FTP' : 'encrypted FTP';
   return new NavetteError(
     'FTP_DATA_UNREACHABLE',
     `The server accepted the login but its transfer ports can't be reached over ${over}. This is usually the host's firewall: ask them to open the passive port range for FTPS, or use SFTP.`,
-    { ...(cause !== undefined ? { cause } : {}), details: { host, port, security } },
+    { ...(cause !== undefined ? { cause } : {}), details: { host, port, security, ...(security !== 'plain' ? { hint: 'plain-ftp-possible' } : {}) } },
   );
 }
 

@@ -6,13 +6,14 @@
  * FTP session (ftp-client.ts: FTPS explicit by default, certificate checked by Navette, pins never added
  * implicitly) and provides the remote tree (ftp-tree.ts).
  *
- * Plain FTP is opt-in (`security: 'plain'` + `allowInsecureFtp: true`), refused for a protected
- * environment (FTP_INSECURE, before the password is even resolved), and every job using it logs one
- * warning line.
+ * Plain FTP is opt-in (`security: 'plain'` + `allowInsecureFtp: true`), on any environment, protected ones
+ * included (T120; refused without the opt-in: FTP_INSECURE, before the password is even resolved). Every job
+ * using it logs one warning line, and plans, results, history entries and connection tests carry it as
+ * `securityWarnings`. Nothing ever falls back from FTPS to plain FTP.
  */
 import { NavetteError } from '../../errors.js';
 import type { JobContext } from '../../jobs/index.js';
-import type { Environment, FtpHost } from '../../types/index.js';
+import type { Environment, FtpHost, SecurityWarning } from '../../types/index.js';
 import type { FileTransferSpec } from '../types.js';
 import { legacyBridgeKeys } from '../shared/bridge-journal.js';
 import { BridgedTransport } from '../shared/bridged-transport.js';
@@ -45,6 +46,24 @@ export const PLAIN_FTP_WARNING = 'Plain FTP: the password and files travel unenc
 
 /** Jobs that already logged PLAIN_FTP_WARNING. */
 const warnedJobs = new WeakSet<JobContext>();
+
+/**
+ * Log PLAIN_FTP_WARNING (WARN) unless this job already did: the sync engine (plan and sync jobs, even on a
+ * session that is already connected), the transport (when it connects) and the connection test share it.
+ */
+export function warnPlainFtpOnce(ctx: JobContext): void {
+  if (warnedJobs.has(ctx)) return;
+  warnedJobs.add(ctx);
+  ctx.warn(PLAIN_FTP_WARNING);
+}
+
+/**
+ * Contract T120: `[{ code: 'PLAIN_FTP', message: PLAIN_FTP_WARNING }]` for an FTP host using plain FTP,
+ * else undefined (the optional `securityWarnings` of plans, results, history entries and connection tests).
+ */
+export function plainFtpSecurityWarnings(host: { type: string; security?: FtpSecurity | undefined }): SecurityWarning[] | undefined {
+  return host.type === 'ftp' && host.security === 'plain' ? [{ code: 'PLAIN_FTP', message: PLAIN_FTP_WARNING }] : undefined;
+}
 
 /** 21, or 990 for implicit FTPS. */
 export function ftpDefaultPort(security: FtpSecurity | undefined): number {
@@ -82,17 +101,12 @@ export function checkFtpPublicUrl(host: Pick<FtpHost, 'publicUrl' | 'allowInsecu
 }
 
 /**
- * Plain FTP rule (pure): throws FTP_INSECURE for a protected environment, or when the host does not set
- * `allowInsecureFtp`. Returns true when the connection will be plain FTP (the caller warns).
+ * Plain FTP rule (pure): throws FTP_INSECURE when the host does not set `allowInsecureFtp`, whatever the
+ * environment (T120: with the opt-in, a protected environment may use plain FTP too; its confirmation and
+ * backups are unchanged). Returns true when the connection will be plain FTP (the caller warns).
  */
-export function checkFtpSecurity(host: Pick<FtpHost, 'security' | 'allowInsecureFtp'>, opts: { protected: boolean; envName?: string }): boolean {
+export function checkFtpSecurity(host: Pick<FtpHost, 'security' | 'allowInsecureFtp'>): boolean {
   if (host.security !== 'plain') return false;
-  if (opts.protected) {
-    throw new NavetteError(
-      'FTP_INSECURE',
-      `${opts.envName ?? 'This environment'} is a protected environment: plain FTP (password and files unencrypted) is refused. Use FTPS`,
-    );
-  }
   if (host.allowInsecureFtp !== true) {
     throw new NavetteError('FTP_INSECURE', `Plain FTP sends the password and files unencrypted: use FTPS, or allow insecure FTP for this host explicitly`);
   }
@@ -159,11 +173,7 @@ export class FtpTransport extends BridgedTransport<FtpHost, FtpSession, FtpTrans
   }
 
   protected override beforeConnect(ctx: JobContext | undefined): void {
-    if (!checkFtpSecurity(this.host, { protected: this.protectedEnv, envName: this.envName })) return;
-    if (ctx && !warnedJobs.has(ctx)) {
-      warnedJobs.add(ctx);
-      ctx.warn(PLAIN_FTP_WARNING);
-    }
+    if (checkFtpSecurity(this.host) && ctx) warnPlainFtpOnce(ctx);
   }
 
   protected openSession(password: string, ctx: JobContext | undefined, signal: AbortSignal, onLogin: () => void): Promise<FtpSession> {

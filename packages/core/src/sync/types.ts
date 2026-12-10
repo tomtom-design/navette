@@ -7,7 +7,8 @@ import type { LocalTarget } from '../runtime/types.js';
 import type { CollisionFolder, FileChange, FileChangeCounts, FilterRule, NameCollisionGroup, SkippedFileChange, Transport } from '../transports/types.js';
 import type { TransportOptions } from '../transports/index.js';
 import type { SyncStepName } from '../transports/shared/step-timeout.js';
-import type { Environment, Site, SyncDirection, SyncRequest } from '../types/index.js';
+import { SecurityWarningSchema } from '../types/index.js';
+import type { Environment, SecurityWarning, Site, SyncDirection, SyncRequest } from '../types/index.js';
 import type { WpeApiClient } from '../wpengine/client.js';
 import type { SearchReplacePair } from './search-replace.js';
 
@@ -134,6 +135,11 @@ export interface SyncPlan {
    * matches". `execute` refuses such a plan (`SYNC_NOTHING_TO_DO`) before touching anything.
    */
   planEmpty?: boolean;
+  /**
+   * Contract T120: `[{ code: 'PLAIN_FTP', message: PLAIN_FTP_WARNING }]` when the remote host is plain FTP
+   * (push and pull, any environment), absent otherwise. Not repeated in `warnings`.
+   */
+  securityWarnings?: SecurityWarning[];
 }
 
 export interface SyncWpeApiPlan {
@@ -186,6 +192,8 @@ export interface SyncResult {
    * skipped. The "Skipped …" warning lines are built from this same list.
    */
   skipped?: SkippedFileChange[];
+  /** The plan's `securityWarnings` (contract T120), absent when it has none. */
+  securityWarnings?: SecurityWarning[];
 }
 
 /** What executeSync / planSync need besides the request/plan. */
@@ -283,6 +291,8 @@ export const SyncHistoryEntrySchema = z.object({
    * skipped. A sync that failed during the transfer keeps the engine's own entries (the transport's are lost).
    */
   skipped: z.array(SkippedFileChangeSchema).optional(),
+  /** Contract T120: the plan's `securityWarnings` (also on a failed sync's entry); absent on older entries. */
+  securityWarnings: z.array(SecurityWarningSchema).optional(),
   error: z.object({ code: z.string().optional(), message: z.string() }).optional(),
   /** Absent = 'sync' (entries written before deploys were recorded). */
   kind: z.enum(['sync', 'deploy']).optional(),

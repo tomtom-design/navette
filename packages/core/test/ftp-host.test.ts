@@ -1,7 +1,7 @@
 /*
- * FTP host schema (refine, defaults), keychain reference, endpoint label, plain FTP rules (refused for a
- * protected environment before the password is resolved; one warning per job otherwise), root and
- * public URL rules shared with SFTP.
+ * FTP host schema (refine, defaults), keychain reference, endpoint label, plain FTP rules (only with the
+ * host's opt-in, on any environment since T120: refused without it before the password is resolved; one
+ * warning per job), root and public URL rules shared with SFTP.
  */
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -116,23 +116,21 @@ describe('root and public URL rules', () => {
 });
 
 describe('plain FTP', () => {
-  it('checkFtpSecurity: FTPS passes; plain needs the opt-in and is never allowed when protected', () => {
-    expect(checkFtpSecurity({ security: 'ftps-explicit' }, { protected: true })).toBe(false);
-    expect(checkFtpSecurity({}, { protected: true })).toBe(false);
-    expect(checkFtpSecurity({ security: 'plain', allowInsecureFtp: true }, { protected: false })).toBe(true);
-    expect(() => checkFtpSecurity({ security: 'plain', allowInsecureFtp: true }, { protected: true, envName: 'production' })).toThrow(
-      expect.objectContaining({ code: 'FTP_INSECURE', message: expect.stringMatching(/production is a protected environment/) }),
-    );
-    expect(() => checkFtpSecurity({ security: 'plain' }, { protected: false })).toThrow(expect.objectContaining({ code: 'FTP_INSECURE' }));
+  it('checkFtpSecurity: FTPS passes; plain needs the opt-in (T120: whatever the protection)', () => {
+    expect(checkFtpSecurity({ security: 'ftps-explicit' })).toBe(false);
+    expect(checkFtpSecurity({})).toBe(false);
+    expect(checkFtpSecurity({ security: 'plain', allowInsecureFtp: true })).toBe(true);
+    expect(() => checkFtpSecurity({ security: 'plain' })).toThrow(expect.objectContaining({ code: 'FTP_INSECURE' }));
   });
 
   const plainHost: FtpHost = { ...base, security: 'plain', allowInsecureFtp: true };
   const envOf = (over: Partial<Environment> = {}): Environment => ({ id: 'env-ftp', name: 'staging', host: plainHost, ...over });
 
-  it('a protected environment refuses plain FTP before resolving the password or connecting', async () => {
+  it('plain FTP without the opt-in (a host that bypassed the schema) is refused before resolving the password or connecting', async () => {
     const resolve = vi.fn(() => Promise.resolve('pw'));
     const openSession = vi.fn(() => Promise.reject(new Error('must not connect')));
-    for (const env of [envOf({ name: 'production' }), envOf({ protected: true })]) {
+    const noOptIn: FtpHost = { ...base, security: 'plain' };
+    for (const env of [envOf({ host: noOptIn }), envOf({ name: 'production', host: noOptIn })]) {
       const t = new FtpTransport(env, { secretResolver: { resolve }, openSession });
       await expect(t.connect(createTestContext())).rejects.toMatchObject({ code: 'FTP_INSECURE' });
       await t.close();

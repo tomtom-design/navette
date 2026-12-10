@@ -2,6 +2,8 @@
  * T108 criterion 1: a passive data port that cannot be reached (refused, or no answer at all) fails fast
  * as FTP_DATA_UNREACHABLE { host, port, security } with plain text, in a plan, a sync and the connection
  * test alike; basic-ftp's raw "None of the available transfer strategies work" never reaches the user.
+ * T120: under FTPS the details gain `hint: 'plain-ftp-possible'` (never under plain FTP), and nothing ever
+ * retries without TLS.
  * In-process FTP server (test/helpers/mini-ftp-server.ts) advertising passive ports nothing answers on.
  */
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -11,6 +13,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   FTP_DATA_CONNECT_TIMEOUT_MS,
+  ftpDataUnreachable,
   FtpSession,
   FtpTransport,
   pinFtpTlsCertificate,
@@ -65,7 +68,7 @@ function blackhole(): void {
 }
 
 /** A server whose EPSV and PASV both advertise `port` (nothing listening there). */
-async function unreachableServer(port: number, security: 'plain' | 'explicit' = 'plain'): Promise<MiniFtpServer> {
+async function unreachableServer(port: number, security: 'plain' | 'explicit' | 'implicit' = 'plain'): Promise<MiniFtpServer> {
   const srv = await startMiniFtpServer({
     root: remoteFs,
     user: 'u',
@@ -84,7 +87,7 @@ async function unreachableServer(port: number, security: 'plain' | 'explicit' = 
   return srv;
 }
 
-function ftpEnv(srv: MiniFtpServer, security: 'plain' | 'ftps-explicit' = 'plain'): Environment {
+function ftpEnv(srv: MiniFtpServer, security: 'plain' | 'ftps-explicit' | 'ftps-implicit' = 'plain'): Environment {
   const host: FtpHost = {
     type: 'ftp',
     host: '127.0.0.1',
@@ -290,4 +293,72 @@ describe('testFtpConnection (T108)', () => {
     expectUnreachable(err, BLACKHOLE_PORT, 'plain');
     expect(Date.now() - t0).toBeLessThan(3_000);
   });
+});
+
+describe('FTP_DATA_UNREACHABLE under FTPS: the plain-FTP hint, never a downgrade (T120)', () => {
+  const spec = { direction: 'pull' as const, localRoot: '', filters: [], delete: false };
+
+  it("hint 'plain-ftp-possible' under ftps-explicit and ftps-implicit, none under plain; the message is unchanged", () => {
+    for (const security of ['ftps-explicit', 'ftps-implicit'] as const) {
+      const err = ftpDataUnreachable('127.0.0.1', 50_000, security);
+      expect(err.details).toEqual({ host: '127.0.0.1', port: 50_000, security, hint: 'plain-ftp-possible' });
+      expect(err.message).toBe(FTPS_MESSAGE);
+    }
+    const plain = ftpDataUnreachable('127.0.0.1', 50_000, 'plain');
+    expect(plain.details).toEqual({ host: '127.0.0.1', port: 50_000, security: 'plain' });
+    expect(plain.message).toBe(PLAIN_MESSAGE);
+  });
+
+  it('plain FTP: a plan with unreachable data ports gives no hint', async () => {
+    const srv = await unreachableServer(refusedPort);
+    const t = new FtpTransport(ftpEnv(srv), await transportOpts());
+    try {
+      const err = await failure(t.planFiles({ ...spec, localRoot: localDir }, createTestContext()));
+      expectUnreachable(err, refusedPort, 'plain');
+      expect((err as { details: Record<string, unknown> }).details).not.toHaveProperty('hint');
+    } finally {
+      await t.close();
+    }
+  });
+
+  for (const mode of ['explicit', 'implicit'] as const) {
+    const security = mode === 'explicit' ? 'ftps-explicit' : 'ftps-implicit';
+    it(`${security}: a plan and a connection test fail with the hint; only TLS connections were ever attempted`, async () => {
+      if (!cert) return; // no openssl: no certificate for the FTPS server
+      const srv = await unreachableServer(refusedPort, mode);
+      const tlsPinsFile = path.join(base, `pins-t120-${mode}.json`);
+      await pinFtpTlsCertificate(tlsPinsFile, '127.0.0.1', srv.port, cert.fingerprint256);
+      const opened: string[] = [];
+      const openSession = (o: Parameters<typeof FtpSession.open>[0]): Promise<FtpSession> => {
+        opened.push(o.security);
+        return FtpSession.open(o);
+      };
+      const t = new FtpTransport(ftpEnv(srv, security), await transportOpts({ tlsPinsFile, openSession }));
+      try {
+        const err = await failure(t.planFiles({ ...spec, localRoot: localDir }, createTestContext()));
+        expect(err).toMatchObject({ code: 'FTP_DATA_UNREACHABLE', details: { host: '127.0.0.1', port: refusedPort, security, hint: 'plain-ftp-possible' } });
+        expect((err as Error).message).toBe(FTPS_MESSAGE);
+      } finally {
+        await t.close();
+      }
+      const open = vi.spyOn(FtpSession, 'open');
+      const err2 = await failure(
+        testFtpConnection(
+          { type: 'ftp', host: '127.0.0.1', port: srv.port, user: 'u', root: '/public_html', publicUrl: 'https://staging.example.test', security },
+          { tlsPinsFile, protected: true, password: PASSWORD, timeoutMs: 5_000 },
+        ),
+      );
+      expect(err2).toMatchObject({ code: 'FTP_DATA_UNREACHABLE', details: { port: refusedPort, security, hint: 'plain-ftp-possible' } });
+      // Nothing retried without TLS: every session asked for was this FTPS mode, and every control
+      // connection the server accepted was one of them (explicit: each one sent AUTH TLS first).
+      const sessions = [...opened, ...open.mock.calls.map(([o]) => o.security)];
+      expect(sessions.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(sessions)).toEqual(new Set([security]));
+      expect(srv.controlConnections.total).toBe(sessions.length);
+      if (mode === 'explicit') {
+        expect(srv.commands.filter((c) => c === 'AUTH TLS')).toHaveLength(sessions.length);
+        expect(srv.commands.filter((c) => c.startsWith('USER '))).toHaveLength(sessions.length);
+      }
+    });
+  }
 });

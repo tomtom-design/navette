@@ -216,21 +216,27 @@ describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)
     }
   });
 
-  it('plain FTP: refused for production (plan blocked), allowed with the opt-in elsewhere with one warning per job', async () => {
+  it('plain FTP: refused without the opt-in, allowed with it (T120: protected environments too) with one warning per job', async () => {
     const plain = hostOf({ security: 'plain', allowInsecureFtp: true });
     const plainEnv: Environment = { ...env, id: 'env-ftp-plain', name: 'plain-staging', host: plain };
     const plainProd: Environment = { ...env, id: 'env-ftp-plain-prod', name: 'plain-live', protected: true, host: plain };
-    const plainSite = SiteSchema.parse({ ...site, environments: [...site.environments, plainEnv, plainProd] });
+    const noOptIn: Environment = { ...env, id: 'env-ftp-plain-no-opt-in', name: 'plain-unconfirmed', host: hostOf({ security: 'plain' }) };
+    // A host without the opt-in can't be saved (the schema refuses it): built by hand, as a bypass would.
+    const plainSite: Site = { ...SiteSchema.parse({ ...site, environments: [...site.environments, plainEnv, plainProd] }), environments: [...site.environments, plainEnv, plainProd, noOptIn] };
     const plainDeps = (e: Environment): SyncDeps => ({ ...deps(e), site: plainSite });
     const req = (e: Environment): SyncRequest => ({ siteId: plainSite.id, envId: e.id, direction: 'pull', files: { paths: ['wp-content/themes'] } });
 
-    await expect(planSync(req(plainProd), plainDeps(plainProd), createTestContext())).rejects.toMatchObject({ code: 'FTP_INSECURE' });
-    const ctx = createTestContext();
-    const plan = await planSync(req(plainEnv), plainDeps(plainEnv), ctx);
-    expect(plan.blockers).toEqual([]);
-    expect(plan.transport.kind).toBe('ftp');
-    expect(ctx.lines.filter((l) => l === `[warn] ${PLAIN_FTP_WARNING}`)).toHaveLength(1);
-    expect(ctx.lines.join('\n')).not.toContain(conn.password);
+    await expect(planSync(req(noOptIn), plainDeps(noOptIn), createTestContext())).rejects.toMatchObject({ code: 'FTP_INSECURE' });
+    for (const e of [plainEnv, plainProd]) {
+      const ctx = createTestContext();
+      const plan = await planSync(req(e), plainDeps(e), ctx);
+      expect(plan.blockers).toEqual([]);
+      expect(plan.transport.kind).toBe('ftp');
+      expect(plan.securityWarnings).toEqual([{ code: 'PLAIN_FTP', message: PLAIN_FTP_WARNING }]);
+      expect(plan.warnings).not.toContain(PLAIN_FTP_WARNING);
+      expect(ctx.lines.filter((l) => l === `[warn] ${PLAIN_FTP_WARNING}`)).toHaveLength(1);
+      expect(ctx.lines.join('\n')).not.toContain(conn.password);
+    }
   });
 
   it('pulls files + DB over FTPS and the PHP bridge', async () => {
@@ -383,6 +389,74 @@ describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)
     expect((await remoteWp('option get home')).trim()).toBe(conn.url);
     // every bridge of the suite was verified deleted, so none is left in the local record
     expect((JSON.parse(await readFile(path.join(dataDir, 'ftp_bridges.json'), 'utf8')) as { endpoints: object }).endpoints).toEqual({});
+  });
+
+  it('T120: a protected environment on plain FTP with the opt-in pulls and pushes (files + DB); typed confirmation and backups as with FTPS, the warning in every job and on plan, result and history', async () => {
+    const PLAIN = [{ code: 'PLAIN_FTP', message: PLAIN_FTP_WARNING }];
+    const themeRel = 'wp-content/themes/navette-test';
+    const plainProd: Environment = { ...env, id: 'env-ftp-plain-live', name: 'plain-live', protected: true, host: hostOf({ security: 'plain', allowInsecureFtp: true }) };
+    const plainSite = SiteSchema.parse({ ...site, environments: [...site.environments, plainProd] });
+    const plainDeps = (extra: Partial<FtpTransportOptions> = {}): SyncDeps => ({ ...deps(plainProd, extra), site: plainSite, env: plainProd });
+    const req = (direction: 'pull' | 'push'): SyncRequest => ({ siteId: plainSite.id, envId: plainProd.id, direction, files: { paths: [themeRel] }, db: { mode: 'full' } });
+    const warnCount = (lines: readonly string[]): number => lines.filter((l) => l === `[warn] ${PLAIN_FTP_WARNING}`).length;
+    const historyBefore = (await readSyncHistory(dataDir, site.id)).length;
+
+    // Pull: a file only the server has comes down, over plain FTP.
+    await remote(`echo 'plain ftp v1' > ${REMOTE_DOCROOT}/${themeRel}/plain-ftp.txt`);
+    const pullPlanCtx = createTestContext();
+    const pullPlan = await planSync(req('pull'), plainDeps(), pullPlanCtx);
+    expect(pullPlan.blockers).toEqual([]);
+    expect(pullPlan.env).toMatchObject({ hostType: 'ftp', protected: true });
+    expect(pullPlan.transport.label).toMatch(/^ftp:\/\//);
+    expect(pullPlan.securityWarnings).toEqual(PLAIN);
+    expect(pullPlan.warnings).not.toContain(PLAIN_FTP_WARNING);
+    expect(pullPlan.files!.entries).toContainEqual(expect.objectContaining({ path: `${themeRel}/plain-ftp.txt`, action: 'add' }));
+    expect(warnCount(pullPlanCtx.lines)).toBe(1);
+    const pullCtx = createTestContext();
+    const pulled = await timed('execute pull (plain FTP, protected)', () => executeSync(pullPlan, pullCtx, plainDeps()));
+    expect(pulled.verification.ok).toBe(true);
+    expect(pulled.securityWarnings).toEqual(PLAIN);
+    expect(pulled.backups.map((b) => b.kind)).toContain('local-db-snapshot');
+    expect(await readFile(path.join(docroot, themeRel, 'plain-ftp.txt'), 'utf8')).toBe('plain ftp v1\n');
+    expect(warnCount(pullCtx.lines)).toBe(1);
+
+    // Push: still needs the typed phrase; the remote DB and the overwritten file are backed up first.
+    await writeFile(path.join(docroot, themeRel, 'plain-ftp.txt'), 'plain ftp v2\n');
+    const pushPlanCtx = createTestContext();
+    const pushPlan = await planSync(req('push'), plainDeps(), pushPlanCtx);
+    expect(pushPlan.blockers).toEqual([]);
+    expect(pushPlan.requiresConfirmation).toBe(true);
+    expect(pushPlan.confirmationPhrase).toBe(plainSite.slug);
+    expect(pushPlan.securityWarnings).toEqual(PLAIN);
+    expect(pushPlan.files!.entries).toContainEqual(expect.objectContaining({ path: `${themeRel}/plain-ftp.txt`, action: 'update' }));
+    expect(warnCount(pushPlanCtx.lines)).toBe(1);
+    const refusedCtx = createTestContext();
+    await expect(executeSync(pushPlan, refusedCtx, plainDeps())).rejects.toMatchObject({ code: 'SYNC_CONFIRMATION_REQUIRED' });
+    expect(warnCount(refusedCtx.lines)).toBe(1);
+    expect(await remote(`cat ${REMOTE_DOCROOT}/${themeRel}/plain-ftp.txt`)).toBe('plain ftp v1\n');
+
+    const pushCtx = createTestContext();
+    const pushed = await timed('execute push (plain FTP, protected)', () => executeSync(pushPlan, pushCtx, { ...plainDeps(), confirmation: plainSite.slug }));
+    expect(pushed.verification.ok).toBe(true);
+    expect(pushed.securityWarnings).toEqual(PLAIN);
+    expect(pushed.warnings).not.toContain(PLAIN_FTP_WARNING);
+    expect(await remote(`cat ${REMOTE_DOCROOT}/${themeRel}/plain-ftp.txt`)).toBe('plain ftp v2\n');
+    const dbBackup = pushed.backups.find((b) => b.kind === 'remote-db')!;
+    expect(await inspectDumpFile(dbBackup.path!)).toMatchObject({ complete: true, hasCreateTable: true });
+    const filesBackup = pushed.backups.find((b) => b.kind === 'remote-files')!;
+    expect(await readFile(path.join(filesBackup.path!, themeRel, 'plain-ftp.txt'), 'utf8')).toBe('plain ftp v1\n');
+    expect(warnCount(pushCtx.lines)).toBe(1);
+    expect([pullPlanCtx, pullCtx, pushPlanCtx, pushCtx].flatMap((c) => c.lines).join('\n')).not.toContain(conn.password);
+
+    // History: both syncs carry the structured warning.
+    const history = await readSyncHistory(dataDir, site.id);
+    const entries = history.slice(0, history.length - historyBefore);
+    expect(entries.map((e) => [e.direction, e.status, e.envName, e.securityWarnings])).toEqual([
+      ['push', 'succeeded', 'plain-live', PLAIN],
+      ['pull', 'succeeded', 'plain-live', PLAIN],
+    ]);
+    expect(await remoteLeftovers()).toEqual([]);
+    await remote(`rm -f ${REMOTE_DOCROOT}/${themeRel}/plain-ftp.txt`);
   });
 });
 

@@ -150,15 +150,15 @@ describe('testFtpConnection: before connecting', () => {
     expect(s.resolve).not.toHaveBeenCalled();
   });
 
-  it('refuses plain FTP on a protected environment (even with allowInsecureFtp), and without the opt-in', async () => {
+  it('refuses plain FTP without the opt-in, protected or not (T120: with it, a protected environment may use it)', async () => {
     const s = spies();
-    const err = await failure(testFtpConnection(plainHost(), options({ protected: true })));
-    expect(err).toMatchObject({ code: 'FTP_INSECURE' });
-    expect(err.message).toMatch(/protected environment/);
-    const err2 = await failure(testFtpConnection(plainHost({ allowInsecureFtp: false }), options()));
-    expect(err2).toMatchObject({ code: 'FTP_INSECURE' });
+    for (const prot of [false, true]) {
+      const err = await failure(testFtpConnection(plainHost({ allowInsecureFtp: false }), options({ protected: prot })));
+      expect(err).toMatchObject({ code: 'FTP_INSECURE' });
+      expect(err.message).not.toMatch(/protected/);
+      expectNoSecret(err, PASSWORD);
+    }
     expect(s.open).not.toHaveBeenCalled();
-    expectNoSecret(err, PASSWORD);
   });
 
   it('refuses plain HTTP like SFTP does (FTP_INSECURE_HTTP), loopback allowed', async () => {

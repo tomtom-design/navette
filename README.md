@@ -80,9 +80,11 @@ types:
 - **SFTP only**: hosts with no shell. Files go over SFTP and the database through a temporary PHP bridge that
   Navette uploads and removes. The password is kept as a 1Password reference or in the macOS Keychain.
 - **FTP**: hosts that offer only FTP. The connection is encrypted with FTPS by default (explicit, or implicit,
-  usually on port 990); plain FTP is used only when you allow it explicitly for that environment, and never for a
-  protected one. Files go over FTP and the database through the same temporary PHP bridge as SFTP. The password
-  is kept as a 1Password reference or in the macOS Keychain.
+  usually on port 990); plain FTP is used only when you allow it explicitly for that environment (protected ones
+  included), and every preview, sync and connection test then warns that the password and files travel
+  unencrypted. Navette never falls back from FTPS to plain FTP by itself. Files go over FTP and the database
+  through the same temporary PHP bridge as SFTP. The password is kept as a 1Password reference or in the macOS
+  Keychain.
 
 ![Add Environment with the FTP host type: FTPS (TLS) chosen by default over FTPS implicit and plain FTP, then user, WordPress root, public URL and a 1Password password reference](docs/screenshots/ftp-environment.png)
 

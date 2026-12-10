@@ -118,7 +118,11 @@ export const FtpHostSchema = z
     publicUrl: HttpUrlSchema,
     /** Default `ftps-explicit`. Passive mode only; FTPS protects the data connections too (PROT P). */
     security: FtpSecuritySchema.optional(),
-    /** Required for `security: 'plain'` (password and files unencrypted). Never honoured for a protected environment. */
+    /**
+     * Required for `security: 'plain'` (password and files unencrypted). Honoured on any environment,
+     * protected ones included (T120): never silently, every plan, sync and connection test on plain FTP
+     * warns (`securityWarnings`, one WARN log line per job), and nothing ever falls back from FTPS to plain.
+     */
     allowInsecureFtp: z.boolean().optional(),
     /** As for SFTP: allow a plain `http:` publicUrl on a non-loopback host (never for a protected environment). */
     allowInsecureHttp: z.boolean().optional(),
@@ -129,6 +133,13 @@ export const FtpHostSchema = z
   });
 
 export const HostSchema = z.discriminatedUnion('type', [WpEngineHostSchema, SshHostSchema, SftpHostSchema, FtpHostSchema]);
+
+/**
+ * A structured security warning (contract ftp-transport changes, T120) on a sync plan, its result and
+ * history entry, and an FTP connection test. `PLAIN_FTP`: the environment uses plain FTP (message:
+ * PLAIN_FTP_WARNING).
+ */
+export const SecurityWarningSchema = z.object({ code: z.literal('PLAIN_FTP'), message: z.string() });
 
 // ---------------------------------------------------------------------------
 // Environment
@@ -297,6 +308,7 @@ export type SshHost = z.infer<typeof SshHostSchema>;
 export type SftpHost = z.infer<typeof SftpHostSchema>;
 export type FtpHost = z.infer<typeof FtpHostSchema>;
 export type Host = z.infer<typeof HostSchema>;
+export type SecurityWarning = z.infer<typeof SecurityWarningSchema>;
 export type CodeDeploy = z.infer<typeof CodeDeploySchema>;
 export type Environment = z.infer<typeof EnvironmentSchema>;
 export type Runtime = z.infer<typeof RuntimeSchema>;

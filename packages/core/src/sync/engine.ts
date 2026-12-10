@@ -10,7 +10,7 @@ import { NavetteError, serializeError } from '../errors.js';
 import type { Job, JobContext, JobManager } from '../jobs/index.js';
 import { parseDbSizeJson, PROBE_PHP, parseProbeOutput, stripTrailingSlash } from '../transports/ssh/ssh-transport.js';
 import { createTransport } from '../transports/index.js';
-import { ftpEndpointLabel } from '../transports/ftp/ftp-transport.js';
+import { ftpEndpointLabel, plainFtpSecurityWarnings, warnPlainFtpOnce } from '../transports/ftp/ftp-transport.js';
 import { sftpEndpointLabel } from '../transports/sftp/sftp-transport.js';
 import { bridgeSiteCheck } from '../transports/shared/remote-checks.js';
 import type { BridgeSiteCheck } from '../transports/shared/remote-checks.js';
@@ -132,6 +132,9 @@ export class SyncSession {
     const transport = this.getTransport();
     const warnings: string[] = [];
     const blockers: string[] = [];
+    // Plain FTP (T120): one WARN per plan job, even on an already connected session; structured on the plan.
+    const securityWarnings = plainFtpSecurityWarnings(env.host);
+    if (securityWarnings) warnPlainFtpOnce(ctx);
 
     const remoteInfo = await ctx.step(`Connect to ${env.name}`, () => transport.probe(ctx));
     const localInfo = await ctx.step('Read local site', () => probeLocal(local, ctx));
@@ -269,6 +272,7 @@ export class SyncSession {
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
     if (detectedPublicUrl) plan.detectedPublicUrl = detectedPublicUrl;
+    if (securityWarnings) plan.securityWarnings = securityWarnings;
     const wpeApi = planWpeApi(direction, env, this.deps.wpeApi);
     if (wpeApi) plan.wpeApi = wpeApi;
     if (files) plan.files = files;
@@ -282,6 +286,9 @@ export class SyncSession {
 
   async execute(plan: SyncPlan, ctx: JobContext, opts: ExecuteOptions = {}): Promise<SyncResult> {
     const { site, env, local, dataDir } = this.deps;
+    // Plain FTP (T120): one WARN per sync job; the plan's securityWarnings go on the result and the history.
+    const securityWarnings = plan.securityWarnings ?? plainFtpSecurityWarnings(env.host);
+    if (securityWarnings) warnPlainFtpOnce(ctx);
     if (plan.version !== SYNC_PLAN_VERSION) throw new NavetteError('SYNC_PLAN_VERSION', `Unsupported plan version ${String(plan.version)}`);
     if (plan.site.id !== site.id || plan.env.id !== env.id) throw new NavetteError('SYNC_BAD_REQUEST', 'Plan does not match this site/environment');
     if (plan.request.dryRun) throw new NavetteError('SYNC_DRY_RUN', 'This plan is a dry run: nothing to execute');
@@ -589,6 +596,7 @@ export class SyncSession {
       }
       if (plan.db) entry.db = { mode: plan.db.mode, tables: plan.db.tables.filter((t) => t.included).length };
       if (skippedChanges.length > 0) entry.skipped = skippedChanges;
+      if (securityWarnings) entry.securityWarnings = securityWarnings;
       if (failure !== undefined) {
         const e = serializeError(failure);
         entry.error = { message: e.message, ...(e.code ? { code: e.code } : {}) };
@@ -615,6 +623,7 @@ export class SyncSession {
     if (resultDb) result.db = resultDb;
     if (storedEnvUrl) result.storedEnvUrl = storedEnvUrl;
     if (skippedChanges.length > 0) result.skipped = skippedChanges;
+    if (securityWarnings) result.securityWarnings = securityWarnings;
     return result;
   }
 
