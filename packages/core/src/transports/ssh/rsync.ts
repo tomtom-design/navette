@@ -109,7 +109,20 @@ export interface RsyncFilesFromArgs {
   itemizeUnchanged?: boolean;
   dryRun?: boolean;
   progress?: boolean;
+  /**
+   * Source paths (relative, exact) rsync must never transfer, as anchored exclude rules (rsyncLiteral): a
+   * `keep-newest` pull's left-out spellings, which would land in the kept file's local file.
+   */
+  exclude?: readonly string[];
   extra?: readonly string[];
+}
+
+/**
+ * An exact path as an rsync pattern: rsync matches a pattern holding `*`, `?` or `[` as a wildcard pattern
+ * (where a backslash escapes), any other literally; so those characters (and `\`) are escaped only then.
+ */
+export function rsyncLiteral(p: string): string {
+  return /[*?[]/.test(p) ? p.replace(/[\\*?[]/g, (c) => `\\${c}`) : p;
 }
 
 /**
@@ -123,6 +136,7 @@ export function buildFilesFromArgs(a: RsyncFilesFromArgs): string[] {
   if (a.ignoreExisting) args.push('--ignore-existing');
   if (a.dryRun) args.push('--dry-run');
   if (a.progress && !a.dryRun) args.push('--progress');
+  for (const p of a.exclude ?? []) args.push(`--exclude=/${rsyncLiteral(p)}`);
   args.push(...(a.extra ?? []));
   args.push('-e', a.remoteShell, a.source, a.dest);
   return args;

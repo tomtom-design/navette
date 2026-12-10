@@ -7,6 +7,12 @@ export const SyncFilesSchema = z.object({
   /** Relative to docroot; [] = whole site. */
   paths: z.array(RelativePathSchema),
   delete: z.boolean().optional(),
+  /**
+   * Remote names that are one file on this Mac (`CV.pdf` / `cv.pdf`; contract sync-name-collisions):
+   * `refuse` (SYNC_NAME_COLLISION) or `keep-newest` (each group of files keeps its newest, the others are
+   * left out). Absent = `refuse`. Honoured on pulls only: a push always refuses.
+   */
+  collisions: z.enum(['refuse', 'keep-newest']).optional(),
 });
 
 export const SyncDbSchema = z.discriminatedUnion('mode', [

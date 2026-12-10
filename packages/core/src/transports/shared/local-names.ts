@@ -7,7 +7,9 @@
  * docroot: existing names first, else a probe file next to it (see detectLocalNameRules).
  * When the local side is insensitive, the SFTP/FTP file trees compare names on folded keys (nameFold):
  * a source/destination pair that maps to one local file is one entry (updated in place, never added and
- * then deleted), and names on one side that fold to the same key refuse the sync (SYNC_NAME_COLLISION).
+ * then deleted), and names on one side that fold to the same key refuse the sync (SYNC_NAME_COLLISION,
+ * nameCollisionError), unless a pull asks `keep-newest` (contract sync-name-collisions) and every such
+ * group holds only files: each group then keeps its newest file (keepNewest) and the others are left out.
  *
  * Folding (documented choice): NFC when the disk is normalization-insensitive, then `toLowerCase()` (and
  * NFC again) when it is case-insensitive. It is close to, not identical with, APFS's own case folding: a
@@ -21,6 +23,7 @@ import { randomBytes } from 'node:crypto';
 import { lstat, open, readdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
+import type { CollisionFolder, NameCollisionGroup } from '../types.js';
 import type { Manifest } from './tree.js';
 
 export interface LocalNameRules {
@@ -164,12 +167,16 @@ export function nameFold(rules: LocalNameRules): ((p: string) => string) | undef
   return ni ? (p) => p.normalize('NFC').toLowerCase().normalize('NFC') : (p) => p.toLowerCase();
 }
 
-const byPath = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+/** Paths in UTF-8 byte order (JS `<` compares UTF-16 code units, which differs above U+FFFF). */
+export function utf8Order(a: string, b: string): number {
+  return a === b ? 0 : Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
 const parentOf = (p: string): string => p.slice(0, Math.max(0, p.lastIndexOf('/')));
 
 /**
- * Paths of a manifest that fold to the same key, by group (each sorted, groups by first path). Only the
- * topmost clash is listed: `Images/a` and `images/a` are not repeated when `Images` and `images` clash.
+ * Paths of a manifest that fold to the same key, by group (each sorted, groups by first path, in UTF-8
+ * byte order). Only the topmost clash is listed: `Images/a` and `images/a` are not repeated when `Images`
+ * and `images` clash.
  */
 export function nameCollisions(manifest: Manifest, fold: (p: string) => string): string[][] {
   const groups = new Map<string, string[]>();
@@ -184,29 +191,114 @@ export function nameCollisions(manifest: Manifest, fold: (p: string) => string):
     if (g.length < 2) continue;
     // Members under different (clashing) parents are covered by their parents' group.
     if (g.some((p) => parentOf(p) !== parentOf(g[0]!))) continue;
-    out.push(g.sort(byPath));
+    out.push(g.sort(utf8Order));
   }
-  return out.sort((a, b) => byPath(a[0]!, b[0]!));
+  return out.sort((a, b) => utf8Order(a[0]!, b[0]!));
+}
+
+/** Most folders listed for collision groups (CollisionFolder; the shallowest are kept). */
+export const COLLISION_FOLDERS_MAX = 200;
+
+/**
+ * The folders holding collision groups: each group's parent and every ancestor (the docroot excluded),
+ * with the number of groups at or below it, sorted by path (UTF-8 byte order). At most
+ * COLLISION_FOLDERS_MAX: the shallowest are kept.
+ */
+export function collisionFolders(groups: ReadonlyArray<readonly string[]>): CollisionFolder[] {
+  const counts = new Map<string, number>();
+  for (const g of groups) {
+    for (let q = parentOf(g[0] ?? ''); q !== ''; q = parentOf(q)) counts.set(q, (counts.get(q) ?? 0) + 1);
+  }
+  const depth = (p: string): number => p.split('/').length;
+  return [...counts]
+    .map(([path, n]) => ({ path, groups: n }))
+    .sort((a, b) => depth(a.path) - depth(b.path) || utf8Order(a.path, b.path))
+    .slice(0, COLLISION_FOLDERS_MAX)
+    .sort((a, b) => utf8Order(a.path, b.path));
+}
+
+/** Whether every member of every group is a regular file of `manifest`: what `keep-newest` can resolve. */
+export function collisionsResolvable(groups: ReadonlyArray<readonly string[]>, manifest: Manifest): boolean {
+  return groups.every((g) => g.every((p) => manifest.get(p)?.kind === 'file'));
+}
+
+/** Groups resolved for a `keep-newest` pull: each left-out path with the kept file in its place. */
+export interface CollisionResolution {
+  groups: NameCollisionGroup[];
+  /** Left-out path -> its kept file; `sameTime`: the kept file has the same time (kept by name order). */
+  leftOut: Map<string, { kept: string; sameTime: boolean }>;
+}
+
+/**
+ * `keep-newest`: each group (members sorted in UTF-8 byte order) keeps the member with the newest
+ * `mtimeOf`; a tie goes to the first path.
+ */
+export function keepNewest(groups: ReadonlyArray<readonly string[]>, mtimeOf: (p: string) => number): CollisionResolution {
+  const out: CollisionResolution = { groups: [], leftOut: new Map() };
+  for (const g of groups) {
+    let kept = g[0]!;
+    for (const p of g) if (mtimeOf(p) > mtimeOf(kept)) kept = p;
+    out.groups.push({ paths: [...g], kept });
+    for (const p of g) if (p !== kept) out.leftOut.set(p, { kept, sameTime: mtimeOf(p) === mtimeOf(kept) });
+  }
+  return out;
+}
+
+/** Whether two lists of groups are the same groups (same members, same `kept`). */
+export function sameNameCollisions(a: readonly NameCollisionGroup[], b: readonly NameCollisionGroup[]): boolean {
+  const key = (gs: readonly NameCollisionGroup[]): string =>
+    JSON.stringify(gs.map((g) => [[...g.paths].sort(utf8Order), g.kept ?? null]).sort((x, y) => utf8Order(x[0]![0] ?? '', y[0]![0] ?? '')));
+  return key(a) === key(b);
+}
+
+/**
+ * The resolution a planned apply uses: the groups found now must be the plan's (`planned`, same members);
+ * each keeps the plan's `kept`, whatever the times say now. Undefined when the groups differ.
+ */
+export function plannedResolution(groups: ReadonlyArray<readonly string[]>, planned: readonly NameCollisionGroup[]): CollisionResolution | undefined {
+  const byMembers = new Map(planned.map((g) => [JSON.stringify([...g.paths].sort(utf8Order)), g.kept]));
+  if (byMembers.size !== groups.length) return undefined;
+  const out: CollisionResolution = { groups: [], leftOut: new Map() };
+  for (const g of groups) {
+    const kept = byMembers.get(JSON.stringify(g));
+    if (kept === undefined || !g.includes(kept)) return undefined;
+    out.groups.push({ paths: [...g], kept });
+    for (const p of g) if (p !== kept) out.leftOut.set(p, { kept, sameTime: false });
+  }
+  return out;
 }
 
 const SHOWN = 10;
 
 /**
- * SYNC_NAME_COLLISION (details `{ paths: string[][] }`) when either manifest holds names the local disk
- * would store as one file; `labels` name the sides for the message.
+ * SYNC_NAME_COLLISION for the groups found on each side (`label` names the side in the message). Details:
+ * `paths` (the groups' members, for older readers), `groups` (no `kept`), `folders` (collisionFolders) and
+ * `resolvable` (a pull where every group holds only files: `keep-newest` would resolve it).
  */
-export function assertNoNameCollisions(sides: Array<{ manifest: Manifest; label: string }>, fold: (p: string) => string): void {
-  const found = sides.map((s) => ({ label: s.label, groups: nameCollisions(s.manifest, fold) })).filter((s) => s.groups.length > 0);
-  if (found.length === 0) return;
+export function nameCollisionError(sides: ReadonlyArray<{ label: string; groups: string[][] }>, resolvable: boolean): NavetteError {
+  const found = sides.filter((s) => s.groups.length > 0);
   const paths = found.flatMap((s) => s.groups);
   const where = found.map((s) => s.label).join(' and ');
   const listed = paths
     .slice(0, SHOWN)
     .map((g) => g.join(' / '))
     .join('; ');
-  throw new NavetteError(
+  const fix = resolvable
+    ? 'Keep the newest of each, or exclude the folder, then preview again'
+    : 'Exclude the folder (or rename them on the server), then preview again';
+  return new NavetteError(
     'SYNC_NAME_COLLISION',
-    `${where} has ${paths.length} set(s) of names that differ only by upper/lower case or accent encoding, which the local disk stores as one file: ${listed}${paths.length > SHOWN ? '; ...' : ''}. Nothing was changed: rename or exclude them, then preview again`,
-    { details: { paths } },
+    `${where} has ${paths.length} set(s) of names that differ only by case or accent: ${listed}${paths.length > SHOWN ? '; ...' : ''}. Each set is one file on this Mac, so nothing changed on either side. ${fix}`,
+    { details: { paths, groups: paths.map((g) => ({ paths: g })), folders: collisionFolders(paths), resolvable } },
   );
+}
+
+/**
+ * SYNC_NAME_COLLISION (nameCollisionError, `resolvable` false unless given) when either manifest holds
+ * names the local disk would store as one file; `labels` name the sides for the message.
+ */
+export function assertNoNameCollisions(sides: Array<{ manifest: Manifest; label: string }>, fold: (p: string) => string, opts: { resolvable?: boolean } = {}): void {
+  const found = sides.map((s) => ({ label: s.label, groups: nameCollisions(s.manifest, fold) })).filter((s) => s.groups.length > 0);
+  if (found.length === 0) return;
+  throw nameCollisionError(found, opts.resolvable === true);
 }

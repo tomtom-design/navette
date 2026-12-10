@@ -4,7 +4,7 @@
 import { z } from 'zod';
 import type { SiteRegistry } from '../registry/registry.js';
 import type { LocalTarget } from '../runtime/types.js';
-import type { FileChange, FileChangeCounts, FilterRule, SkippedFileChange, Transport } from '../transports/types.js';
+import type { CollisionFolder, FileChange, FileChangeCounts, FilterRule, NameCollisionGroup, SkippedFileChange, Transport } from '../transports/types.js';
 import type { TransportOptions } from '../transports/index.js';
 import type { SyncStepName } from '../transports/shared/step-timeout.js';
 import type { Environment, Site, SyncDirection, SyncRequest } from '../types/index.js';
@@ -49,6 +49,16 @@ export interface FilePlan {
    * (see `filters`); pulls keep them (with a warning that the git-managed copies get overwritten).
    */
   codeDeployed?: { repo: string; branch: string; paths: string[] };
+  /**
+   * A `keep-newest` pull (request `files.collisions`) that found remote names that are one file on this
+   * Mac: the groups (with `kept`) and the folders holding them (contract sync-name-collisions).
+   */
+  nameCollisions?: { groups: NameCollisionGroup[]; folders: CollisionFolder[] };
+  /**
+   * With `nameCollisions`: each left-out file (reason `name-collision`, `kept`, `action` what it would have
+   * been). Not in `entries`, `counts` or `bytes`; copied onto SyncResult.skipped and the history entry.
+   */
+  skipped?: SkippedFileChange[];
 }
 
 export interface DbTablePlan {
@@ -170,8 +180,10 @@ export interface SyncResult {
   storedEnvUrl?: string;
   /**
    * Every change the preview had that the sync left out of the apply (contract sync-skipped-structured),
-   * deduplicated by action + path (the engine's own entry wins over the transport's for the same one).
-   * Absent when nothing was skipped. The "Skipped …" warning lines are built from this same list.
+   * deduplicated by action + path (the engine's own entry wins over the transport's for the same one), and
+   * the files a `keep-newest` pull left out (reason `name-collision`, the plan's `files.skipped`, as
+   * re-checked at execute; their warnings are the plan's "Left out …" lines). Absent when nothing was
+   * skipped. The "Skipped …" warning lines are built from this same list.
    */
   skipped?: SkippedFileChange[];
 }
@@ -233,7 +245,9 @@ export const SkippedFileChangeSchema = z.object({
   path: z.string(),
   action: z.enum(['add', 'update', 'delete']),
   kind: z.enum(['file', 'dir', 'symlink', 'other']),
-  reason: z.enum(['unplanned', 'exists', 'gone', 'changed', 'unchanged', 'blocked']),
+  reason: z.enum(['unplanned', 'exists', 'gone', 'changed', 'unchanged', 'blocked', 'name-collision']),
+  /** `name-collision` only: the source file kept in its place. */
+  kept: z.string().optional(),
 });
 
 /**

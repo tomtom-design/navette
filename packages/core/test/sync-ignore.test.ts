@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  addNavetteIgnorePath,
   buildFilterRules,
   DEFAULT_EXCLUDE_PATTERNS,
   filterArgs,
@@ -13,6 +14,8 @@ import {
   parseIgnoreFile,
   pathSelectionRules,
   readIgnoreFiles,
+  readNavetteIgnore,
+  removeNavetteIgnorePath,
 } from '../src/index.js';
 
 describe('gitignoreLineToRule', () => {
@@ -179,5 +182,96 @@ describe('WP Engine platform files', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('.navette-ignore API (T122, contract sync-name-collisions)', () => {
+  const withDocroot = async (fn: (docroot: string) => Promise<void>): Promise<void> => {
+    const docroot = await mkdtemp(path.join(tmpdir(), 'navette-ignore-api-'));
+    try {
+      await fn(docroot);
+    } finally {
+      await rm(docroot, { recursive: true, force: true });
+    }
+  };
+  const FOLDER = 'wp-content/uploads/forms/';
+
+  it('read: absent file; entries skip comments and blank lines, `path` only for anchored literal lines', async () => {
+    await withDocroot(async (docroot) => {
+      expect(await readNavetteIgnore({ docroot })).toEqual({ file: path.join(docroot, '.navette-ignore'), exists: false, entries: [] });
+      await writeFile(
+        path.join(docroot, '.navette-ignore'),
+        ['# local notes', '', '/wp-content/uploads/forms/', '*.log', 'wp-content/cache-x', '!/wp-content/keep', '/a/*/b', '   ', '/with\\ space'].join('\n') + '\n',
+      );
+      const r = await readNavetteIgnore({ docroot });
+      expect(r.exists).toBe(true);
+      expect(r.entries).toEqual([
+        { line: 3, text: '/wp-content/uploads/forms/', path: 'wp-content/uploads/forms/' },
+        { line: 4, text: '*.log' },
+        { line: 5, text: 'wp-content/cache-x', path: 'wp-content/cache-x' },
+        { line: 6, text: '!/wp-content/keep' },
+        { line: 7, text: '/a/*/b' },
+        { line: 9, text: '/with\\ space', path: 'with space' },
+      ]);
+    });
+  });
+
+  it('add: creates the file with the anchored line, then appends without touching the rest; de-duplicated', async () => {
+    await withDocroot(async (docroot) => {
+      const file = path.join(docroot, '.navette-ignore');
+      expect(await addNavetteIgnorePath({ docroot }, FOLDER)).toEqual({ added: true, line: '/wp-content/uploads/forms/' });
+      expect(await readFile(file, 'utf8')).toBe('/wp-content/uploads/forms/\n');
+      // an existing file keeps its comments, blank lines and order; a missing final newline is added first
+      await writeFile(file, '# notes\n\n*.log\n/wp-content/uploads/forms/');
+      expect(await addNavetteIgnorePath({ docroot }, 'wp-content/uploads/other.pdf')).toEqual({ added: true, line: '/wp-content/uploads/other.pdf' });
+      expect(await readFile(file, 'utf8')).toBe('# notes\n\n*.log\n/wp-content/uploads/forms/\n/wp-content/uploads/other.pdf\n');
+      // equivalent rules are already there: nothing written
+      expect(await addNavetteIgnorePath({ docroot }, FOLDER)).toEqual({ added: false, line: '/wp-content/uploads/forms/' });
+      expect(await addNavetteIgnorePath({ docroot }, 'wp-content/uploads/other.pdf')).toEqual({ added: false, line: '/wp-content/uploads/other.pdf' });
+      // a rule without the folder slash also covers the folder
+      await writeFile(file, 'wp-content/uploads/forms\n');
+      expect(await addNavetteIgnorePath({ docroot }, FOLDER)).toMatchObject({ added: false });
+      expect(await readFile(file, 'utf8')).toBe('wp-content/uploads/forms\n');
+      // written atomically: no temp file left next to it
+      expect((await readdir(docroot)).sort()).toEqual(['.navette-ignore']);
+      // the rule it writes is what a plan honours
+      expect(parseIgnoreFile('/wp-content/uploads/forms/\n')).toEqual([{ type: 'exclude', pattern: '/wp-content/uploads/forms/' }]);
+    });
+  });
+
+  it('add keeps the file mode and writes through a symlinked file', async () => {
+    await withDocroot(async (docroot) => {
+      const real = path.join(docroot, 'shared-ignore');
+      await writeFile(real, '# shared\n', { mode: 0o640 });
+      await symlink('shared-ignore', path.join(docroot, '.navette-ignore'));
+      expect(await addNavetteIgnorePath({ docroot }, FOLDER)).toMatchObject({ added: true });
+      expect(await readFile(real, 'utf8')).toBe('# shared\n/wp-content/uploads/forms/\n');
+      expect((await stat(real)).mode & 0o777).toBe(0o640);
+    });
+  });
+
+  it('remove: the lines whose rule is that anchored path, with or without the folder slash; comments kept', async () => {
+    await withDocroot(async (docroot) => {
+      const file = path.join(docroot, '.navette-ignore');
+      expect(await removeNavetteIgnorePath({ docroot }, FOLDER)).toEqual({ removed: false });
+      await writeFile(file, '# notes\n/wp-content/uploads/forms/\n*.log\nwp-content/uploads/forms\n/wp-content/uploads/forms/x.pdf\n');
+      expect(await removeNavetteIgnorePath({ docroot }, 'wp-content/uploads/forms')).toEqual({ removed: true });
+      expect(await readFile(file, 'utf8')).toBe('# notes\n*.log\n/wp-content/uploads/forms/x.pdf\n');
+      await writeFile(file, '/wp-content/uploads/forms\n# end');
+      expect(await removeNavetteIgnorePath({ docroot }, FOLDER)).toEqual({ removed: true });
+      expect(await readFile(file, 'utf8')).toBe('# end');
+      expect(await removeNavetteIgnorePath({ docroot }, FOLDER)).toEqual({ removed: false });
+    });
+  });
+
+  it('IGNORE_PATH_INVALID: empty, absolute, `..`, `.`, a newline or control character, or a wildcard (edit the file for patterns)', async () => {
+    await withDocroot(async (docroot) => {
+      for (const bad of ['', '/', '/wp-content/x', '../x', 'a/../b', '.', './a', 'a/./b', 'a//b', 'a\nb', 'a\u0007b', 'a/*.pdf', 'a?b', 'a[1]', 'a\\b']) {
+        await expect(addNavetteIgnorePath({ docroot }, bad), JSON.stringify(bad)).rejects.toMatchObject({ code: 'IGNORE_PATH_INVALID' });
+        await expect(removeNavetteIgnorePath({ docroot }, bad), JSON.stringify(bad)).rejects.toMatchObject({ code: 'IGNORE_PATH_INVALID' });
+      }
+      await expect(addNavetteIgnorePath({ docroot }, 'a/*.pdf')).rejects.toThrow(/edit .*\.navette-ignore/i);
+      expect(await readdir(docroot)).toEqual([]);
+    });
   });
 });

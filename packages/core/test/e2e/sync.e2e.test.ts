@@ -410,6 +410,48 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
     for (const f of ['t69-update.txt', 't69-add.txt', 't69-push.txt']) await rm(path.join(ldir, f), { force: true });
   });
 
+  it('T122: remote names that are one file on this Mac: a default pull refuses with the groups, keep-newest pulls only the newest', async () => {
+    const ctx = createTestContext();
+    const up = 'wp-content/uploads/forms';
+    const rdir = `${REMOTE_ROOT}/${up}`;
+    const ldir = path.join(localDocroot, up);
+    await rm(ldir, { recursive: true, force: true });
+    await remote(
+      `mkdir -p ${rdir} && printf 'newer report\\n' > ${rdir}/Report.pdf && printf 'older one\\n' > ${rdir}/report.pdf && echo plain > ${rdir}/plain.txt` +
+        ` && touch -d @1700000500 ${rdir}/Report.pdf && touch -d @1700000100 ${rdir}/report.pdf`,
+    );
+    const pair = [`${up}/Report.pdf`, `${up}/report.pdf`];
+    const folders = [
+      { path: 'wp-content', groups: 1 },
+      { path: 'wp-content/uploads', groups: 1 },
+      { path: up, groups: 1 },
+    ];
+
+    await expect(planSync(request(envSsh, 'pull', { files: { paths: [up] } }), deps(envSsh), ctx)).rejects.toMatchObject({
+      code: 'SYNC_NAME_COLLISION',
+      details: { paths: [pair], groups: [{ paths: pair }], folders, resolvable: true },
+    });
+    expect(existsSync(ldir)).toBe(false);
+
+    const plan = await planSync(request(envSsh, 'pull', { files: { paths: [up], collisions: 'keep-newest' } }), deps(envSsh), ctx);
+    const leftOut = { path: `${up}/report.pdf`, action: 'add', kind: 'file', reason: 'name-collision', kept: `${up}/Report.pdf` };
+    expect(plan.files!.nameCollisions).toEqual({ groups: [{ paths: pair, kept: `${up}/Report.pdf` }], folders });
+    expect(plan.files!.skipped).toEqual([leftOut]);
+    const planned = plan.files!.entries.map((e) => `${e.action} ${e.path}`);
+    expect(planned).toEqual(expect.arrayContaining([`add ${up}/Report.pdf`, `add ${up}/plain.txt`]));
+    expect(planned).not.toContain(`add ${up}/report.pdf`);
+    expect(plan.warnings).toContain(`Left out ${up}/report.pdf: same name as ${up}/Report.pdf on this Mac, which is newer`);
+
+    const result = await executeSync(plan, ctx, deps(envSsh));
+    expect((await readdir(ldir)).sort()).toEqual(['Report.pdf', 'plain.txt']);
+    expect(await readFile(path.join(ldir, 'Report.pdf'), 'utf8')).toBe('newer report\n');
+    expect(result.skipped).toEqual([leftOut]);
+    expect((await readSyncHistory(dataDir, site.id))[0]).toMatchObject({ status: 'succeeded', direction: 'pull', skipped: [leftOut] });
+
+    await remote(`rm -rf ${rdir}`);
+    await rm(ldir, { recursive: true, force: true });
+  });
+
   it('T87-2: a rename whose add is skipped (source removed between plan and execute) keeps the old file, reported', async () => {
     const ctx = createTestContext();
     const dir = 'wp-content/uploads/navette-t87';

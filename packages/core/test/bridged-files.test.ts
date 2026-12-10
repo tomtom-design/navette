@@ -237,6 +237,93 @@ describe.each<Kind>(['sftp', 'ftp'])('%s: case/normalization-insensitive local d
   });
 });
 
+describe.each<Kind>(['sftp', 'ftp'])('%s: names that are one file on this Mac, keep-newest (T122)', (kind) => {
+  const FORMS = 'wp-content/uploads/forms';
+  // The fake remote is on this Mac's disk too: `report.pdf.alias` is listed as `report.pdf` (the older one).
+  const hooks: FakeSftpHooks = { listName: (_dir, name) => (name.endsWith('.alias') ? name.slice(0, -'.alias'.length) : name) };
+  const seed = async (): Promise<void> => {
+    await put(remote(''), { [`${FORMS}/Report.pdf`]: 'newer report', [`${FORMS}/report.pdf.alias`]: 'older', [`${FORMS}/other.txt`]: 'o' });
+    await utimes(remote(`${FORMS}/Report.pdf`), T0 + 500, T0 + 500);
+    await utimes(remote(`${FORMS}/report.pdf.alias`), T0 + 100, T0 + 100);
+  };
+  const keepNewest = (direction: 'push' | 'pull', del: boolean): FileTransferSpec => ({ ...spec(direction, del), collisions: 'keep-newest' });
+  const files = (set: { changes: FileChange[] }): string[] => changesOf(set).filter((c) => !c.endsWith('/'));
+  const group = { paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kept: `${FORMS}/Report.pdf` };
+
+  it('a default pull refuses with the groups, folders and resolvable; a push refuses even with keep-newest (resolvable false)', async () => {
+    await seed();
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    await expect(t.planFiles(spec('pull', false), createTestContext())).rejects.toMatchObject({
+      code: 'SYNC_NAME_COLLISION',
+      details: {
+        paths: [group.paths],
+        groups: [{ paths: group.paths }],
+        folders: [
+          { path: 'wp-content', groups: 1 },
+          { path: 'wp-content/uploads', groups: 1 },
+          { path: FORMS, groups: 1 },
+        ],
+        resolvable: true,
+      },
+    });
+    await put(local, { [`${FORMS}/report.pdf`]: 'local' });
+    await expect(t.planFiles(keepNewest('push', false), createTestContext())).rejects.toMatchObject({
+      code: 'SYNC_NAME_COLLISION',
+      details: { groups: [{ paths: group.paths }], resolvable: false },
+    });
+  });
+
+  it('keep-newest pull: only the newer file is planned and transferred, the other is reported as left out', async () => {
+    await seed();
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const plan = await t.planFiles(keepNewest('pull', true), createTestContext());
+    expect(files(plan)).toEqual([`add ${FORMS}/Report.pdf`, `add ${FORMS}/other.txt`]);
+    expect(plan.counts.add).toBe(2);
+    expect(plan.bytes).toBe('newer report'.length + 1);
+    expect(plan.nameCollisions).toMatchObject({ groups: [group], folders: [{ path: 'wp-content', groups: 1 }, { path: 'wp-content/uploads', groups: 1 }, { path: FORMS, groups: 1 }] });
+    expect(plan.skipped).toEqual([{ path: `${FORMS}/report.pdf`, action: 'add', kind: 'file', reason: 'name-collision', kept: `${FORMS}/Report.pdf` }]);
+
+    const res = await t.transferFiles(keepNewest('pull', true), createTestContext(), { allowed: allowedOf(plan.changes), nameCollisions: plan.nameCollisions!.groups });
+    expect(res.counts).toMatchObject({ add: 2, update: 0, delete: 0 });
+    expect(await names(localPath(FORMS))).toEqual(['Report.pdf', 'other.txt']);
+    expect(await readFile(localPath(`${FORMS}/Report.pdf`), 'utf8')).toBe('newer report');
+  });
+
+  it('keep-newest pull with delete onto a local copy: an update in place (local spelling), the local file of the group never deleted', async () => {
+    await seed();
+    await put(local, { [`${FORMS}/REPORT.pdf`]: 'local copy', [`${FORMS}/stale.txt`]: 's' });
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const plan = await t.planFiles(keepNewest('pull', true), createTestContext());
+    expect(files(plan)).toEqual([`add ${FORMS}/other.txt`, `delete ${FORMS}/stale.txt`, `update ${FORMS}/REPORT.pdf`]);
+    expect(plan.skipped).toEqual([{ path: `${FORMS}/report.pdf`, action: 'update', kind: 'file', reason: 'name-collision', kept: `${FORMS}/Report.pdf` }]);
+    await t.transferFiles(keepNewest('pull', true), createTestContext(), { allowed: allowedOf(plan.changes), nameCollisions: plan.nameCollisions!.groups });
+    expect(await names(localPath(FORMS))).toEqual(['REPORT.pdf', 'other.txt']);
+    expect(await readFile(localPath(`${FORMS}/REPORT.pdf`), 'utf8')).toBe('newer report');
+  });
+
+  it('keep-newest pull: a group holding a folder is still refused (resolvable false)', async () => {
+    await seed();
+    await mkdir(remote('Docs'), { recursive: true });
+    await put(remote(''), { 'docs.alias/x.txt': 'x' });
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    await expect(t.planFiles(keepNewest('pull', false), createTestContext())).rejects.toMatchObject({
+      code: 'SYNC_NAME_COLLISION',
+      details: { resolvable: false, groups: [{ paths: ['Docs', 'docs'] }, { paths: group.paths }] },
+    });
+  });
+
+  it('the apply refuses (SYNC_PLAN_STALE, nothing written) when its listing no longer has the planned groups', async () => {
+    await seed();
+    const t = await transport(kind, hooks, { localNameRules: INSENSITIVE });
+    const plan = await t.planFiles(keepNewest('pull', false), createTestContext());
+    await rm(remote(`${FORMS}/report.pdf.alias`));
+    await expect(
+      t.transferFiles(keepNewest('pull', false), createTestContext(), { allowed: allowedOf(plan.changes), nameCollisions: plan.nameCollisions!.groups }),
+    ).rejects.toMatchObject({ code: 'SYNC_PLAN_STALE' });
+    expect(await readdir(local)).toEqual([]);
+  });
+});
+
 describe.each<Kind>(['sftp', 'ftp'])('%s: backups and empty remote folders', (kind) => {
   it('a backup download that fails aborts with SYNC_BACKUP_FAILED naming the file; missing files are listed', async () => {
     await put(remote(''), { 'a.txt': 'a', 'b.txt': 'b' });

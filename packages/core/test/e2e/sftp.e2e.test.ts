@@ -317,6 +317,49 @@ describe.skipIf(!E2E)('SFTP transport e2e (sftp-wp <-> sftp local stand-in)', ()
     expect((await remote(`test -e ${REMOTE_DOCROOT}/wp-config.php && echo yes`)).trim()).toBe('yes');
   });
 
+  it('T122: remote names that are one file on this Mac: a default pull refuses with the groups, keep-newest pulls only the newest', async () => {
+    const ctx = createTestContext();
+    const up = 'wp-content/uploads/forms';
+    const rdir = `${REMOTE_DOCROOT}/${up}`;
+    const ldir = path.join(docroot, up);
+    await rm(ldir, { recursive: true, force: true });
+    await remote(
+      `mkdir -p ${rdir} && printf 'newer report\\n' > ${rdir}/Report.pdf && printf 'older one\\n' > ${rdir}/report.pdf && echo plain > ${rdir}/plain.txt` +
+        ` && touch -d @1700000500 ${rdir}/Report.pdf && touch -d @1700000100 ${rdir}/report.pdf`,
+    );
+    const pair = [`${up}/Report.pdf`, `${up}/report.pdf`];
+    const folders = [
+      { path: 'wp-content', groups: 1 },
+      { path: 'wp-content/uploads', groups: 1 },
+      { path: up, groups: 1 },
+    ];
+
+    await expect(planSync(request(env, 'pull', { files: { paths: [up] } }), deps(env), ctx)).rejects.toMatchObject({
+      code: 'SYNC_NAME_COLLISION',
+      details: { paths: [pair], groups: [{ paths: pair }], folders, resolvable: true },
+    });
+    expect(existsSync(ldir)).toBe(false);
+
+    const plan = await planSync(request(env, 'pull', { files: { paths: [up], collisions: 'keep-newest' } }), deps(env), ctx);
+    const leftOut = { path: `${up}/report.pdf`, action: 'add', kind: 'file', reason: 'name-collision', kept: `${up}/Report.pdf` };
+    expect(plan.files!.nameCollisions).toEqual({ groups: [{ paths: pair, kept: `${up}/Report.pdf` }], folders });
+    expect(plan.files!.skipped).toEqual([leftOut]);
+    const planned = plan.files!.entries.map((e) => `${e.action} ${e.path}`);
+    expect(planned).toEqual(expect.arrayContaining([`add ${up}/Report.pdf`, `add ${up}/plain.txt`]));
+    expect(planned).not.toContain(`add ${up}/report.pdf`);
+    expect(plan.warnings).toContain(`Left out ${up}/report.pdf: same name as ${up}/Report.pdf on this Mac, which is newer`);
+
+    const result = await executeSync(plan, ctx, deps(env));
+    expect((await readdir(ldir)).sort()).toEqual(['Report.pdf', 'plain.txt']);
+    expect(await readFile(path.join(ldir, 'Report.pdf'), 'utf8')).toBe('newer report\n');
+    expect(result.skipped).toEqual([leftOut]);
+    expect((await readSyncHistory(dataDir, site.id))[0]).toMatchObject({ status: 'succeeded', direction: 'pull', skipped: [leftOut] });
+    expect(await remoteLeftovers()).toEqual([]);
+
+    await remote(`rm -rf ${rdir}`);
+    await rm(ldir, { recursive: true, force: true });
+  });
+
   it('cancelling a push mid-file leaves no partial remote file', async () => {
     const big = path.join(docroot, 'wp-content/uploads/navette-big.bin');
     await mkdir(path.dirname(big), { recursive: true });

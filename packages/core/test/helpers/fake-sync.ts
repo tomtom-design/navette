@@ -61,9 +61,14 @@ export class FakeTransport implements Transport {
     this.bridgeCalls.push([opts?.refresh ? 'probe:refresh' : 'probe', this.bridgeUrl]);
     return Promise.resolve({ ...this.info });
   }
+  /** Extra fields of every planFiles result (T122: `nameCollisions`, `skipped`). */
+  planExtra: Partial<FileChangeSet> = {};
+  /** The spec of each planFiles call, in order. */
+  planSpecs: FileTransferSpec[] = [];
   planFiles(spec: FileTransferSpec): Promise<FileChangeSet> {
     this.calls.push(`planFiles:${spec.direction}:${spec.delete}`);
-    return Promise.resolve(summarizeChanges(this.changes));
+    this.planSpecs.push(spec);
+    return Promise.resolve({ ...summarizeChanges(this.changes), ...this.planExtra });
   }
   /** Options of the last transferFiles call. */
   transferOptions: FileTransferOptions | undefined;

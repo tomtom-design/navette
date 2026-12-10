@@ -15,15 +15,17 @@
  * a file): nothing outside the root is reached, and rsync never replaces a symlinked folder.
  *
  * Pulls onto a case/normalization-insensitive local disk (APFS default) also get T62's name rules
- * (foldPullChanges): remote names that would merge locally refuse the sync, and a remote/local pair that is
- * one local file is an update in place (never an add plus a delete), shown with the local spelling. Pushes
- * from such a disk refuse a plan that touches remote names it would merge (assertPushNameRules).
+ * (foldPullChanges): remote names that would merge locally refuse the sync (unless a `keep-newest` pull
+ * resolves groups of files: the newest of each is kept, the others left out, T122), and a remote/local pair
+ * that is one local file is an update in place (never an add plus a delete), shown with the local spelling.
+ * Pushes from such a disk refuse a plan that touches remote names it would merge (assertPushNameRules).
  */
 import { lstat, readdir, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
-import type { FileAction, FileChange, FileKind, PlannedFileChanges, SkippedFileChange } from '../types.js';
-import { assertNoNameCollisions, nameCollisions } from '../shared/local-names.js';
+import type { CollisionFolder, FileAction, FileChange, FileKind, NameCollisionGroup, NameCollisionMode, PlannedFileChanges, SkippedFileChange } from '../types.js';
+import { assertNoNameCollisions, collisionFolders, collisionsResolvable, keepNewest, nameCollisionError, nameCollisions } from '../shared/local-names.js';
+import type { CollisionResolution } from '../shared/local-names.js';
 import { isStepTimeout } from '../shared/step-timeout.js';
 import type { FilterMatcher } from '../shared/filter.js';
 import type { Manifest } from '../shared/tree.js';
@@ -124,7 +126,7 @@ export class LocalPaths {
   }
 }
 
-export type RemotePathsOp = 'stat' | 'delete' | 'list';
+export type RemotePathsOp = 'stat' | 'delete' | 'list' | 'mtime';
 
 /**
  * PHP run on the remote with `wp eval-file - --skip-wordpress` in the site root. Before anything, it checks
@@ -133,8 +135,9 @@ export type RemotePathsOp = 'stat' | 'delete' | 'list';
  * final `{"nv":"end"}` line: a helper that dies midway still told what it already did. Answers: `stat`
  * the PathState, `delete` the DeleteOutcome (a `dir/` path is removed only when empty, anything else is
  * unlinked), `list` the PathState of a folder (`''` = the root) and, for a folder, its names (`n`, folders
- * with a trailing `/`). The op, the root and the paths are base64 JSON inside the payload (stdin): data
- * only, never a shell word or PHP code.
+ * with a trailing `/`), `mtime` the PathState and, for a regular file, its modification time (`m`, whole
+ * seconds, lstat). The op, the root and the paths are base64 JSON inside the payload (stdin): data only,
+ * never a shell word or PHP code.
  */
 export function remotePathsPhp(op: RemotePathsOp, root: string, paths: readonly string[]): string {
   const data = Buffer.from(JSON.stringify({ op, root, paths }), 'utf8').toString('base64');
@@ -148,7 +151,7 @@ function nv_say($a) {
 while (ob_get_level() > 0 && @ob_end_flush()) {}
 echo "\\n";
 if (!is_array($nv_in) || !isset($nv_in['op'], $nv_in['root'], $nv_in['paths']) || !is_string($nv_in['root']) || !is_array($nv_in['paths'])
-    || !in_array($nv_in['op'], array('stat', 'delete', 'list'), true)) {
+    || !in_array($nv_in['op'], array('stat', 'delete', 'list', 'mtime'), true)) {
   nv_say(array('nv' => 'error', 'reason' => 'input'));
   exit(3);
 }
@@ -197,7 +200,11 @@ function nv_answer($op, $p) {
     if ($par !== 'ok') return array('r' => $par);
     $k = nv_kind($bare);
   }
-  if ($op === 'stat' || $k === 'none') return array('r' => $k);
+  if ($op === 'stat' || $k === 'none' || ($op === 'mtime' && $k !== 'file')) return array('r' => $k);
+  if ($op === 'mtime') {
+    $s = @lstat($bare);
+    return $s === false ? array('r' => 'none') : array('r' => 'file', 'm' => (int) $s['mtime']);
+  }
   if ($op === 'list') {
     if ($k !== 'dir') return array('r' => $k);
     $names = @scandir($bare === '' ? '.' : $bare);
@@ -226,11 +233,15 @@ nv_say(array('nv' => 'end', 'n' => count($nv_in['paths'])));
 const PATH_STATES: ReadonlySet<string> = new Set(['none', 'file', 'dir', 'symlink', 'other', 'unsafe']);
 const DELETE_OUTCOMES: ReadonlySet<string> = new Set(['deleted', 'none', 'unsafe', 'kind', 'notempty', 'invalid']);
 
-/** One answer of the remote paths helper: `r` the PathState / DeleteOutcome, `n` the names of a listed folder. */
+/**
+ * One answer of the remote paths helper: `r` the PathState / DeleteOutcome, `n` the names of a listed
+ * folder, `m` the modification time of a file (`mtime`, whole seconds).
+ */
 export interface RemotePathAnswer {
   i: number;
   r: string;
   n?: string[];
+  m?: number;
 }
 
 /**
@@ -259,7 +270,7 @@ export class RemotePathsReader {
     } catch {
       return undefined;
     }
-    const o = v as { nv?: unknown; i?: unknown; r?: unknown; n?: unknown; reason?: unknown; cwd?: unknown; root?: unknown };
+    const o = v as { nv?: unknown; i?: unknown; r?: unknown; n?: unknown; m?: unknown; reason?: unknown; cwd?: unknown; root?: unknown };
     if (o.nv === 'end') this.ended = true;
     if (o.nv === 'error') {
       this.refusal = {
@@ -271,12 +282,16 @@ export class RemotePathsReader {
     if (o.nv !== 'r' || typeof o.i !== 'number' || !Number.isInteger(o.i) || o.i < 0 || o.i >= this.answers.length || this.answers[o.i]) return undefined;
     if (typeof o.r !== 'string') return undefined;
     const r = o.r;
-    const valid = r.startsWith('error:') ? this.op !== 'stat' : this.op === 'delete' ? DELETE_OUTCOMES.has(r) : PATH_STATES.has(r);
+    const valid = r.startsWith('error:') ? this.op === 'delete' || this.op === 'list' : this.op === 'delete' ? DELETE_OUTCOMES.has(r) : PATH_STATES.has(r);
     if (!valid) return undefined;
     const a: RemotePathAnswer = { i: o.i, r };
     if (this.op === 'list' && r === 'dir') {
       if (!Array.isArray(o.n) || !o.n.every((x) => typeof x === 'string')) return undefined;
       a.n = o.n;
+    }
+    if (this.op === 'mtime' && r === 'file') {
+      if (typeof o.m !== 'number' || !Number.isFinite(o.m)) return undefined;
+      a.m = o.m;
     }
     this.answers[o.i] = a;
     return a;
@@ -545,10 +560,16 @@ export function localSpelling(root: string, fold: (p: string) => string): (rel: 
 
 /**
  * A pull's rsync plan (`-ii`: `sourceEntries` lists every remote entry) under the local disk's name rules:
- * SYNC_NAME_COLLISION when remote names would merge into one local file; a deletion of a local entry that
- * folds to a remote name is dropped (it is that remote entry's local file: rsync writes it in place); adds
- * and updates carry the local spelling of what exists locally. `sourceOf`: local spelling -> remote
- * spelling (bare paths), where they differ.
+ * SYNC_NAME_COLLISION when remote names would merge into one local file (`resolvable` when every such
+ * group holds only files); a deletion of a local entry that folds to a remote name is dropped (it is that
+ * remote entry's local file: rsync writes it in place); adds and updates carry the local spelling of what
+ * exists locally. `sourceOf`: local spelling -> remote spelling (bare paths), where they differ.
+ *
+ * `collisions: 'keep-newest'` (contract sync-name-collisions) resolves groups of files instead: `mtimes`
+ * reads the remote times of their members (a member that is no longer a file: SYNC_PLAN_STALE), each group
+ * keeps its newest (keepNewest), and the others are left out of the changes, listed in `skipped` (reason
+ * `name-collision`, with the action rsync gave them, `update` when it listed them unchanged).
+ * `nameCollisions` is set when a group was resolved.
  */
 export async function foldPullChanges(
   changes: readonly FileChange[],
@@ -556,20 +577,41 @@ export async function foldPullChanges(
   fold: (p: string) => string,
   spelling: (rel: string) => Promise<string>,
   label: string,
-): Promise<{ changes: FileChange[]; sourceOf: Map<string, string> }> {
+  opts: { collisions?: NameCollisionMode | undefined; mtimes?: (paths: readonly string[]) => Promise<ReadonlyMap<string, number>> } = {},
+): Promise<{
+  changes: FileChange[];
+  sourceOf: Map<string, string>;
+  nameCollisions?: { groups: NameCollisionGroup[]; folders: CollisionFolder[]; sameTime: string[] };
+  skipped: SkippedFileChange[];
+}> {
   const manifest: Manifest = new Map();
   for (const e of sourceEntries) {
     const bare = stripSlash(e.path);
     if (bare && bare !== '.') manifest.set(bare, { kind: e.kind, size: 0, mtime: 0, mode: 0 });
   }
-  assertNoNameCollisions([{ manifest, label }], fold);
+  const groups = nameCollisions(manifest, fold);
+  let resolved: CollisionResolution | undefined;
+  if (groups.length > 0) {
+    const resolvable = collisionsResolvable(groups, manifest);
+    if (opts.collisions !== 'keep-newest' || !resolvable || !opts.mtimes) throw nameCollisionError([{ label, groups }], resolvable);
+    const members = groups.flat();
+    const times = await opts.mtimes(members);
+    const changed = members.find((p) => times.get(p) === undefined);
+    if (changed !== undefined) throw new NavetteError('SYNC_PLAN_STALE', `${changed} changed on ${label} while the files were compared: preview again`);
+    resolved = keepNewest(groups, (p) => times.get(p)!);
+  }
   const remoteKeys = new Set([...manifest.keys()].map(fold));
   const out: FileChange[] = [];
   const sourceOf = new Map<string, string>();
+  const leftOutAction = new Map<string, FileAction>();
   for (const c of changes) {
     const bare = stripSlash(c.path);
     if (c.action === 'delete') {
       if (!remoteKeys.has(fold(bare))) out.push(c);
+      continue;
+    }
+    if (resolved?.leftOut.has(bare)) {
+      leftOutAction.set(bare, c.action);
       continue;
     }
     const local = await spelling(bare);
@@ -580,7 +622,16 @@ export async function foldPullChanges(
     sourceOf.set(local, bare);
     out.push({ ...c, path: c.path.endsWith('/') ? `${local}/` : local });
   }
-  return { changes: out, sourceOf };
+  if (!resolved) return { changes: out, sourceOf, skipped: [] };
+  const skipped: SkippedFileChange[] = [...resolved.leftOut].map(([p, { kept }]) => ({
+    path: p,
+    action: leftOutAction.get(p) ?? 'update',
+    kind: 'file',
+    reason: 'name-collision',
+    kept,
+  }));
+  const sameTime = [...resolved.leftOut].filter(([, l]) => l.sameTime).map(([p]) => p);
+  return { changes: out, sourceOf, nameCollisions: { groups: resolved.groups, folders: collisionFolders(groups), sameTime }, skipped };
 }
 
 // ---------------------------------------------------------------------------

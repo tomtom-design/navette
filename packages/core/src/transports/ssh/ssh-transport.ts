@@ -59,6 +59,7 @@ import type {
   FileTransferOptions,
   FileTransferResult,
   FileTransferSpec,
+  FilterRule,
   PlannedFileChanges,
   RemoteDbExportOptions,
   RemoteSiteInfo,
@@ -107,6 +108,7 @@ import {
   emptyCounts,
   filesFromList,
   parseItemizeLine,
+  rsyncLiteral,
   rsyncStderrClassifier,
   summarizeChanges,
   TransferProgress,
@@ -636,7 +638,9 @@ export class SshTransport implements Transport {
    * rsync dry run. On a case/normalization-insensitive local disk, T62's name rules: pulls also list
    * unchanged entries (`-ii`, foldPullChanges: SYNC_NAME_COLLISION before any write, case-only pairs as
    * updates in place with the local spelling); pushes refuse a plan touching remote names the local disk
-   * would merge (assertPushNames).
+   * would merge (assertPushNames). A `keep-newest` pull (spec.collisions, T122) resolves groups of files
+   * instead: the remote times of their members only come from the paths helper's `mtime` (one batched
+   * call, paths as data on stdin), and the set carries the groups and the left-out files.
    */
   async planFiles(spec: FileTransferSpec, ctx: JobContext): Promise<FileChangeSet> {
     await this.connect(ctx);
@@ -684,9 +688,26 @@ export class SshTransport implements Transport {
     }
     this.pullSpelling = undefined;
     if (!fold) return summarizeChanges(changes);
-    const folded = await foldPullChanges(changes, entries, fold, localSpelling(spec.localRoot, fold), this.label);
+    const folded = await foldPullChanges(changes, entries, fold, localSpelling(spec.localRoot, fold), this.label, {
+      collisions: spec.collisions,
+      mtimes: (paths) => this.remoteMtimes(paths, ctx),
+    });
     this.pullSpelling = { localRoot: spec.localRoot, sourceOf: folded.sourceOf };
-    return summarizeChanges(folded.changes);
+    const set = summarizeChanges(folded.changes);
+    if (folded.nameCollisions) {
+      set.nameCollisions = folded.nameCollisions;
+      set.skipped = folded.skipped;
+    }
+    return set;
+  }
+
+  /** Modification times of remote files (the paths helper's `mtime`, as the `list` step), by path; files only. */
+  private async remoteMtimes(paths: readonly string[], ctx: JobContext): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    await this.remoteHelper('mtime', paths, ctx, 'list', (p, a) => {
+      if (a.r === 'file' && a.m !== undefined) out.set(p, a.m);
+    });
+    return out;
   }
 
   /**
@@ -717,11 +738,14 @@ export class SshTransport implements Transport {
   /**
    * With `opts.allowed` (the previewed plan, as the sync engine always passes it): exactly those changes,
    * re-checked first (transferPlanned). Without it: rsync compares and applies on its own (`--delete` when
-   * `spec.delete`).
+   * `spec.delete`). A `keep-newest` pull's left-out remote spellings (`opts.nameCollisions`: every member
+   * but `kept`) are excluded from every rsync run of the apply, by exact anchored rules: rsync never writes
+   * a second spelling into the kept file's local file.
    */
   async transferFiles(spec: FileTransferSpec, ctx: JobContext, opts: FileTransferOptions = {}): Promise<FileTransferResult> {
     await this.connect(ctx);
-    if (opts.allowed) return this.transferPlanned(spec, ctx, opts.allowed, opts.totalBytes);
+    const leftOut = spec.direction === 'pull' ? (opts.nameCollisions ?? []).flatMap((g) => g.paths.filter((p) => p !== g.kept)) : [];
+    if (opts.allowed) return this.transferPlanned(spec, ctx, opts.allowed, opts.totalBytes, leftOut);
     const rsync = await this.rsync();
     const { source, dest } = this.transferEnds(spec);
     const counts = emptyCounts();
@@ -734,7 +758,7 @@ export class SshTransport implements Transport {
       remoteShell: this.remoteShell(),
       source,
       dest,
-      filters: spec.filters,
+      filters: [...leftOut.map((p): FilterRule => ({ type: 'exclude', pattern: `/${rsyncLiteral(p)}` })), ...spec.filters],
       delete: spec.delete,
       progress: true,
       ...(this.opts.extraRsyncArgs ? { extra: this.opts.extraRsyncArgs } : {}),
@@ -789,12 +813,14 @@ export class SshTransport implements Transport {
    * 4. every other planned deletion, from the explicit list, deepest first, a folder only when empty: fs
    *    calls for a pull, the remote helper for a push. Never `rsync --delete`. A failed write (steps 2-3)
    *    stops the apply here: no plain deletion is made.
+   * `leftOut` (a `keep-newest` pull): remote paths no rsync run may transfer (anchored excludes).
    */
   private async transferPlanned(
     spec: FileTransferSpec,
     ctx: JobContext,
     allowed: PlannedFileChanges,
     totalBytes: number | undefined,
+    leftOut: readonly string[] = [],
   ): Promise<FileTransferResult> {
     const pull = spec.direction === 'pull';
     const spelled = pull && this.pullSpelling?.localRoot === spec.localRoot ? this.pullSpelling.sourceOf : undefined;
@@ -833,7 +859,7 @@ export class SshTransport implements Transport {
       note(d === undefined ? c : { ...c, path: c.path.endsWith('/') ? `${d}/` : d });
     };
     const write = (paths: readonly string[], action: 'add' | 'update'): Promise<void> =>
-      this.writePlanned(spec, paths, action, ctx, { src, states, progress, totalBytes, onChange, skipped, warnings });
+      this.writePlanned(spec, paths, action, ctx, { src, states, progress, totalBytes, onChange, skipped, warnings, exclude: leftOut });
     /** Deletes `paths` (deepest first); returns those still there afterwards (refused or failed). */
     const remove = async (paths: readonly string[]): Promise<string[]> => {
       const left: string[] = [];
@@ -905,12 +931,14 @@ export class SshTransport implements Transport {
       onChange: (c: FileChange) => void;
       skipped: SkippedFileChange[];
       warnings: string[];
+      /** Source paths rsync must never transfer (runFilesFrom). */
+      exclude: readonly string[];
     },
   ): Promise<void> {
     if (paths.length === 0) return;
     const sources = paths.map(o.src);
     const run = (list: readonly string[]): Promise<FilesFromResult> =>
-      this.runFilesFrom(spec, list, ctx, { ignoreExisting: action === 'add', progress: o.progress, totalBytes: o.totalBytes, onChange: o.onChange });
+      this.runFilesFrom(spec, list, ctx, { ignoreExisting: action === 'add', progress: o.progress, totalBytes: o.totalBytes, onChange: o.onChange, exclude: o.exclude });
     const r = await run(sources);
     if (r.vanished.size > 0) {
       // After a missing listed entry, an openrsync sender silently drops others (locally: the entries in
@@ -972,13 +1000,13 @@ export class SshTransport implements Transport {
    * One `rsync --files-from` run over `paths` (source spelling) with `-ii`: the listed paths rsync
    * transferred (`changed`), listed at all (`seen`), and reported missing on the source (`vanished`).
    * Exit 23 is accepted only when every rsync error is a vanished listed file (openrsync never uses 24);
-   * any other 23 fails (RSYNC_FAILED).
+   * any other 23 fails (RSYNC_FAILED). `exclude`: source paths never transferred (anchored exact rules).
    */
   private async runFilesFrom(
     spec: FileTransferSpec,
     paths: readonly string[],
     ctx: JobContext,
-    o: { ignoreExisting: boolean; progress: TransferProgress; totalBytes: number | undefined; onChange: (c: FileChange) => void },
+    o: { ignoreExisting: boolean; progress: TransferProgress; totalBytes: number | undefined; onChange: (c: FileChange) => void; exclude?: readonly string[] },
   ): Promise<FilesFromResult> {
     const rsync = await this.rsync();
     const { source, dest } = this.transferEnds(spec);
@@ -997,6 +1025,7 @@ export class SshTransport implements Transport {
       ignoreExisting: o.ignoreExisting,
       itemizeUnchanged: true,
       progress: true,
+      ...(o.exclude && o.exclude.length > 0 ? { exclude: o.exclude } : {}),
       ...(this.opts.extraRsyncArgs ? { extra: this.opts.extraRsyncArgs } : {}),
     });
     let res: ExecResult;
@@ -1063,7 +1092,7 @@ export class SshTransport implements Transport {
     await runPathBatches<RemotePathAnswer>({
       paths,
       size: REMOTE_PATHS_BATCH,
-      what: `Could not ${op === 'stat' ? 'check' : op} files on ${this.label}`,
+      what: `Could not ${op === 'stat' || op === 'mtime' ? 'check' : op} files on ${this.label}`,
       signal: ctx.signal,
       onAnswer,
       run: (chunk, answer) => this.remoteHelperCall(op, chunk, ctx, step, answer),

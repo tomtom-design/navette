@@ -61,6 +61,7 @@ import type {
   FileTransferOptions,
   FileTransferResult,
   FileTransferSpec,
+  NameCollisionGroup,
   RemoteDbExportOptions,
   RemoteSiteInfo,
   SkippedFileChange,
@@ -77,7 +78,7 @@ import { checkBridgePublicUrl, publicUrlRelation, remoteJoin } from './remote-ch
 import { frameStatements, sqlChunks } from './sql-split.js';
 import { reportsFileAside, STEP_SETTLE_MS, StepTimer, SYNC_STEP_TIMEOUTS_MS } from './step-timeout.js';
 import type { SyncStepName } from './step-timeout.js';
-import { assertNoNameCollisions, localNameRules, nameFold } from './local-names.js';
+import { collisionFolders, collisionsResolvable, keepNewest, localNameRules, nameCollisionError, nameCollisions, nameFold, plannedResolution } from './local-names.js';
 import type { LocalNameRules } from './local-names.js';
 import { applyDiff, countChanges, diffTrees, errMessage, isMissingError, LocalTreeFs, restrictDiff, tempNameFor, walkTree } from './tree.js';
 import type { Manifest, TreeFs } from './tree.js';
@@ -548,12 +549,26 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
    * Both manifests, ready to compare: walked with the filter rules, adjusted by the protocol, and checked
    * against the local disk's name rules (case/normalization, detected per volume without writing in the
    * docroot). Names the local disk would merge refuse here (SYNC_NAME_COLLISION), before any write, for
-   * plans and transfers alike.
+   * plans and transfers alike; `resolvable` when it is a pull whose groups are all remote files.
+   *
+   * A `keep-newest` pull (spec.collisions, T122) resolves such groups instead: each keeps its newest remote
+   * file (the listing's times), or with `planned` (a planned apply: the plan's groups) the plan's `kept`,
+   * and the other members are removed from the source manifest: never compared, transferred or counted, and
+   * the local file of a group is never deleted (its kept member folds to it). A planned apply whose listing
+   * has other groups than `planned` refuses with SYNC_PLAN_STALE before any write.
    */
   private async manifests(
     spec: FileTransferSpec,
     ctx: JobContext,
-  ): Promise<{ src: Manifest; dst: Manifest; from: TreeFs; to: TreeFs; fold: ((p: string) => string) | undefined }> {
+    planned?: readonly NameCollisionGroup[],
+  ): Promise<{
+    src: Manifest;
+    dst: Manifest;
+    from: TreeFs;
+    to: TreeFs;
+    fold: ((p: string) => string) | undefined;
+    collisions?: { nameCollisions: NonNullable<FileChangeSet['nameCollisions']>; skipped: SkippedFileChange[] };
+  }> {
     await this.connect(ctx);
     const st = await stat(spec.localRoot).catch(() => undefined);
     if (!st?.isDirectory()) throw new NavetteError('SYNC_LOCAL_MISSING', `Local docroot ${spec.localRoot} does not exist`);
@@ -578,37 +593,67 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       () => this.kill(this.session),
     );
     ctx.info(`Listed ${(spec.direction === 'pull' ? a : b).manifest.size} entries on ${this.label}`);
-    if (fold) {
-      const [remoteSide, localSide] = spec.direction === 'pull' ? [a.manifest, b.manifest] : [b.manifest, a.manifest];
-      assertNoNameCollisions(
+    const out = { src: a.manifest, dst: b.manifest, from, to, fold };
+    const stale = (): NavetteError =>
+      new NavetteError('SYNC_PLAN_STALE', `The names that are one file on this Mac changed on ${this.label} since the preview: nothing was changed, preview again`);
+    if (!fold) {
+      if (planned && planned.length > 0) throw stale();
+      return out;
+    }
+    const pull = spec.direction === 'pull';
+    const [remoteSide, localSide] = pull ? [a.manifest, b.manifest] : [b.manifest, a.manifest];
+    const remoteGroups = nameCollisions(remoteSide, fold);
+    const localGroups = nameCollisions(localSide, fold);
+    if (remoteGroups.length + localGroups.length === 0) {
+      if (planned && planned.length > 0) throw stale();
+      return out;
+    }
+    const resolvable = pull && localGroups.length === 0 && collisionsResolvable(remoteGroups, remoteSide);
+    if (!resolvable || spec.collisions !== 'keep-newest') {
+      throw nameCollisionError(
         [
-          { manifest: remoteSide, label: this.label },
-          { manifest: localSide, label: 'The local site' },
+          { label: this.label, groups: remoteGroups },
+          { label: 'The local site', groups: localGroups },
         ],
-        fold,
+        resolvable,
       );
     }
-    return { src: a.manifest, dst: b.manifest, from, to, fold };
+    const resolution = planned ? plannedResolution(remoteGroups, planned) : keepNewest(remoteGroups, (p) => remoteSide.get(p)!.mtime);
+    if (!resolution) throw stale();
+    const localKeys = new Set([...localSide.keys()].map(fold));
+    const skipped: SkippedFileChange[] = [];
+    for (const [p, { kept }] of resolution.leftOut) {
+      skipped.push({ path: p, action: localKeys.has(fold(p)) ? 'update' : 'add', kind: 'file', reason: 'name-collision', kept });
+      remoteSide.delete(p);
+    }
+    const sameTime = [...resolution.leftOut].filter(([, l]) => l.sameTime).map(([p]) => p);
+    return { ...out, collisions: { nameCollisions: { groups: resolution.groups, folders: collisionFolders(remoteGroups), sameTime }, skipped } };
   }
 
   async planFiles(spec: FileTransferSpec, ctx: JobContext): Promise<FileChangeSet> {
-    const { src, dst, fold } = await this.manifests(spec, ctx);
+    const { src, dst, fold, collisions } = await this.manifests(spec, ctx);
     const diff = diffTrees(src, dst, { delete: spec.delete, fold });
     for (const w of diff.warnings) ctx.warn(w);
     const { counts, bytes } = countChanges(diff.changes);
     const set: FileChangeSet = { changes: diff.changes, counts, bytes };
     // A pull deleting the local files of a folder the server listed empty: shown in the preview.
     if (spec.direction === 'pull' && diff.emptySourceDirs.length > 0) set.emptySourceDirs = diff.emptySourceDirs;
+    if (collisions) {
+      set.nameCollisions = collisions.nameCollisions;
+      set.skipped = collisions.skipped;
+    }
     return set;
   }
 
   /**
    * Walk, compare and apply. With `opts.allowed` (the previewed plan), only those changes are made: the
    * rest is skipped and returned in `skipped` (this fresh listing may differ from the one that was
-   * previewed and backed up).
+   * previewed and backed up). A `keep-newest` pull's planned apply keeps the plan's files
+   * (`opts.nameCollisions`, see manifests).
    */
   async transferFiles(spec: FileTransferSpec, ctx: JobContext, opts: FileTransferOptions = {}): Promise<FileTransferResult> {
-    const { src, dst, from, to, fold } = await this.manifests(spec, ctx);
+    const planned = opts.allowed && spec.direction === 'pull' ? (opts.nameCollisions ?? []) : undefined;
+    const { src, dst, from, to, fold } = await this.manifests(spec, ctx, planned);
     let diff = diffTrees(src, dst, { delete: spec.delete, fold });
     let skipped: SkippedFileChange[] | undefined;
     if (opts.allowed) ({ diff, skipped } = restrictDiff(diff, opts.allowed));

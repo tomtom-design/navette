@@ -16,7 +16,18 @@ import { bridgeSiteCheck } from '../transports/shared/remote-checks.js';
 import type { BridgeSiteCheck } from '../transports/shared/remote-checks.js';
 import { StepTimer, SYNC_STEP_TIMEOUTS_MS } from '../transports/shared/step-timeout.js';
 import type { SyncStepName } from '../transports/shared/step-timeout.js';
-import type { DbTableInfo, FileChange, FileChangeSet, FileTransferResult, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
+import { sameNameCollisions } from '../transports/shared/local-names.js';
+import type {
+  DbTableInfo,
+  FileChange,
+  FileChangeSet,
+  FileTransferResult,
+  FileTransferSpec,
+  NameCollisionGroup,
+  RemoteSiteInfo,
+  SkippedFileChange,
+  Transport,
+} from '../transports/types.js';
 import { environmentNeedsInstall, HttpUrlSchema, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
 import type { Environment, SyncRequest } from '../types/index.js';
 import { exec, ExecError } from '../util/exec.js';
@@ -158,10 +169,16 @@ export class SyncSession {
         const code = await planCodeDeployFiles(env, local.docroot, direction, paths, { log: ctx, signal: ctx.signal });
         if (code) warnings.push(...code.warnings);
         const filters = buildFilterRules({ direction, ignoreFiles: ignore, paths, codePaths: code?.exclude ?? [] });
-        const spec: FileTransferSpec = { direction, localRoot: local.docroot, filters, delete: req.delete === true };
+        const spec: FileTransferSpec = { direction, localRoot: local.docroot, filters, delete: req.delete === true, ...collisionsSpec(request) };
         const set = await transport.planFiles(spec, ctx);
         const filePlan = toFilePlan(set, { paths, delete: req.delete === true, filters, ignoreFiles: ignore.map((f) => f.name) });
         if (code) filePlan.codeDeployed = code.codeDeployed;
+        // A keep-newest pull: the groups it resolved, and one warning per left-out file (contract sync-name-collisions).
+        if (set.nameCollisions && set.nameCollisions.groups.length > 0) {
+          filePlan.nameCollisions = { groups: set.nameCollisions.groups, folders: set.nameCollisions.folders };
+          if (set.skipped?.length) filePlan.skipped = set.skipped;
+          warnings.push(...leftOutWarnings(set.skipped ?? [], new Set(set.nameCollisions.sameTime)));
+        }
         // A listing glitch (a folder listed empty) shows up in the preview, before anything is confirmed.
         for (const d of set.emptySourceDirs ?? []) {
           warnings.push(
@@ -346,10 +363,24 @@ export class SyncSession {
       const leftOut: SkippedFileChange[] = [];
       /** T87-2: a previewed add/update left out as changed/gone (here or below): plain deletes are withheld. */
       let writeChanged = false;
+      /** A keep-newest pull: the groups the refreshed list resolved (the plan's), for the apply. */
+      let collisionGroups: NameCollisionGroup[] | undefined;
       if (plan.files && previewed) {
-        fileSpec = { direction, localRoot: local.docroot, filters: plan.files.filters, delete: plan.files.delete };
+        fileSpec = { direction, localRoot: local.docroot, filters: plan.files.filters, delete: plan.files.delete, ...collisionsSpec(plan.request) };
         const spec = fileSpec;
         const current = await ctx.step('Refresh file list', () => transport.planFiles(spec, ctx));
+        // Names that are one file on this Mac: the same groups, keeping the same files, or preview again.
+        const now = current.nameCollisions?.groups ?? [];
+        if (!sameNameCollisions(plan.files.nameCollisions?.groups ?? [], now)) {
+          throw new NavetteError(
+            'SYNC_PLAN_STALE',
+            'The remote names that are one file on this Mac (or the newest of them) changed since the preview: nothing was changed, preview again',
+          );
+        }
+        if (now.length > 0) {
+          collisionGroups = now;
+          leftOut.push(...(current.skipped ?? []).filter((s) => s.reason === 'name-collision'));
+        }
         const cmp = comparePreview(previewed, current.changes);
         candidates = cmp.candidates;
         leftOut.push(...cmp.skipped);
@@ -437,7 +468,9 @@ export class SyncSession {
         const dest = direction === 'pull' ? 'the local site' : env.name;
         let res: FileTransferResult;
         try {
-          res = await ctx.step('Transfer files', () => transport.transferFiles(spec, ctx, { totalBytes: total, allowed }));
+          res = await ctx.step('Transfer files', () =>
+            transport.transferFiles(spec, ctx, { totalBytes: total, allowed, ...(collisionGroups ? { nameCollisions: collisionGroups } : {}) }),
+          );
         } catch (err) {
           if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, dest, ctx));
           throw err;
@@ -913,15 +946,41 @@ function allowedChanges(candidates: readonly FileChange[], notBackedUp: Readonly
   return out;
 }
 
-/** Both lists, each change once (by action and path, the first one wins). */
+/**
+ * Both lists, each change once (by action and path, the first one wins). A left-out `name-collision` file
+ * is its own entry: its path can be the local spelling of the kept file's own change.
+ */
 function mergeSkipped(a: readonly SkippedFileChange[], b: readonly SkippedFileChange[]): SkippedFileChange[] {
   const seen = new Set<string>();
   return [...a, ...b].filter((s) => {
-    const k = `${s.action} ${s.path}`;
+    const k = `${s.reason === 'name-collision' ? 'name-collision ' : ''}${s.action} ${s.path}`;
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
   });
+}
+
+/** The transport spec's `collisions` of a request: `keep-newest` on a pull that asks for it, else nothing (refuse). */
+function collisionsSpec(request: SyncRequest): Pick<FileTransferSpec, 'collisions'> {
+  return request.direction === 'pull' && request.files?.collisions === 'keep-newest' ? { collisions: 'keep-newest' } : {};
+}
+
+/** Most "Left out …" plan warnings, one per left-out file; then one "…and N more". */
+const LEFT_OUT_WARNINGS = 50;
+
+/**
+ * One plan warning per file a keep-newest pull left out (capped at LEFT_OUT_WARNINGS); `sameTime`: those
+ * whose kept file has the same time (kept by name order).
+ */
+function leftOutWarnings(skipped: readonly SkippedFileChange[], sameTime: ReadonlySet<string>): string[] {
+  const out = skipped
+    .slice(0, LEFT_OUT_WARNINGS)
+    .map(
+      (s) =>
+        `Left out ${s.path}: same name as ${s.kept ?? 'another file'} on this Mac, ${sameTime.has(s.path) ? 'which has the same time and comes first by name' : 'which is newer'}`,
+    );
+  if (skipped.length > LEFT_OUT_WARNINGS) out.push(`…and ${skipped.length - LEFT_OUT_WARNINGS} more`);
+  return out;
 }
 
 const SKIPPED_LOG_LIMIT = 200;
@@ -929,7 +988,8 @@ const SKIPPED_LISTED = 20;
 
 /**
  * Changes the sync did not make (not, or no longer, what the preview had): each one in the job log
- * (capped), and one warning per reason for the result and the history, listing the first paths.
+ * (capped), and one warning per reason for the result and the history, listing the first paths. A
+ * keep-newest pull's left-out files (`name-collision`) are logged only: their warnings are the plan's.
  */
 function skippedWarnings(skipped: readonly SkippedFileChange[], dest: string, ctx: JobContext): string[] {
   const verb = { add: 'adding', update: 'updating', delete: 'deleting' } as const;
@@ -941,12 +1001,15 @@ function skippedWarnings(skipped: readonly SkippedFileChange[], dest: string, ct
     changed: 'it changed since the preview',
     unchanged: `${dest} already had the same size and time, nothing to transfer`,
     blocked: 'source changed during the sync: run it again',
+    'name-collision': 'same name as another file on this Mac',
   };
   skipped.slice(0, SKIPPED_LOG_LIMIT).forEach((s) =>
     ctx.warn(
-      newFile(s)
-        ? `Skipped ${s.path}: previewed as a new file, but ${dest} has it now and it was never backed up`
-        : `Skipped ${verb[s.action]} ${s.path}: ${why[s.reason]}`,
+      s.reason === 'name-collision'
+        ? `Left out ${s.path}: same name as ${s.kept ?? 'another file'} on this Mac, which is kept`
+        : newFile(s)
+          ? `Skipped ${s.path}: previewed as a new file, but ${dest} has it now and it was never backed up`
+          : `Skipped ${verb[s.action]} ${s.path}: ${why[s.reason]}`,
     ),
   );
   if (skipped.length > SKIPPED_LOG_LIMIT) ctx.warn(`... and ${skipped.length - SKIPPED_LOG_LIMIT} more skipped change(s)`);

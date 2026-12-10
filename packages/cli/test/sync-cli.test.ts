@@ -1,8 +1,8 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { SiteRegistry } from '@navette/core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NavetteError, SiteRegistry } from '@navette/core';
 import type { Site } from '@navette/core';
 import { runCli } from '../src/program.js';
 import { syncCliDeps } from '../src/commands/sync.js';
@@ -180,6 +180,41 @@ describe('navette pull/push', () => {
     expect(io.stdout()).toContain('Nothing to do.');
     expect(ops()).not.toContain('transferFiles');
     expect(ops()).not.toContain('dbImport');
+  });
+
+  it('T122: --collisions keep-newest reaches the plan (pull only); the plan says what is left out', async () => {
+    const FORMS = 'wp-content/uploads/forms';
+    transport.planExtra = {
+      nameCollisions: { groups: [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`], kept: `${FORMS}/Report.pdf` }], folders: [{ path: FORMS, groups: 1 }] },
+      skipped: [{ path: `${FORMS}/report.pdf`, action: 'add', kind: 'file', reason: 'name-collision', kept: `${FORMS}/Report.pdf` }],
+    };
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--collisions', 'keep-newest', '--dry-run'], io)).toBe(0);
+    expect(transport.planSpecs.at(-1)?.collisions).toBe('keep-newest');
+    expect(io.stdout()).toContain('1 set(s) of names that are one file on this Mac: the newest of each kept, 1 file(s) left out');
+    expect(io.stdout()).toContain(`! Left out ${FORMS}/report.pdf: same name as ${FORMS}/Report.pdf on this Mac, which is newer`);
+
+    const bad = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--collisions', 'keep-oldest', '--dry-run'], bad)).toBe(1);
+    expect(bad.stderr()).toMatch(/--collisions.*refuse.*keep-newest/);
+    const push = memoryIO();
+    expect(await runCli(['push', 'acme', 'staging', '--files', '--collisions', 'keep-newest', '--dry-run'], push)).toBe(1);
+    expect(push.stderr()).toMatch(/unknown option '--collisions'/);
+  });
+
+  it('T122: a refused pull (SYNC_NAME_COLLISION) says how to resolve it from the CLI', async () => {
+    const FORMS = 'wp-content/uploads/forms';
+    const groups = [{ paths: [`${FORMS}/Report.pdf`, `${FORMS}/report.pdf`] }];
+    vi.spyOn(transport, 'planFiles').mockRejectedValueOnce(
+      new NavetteError('SYNC_NAME_COLLISION', 'Names differ only by case (one file on this Mac). Nothing changed on either side.', {
+        details: { paths: groups.map((g) => g.paths), groups, folders: [{ path: 'wp-content', groups: 1 }, { path: FORMS, groups: 1 }], resolvable: true },
+      }),
+    );
+    const io = memoryIO();
+    expect(await runCli(['pull', 'acme', 'staging', '--files', '--dry-run'], io)).toBe(1);
+    expect(io.stderr()).toContain('Nothing changed on either side');
+    expect(io.stderr()).toContain('pull again with --collisions keep-newest');
+    expect(io.stderr()).toContain(`navette ignore acme add ${FORMS}/`);
   });
 
   it('unknown environment lists the known ones', async () => {

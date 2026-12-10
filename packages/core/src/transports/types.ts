@@ -31,6 +31,29 @@ export interface FileChangeCounts {
   dirsDeleted: number;
 }
 
+/**
+ * How a pull treats source names that are one file on the local disk (`CV.pdf` / `cv.pdf` on a
+ * case-insensitive Mac; contract sync-name-collisions): `refuse` (SYNC_NAME_COLLISION, the default) or
+ * `keep-newest` (each group of files keeps its newest one, the others are left out). Pushes always refuse.
+ */
+export type NameCollisionMode = 'refuse' | 'keep-newest';
+
+/** Source names that differ only by case or accent encoding: one file on the local disk. */
+export interface NameCollisionGroup {
+  /** Source spelling, docroot-relative, sorted in UTF-8 byte order. */
+  paths: string[];
+  /** `keep-newest` only: the member kept (the newest; a tie goes to the first path). */
+  kept?: string;
+}
+
+/** A folder holding collision groups (the groups' parents and each ancestor; never the docroot). */
+export interface CollisionFolder {
+  /** Docroot-relative folder, never `''`. */
+  path: string;
+  /** Groups at or below it. */
+  groups: number;
+}
+
 export interface FileChangeSet {
   changes: FileChange[];
   counts: FileChangeCounts;
@@ -41,6 +64,14 @@ export interface FileChangeSet {
    * changes delete, with how many (`path` ends with `/`; `''` = the root). A listing glitch shows up here.
    */
   emptySourceDirs?: Array<{ path: string; deletes: number }>;
+  /**
+   * A `keep-newest` pull that found at least one group: the groups (with `kept`) and their folders. The
+   * left-out files are not in `changes` / `counts` / `bytes`. `sameTime`: the left-out paths whose kept file
+   * has the same time (kept by name order), for the plan's wording only.
+   */
+  nameCollisions?: { groups: NameCollisionGroup[]; folders: CollisionFolder[]; sameTime?: string[] };
+  /** With `nameCollisions`: each left-out file (reason `name-collision`, `kept`, the action it would have had). */
+  skipped?: SkippedFileChange[];
 }
 
 /**
@@ -69,11 +100,16 @@ export interface SkippedFileChange {
    * planned update the destination already matched when it was applied (rsync's quick check: same size and
    * time), so nothing was transferred. `blocked` (SSH): a plain deletion withheld because a planned write
    * (add/update) in the same apply was skipped as `gone` or `changed`: applying it could lose the old side
-   * of a rename whose add never happened; run the sync again once the source has settled. The sync engine
-   * reports what the refreshed list left out (`unplanned`, `exists`, `changed`, `gone`); the transports what
-   * they find at apply time (SSH: all six, SFTP/FTP: `unplanned`, `exists`).
+   * of a rename whose add never happened; run the sync again once the source has settled. `name-collision`
+   * (a `keep-newest` pull): a source file left out because another spelling of its name (`kept`) is the same
+   * local file and is kept; `action` is what it would have been (`add` or `update`), `kind` is `file`. The
+   * sync engine reports what the refreshed list left out (`unplanned`, `exists`, `changed`, `gone`) and the
+   * plan's `name-collision` files; the transports what they find at apply time (SSH: `unplanned` to
+   * `blocked`, SFTP/FTP: `unplanned`, `exists`).
    */
-  reason: 'unplanned' | 'exists' | 'gone' | 'changed' | 'unchanged' | 'blocked';
+  reason: 'unplanned' | 'exists' | 'gone' | 'changed' | 'unchanged' | 'blocked' | 'name-collision';
+  /** `name-collision` only: the source file kept in its place. */
+  kept?: string;
 }
 
 /** One include/exclude rule with rsync semantics (first match wins, rsync pattern syntax). */
@@ -92,6 +128,8 @@ export interface FileTransferSpec {
   filters: FilterRule[];
   /** Delete destination files that do not exist on the source (excluded files are never deleted). */
   delete: boolean;
+  /** Pulls only (absent = `refuse`): source names that are one local file (see NameCollisionMode). */
+  collisions?: NameCollisionMode;
 }
 
 export interface FileTransferResult {
@@ -111,6 +149,11 @@ export interface FileTransferOptions {
   totalBytes?: number;
   /** Apply only these changes (the previewed plan); everything else is skipped and listed in `skipped`. */
   allowed?: PlannedFileChanges;
+  /**
+   * A `keep-newest` pull: the groups the plan resolved (with `kept`). The apply never transfers another
+   * member; SFTP/FTP, which list again, refuse with SYNC_PLAN_STALE when their listing has other groups.
+   */
+  nameCollisions?: readonly NameCollisionGroup[];
 }
 
 export interface RemoteSiteInfo {

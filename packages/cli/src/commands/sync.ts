@@ -8,6 +8,7 @@ import type {
   Site,
   SyncDb,
   SyncDirection,
+  SyncFiles,
   SyncHistoryEntry,
   SyncPlan,
   SyncRequest,
@@ -42,13 +43,16 @@ interface SyncCliOptions {
   yes?: boolean;
   confirm?: string;
   json?: boolean;
+  /** Pull only: remote names that are one file on this Mac (`refuse` or `keep-newest`). */
+  collisions?: string;
 }
 
 const PLAN_PRINT_LIMIT = 40;
+const COLLISION_MODES: readonly NonNullable<SyncFiles['collisions']>[] = ['refuse', 'keep-newest'];
 
 export function registerSyncCommands(program: Command, io: CliIO): void {
   for (const direction of ['pull', 'push'] as const) {
-    program
+    const command = program
       .command(`${direction} <slug> <env>`)
       .description(
         direction === 'pull'
@@ -59,7 +63,14 @@ export function registerSyncCommands(program: Command, io: CliIO): void {
       .option('--db', 'sync the database')
       .option('--tables <list>', 'database: only these tables (comma-separated)')
       .option('--exclude-tables <list>', 'database: skip these tables (comma-separated)')
-      .option('--delete', 'delete destination files that do not exist on the source')
+      .option('--delete', 'delete destination files that do not exist on the source');
+    if (direction === 'pull') {
+      command.option(
+        '--collisions <mode>',
+        'remote names that are one file on this Mac (CV.pdf / cv.pdf): refuse (default) or keep-newest (keep the newest of each, leave the others out)',
+      );
+    }
+    command
       .option('--dry-run', 'show the plan and change nothing')
       .option('-y, --yes', 'do not ask before running (protected environments still need --confirm)')
       .option('--confirm <phrase>', 'confirmation phrase for protected environments (install name / site slug)')
@@ -99,6 +110,9 @@ async function runSyncCommand(
   cmd: Command,
   io: CliIO,
 ): Promise<void> {
+  if (opts.collisions !== undefined && !(COLLISION_MODES as readonly string[]).includes(opts.collisions)) {
+    throw new Error(`--collisions must be ${COLLISION_MODES.join(' or ')} (got "${opts.collisions}")`);
+  }
   const registry = registryFrom(cmd, io);
   const site = await registry.requireSite(slug);
   const env = findEnv(site, envName);
@@ -126,7 +140,11 @@ async function runSyncCommand(
     ...(wpeApi ? { wpeApi } : {}),
   });
   try {
-    let plan = await runSyncJob(io, `${direction}.plan`, `Plan ${direction} ${site.slug} ${env.name}`, (ctx) => session.plan(request, ctx), verbose);
+    let plan = await runSyncJob(io, `${direction}.plan`, `Plan ${direction} ${site.slug} ${env.name}`, (ctx) => session.plan(request, ctx), verbose).catch(
+      (err: unknown) => {
+        throw withCollisionHints(err, site.slug, direction);
+      },
+    );
     printPlan(plan, io, opts.json);
     if (opts.dryRun) {
       if (!opts.json) io.out('\nDry run: nothing changed.');
@@ -150,7 +168,9 @@ async function runSyncCommand(
       }
       if (!(choice.files && choice.db)) {
         const sub = buildRequest(site, env, direction, choice, opts);
-        plan = await runSyncJob(io, `${direction}.plan`, `Plan ${direction}`, (ctx) => session.plan(sub, ctx), verbose);
+        plan = await runSyncJob(io, `${direction}.plan`, `Plan ${direction}`, (ctx) => session.plan(sub, ctx), verbose).catch((err: unknown) => {
+          throw withCollisionHints(err, site.slug, direction);
+        });
         if (plan.blockers.length > 0) throw new Error(`sync blocked: ${plan.blockers.join('; ')}`);
         if (isEmpty(plan)) {
           io.out('\nNothing to do.');
@@ -215,7 +235,8 @@ function buildRequest(
   if (opts.dryRun) req.dryRun = true;
   if (what.files) {
     const paths = Array.isArray(opts.files) ? opts.files : [];
-    req.files = { paths, ...(opts.delete ? { delete: true } : {}) };
+    const collisions = opts.collisions as SyncFiles['collisions'];
+    req.files = { paths, ...(opts.delete ? { delete: true } : {}), ...(collisions ? { collisions } : {}) };
   }
   if (what.db) {
     const include = splitList(opts.tables);
@@ -252,12 +273,49 @@ async function runSyncJob<R>(io: CliIO, kind: string, title: string, task: (ctx:
   try {
     const snap = await job.run(task);
     if (snap.status === 'succeeded') return job.result as R;
-    const err = new Error(snap.status === 'cancelled' ? 'cancelled' : (snap.error?.message ?? `job ${snap.status}`));
+    const err: Error & { code?: string; details?: Record<string, unknown> } = new Error(
+      snap.status === 'cancelled' ? 'cancelled' : (snap.error?.message ?? `job ${snap.status}`),
+    );
     err.name = snap.error?.name ?? 'Error';
+    if (snap.error?.code) err.code = snap.error.code;
+    if (snap.error?.details) err.details = snap.error.details;
     throw err;
   } finally {
     process.off('SIGINT', onSigint);
   }
+}
+
+/** Most folders a refused pull suggests ignoring. */
+const HINT_FOLDERS = 5;
+
+/**
+ * SYNC_NAME_COLLISION (contract sync-name-collisions): the error with the CLI's ways out appended, the
+ * pull flag when keep-newest can resolve it, and `navette ignore` for the folders holding the groups.
+ * Any other error as is.
+ */
+function withCollisionHints(err: unknown, slug: string, direction: SyncDirection): unknown {
+  const e = err as { code?: unknown; details?: { groups?: unknown; resolvable?: unknown } };
+  if (!(err instanceof Error) || e.code !== 'SYNC_NAME_COLLISION') return err;
+  const groups = Array.isArray(e.details?.groups) ? (e.details.groups as Array<{ paths?: unknown }>) : [];
+  const folders = [
+    ...new Set(
+      groups.flatMap((g) => {
+        const first = Array.isArray(g.paths) && typeof g.paths[0] === 'string' ? g.paths[0] : '';
+        const i = first.lastIndexOf('/');
+        return i > 0 ? [first.slice(0, i)] : [];
+      }),
+    ),
+  ];
+  const hints: string[] = [];
+  if (direction === 'pull' && e.details?.resolvable === true) hints.push('  To keep the newest of each: pull again with --collisions keep-newest');
+  for (const f of folders.slice(0, HINT_FOLDERS)) hints.push(`  To exclude the folder: navette ignore ${slug} add ${f}/`);
+  if (folders.length > HINT_FOLDERS) hints.push(`  (and ${folders.length - HINT_FOLDERS} more folder(s))`);
+  if (hints.length === 0) return err;
+  const out: Error & { code?: unknown; details?: unknown } = new Error(`${err.message}\n${hints.join('\n')}`);
+  out.name = err.name;
+  out.code = e.code;
+  out.details = e.details;
+  return out;
 }
 
 export const ttyPrompt = async (question: string): Promise<string> => {
@@ -295,6 +353,11 @@ export function formatPlan(plan: SyncPlan): string {
         `, ${formatBytes(f.bytes)} to transfer`,
     );
     if (f.ignoreFiles.length) lines.push(`  ignore files: ${f.ignoreFiles.join(', ')}`);
+    if (f.nameCollisions?.groups.length) {
+      lines.push(
+        `  ${f.nameCollisions.groups.length} set(s) of names that are one file on this Mac: the newest of each kept, ${f.skipped?.length ?? 0} file(s) left out (see the warnings)`,
+      );
+    }
     if (f.codeDeployed) {
       const cd = f.codeDeployed;
       const how = plan.direction === 'push' ? 'excluded from this push' : 'overwritten by this pull';

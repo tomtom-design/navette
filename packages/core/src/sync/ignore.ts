@@ -8,13 +8,15 @@
  * Pushes to an environment with git deploy also exclude the code paths owned by the repo, right after the
  * defaults (before ignore files and path selection, so neither can re-include them).
  * Excluded files are never deleted on the destination (no --delete-excluded).
+ * readNavetteIgnore / addNavetteIgnorePath / removeNavetteIgnorePath manage the site's `.navette-ignore`
+ * one docroot path at a time (e.g. a folder of names that are one file on this Mac, T122).
  */
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { NavetteError } from '../errors.js';
 import type { FilterRule } from '../transports/types.js';
-import type { SyncDirection } from '../types/index.js';
-import { isNotFound } from '../util/fs.js';
+import type { Site, SyncDirection } from '../types/index.js';
+import { atomicWriteFile, isNotFound } from '../util/fs.js';
 
 export const DEFAULT_EXCLUDE_PATTERNS: readonly string[] = [
   '/wp-config.php',
@@ -195,4 +197,149 @@ export function buildFilterRules(input: BuildFiltersInput): FilterRule[] {
   const userRules: FilterRule[] = [];
   for (const f of input.ignoreFiles) userRules.push(...parseIgnoreFile(f.text, f.name));
   return [...defaultExcludes(), ...codeDeployExcludes(input.codePaths ?? []), ...userRules.reverse(), ...pathSelectionRules(input.paths)];
+}
+
+// ---------------------------------------------------------------------------
+// The site's .navette-ignore (contract sync-name-collisions): read, add or remove one docroot path
+// ---------------------------------------------------------------------------
+
+export const NAVETTE_IGNORE_FILE = '.navette-ignore';
+
+export interface NavetteIgnoreEntry {
+  /** 1-based line number. */
+  line: number;
+  /** The raw line. */
+  text: string;
+  /**
+   * Anchored literal lines only (an exclude anchored to the docroot, no wildcard): the docroot-relative
+   * path it excludes, with a trailing `/` for a folder-only rule. What add writes and remove matches.
+   */
+  path?: string;
+}
+
+export interface NavetteIgnoreFile {
+  /** Absolute path of the file (`<docroot>/.navette-ignore`). */
+  file: string;
+  exists: boolean;
+  /** Every line but blanks and comments, in file order. */
+  entries: NavetteIgnoreEntry[];
+}
+
+/** The docroot path an ignore line excludes as an anchored literal (no wildcard), if it is one. */
+function anchoredLiteralPath(text: string): string | undefined {
+  const rule = gitignoreLineToRule(text);
+  if (rule?.type !== 'exclude' || !rule.pattern.startsWith('/') || /[*?[\\]/.test(rule.pattern)) return undefined;
+  return rule.pattern.slice(1);
+}
+
+const ignoreFileOf = (site: Pick<Site, 'docroot'>): string => path.join(site.docroot, NAVETTE_IGNORE_FILE);
+
+async function readText(file: string): Promise<string | undefined> {
+  try {
+    return await readFile(file, 'utf8');
+  } catch (err) {
+    if (isNotFound(err)) return undefined;
+    throw err;
+  }
+}
+
+function entriesOf(text: string): NavetteIgnoreEntry[] {
+  const out: NavetteIgnoreEntry[] = [];
+  text.split('\n').forEach((raw, i) => {
+    const t = raw.replace(/\r$/, '');
+    if (t.trim() === '' || t.startsWith('#')) return;
+    const p = anchoredLiteralPath(t);
+    out.push({ line: i + 1, text: t, ...(p !== undefined ? { path: p } : {}) });
+  });
+  return out;
+}
+
+/** The site's `.navette-ignore` (in its local docroot): its lines but blanks and comments. Read only. */
+export async function readNavetteIgnore(site: Pick<Site, 'docroot'>): Promise<NavetteIgnoreFile> {
+  const file = ignoreFileOf(site);
+  const text = await readText(file);
+  return { file, exists: text !== undefined, entries: text === undefined ? [] : entriesOf(text) };
+}
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/g;
+
+/**
+ * A docroot-relative path (a trailing `/` = a folder) as add/remove take it, else IGNORE_PATH_INVALID:
+ * empty, absolute, a `..` / `.` / empty segment, a newline or control character, or a wildcard (`* ? [ \`:
+ * patterns are edited in the file itself).
+ */
+function assertIgnorePath(relPath: string): { path: string; bare: string } {
+  const invalid = (why: string): NavetteError =>
+    new NavetteError('IGNORE_PATH_INVALID', `"${relPath.replace(CONTROL_CHARS, '?')}" is not a path for ${NAVETTE_IGNORE_FILE}: ${why}`, {
+      details: { path: relPath },
+    });
+  if (relPath === '' || relPath === '/') throw invalid('the path is empty');
+  if (relPath.startsWith('/')) throw invalid('give a path relative to the docroot');
+  if (new RegExp(CONTROL_CHARS.source).test(relPath)) throw invalid('it holds a newline or a control character');
+  if (/[*?[\\]/.test(relPath)) throw invalid(`it holds a wildcard (* ? [ \\): edit ${NAVETTE_IGNORE_FILE} itself for patterns`);
+  const bare = relPath.endsWith('/') ? relPath.slice(0, -1) : relPath;
+  if (bare.split('/').some((s) => s === '' || s === '.' || s === '..')) throw invalid('it holds an empty, "." or ".." part');
+  return { path: relPath, bare };
+}
+
+/** `/<path>` as an ignore line: trailing spaces escaped (gitignore drops unescaped ones). */
+function ignoreLine(relPath: string): string {
+  return `/${relPath.replace(/ +$/, (s) => '\\ '.repeat(s.length))}`;
+}
+
+/** Writes `text` over the ignore file atomically (through a symlink to its target), keeping its mode. */
+async function writeIgnoreFile(site: Pick<Site, 'docroot'>, file: string, text: string): Promise<void> {
+  const st = await stat(site.docroot).catch(() => undefined);
+  if (!st?.isDirectory()) throw new NavetteError('SYNC_LOCAL_MISSING', `Local docroot ${site.docroot} does not exist`);
+  const target = await realpath(file).catch(() => file);
+  const mode = await stat(target).then(
+    (s) => s.mode & 0o777,
+    () => 0o644,
+  );
+  await atomicWriteFile(target, text, { mode });
+}
+
+/**
+ * Adds the anchored line `/<relPath>` to the site's `.navette-ignore` (created when absent, written
+ * atomically, nothing else in it changes). `added: false` when an equivalent rule is already there: the
+ * same anchored path, or for a folder (`a/b/`) the same path without the slash (which also covers it).
+ */
+export async function addNavetteIgnorePath(site: Pick<Site, 'docroot'>, relPath: string): Promise<{ added: boolean; line: string }> {
+  const { path: p, bare } = assertIgnorePath(relPath);
+  const line = ignoreLine(p);
+  const file = ignoreFileOf(site);
+  const text = (await readText(file)) ?? '';
+  const covered = entriesOf(text).some((e) => e.path === p || (p.endsWith('/') && e.path === bare));
+  if (covered) return { added: false, line };
+  await writeIgnoreFile(site, file, `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}${line}\n`);
+  return { added: true, line };
+}
+
+/**
+ * Removes the lines of the site's `.navette-ignore` whose rule is the anchored path `relPath`, with or
+ * without the folder slash (written atomically, comments and the other lines kept). `removed: false` when
+ * there was none (or no file).
+ */
+export async function removeNavetteIgnorePath(site: Pick<Site, 'docroot'>, relPath: string): Promise<{ removed: boolean }> {
+  const { bare } = assertIgnorePath(relPath);
+  const file = ignoreFileOf(site);
+  const text = await readText(file);
+  if (text === undefined) return { removed: false };
+  const drop = new Set(
+    entriesOf(text)
+      .filter((e) => e.path === bare || e.path === `${bare}/`)
+      .map((e) => e.line - 1),
+  );
+  if (drop.size === 0) return { removed: false };
+  // Each dropped line goes with its own line break; the last line keeps having none if it had none.
+  const endsWithBreak = text.endsWith('\n');
+  const lines = endsWithBreak ? text.slice(0, -1).split('\n') : text.split('\n');
+  let kept = lines
+    .filter((_, i) => !drop.has(i))
+    .map((l) => `${l}\n`)
+    .join('');
+  if (!endsWithBreak && !drop.has(lines.length - 1)) kept = kept.slice(0, -1);
+  await writeIgnoreFile(site, file, kept);
+  return { removed: true };
 }

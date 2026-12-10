@@ -240,8 +240,19 @@ describe('(9) push name rules on an insensitive local disk', () => {
         expect.objectContaining({ code: 'SYNC_NAME_COLLISION' }),
       );
     }
+    // T122 (contract sync-name-collisions): structured groups and folders too; a push is never resolvable.
     expect(() => assertPushNameRules([change('update', 'logo.png'), change('add', 'img/x.png')], remote, fold, 'r')).toThrow(
-      expect.objectContaining({ details: { paths: [['Img', 'img'], ['Logo.png', 'logo.png']] } }),
+      expect.objectContaining({
+        details: {
+          paths: [
+            ['Img', 'img'],
+            ['Logo.png', 'logo.png'],
+          ],
+          groups: [{ paths: ['Img', 'img'] }, { paths: ['Logo.png', 'logo.png'] }],
+          folders: [],
+          resolvable: false,
+        },
+      }),
     );
   });
 

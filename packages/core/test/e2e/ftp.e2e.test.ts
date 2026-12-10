@@ -10,7 +10,7 @@
  */
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -315,6 +315,49 @@ describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)
     await executeSync(plan, ctx, deps(env));
     expect(existsSync(path.join(docroot, themeRel, 'local-only.txt'))).toBe(false);
     expect((await remote(`test -e ${REMOTE_DOCROOT}/wp-config.php && echo yes`)).trim()).toBe('yes');
+  });
+
+  it('T122: remote names that are one file on this Mac: a default pull refuses with the groups, keep-newest pulls only the newest', async () => {
+    const ctx = createTestContext();
+    const up = 'wp-content/uploads/forms';
+    const rdir = `${REMOTE_DOCROOT}/${up}`;
+    const ldir = path.join(docroot, up);
+    await rm(ldir, { recursive: true, force: true });
+    await remote(
+      `mkdir -p ${rdir} && printf 'newer report\\n' > ${rdir}/Report.pdf && printf 'older one\\n' > ${rdir}/report.pdf && echo plain > ${rdir}/plain.txt` +
+        ` && touch -d @1700000500 ${rdir}/Report.pdf && touch -d @1700000100 ${rdir}/report.pdf`,
+    );
+    const pair = [`${up}/Report.pdf`, `${up}/report.pdf`];
+    const folders = [
+      { path: 'wp-content', groups: 1 },
+      { path: 'wp-content/uploads', groups: 1 },
+      { path: up, groups: 1 },
+    ];
+
+    await expect(planSync(request(env, 'pull', { files: { paths: [up] } }), deps(env), ctx)).rejects.toMatchObject({
+      code: 'SYNC_NAME_COLLISION',
+      details: { paths: [pair], groups: [{ paths: pair }], folders, resolvable: true },
+    });
+    expect(existsSync(ldir)).toBe(false);
+
+    const plan = await planSync(request(env, 'pull', { files: { paths: [up], collisions: 'keep-newest' } }), deps(env), ctx);
+    const leftOut = { path: `${up}/report.pdf`, action: 'add', kind: 'file', reason: 'name-collision', kept: `${up}/Report.pdf` };
+    expect(plan.files!.nameCollisions).toEqual({ groups: [{ paths: pair, kept: `${up}/Report.pdf` }], folders });
+    expect(plan.files!.skipped).toEqual([leftOut]);
+    const planned = plan.files!.entries.map((e) => `${e.action} ${e.path}`);
+    expect(planned).toEqual(expect.arrayContaining([`add ${up}/Report.pdf`, `add ${up}/plain.txt`]));
+    expect(planned).not.toContain(`add ${up}/report.pdf`);
+    expect(plan.warnings).toContain(`Left out ${up}/report.pdf: same name as ${up}/Report.pdf on this Mac, which is newer`);
+
+    const result = await executeSync(plan, ctx, deps(env));
+    expect((await readdir(ldir)).sort()).toEqual(['Report.pdf', 'plain.txt']);
+    expect(await readFile(path.join(ldir, 'Report.pdf'), 'utf8')).toBe('newer report\n');
+    expect(result.skipped).toEqual([leftOut]);
+    expect((await readSyncHistory(dataDir, site.id))[0]).toMatchObject({ status: 'succeeded', direction: 'pull', skipped: [leftOut] });
+    expect(await remoteLeftovers()).toEqual([]);
+
+    await remote(`rm -rf ${rdir}`);
+    await rm(ldir, { recursive: true, force: true });
   });
 
   it('cancelling while the DB bridge is deployed removes the bridge', async () => {
