@@ -15,7 +15,18 @@ import { DemoSftp } from '../src/main/service/demo/sftp.js';
 import { DemoSync } from '../src/main/service/demo/sync.js';
 import { DemoWpe } from '../src/main/service/demo/wpe.js';
 import { DemoAdminLogin } from '../src/main/service/demo/admin-login.js';
-import type { AdminLoginBackend, DeleteSiteBackend, DeployBackend, FtpBackend, NewSiteBackend, SftpBackend, TemplateBackend, WpeBackend } from '../src/main/service/backends.js';
+import { DemoUpdates } from '../src/main/service/demo/updates.js';
+import type {
+  AdminLoginBackend,
+  DeleteSiteBackend,
+  DeployBackend,
+  FtpBackend,
+  NewSiteBackend,
+  SftpBackend,
+  TemplateBackend,
+  UpdatesBackend,
+  WpeBackend,
+} from '../src/main/service/backends.js';
 import type { MenuCommand } from '../src/shared/types.js';
 import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
@@ -217,6 +228,8 @@ export async function createTestService(
     adminLoginEnv?: NodeJS.ProcessEnv;
     /** Site templates (T76): their backend (default: the demo one, in memory, which never runs git or a command); `null`: none. */
     templates?: TemplateBackend | null;
+    /** Updates report (T78): its backend (default: the demo one, which never runs WP-CLI nor connects); `null`: none. */
+    updates?: ((deps: { runtime: DemoRuntime; setup: DemoSetup }) => UpdatesBackend) | null;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -261,6 +274,11 @@ export async function createTestService(
             adminLogin: opts.adminLogin
               ? opts.adminLogin({ runtime, setup })
               : new DemoAdminLogin({ runtime, setupState: (site) => setup.state(site), speed, env: opts.adminLoginEnv ?? {}, now: () => clock.now }),
+          }),
+      ...(opts.updates === null
+        ? {}
+        : {
+            updates: opts.updates ? opts.updates({ runtime, setup }) : new DemoUpdates({ runtime, setupState: (site) => setup.state(site), speed, now: () => clock.now }),
           }),
     },
     shell,

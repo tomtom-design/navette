@@ -26,6 +26,7 @@ export default defineConfig({
     // notifications.spec.ts: its own app (it imports a site and scripts the recorded notifications' focus, T71).
     // release-notes.spec.ts: its own app (scripted "updated from 0.1.4" settings; its last test relaunches it, T88).
     // templates.spec.ts: its own app (it adds a template and creates sites from templates, T76).
+    // site-updates.spec.ts: the shared app fixture (the updates report's section, sheet and overview, T78).
     {
       name: 'smoke',
       testMatch: [
@@ -37,6 +38,7 @@ export default defineConfig({
         'notifications.spec.ts',
         'release-notes.spec.ts',
         'templates.spec.ts',
+        'site-updates.spec.ts',
         'screenshots.spec.ts',
       ],
     },

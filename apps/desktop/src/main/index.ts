@@ -581,7 +581,11 @@ async function main(): Promise<void> {
   // The packaged app gets its Dock icon from icon.icns; the dev Electron binary would show Electron's.
   if (isDev && !background) app.dock?.setIcon(resource('icon.png'));
   if (!background) {
-    tray = new NavetteTray(svc, resource('trayTemplate.png'), { showWindow, openSettings: () => sendCommand('settings.open') });
+    tray = new NavetteTray(svc, resource('trayTemplate.png'), {
+      showWindow,
+      openSettings: () => sendCommand('settings.open'),
+      openSiteUpdates: () => sendCommand('site-updates.overview'),
+    });
   }
   // Opened at login: stay in the menu bar until the user asks for the window.
   const openedAtLogin = app.isPackaged && process.platform === 'darwin' && app.getLoginItemSettings().wasOpenedAtLogin;

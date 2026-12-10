@@ -43,6 +43,7 @@ import type {
   SyncResult,
   TemplateInputs,
   TemplateResult,
+  UpdatesReport,
   WpeApiClient,
   WpeApiSettings,
 } from '@navette/core';
@@ -374,6 +375,30 @@ export interface TemplateBackend {
   reset?(): void;
 }
 
+export interface UpdatesCheckInput {
+  /** Navette's SSH identity from the settings (environments in `navette` identity mode), as the sync path passes it. */
+  sshIdentity?: SshIdentitySettings;
+  /**
+   * False for a Local import not set up in Navette: the local location is reported not running without asking the
+   * runtime (nothing runs from Local's folder). Default true.
+   */
+  localRunnable?: boolean;
+}
+
+/**
+ * Updates report (T78, core: updatesReport / readUpdatesReport, CONTRACTS.md#updates-report): read-only, never starts a
+ * site. Real: WP-CLI through the DDEV runtime and over SSH, the report cached in `<dataDir>/updates/<siteId>.json`.
+ * Demo: fictional plugins and themes, reports kept in memory; never runs WP-CLI nor connects.
+ */
+export interface UpdatesBackend {
+  /** The `site.updates` job body: every location gets a result; only a cancel throws. Caches the report. */
+  report(site: Site, ctx: JobContext, input: UpdatesCheckInput): Promise<UpdatesReport>;
+  /** The site's last report, undefined when none (or unreadable). Reads only. */
+  cached(site: Site): Promise<UpdatesReport | undefined>;
+  /** Demo only: forget the simulated checks (screenshot passes). */
+  reset?(): void;
+}
+
 export interface Backends {
   kind: BackendKind;
   runtime: RuntimeBackend;
@@ -399,4 +424,6 @@ export interface Backends {
   adminLogin?: AdminLoginBackend;
   /** Absent (tests): Settings › Templates and New Site › Start from report TEMPLATES_UNAVAILABLE; nothing is called. */
   templates?: TemplateBackend;
+  /** Absent (tests): Check for Updates reports UPDATES_UNAVAILABLE and no report is cached; nothing is called. */
+  updates?: UpdatesBackend;
 }

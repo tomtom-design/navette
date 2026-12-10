@@ -16,6 +16,7 @@ import { SettingsSheet } from './components/SettingsSheet';
 import { SetupSheet } from './components/SetupSheet';
 import { Sidebar } from './components/Sidebar';
 import { SiteHeaderToolbar, SiteView } from './components/SiteView';
+import { SiteUpdatesSheet, UpdatesOverviewSheet } from './components/SiteUpdates';
 import { SyncSheet } from './components/SyncSheet';
 import { Badge, Button, cx, EmptyState, IconButton, Spinner } from './components/ui';
 import { bootstrap, openNewSite } from './lib/actions';
@@ -132,6 +133,8 @@ export function App() {
       {sheet?.kind === 'release-notes' && <ReleaseNotesSheet back={sheet.back} />}
       {sheet?.kind === 'whats-new' && <WhatsNewSheet {...(sheet.from ? { from: sheet.from } : {})} />}
       {sheet?.kind === 'update-notes' && <UpdateNotesSheet back={sheet.back} />}
+      {sheet?.kind === 'site-updates' && <SiteUpdatesSheet key={sheet.siteId} siteId={sheet.siteId} {...(sheet.back ? { back: sheet.back } : {})} />}
+      {sheet?.kind === 'updates-overview' && <UpdatesOverviewSheet />}
       {quickOpen && !sheet && <QuickOpen />}
       <Toasts />
     </div>

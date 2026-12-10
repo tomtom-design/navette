@@ -117,6 +117,8 @@ import { jobLogsService, JobLogStore } from './job-logs.js';
 import { templateView, TemplatesService, usableExtraPath } from './templates.js';
 import { formatCommandLine, TEMPLATE_JOB_KIND, templateSteps } from '../../shared/templates.js';
 import type { NewSiteTemplateChoice, NewSiteTemplateOutcome, TemplateJobMeta } from '../../shared/templates.js';
+import { SITE_UPDATES_JOB_KIND } from '../../shared/site-updates.js';
+import type { UpdatesReport } from '../../shared/site-updates.js';
 import { hasPriorUse, WhatsNew } from './whats-new.js';
 
 export interface CreateServiceOptions {
@@ -1976,6 +1978,52 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         return opts.clipboard.writeText(text);
       },
     }),
+
+    siteUpdates: {
+      // T78: core's cache, read only (nothing runs, nothing connects); a cache that cannot be read counts as none.
+      cached: async (siteId) => {
+        const site = await shown(await requireSite(siteId));
+        return (await opts.backends.updates?.cached(site).catch(() => undefined)) ?? null;
+      },
+
+      overview: async () => {
+        const backend = opts.backends.updates;
+        const out: Record<string, UpdatesReport> = {};
+        if (!backend) return out;
+        const sites = (await registry.listSites()).filter((s) => !hiddenByDemo(s.id));
+        await Promise.all(
+          sites.map(async (raw) => {
+            const report = await backend.cached(await shown(raw)).catch(() => undefined);
+            if (report) out[raw.id] = report;
+          }),
+        );
+        return out;
+      },
+
+      check: async (siteId) => {
+        const backend = opts.backends.updates;
+        if (!backend) throw new NavetteError('UPDATES_UNAVAILABLE', 'Checking for updates is not available here.');
+        const raw = await requireSite(siteId);
+        // One check per site at a time: a second click shows the one under way.
+        const running = hub.list().find((j) => j.kind === SITE_UPDATES_JOB_KIND && j.meta?.siteId === raw.id && hub.isActive(j));
+        if (running) return running;
+        const site = await shown(raw);
+        // A Local import not set up yet runs nothing from Local's folder: its local location is "not running" without asking DDEV.
+        const localRunnable = !site.importedFrom?.localDomain || (await setup.state(site).catch(() => undefined)) === 'set-up';
+        // The sync path's SSH identity (core adds Navette's SFTP host key and FTPS certificate pins in the real backend).
+        const { sshIdentity } = await settings.get();
+        const job = hub.run(
+          {
+            kind: SITE_UPDATES_JOB_KIND,
+            title: `${site.name}: check for updates`,
+            meta: { siteId: site.id, action: 'updates' },
+            exclusiveKey: siteJobKey(site.id),
+          },
+          (ctx) => backend.report(site, ctx, { sshIdentity, localRunnable }),
+        );
+        return job.snapshot();
+      },
+    },
 
     update: {
       status: () => Promise.resolve(updater.status()),

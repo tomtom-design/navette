@@ -17,11 +17,11 @@ import type { JobLogHeader } from '../../../shared/job-logs';
 import type { Environment, Site, WpeRefsInput } from '../../../shared/types';
 import type { UpdateState, UpdateStatus } from '../../../shared/updates';
 import { compareVersions, normalizeReleaseNotes } from '../../../shared/release-notes';
-import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadSiteIcon, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
+import { clearWpeSuggestions, loadDeployRuns, loadHints, loadHistory, loadSiteIcon, loadSiteUpdates, loadWpePrimaryDomains, refreshSites, selectSite } from './actions';
 import { api } from './api';
 import { bundledReleaseNotes } from './changelog';
 import { setPathAliases } from './format';
-import { getState, setState, waitForJob } from './store';
+import { getState, setState, upsertJob, waitForJob } from './store';
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -82,6 +82,14 @@ function clickButton(label: string): boolean {
   const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === label && !b.disabled);
   button?.click();
   return !!button;
+}
+
+/** T78: check the (stopped, SFTP-only) site's updates, as Refresh does, and wait for that check's own report. */
+async function checkStoppedSftpSite(site: Site): Promise<boolean> {
+  const job = await api.siteUpdates.check(site.id);
+  upsertJob(job);
+  const done = await Promise.race([waitForJob(job.id), wait(10_000).then(() => undefined)]);
+  return done?.status === 'succeeded';
 }
 
 /** Fraction of the copy step done in an adopt job (from its file progress events). */
@@ -1092,6 +1100,60 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     document.querySelector('[role="dialog"] [data-template-failure]')?.scrollIntoView({ block: 'center' });
     await wait(150);
     return true;
+  },
+  async 'site-updates-section'() {
+    reset();
+    // T78: the showcase's cached report (demo: checked the day before; its development environment timed out).
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    await loadSiteUpdates(site.id);
+    const until = 'main [data-updates-section="ready"] [data-updates-locations] [data-location-status="timeout"]';
+    if (!(await waitFor(() => !!document.querySelector(until)))) return false;
+    document.querySelector('main [data-updates-section]')?.scrollIntoView({ block: 'center' });
+    await wait(150);
+    return true;
+  },
+  async 'site-updates'() {
+    reset();
+    // T78: the same cached report as a table, opened without running anything.
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    await openFresh({ kind: 'site-updates', siteId: site.id });
+    return waitFor(
+      () =>
+        !!document.querySelector('[role="dialog"] [data-updates-table="ready"] th[data-location-status="timeout"] [data-location-reason]') &&
+        !!document.querySelector('[role="dialog"] [data-has-update] [data-behind]'),
+    );
+  },
+  async 'site-updates-unavailable'() {
+    reset();
+    // T78: Studio Pivot stopped, SFTP only: Refresh (demo check) reports both locations unavailable, with their reasons.
+    const site = shotSite('sftp');
+    if (!site) return false;
+    await show(site);
+    if (!(await ensureStopped(site))) return false;
+    // This pass's cache first (the store still holds the previous theme pass's report).
+    await loadSiteUpdates(site.id);
+    await openFresh({ kind: 'site-updates', siteId: site.id });
+    if (!(await waitFor(() => !!document.querySelector('[role="dialog"] [data-updates-table="ready"]')))) return false;
+    // Refresh (what its button does), then wait for that check's own report.
+    if (!(await checkStoppedSftpSite(site))) return false;
+    const local = '[role="dialog"] [data-updates-table="ready"] th[data-location="local"][data-location-status="unavailable"] [data-location-reason]';
+    const remote = '[role="dialog"] [data-updates-table="ready"] th[data-location-status="unavailable"]:not([data-location="local"]) [data-location-reason]';
+    return waitFor(() => !!document.querySelector(local) && !!document.querySelector(remote), 10_000);
+  },
+  async 'updates-overview'() {
+    reset();
+    // T78: All Sites › Site Updates from every site's cached report (opening it checks nothing). Its own state, whatever
+    // ran before: Studio Pivot stopped and checked (nothing could be listed: "1 site could not be checked"), the other
+    // sites set up at launch with the demo's check from the day before, the others never checked.
+    const sftp = shotSite('sftp');
+    if (!sftp || !(await ensureStopped(sftp)) || !(await checkStoppedSftpSite(sftp))) return false;
+    await show(shotSite('showcase'));
+    await openFresh({ kind: 'updates-overview' });
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-updates-overview="ready"] [data-updates-site]'));
   },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.

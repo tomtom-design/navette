@@ -321,6 +321,11 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'templates.save': z.tuple([TemplateDraftSchema]),
   'templates.remove': id,
   'templates.check': z.tuple([TemplateDraftSchema]),
+  // Site updates (T78): a site id or nothing. Main reads the cache or queues the read-only check; data dir, SSH identity
+  // and pins come from main (no path, host or option from here).
+  'siteUpdates.cached': id,
+  'siteUpdates.overview': none,
+  'siteUpdates.check': id,
   // Auto-update: no arguments (the "Check for updates automatically" toggle is a settings.update boolean).
   'update.status': none,
   'update.check': none,

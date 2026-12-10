@@ -35,6 +35,7 @@ import type { SshIdentityView } from './ssh-identity.js';
 import type { SkippedGroup } from './sync-safety.js';
 import type { SiteTemplateView, TemplateCheckView, TemplateDraft } from './templates.js';
 import type { SiteIconView } from './site-icon.js';
+import type { UpdatesReport } from './site-updates.js';
 import type { UpdateStatus } from './updates.js';
 import type { ImportWpeChoice, ImportWpeSuggestions, WpeSiteSuggestionsView, WpeSuggestionChoice } from './wpe-suggest.js';
 
@@ -423,6 +424,8 @@ export type MenuCommand =
   | 'job.show'
   /** Help › Release Notes (T88): the bundled CHANGELOG.md. */
   | 'release-notes.open'
+  /** Window › Site Updates and the menu-bar item's All Sites › Site Updates… (T78): every site's cached updates report. */
+  | 'site-updates.overview'
   /** Navette › What's New in vX.Y.Z… (T88): the downloaded update's release notes. */
   | 'update-notes.open';
 
@@ -688,6 +691,22 @@ export interface NavetteService {
     remove(id: string): Promise<void>;
     /** A shallow clone into a temp folder (removed) that only looks for the theme path; problems are in `error`. */
     check(draft: TemplateDraft): Promise<TemplateCheckView>;
+  };
+  /**
+   * WordPress core, plugin and theme updates per site (T78, core's updatesReport; CONTRACTS.md#updates-report). Read-only:
+   * nothing here updates, installs or starts anything. Site ids only; main passes core the data dir and the sync path's
+   * transport options (Navette's SSH identity, its SFTP host key and FTPS certificate pins).
+   */
+  siteUpdates: {
+    /** The site's last report (core's cache), read from disk: nothing runs, nothing connects. `null` when never checked. */
+    cached(siteId: string): Promise<UpdatesReport | null>;
+    /** Every site's last report, by site id (All Sites › Updates): cache files only, no network. Sites never checked are left out. */
+    overview(): Promise<Record<string, UpdatesReport>>;
+    /**
+     * Queue a check (job kind `site.updates`, the site's lock): the local site (never started: a stopped one is
+     * `unavailable`) and every environment with a shell. Returns the running check when one is already under way.
+     */
+    check(siteId: string): Promise<JobSnapshot>;
   };
   /** Auto-update (release builds only; see UpdateStatus.disabled otherwise). No arguments from the renderer. */
   update: {

@@ -17,6 +17,7 @@ import type { JobLogHeader } from '../../../shared/job-logs';
 import type { SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { SiteIconView } from '../../../shared/site-icon';
+import type { UpdatesReport } from '../../../shared/site-updates';
 import type { UpdateStatus } from '../../../shared/updates';
 import type { WpeSiteSuggestionsView } from '../../../shared/wpe-suggest';
 import { sameValue } from '../../../shared/same-value';
@@ -51,7 +52,11 @@ export type Sheet =
   /** What's New after an update (T88): the versions after `from` up to the running one (no `from`: the running one's). */
   | { kind: 'whats-new'; from?: string }
   /** The downloaded update's release notes, before Restart to Update (T88); `back`: Settings when opened from there. */
-  | { kind: 'update-notes'; back?: Extract<Sheet, { kind: 'settings' }> };
+  | { kind: 'update-notes'; back?: Extract<Sheet, { kind: 'settings' }> }
+  /** A site's core, plugin and theme updates per location (T78); `back`: the All Sites overview it was opened from. */
+  | { kind: 'site-updates'; siteId: string; back?: Extract<Sheet, { kind: 'updates-overview' }> }
+  /** All Sites › Site Updates (T78): sites with updates in their cached reports. */
+  | { kind: 'updates-overview' };
 
 /**
  * The About sheet to open over `current`: over the window, or over Settings (closing goes back there,
@@ -79,6 +84,23 @@ export function updateNotesSheet(current: Sheet | undefined): Sheet | undefined 
   if (!current) return { kind: 'update-notes' };
   if (current.kind === 'settings') return { kind: 'update-notes', back: current };
   return current.kind === 'update-notes' ? current : undefined;
+}
+
+/**
+ * A site's Updates sheet over `current` (T78): over the window, over the All Sites overview (closing goes back there,
+ * also when it already showed another site's), or in place of another site's sheet. Undefined over any other sheet.
+ */
+export function siteUpdatesSheet(current: Sheet | undefined, siteId: string): Sheet | undefined {
+  if (!current) return { kind: 'site-updates', siteId };
+  if (current.kind === 'updates-overview') return { kind: 'site-updates', siteId, back: current };
+  if (current.kind === 'site-updates') return { kind: 'site-updates', siteId, ...(current.back ? { back: current.back } : {}) };
+  return undefined;
+}
+
+/** All Sites › Site Updates over `current` (T78): over the window or in place of an Updates sheet, never another sheet. */
+export function updatesOverviewSheet(current: Sheet | undefined): Sheet | undefined {
+  if (!current || current.kind === 'site-updates' || current.kind === 'updates-overview') return { kind: 'updates-overview' };
+  return undefined;
 }
 
 export interface Toast {
@@ -127,6 +149,11 @@ export interface State {
   siteIcons: Record<string, SiteIconView | null>;
   /** WP Engine environment suggestions of sites without environments (loaded with the site view). */
   wpeSuggestions: Record<string, WpeSiteSuggestionsView>;
+  /**
+   * Each site's last updates report (T78): core's cache as main read it (`null`: never checked), or a finished
+   * check's result. Missing while unknown. Loaded by the site page's Updates section, its sheet and the overview.
+   */
+  siteUpdates: Record<string, UpdatesReport | null>;
   selectedSiteId?: string;
   search: string;
   sidebarHidden: boolean;
@@ -173,6 +200,7 @@ let state: State = {
   themes: {},
   siteIcons: {},
   wpeSuggestions: {},
+  siteUpdates: {},
   search: '',
   sidebarHidden: false,
   quickOpen: false,

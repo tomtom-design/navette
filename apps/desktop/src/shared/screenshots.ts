@@ -142,6 +142,15 @@ export const SCREENSHOT_SCENES = [
   'new-site-template',
   'new-site-template-done',
   'new-site-template-failed',
+  // Updates report (T78, engine T77): the showcase's Updates section on its page (one pill per location, development
+  // timed out), its table from the cached report (versions that differ and updates highlighted, the timeout's reason),
+  // Studio Pivot stopped and SFTP-only checked again (both locations unavailable, each with its plain reason), and All
+  // Sites › Site Updates (the sites whose cached report has updates; it checks Studio Pivot itself, so it does not
+  // depend on the scene before). Demo data: fictional plugins and themes.
+  'site-updates-section',
+  'site-updates',
+  'site-updates-unavailable',
+  'updates-overview',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

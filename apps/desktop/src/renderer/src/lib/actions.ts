@@ -2,6 +2,7 @@ import { deployModeOf, deployNoun } from '../../../shared/deploy';
 import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { runtimeProblemHint } from '../../../shared/runtime-problem';
+import { isUpdatesReport, SITE_UPDATES_JOB_KIND } from '../../../shared/site-updates';
 import { sameValue } from '../../../shared/same-value';
 import { isNothingToDo, isSyncResult, nothingToSyncText, syncDirectionOf } from '../../../shared/sync-view';
 import { whatsNewVersions } from '../../../shared/release-notes';
@@ -25,8 +26,10 @@ import {
   replaceStatuses,
   setState,
   siteIconsOn,
+  siteUpdatesSheet,
   toast,
   updateNotesSheet,
+  updatesOverviewSheet,
   upsertJob,
 } from './store';
 import type { Sheet } from './store';
@@ -223,6 +226,15 @@ function onJobFinished(jobId: string): void {
   const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
   // A deploy (or redeploy) started a GitHub Actions run: Recent Syncs lists it.
   if (job.kind === 'site.deploy' && siteId) void loadDeployRuns(siteId);
+  // T78: a finished check is the site's report now (its result; else main's cache, unchanged by a cancel).
+  if (job.kind === SITE_UPDATES_JOB_KIND && siteId) {
+    if (job.status === 'succeeded' && isUpdatesReport(job.result)) {
+      const report = job.result;
+      setState((st) => ({ siteUpdates: { ...st.siteUpdates, [siteId]: report } }));
+    } else void loadSiteUpdates(siteId);
+    // The site page's section and the sheet show the outcome; a failed check (not a location: the whole job) still says so.
+    if (job.status !== 'failed') return;
+  }
   if (job.kind === 'site.adopt' && s.sheet?.kind === 'setup' && s.sheet.siteId === siteId) return; // the sheet shows the outcome
   if (job.kind === 'site.runtime' && s.sheet?.kind === 'runtime' && s.sheet.siteId === siteId) return;
   if (job.kind === 'site.create' && s.sheet?.kind === 'new-site') return; // the sheet shows the outcome
@@ -318,6 +330,47 @@ export function openReleaseNotes(): void {
 /** "What's New" of a downloaded update (T88: sidebar pill, Settings › General, the app menu). */
 export function openUpdateNotes(): void {
   const sheet = updateNotesSheet(getState().sheet);
+  if (sheet) setState({ sheet, quickOpen: false });
+}
+
+// ---------------------------------------------------------------------------
+// Site updates (T78): read-only reports of core, plugin and theme updates
+// ---------------------------------------------------------------------------
+
+/** The site's last updates report from main's cache (nothing runs); `null` when never checked. Best effort. */
+export async function loadSiteUpdates(siteId: string): Promise<void> {
+  try {
+    const report = await api.siteUpdates.cached(siteId);
+    setState((s) => ({ siteUpdates: { ...s.siteUpdates, [siteId]: report } }));
+  } catch {
+    // the section stays as it was (the site was removed meanwhile)
+  }
+}
+
+/** Every site's cached report (the overview): sites main has none for are `null`. Cache files only, no network. */
+export async function loadUpdatesOverview(): Promise<void> {
+  const reports = await api.siteUpdates.overview();
+  setState((s) => ({ siteUpdates: { ...Object.fromEntries(s.sites.map((x) => [x.id, null])), ...reports } }));
+}
+
+/** Refresh / Check Now: queue the read-only check (a running one is shown instead). */
+export async function checkSiteUpdates(siteId: string): Promise<void> {
+  try {
+    upsertJob(await api.siteUpdates.check(siteId));
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not check for updates', message: errorMessage(err) });
+  }
+}
+
+/** A site's Updates sheet (site page, the overview's rows): over the overview (closing goes back), never another sheet. */
+export function openSiteUpdates(siteId: string): void {
+  const sheet = siteUpdatesSheet(getState().sheet, siteId);
+  if (sheet) setState({ sheet, quickOpen: false });
+}
+
+/** Window › Site Updates, the menu-bar item's All Sites › Site Updates… (T78): over the window or an Updates sheet only. */
+export function openUpdatesOverview(): void {
+  const sheet = updatesOverviewSheet(getState().sheet);
   if (sheet) setState({ sheet, quickOpen: false });
 }
 
@@ -610,7 +663,7 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
   const siteId = s.selectedSiteId;
   // Commands that open over Settings or About (or replace Settings) get through; their own openers refuse other sheets.
   // A sheet with unsaved edits stays (T100: never replaced, its edits never silently lost).
-  const overSheets: MenuCommand[] = ['settings.open', 'import.local', 'about.open', 'updates.show', 'release-notes.open', 'update-notes.open'];
+  const overSheets: MenuCommand[] = ['settings.open', 'import.local', 'about.open', 'updates.show', 'release-notes.open', 'update-notes.open', 'site-updates.overview'];
   if (s.sheet && (s.sheetUnsaved || !overSheets.includes(command))) return;
   switch (command) {
     case 'quick-open':
@@ -655,6 +708,9 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
       return;
     case 'update-notes.open':
       openUpdateNotes();
+      return;
+    case 'site-updates.overview':
+      openUpdatesOverview();
       return;
   }
   if (!siteId) return;

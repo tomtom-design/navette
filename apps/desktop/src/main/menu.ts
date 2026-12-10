@@ -84,7 +84,19 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
         { role: 'togglefullscreen' },
       ],
     },
-    { role: 'windowMenu' },
+    {
+      // The default Window menu (Minimize, Zoom, Bring All to Front; macOS adds the window list) plus Navette's
+      // all-sites views (T78: every site's cached updates report).
+      role: 'windowMenu',
+      submenu: [
+        { role: 'minimize' },
+        { role: 'zoom' },
+        { type: 'separator' },
+        { id: 'site-updates', ...cmd('Site Updates', 'site-updates.overview') },
+        { type: 'separator' },
+        { role: 'front' },
+      ],
+    },
     {
       // macOS adds its menu search field to the Help menu.
       role: 'help',

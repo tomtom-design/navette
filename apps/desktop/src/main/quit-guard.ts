@@ -16,7 +16,7 @@
  * so it can only install after the guard let the quit through.
  *
  * - No job running: the quit goes on at once.
- * - Only jobs safe to interrupt (start / stop / restart, previews and connection tests): no question.
+ * - Only jobs safe to interrupt (start / stop / restart, previews, connection tests and update checks): no question.
  *   Interrupting them leaves nothing that the next start or preview does not fix. They are cancelled and
  *   get a few seconds to end, then the app quits.
  * - Any other job (push, pull, deploy, setup, new site, runtime change, import, and unknown kinds): a
@@ -32,6 +32,7 @@ import type { JobSnapshot } from '@navette/core';
 import { DEPLOY_JOB_KIND, DEPLOY_PLAN_JOB_KIND } from '../shared/deploy.js';
 import { FTP_TEST_JOB_KIND } from '../shared/ftp.js';
 import { SFTP_TEST_JOB_KIND } from '../shared/sftp.js';
+import { SITE_UPDATES_JOB_KIND } from '../shared/site-updates.js';
 import type { UpdaterAdapter } from './service/updater.js';
 
 /** What the guard reads of a job (the hub's snapshots). */
@@ -52,6 +53,8 @@ const SAFE_KINDS: ReadonlySet<string> = new Set([
   'wpe.installs',
   SFTP_TEST_JOB_KIND,
   FTP_TEST_JOB_KIND,
+  // T78: a check for updates only reads (WP-CLI lists, nothing written but WordPress's own update-check transients).
+  SITE_UPDATES_JOB_KIND,
 ]);
 
 export function safeToInterrupt(kind: string): boolean {

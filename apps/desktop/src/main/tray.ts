@@ -7,6 +7,8 @@ import type { NavetteServiceHost } from './service/service.js';
 export interface TrayActions {
   showWindow(): void;
   openSettings(): void;
+  /** All Sites › Site Updates… (T78): the window's overview of every site's cached updates report. */
+  openSiteUpdates?: () => void;
 }
 
 /**
@@ -113,6 +115,13 @@ export class NavetteTray {
     };
   }
 
+  /** Views over every site, after the list (T78: Site Updates…, the cached reports; nothing is checked from here). */
+  private allSitesItems(): MenuItemConstructorOptions[] {
+    const open = this.actions.openSiteUpdates;
+    if (!open) return [];
+    return [{ type: 'separator' }, { id: 'site-updates', label: 'Site Updates…', click: () => open() }];
+  }
+
   private stopAll(): void {
     for (const site of this.sites) {
       if (this.isRunning(site) && !this.busy.has(site.id)) void this.service.runtime.stop(site.id).catch(() => undefined);
@@ -129,7 +138,7 @@ export class NavetteTray {
       { type: 'separator' },
       {
         label: 'All Sites',
-        submenu: this.sites.length ? this.sites.map((s) => this.siteItem(s)) : [{ label: 'No Sites Yet', enabled: false }],
+        submenu: this.sites.length ? [...this.sites.map((s) => this.siteItem(s)), ...this.allSitesItems()] : [{ label: 'No Sites Yet', enabled: false }],
       },
       { label: 'Stop All Sites', enabled: stoppable.length > 0, click: () => this.stopAll() },
       { type: 'separator' },

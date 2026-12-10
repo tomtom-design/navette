@@ -43,6 +43,7 @@ import { activeJobForSite, isFavorite, setState, toast, useStore } from '../lib/
 import { EnvironmentCard } from './EnvironmentCard';
 import { RecentSyncs } from './RecentSyncs';
 import { SiteAvatar } from './SiteIcon';
+import { UpdatesSection } from './SiteUpdates';
 import { SiteWpeSuggestion } from './WpeSuggestions';
 import { Badge, Button, cx, Group, IconButton, Row, SectionTitle, Spinner, StatusDot } from './ui';
 
@@ -258,6 +259,9 @@ export function SiteView({ site }: { site: Site }) {
           </div>
         )}
       </div>
+
+      {/* Core, plugin and theme updates per location (T78): the last check's summary; read-only. */}
+      <UpdatesSection site={site} />
 
       {/* Overview + history side by side on wide windows */}
       <div className="mt-8 grid grid-cols-1 gap-x-6 gap-y-8 min-[1180px]:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]">

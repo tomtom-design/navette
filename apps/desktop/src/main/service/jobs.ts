@@ -28,7 +28,8 @@ export interface JobMeta {
     | 'deploy'
     | 'delete'
     | 'remove'
-    | 'template';
+    | 'template'
+    | 'updates';
   [key: string]: unknown;
 }
 
