@@ -949,6 +949,14 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(450); // smooth scroll to the box
     return true;
   },
+  'sync-www-alias'() {
+    // Main sets NAVETTE_DEMO_SYNC_HOME=www: the server's WordPress answers at https://www.studiopivot.example.
+    return publicUrlScene('[data-public-url="www-alias"] [data-public-url-use]');
+  },
+  'sync-site-mismatch'() {
+    // Main sets NAVETTE_DEMO_SYNC_HOME=other-site: the root holds staging's WordPress; the database step makes it a blocker.
+    return publicUrlScene('[data-public-url="mismatch"][data-blocks="true"] [data-public-url-edit]');
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');
@@ -961,6 +969,28 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     return waitFor(() => !!document.querySelector('[data-job-log="ready"]') && !!document.querySelector('[role="dialog"] [role="alert"]'));
   },
 };
+
+/**
+ * Pull preview (files and database) from Studio Pivot's SFTP production, its public URL as the fixture has it, until
+ * `until` (the box for the site the DB bridge found) shows.
+ */
+async function publicUrlScene(until: string): Promise<boolean> {
+  reset();
+  const site = shotSite('sftp');
+  const env = site?.environments.find((e) => e.host.type === 'sftp');
+  if (!site || !env || env.host.type !== 'sftp') return false;
+  // A driver session may have clicked "Use https://www.…" on this scratch data: back to the fixture's URLs.
+  const fixtureUrl = 'https://studiopivot.example';
+  if (env.host.publicUrl !== fixtureUrl || env.url !== fixtureUrl) {
+    await api.sites.update(site.id, { updateEnvironments: [{ id: env.id, patch: { host: { ...env.host, publicUrl: fixtureUrl }, url: fixtureUrl } }] });
+    await refreshSites();
+  }
+  await show(site);
+  if (!(await ensureRunning(site))) return false;
+  await openFresh({ kind: 'sync', siteId: site.id, direction: 'pull', envId: env.id, autoPreview: true });
+  const box = `[role="dialog"] [data-plan-ready] ${until}`;
+  return waitFor(() => !!document.querySelector(box), 10_000);
+}
 
 /** What the job-log scene searches for (the pull's rsync lines). */
 const SHOT_LOG_QUERY = 'uploads';

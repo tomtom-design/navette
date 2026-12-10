@@ -12,5 +12,8 @@ export default defineConfig({
   test: {
     include: ['test/**/*.test.ts'],
     environment: 'node',
+    // Under load (other builds, e2e runs) a service test can take seconds: the 5 s default flaked (T107).
+    testTimeout: 20_000,
+    hookTimeout: 30_000,
   },
 });

@@ -1,7 +1,7 @@
 /*
  * Display helpers over core's SyncPlan / SyncResult (pure, type-only imports: safe in the renderer).
  */
-import type { DbTableInfo, FileChange, SyncDirection, SyncPlan, SyncResult } from '@navette/core';
+import type { DbTableInfo, Environment, EnvironmentPatch, FileChange, SyncDirection, SyncPlan, SyncResult } from '@navette/core';
 import { deployNoun } from './deploy.js';
 import { ftpProblem, PLAIN_FTP_WARNING } from './ftp.js';
 import { homeHostBlockerText, sftpProblem } from './sftp.js';
@@ -25,8 +25,11 @@ export interface ChangeTotals {
   bytes: number;
 }
 
-/** Warnings to show above a preview, most severe first (blockers excluded: see `plan.blockers`). */
-export function planWarnings(plan: SyncPlan): PlanWarning[] {
+/**
+ * Warnings to show above a preview, most severe first (blockers excluded: see planBlockers). `publicUrl`: the
+ * preview's own box for the site the DB bridge found (publicUrlView), whose warnings are not repeated here.
+ */
+export function planWarnings(plan: SyncPlan, publicUrl?: PublicUrlView): PlanWarning[] {
   const out: PlanWarning[] = [];
   const empty = plan.planEmpty === true;
   // An empty plan overwrites nothing (its own empty state says so: emptyPlanView).
@@ -42,6 +45,16 @@ export function planWarnings(plan: SyncPlan): PlanWarning[] {
     if (empty && /^Nothing to (push|pull)\b/.test(message)) continue;
     // Plain FTP: the sheet shows its own warning line (plainFtpLine).
     if (/^Plain FTP\b/.test(message)) continue;
+    // A files-only plan's site check (T106): the mismatch box shows it with both URLs; else in plain words.
+    const site = homeHostBlockerText(message);
+    if (site !== undefined) {
+      if (publicUrl?.relation !== 'mismatch') out.push({ level: 'warn', message: site });
+      continue;
+    }
+    // Core's "Configured URL … differs from the remote home URL …" when that home is the one the box shows (the
+    // www alias, whose Use also sets the Site URL; another site's, whose box leads to Edit Environment).
+    const configuredHome = configuredUrlHome(message);
+    if (publicUrl && configuredHome !== undefined && configuredHome === hostnameOf(publicUrl.relation === 'www-alias' ? publicUrl.url : publicUrl.detectedUrl)) continue;
     out.push({ level: /DELETED|REPLACED|DROPPED|will be overwritten/.test(message) ? 'warn' : 'info', message });
   }
   const rank = { danger: 0, warn: 1, info: 2 } as const;
@@ -51,6 +64,143 @@ export function planWarnings(plan: SyncPlan): PlanWarning[] {
 /** A plan blocker as the sheet shows it: core's SFTP / FTP "home host differs" in plain words, any other as it is. */
 export function blockerText(blocker: string): string {
   return homeHostBlockerText(blocker) ?? blocker;
+}
+
+/**
+ * The plan's blockers as the preview lists them (blockerText), without the site check's when the mismatch box
+ * (`publicUrl`, publicUrlView) shows it with both URLs. Push / Pull stays disabled on `plan.blockers` either way.
+ */
+export function planBlockers(plan: SyncPlan, publicUrl?: PublicUrlView): string[] {
+  const shown = publicUrl?.relation === 'mismatch' ? plan.blockers.filter((b) => homeHostBlockerText(b) === undefined) : plan.blockers;
+  return shown.map(blockerText);
+}
+
+// ---------------------------------------------------------------------------
+// The site the DB bridge found (SFTP / FTP, CONTRACTS.md#sync-public-url-alias)
+// ---------------------------------------------------------------------------
+
+/** The preview's box for `plan.detectedPublicUrl`, by relation. */
+export type PublicUrlView =
+  | {
+      /** The same site with and without www: nothing is blocked, one click aligns the environment. */
+      relation: 'www-alias';
+      /** What "Use" saves as the Public URL and the Site URL: the address the site answers at (path kept). */
+      url: string;
+      /** The environment's Public URL now. */
+      publicUrl: string;
+      /** "This site answers at https://www.example.com". */
+      title: string;
+      detail: string;
+      /** "Use https://www.example.com". */
+      action: string;
+      /** The environment update "Use" sends (sites.update): useAnsweringUrlPatch. */
+      patch: EnvironmentPatch;
+    }
+  | {
+      /** Another site (or no telling): never a one-click fix, since the root may be another site's. */
+      relation: 'mismatch';
+      /** The plan has a database step: core made it a blocker. Files only: a warning. */
+      blocks: boolean;
+      publicUrl: string;
+      /** What the server reports: the origin of the remote home URL. */
+      detectedUrl: string;
+      title: string;
+      detail: string;
+      action: 'Edit Environment';
+    };
+
+function parseUrl(u: string): URL | undefined {
+  try {
+    return new URL(u);
+  } catch {
+    return undefined;
+  }
+}
+
+function hostnameOf(u: string): string | undefined {
+  return parseUrl(u)?.hostname.toLowerCase();
+}
+
+const isHttp = (u: URL) => u.protocol === 'http:' || u.protocol === 'https:';
+
+/** Hostnames that differ only by one leading `www.`, either way (core's alias rule, publicUrlRelation). */
+function isWwwPair(a: string, b: string): boolean {
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x === `www.${y}` || y === `www.${x}`;
+}
+
+/** The remote home host of core's "Configured URL <url> differs from the remote home URL <home>; using <home>". */
+function configuredUrlHome(message: string): string | undefined {
+  const m = /^Configured URL \S+ differs from the remote home URL (\S+); using /.exec(message);
+  return m ? hostnameOf(m[1]!) : undefined;
+}
+
+/** The public URL the DB bridge is reached through (SFTP / FTP environments only). */
+function bridgedPublicUrl(env: Environment): string | undefined {
+  return env.host.type === 'sftp' || env.host.type === 'ftp' ? env.host.publicUrl : undefined;
+}
+
+/**
+ * The address "Use" saves: the environment's public URL on the scheme, host and port the site answers at
+ * (`detected`, core's origin of the remote home URL), its path kept (WordPress in a subfolder), no trailing slash.
+ * Undefined unless both are still the same site with and without www (the environment may have changed since the
+ * preview was built).
+ */
+export function aliasPublicUrl(publicUrl: string, detected: string): string | undefined {
+  const pub = parseUrl(publicUrl);
+  const at = parseUrl(detected);
+  if (!pub || !at || !isHttp(pub) || !isHttp(at) || pub.port !== at.port || !isWwwPair(pub.hostname, at.hostname)) return undefined;
+  return `${at.origin}${pub.pathname.replace(/\/+$/, '')}`;
+}
+
+/**
+ * The environment update of "Use <url>": `url` becomes the host's public URL (the DB bridge's) and the Site URL.
+ * Sending `url` makes it an explicit choice (the registry drops a sync's `urlSource`, T56). SFTP / FTP only.
+ */
+export function useAnsweringUrlPatch(env: Environment, url: string): EnvironmentPatch | undefined {
+  if (env.host.type !== 'sftp' && env.host.type !== 'ftp') return undefined;
+  return { host: { ...env.host, publicUrl: url }, url };
+}
+
+/**
+ * What the preview shows for `plan.detectedPublicUrl` (T107), given the environment as it is now:
+ * - `www-alias`: a neutral row "This site answers at <url>" and "Use <url>" (updates the Public URL and the Site
+ *   URL, then the preview is built again). Gone once the environment already uses that address.
+ * - `mismatch`: both URLs side by side and Edit Environment, never a one-click fix (the root may point at another
+ *   site, and the click would silence the database blocker). A blocker with a database step, else a warning.
+ * Undefined without a detected URL, for another environment, or one that is not SFTP / FTP.
+ */
+export function publicUrlView(plan: SyncPlan, env: Environment | undefined): PublicUrlView | undefined {
+  const d = plan.detectedPublicUrl;
+  const publicUrl = env && env.id === plan.env.id ? bridgedPublicUrl(env) : undefined;
+  if (!d || !env || !publicUrl) return undefined;
+  if (d.relation === 'www-alias') {
+    const url = aliasPublicUrl(publicUrl, d.url);
+    const patch = url ? useAnsweringUrlPatch(env, url) : undefined;
+    if (!url || !patch) return undefined;
+    const www = hostnameOf(url)?.startsWith('www.') ? 'without' : 'with';
+    return {
+      relation: 'www-alias',
+      url,
+      publicUrl,
+      title: `This site answers at ${url}`,
+      detail: `Same site as its Public URL ${publicUrl} (${www} www). Using it updates the environment’s Public URL and Site URL and builds the preview again.`,
+      action: `Use ${url}`,
+      patch,
+    };
+  }
+  const isSiteCheck = (m: string) => homeHostBlockerText(m) !== undefined;
+  const blocks = plan.blockers.some(isSiteCheck) || (!plan.warnings.some(isSiteCheck) && !!plan.db);
+  return {
+    relation: 'mismatch',
+    blocks,
+    publicUrl,
+    detectedUrl: d.url,
+    title: `${blocks ? 'Cannot run: the' : 'The'} WordPress in this folder answers at another address`,
+    detail: `${blocks ? 'Navette won’t touch a database that may be another site’s.' : 'These files may be another site’s.'} Check the server folder, then edit the environment so both point at the same site.`,
+    action: 'Edit Environment',
+  };
 }
 
 /** SFTP and FTP previews that include the database: how it travels (core's temporary PHP bridge, always deleted). */

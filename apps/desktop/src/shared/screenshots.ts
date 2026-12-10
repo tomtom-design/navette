@@ -113,6 +113,11 @@ export const SCREENSHOT_SCENES = [
   'env-ftp-secret-account',
   'env-sftp-secret-padded',
   'sync-op-account',
+  // The site the DB bridge found (T107): Studio Pivot's SFTP server answers at https://www.… (the same site: "Use
+  // https://www.…" in the pull preview), or its root holds another environment's WordPress (blocker, both URLs and
+  // Edit Environment).
+  'sync-www-alias',
+  'sync-site-mismatch',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

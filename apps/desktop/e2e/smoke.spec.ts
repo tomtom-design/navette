@@ -663,6 +663,78 @@ test('1Password: several accounts signed in, “Use studio” writes ?account= i
   await expect(main(page).getByText('files.ateliernord.example')).toHaveCount(0);
 });
 
+test('sync preview: a www alias offers “Use https://www.…” (Public URL and Site URL saved, planned again); another site leads to Edit Environment (demo, T107)', async ({ page, navette }) => {
+  const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
+  const HOST = 'web.ateliernord-dev.example';
+  type StoredEnv = { id: string; url?: string; host: { host?: string; publicUrl?: string } };
+  const storedEnv = async () => {
+    const sites = await bridge<Array<{ id: string; environments: StoredEnv[] }>>(page, 'sites.list', []);
+    return sites.find((s) => s.id === siteId)?.environments.find((e) => e.host.host === HOST);
+  };
+  // An SFTP development whose Site URL and public URL are the address without www.
+  const bare = 'https://ateliernord-dev.example';
+  const www = 'https://www.ateliernord-dev.example';
+  const host = { type: 'sftp', host: HOST, user: 'ateliernord', root: '/var/www/ateliernord', secretRef: 'op://Private/Atelier Nord SFTP/password', publicUrl: bare };
+  await bridge(page, 'sites.update', [siteId, { addEnvironments: [{ name: 'development', url: bare, host }] }]);
+  const envId = (await storedEnv())?.id ?? '';
+  expect(envId).not.toBe('');
+  await ensureRuntime(page, 'running');
+
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  const pull = sheet.getByRole('button', { name: 'Pull from Development' });
+  const preview = async () => {
+    await toolbar(page, 'Pull').click();
+    await sheet.getByRole('button', { name: /^Development/ }).click();
+    await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+  };
+  const demoHome = (mode: string | undefined) =>
+    navette.app.evaluate((_electron, m) => {
+      if (m === undefined) delete process.env.NAVETTE_DEMO_SYNC_HOME;
+      else process.env.NAVETTE_DEMO_SYNC_HOME = m;
+    }, mode);
+  try {
+    // The server's WordPress answers at https://www.… (demo switch, read by main on each preview): the same site.
+    await demoHome('www');
+    await preview();
+    const alias = sheet.locator('[data-public-url="www-alias"]');
+    await expect(alias).toContainText(`This site answers at ${www}`);
+    await expect(alias).toContainText(`Same site as its Public URL ${bare} (without www).`);
+    await expect(sheet.getByText(/^Configured URL/)).toHaveCount(0); // core's note, said by the row
+    await expect(pull).toBeEnabled();
+    await alias.getByRole('button', { name: `Use ${www}` }).click();
+    // Saved on the environment (Public URL and Site URL), then planned again: the new preview has no row.
+    await expect.poll(async () => [(await storedEnv())?.host.publicUrl, (await storedEnv())?.url]).toEqual([www, www]);
+    await expect(pull).toBeEnabled(); // a ready plan again (Pull waits while saving and planning)
+    await expect(sheet.locator('[data-plan-ready]')).toBeVisible();
+    await expect(alias).toHaveCount(0);
+    await sheet.getByRole('button', { name: 'Close' }).first().click();
+    await expect(sheet).toBeHidden();
+
+    // The root holds another site's WordPress: blocked (database step), both URLs, Edit Environment and no one-click.
+    await demoHome('other-site');
+    await preview();
+    const mismatch = sheet.locator('[data-public-url="mismatch"]');
+    await expect(mismatch).toContainText('Cannot run: the WordPress in this folder answers at another address');
+    await expect(mismatch.locator('[data-url="public"]')).toContainText(www);
+    await expect(mismatch.locator('[data-url="detected"]')).toContainText('https://staging.ateliernord-dev.example');
+    await expect(mismatch).toContainText('Check the server folder, then edit the environment');
+    await expect(mismatch.getByRole('button', { name: /^Use / })).toHaveCount(0);
+    await expect(pull).toBeDisabled();
+    await mismatch.getByRole('button', { name: 'Edit Environment' }).click();
+    const edit = page.getByRole('dialog', { name: 'Edit environment' });
+    await expect(edit.getByRole('textbox', { name: 'Public URL' })).toHaveValue(www);
+    await expect(sheet).toBeHidden();
+  } finally {
+    await demoHome(undefined);
+  }
+
+  // Leave the shared app state as found (the untouched Edit sheet closes without asking).
+  await resetUi(page);
+  await bridge(page, 'sites.update', [siteId, { removeEnvironments: [envId] }]);
+  expect(await storedEnv()).toBeUndefined();
+});
+
 test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {
   await sidebar(page).getByRole('button', { name: 'New Site… (⌘N)' }).click();
   const sheet = page.getByRole('dialog', { name: 'New Site' });

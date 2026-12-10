@@ -52,6 +52,9 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'env-sftp-op-account': { NAVETTE_DEMO_OP: 'accounts' },
   'env-sftp-secret-padded': { NAVETTE_DEMO_OP: 'padded' },
   'sync-op-account': { NAVETTE_DEMO_OP: 'accounts' },
+  // Demo sync (service/demo/sync.ts): the home URL the SFTP server's WordPress reports (read on each preview).
+  'sync-www-alias': { NAVETTE_DEMO_SYNC_HOME: 'www' },
+  'sync-site-mismatch': { NAVETTE_DEMO_SYNC_HOME: 'other-site' },
 };
 
 function withSceneEnv(vars: Record<string, string> | undefined): () => void {

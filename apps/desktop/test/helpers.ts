@@ -183,6 +183,8 @@ export async function createTestService(
     ftp?: (demo: DemoFtp) => FtpBackend;
     /** Process env the demo FTP backend reads (NAVETTE_DEMO_FTP); default empty. */
     ftpEnv?: NodeJS.ProcessEnv;
+    /** Process env the demo sync backend reads (NAVETTE_DEMO_SYNC_HOME); default empty. */
+    syncEnv?: NodeJS.ProcessEnv;
     /** Native context menu stand-in (sites.showMenu, shell.showOpenInMenu). */
     popupMenu?: (items: ContextMenuItem[]) => void;
     /** Installed browsers (T64; default: none detected). */
@@ -226,7 +228,14 @@ export async function createTestService(
       kind: 'demo',
       runtime,
       // Wired like select.ts: a preview of a stopped site fails with SYNC_LOCAL_UNAVAILABLE.
-      sync: new DemoSync({ speed, now: () => clock.now, localStatus: (site) => runtime.status(site), sftpPreflight: (env) => sftp.preflight(env), ftpPreflight: (env) => ftp.preflight(env) }),
+      sync: new DemoSync({
+        speed,
+        now: () => clock.now,
+        env: opts.syncEnv ?? {},
+        localStatus: (site) => runtime.status(site),
+        sftpPreflight: (env) => sftp.preflight(env),
+        ftpPreflight: (env) => ftp.preflight(env),
+      }),
       setup,
       runtimeEdit: new DemoRuntimeEdit({ listSites: () => registry.listSites(), runtime, setupState: (site) => setup.state(site), speed, now: () => clock.now }),
       wpe: opts.wpe ? opts.wpe(registry) : new DemoWpe({ listSites: () => registry.listSites(), speed }),

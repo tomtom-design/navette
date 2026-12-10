@@ -30,20 +30,21 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { DbTableInfo, Environment, FileChange, JobSnapshot, Site, SyncDirection, SyncPlan, SyncRequest } from '../../../shared/types';
 import {
   backupDescription,
-  blockerText,
   codeDeployedView,
   emptyPlanView,
   excludePatterns,
   fileTotals,
   includedTables,
   listedFiles,
+  planBlockers,
   planWarnings,
   bridgeLine,
   plainFtpLine,
+  publicUrlView,
   syncProblem,
   wpeApiLine,
 } from '../../../shared/sync-view';
-import type { EmptyPlanView, WarningLevel } from '../../../shared/sync-view';
+import type { EmptyPlanView, PublicUrlView, WarningLevel } from '../../../shared/sync-view';
 import { openActivity, openSetup } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { bytes, capitalize, count, hostOf, plural } from '../lib/format';
@@ -145,6 +146,9 @@ export function SyncSheet({
   /** Execution error (preview errors live in the flow state). */
   const [error, setError] = useState<string>();
   const [confirmation, setConfirmation] = useState('');
+  /** "Use <url>" of a www alias (T107): saving the environment, or why it was not saved. */
+  const [urlSaving, setUrlSaving] = useState(false);
+  const [urlError, setUrlError] = useState<string>();
 
   // Start-then-plan: the preview needs the local site running (see lib/start-then-plan.ts).
   const [flow, setFlow] = useState<StartThenPlanState<SyncPlan>>({ phase: 'idle' });
@@ -165,7 +169,14 @@ export function SyncSheet({
       ),
   );
   // Closing the sheet stops waiting; a start already queued keeps running (it shows in Activity).
-  useEffect(() => () => flowCtl.cancel(), [flowCtl]);
+  const sheetOpen = useRef(true);
+  useEffect(() => {
+    sheetOpen.current = true;
+    return () => {
+      sheetOpen.current = false;
+      flowCtl.cancel();
+    };
+  }, [flowCtl]);
 
   const ready = flow.phase === 'ready' ? flow.plan : undefined;
   const step: 'configure' | 'preview' =
@@ -237,6 +248,7 @@ export function SyncSheet({
     const r = request();
     if (!r || !canPreview) return;
     setError(undefined);
+    setUrlError(undefined);
     setConfirmation('');
     const buildPlan = () => api.sync.plan(r);
     await (start ? flowCtl.startAndPlan(buildPlan) : flowCtl.preview(buildPlan));
@@ -262,6 +274,31 @@ export function SyncSheet({
     if (autoPreview) void preview();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- run once on open
   }, []);
+
+  // The site the DB bridge found (SFTP / FTP, T107): its www alias offers "Use <url>", another site Edit Environment.
+  const publicUrl = ready ? publicUrlView(ready, env) : undefined;
+
+  /** "Use <url>": the environment's Public URL and Site URL become the address the site answers at, then plan again. */
+  const applyAnsweringUrl = async () => {
+    if (publicUrl?.relation !== 'www-alias' || !env || urlSaving) return;
+    setUrlSaving(true);
+    setUrlError(undefined);
+    try {
+      await api.sites.update(siteId, { updateEnvironments: [{ id: env.id, patch: publicUrl.patch }] });
+    } catch (err) {
+      setUrlError(`${capitalize(env.name)} wasn’t updated: ${errorMessage(err)}`);
+      return;
+    } finally {
+      setUrlSaving(false);
+    }
+    // Closed meanwhile: no preview nobody would discard.
+    if (sheetOpen.current) await preview();
+  };
+
+  /** Edit Environment replaces this sheet: a preview holds no edits (its plan is discarded on close). */
+  const editEnvironment = () => {
+    if (env) setState({ sheet: { kind: 'env', siteId, envId: env.id } });
+  };
 
   if (!site) return null;
   const prot = env ? isProtected(env) : false;
@@ -502,6 +539,7 @@ export function SyncSheet({
           siteName={site.name}
           plainFtp={!!plainFtpLine(env)}
           error={error}
+          publicUrl={{ view: publicUrl, saving: urlSaving, error: urlError, disabled: running, onUse: () => void applyAnsweringUrl(), onEdit: editEnvironment }}
         />
       )}
 
@@ -564,7 +602,7 @@ export function SyncSheet({
           </>
         ) : (
           <>
-            <Button size="lg" onClick={() => flowCtl.reset()} disabled={running}>
+            <Button size="lg" onClick={() => flowCtl.reset()} disabled={running || urlSaving}>
               Back
             </Button>
             {/* Wrapper: a disabled button shows no tooltip. */}
@@ -573,7 +611,7 @@ export function SyncSheet({
                 size="lg"
                 variant={direction === 'pull' ? 'primary' : dangerous ? 'danger' : 'push'}
                 icon={direction === 'pull' ? ArrowDownToLine : ArrowUpFromLine}
-                disabled={!ready || !confirmed || blocked || !!empty}
+                disabled={!ready || !confirmed || blocked || !!empty || urlSaving}
                 loading={running}
                 onClick={() => void run()}
               >
@@ -863,6 +901,19 @@ function StartFailed({ siteName, message, code, jobId }: { siteName: string; mes
 // Preview
 // ---------------------------------------------------------------------------
 
+/** The preview's box for the site the DB bridge found (publicUrlView) and what its buttons do. */
+interface PublicUrlNoticeProps {
+  view: PublicUrlView | undefined;
+  /** "Use <url>" is saving the environment. */
+  saving: boolean;
+  /** Why "Use <url>" did not save. */
+  error?: string | undefined;
+  /** The plan is being run: nothing to change any more. */
+  disabled: boolean;
+  onUse: () => void;
+  onEdit: () => void;
+}
+
 function PlanPreview({
   plan,
   planning,
@@ -871,6 +922,7 @@ function PlanPreview({
   siteName,
   plainFtp,
   error,
+  publicUrl,
 }: {
   plan?: SyncPlan;
   planning: boolean;
@@ -881,6 +933,7 @@ function PlanPreview({
   /** The environment is plain FTP: the warning line. */
   plainFtp: boolean;
   error?: string;
+  publicUrl: PublicUrlNoticeProps;
 }) {
   const planLine = useStore((s) => {
     if (!planning) return undefined;
@@ -909,7 +962,7 @@ function PlanPreview({
   }
 
   const empty = emptyPlanView(plan);
-  if (empty) return <EmptyPlan plan={plan} view={empty} error={error} />;
+  if (empty) return <EmptyPlan plan={plan} view={empty} error={error} publicUrl={publicUrl} />;
 
   const f = plan.files;
   const totals = f ? fileTotals(f) : undefined;
@@ -922,7 +975,7 @@ function PlanPreview({
   const code = codeDeployedView(plan);
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready>
-      <PlanNotices plan={plan} />
+      <PlanNotices plan={plan} publicUrl={publicUrl} />
 
       <div className="grid grid-cols-3 gap-2.5">
         <Tile icon={FilePlus} tone="green" label="New files" value={totals ? count(totals.add.count) : '—'} sub={totals ? bytes(totals.add.bytes) : 'Files not included'} />
@@ -1032,18 +1085,106 @@ function PlanPreview({
   );
 }
 
-/** Blockers, then the plan's warnings (most severe first), above a preview. */
-function PlanNotices({ plan }: { plan: SyncPlan }) {
-  const warnings = planWarnings(plan);
-  if (plan.blockers.length + warnings.length === 0) return null;
+/**
+ * Blockers, then the site the DB bridge found (www alias or another site, T107), then the plan's warnings (most
+ * severe first), above a preview.
+ */
+function PlanNotices({ plan, publicUrl }: { plan: SyncPlan; publicUrl: PublicUrlNoticeProps }) {
+  const view = publicUrl.view;
+  const blockers = planBlockers(plan, view);
+  const warnings = planWarnings(plan, view);
+  if (blockers.length + warnings.length === 0 && !view) return null;
   return (
     <div className="mb-4 space-y-2">
-      {plan.blockers.map((b, i) => (
-        <Banner key={`b${i}`} level="danger" message={`Cannot run: ${blockerText(b)}`} />
+      {blockers.map((b, i) => (
+        <Banner key={`b${i}`} level="danger" message={`Cannot run: ${b}`} />
       ))}
+      {view?.relation === 'mismatch' && <SiteMismatch view={view} disabled={publicUrl.disabled} onEdit={publicUrl.onEdit} />}
+      {view?.relation === 'www-alias' && (
+        <WwwAlias view={view} saving={publicUrl.saving} error={publicUrl.error} disabled={publicUrl.disabled} onUse={publicUrl.onUse} />
+      )}
       {warnings.map((w, i) => (
         <Banner key={i} level={w.level} message={w.message} />
       ))}
+    </div>
+  );
+}
+
+/** The same site with and without www: a neutral row, "Use <url>" saves it on the environment and plans again. */
+function WwwAlias({
+  view,
+  saving,
+  error,
+  disabled,
+  onUse,
+}: {
+  view: Extract<PublicUrlView, { relation: 'www-alias' }>;
+  saving: boolean;
+  error?: string | undefined;
+  disabled: boolean;
+  onUse: () => void;
+}) {
+  return (
+    <div className="rounded-[8px] bg-fill px-3 py-2 text-[12.5px] leading-snug" role="status" data-public-url="www-alias">
+      <div className="flex items-start gap-2.5">
+        <Info className="mt-px size-4 shrink-0 text-fg-2" strokeWidth={2} />
+        <div className="min-w-0 flex-1">
+          <div className="font-medium text-fg">{view.title}</div>
+          <div className="mt-0.5 text-[12px] text-fg-2">{view.detail}</div>
+          {error && (
+            <div className="selectable mt-1 text-[11.5px] break-words text-red" role="alert" data-public-url-error>
+              {error}
+            </div>
+          )}
+        </div>
+        <Button size="sm" className="mt-px" loading={saving} disabled={disabled} onClick={onUse} data-public-url-use={view.url}>
+          {view.action}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Another site at the root (or the public URL is wrong): both URLs side by side and Edit Environment, never a
+ * one-click fix. Red when it blocks the run (database step), yellow for a files-only plan.
+ */
+function SiteMismatch({ view, disabled, onEdit }: { view: Extract<PublicUrlView, { relation: 'mismatch' }>; disabled: boolean; onEdit: () => void }) {
+  const Icon = view.blocks ? AlertOctagon : AlertTriangle;
+  return (
+    <div
+      className={cx('rounded-[8px] px-3 py-2.5 text-[12.5px] leading-snug', view.blocks ? 'bg-red-soft' : 'bg-yellow-soft')}
+      role="alert"
+      data-public-url="mismatch"
+      data-blocks={view.blocks ? 'true' : 'false'}
+    >
+      <div className="flex items-start gap-2.5">
+        <Icon className={cx('mt-px size-4 shrink-0', view.blocks ? 'text-red' : 'text-yellow')} strokeWidth={2} />
+        <div className="min-w-0 flex-1">
+          <div className="font-semibold text-fg">{view.title}</div>
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <UrlCell label="Public URL (environment)" url={view.publicUrl} data-url="public" />
+            <UrlCell label="The server reports" url={view.detectedUrl} data-url="detected" />
+          </div>
+          <div className="mt-2 flex items-end gap-3">
+            <div className="min-w-0 flex-1 text-[12px] text-fg">{view.detail}</div>
+            <Button size="sm" disabled={disabled} onClick={onEdit} data-public-url-edit>
+              {view.action}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function UrlCell({ label, url, ...data }: { label: string; url: string; [data: `data-${string}`]: string }) {
+  return (
+    <div className="min-w-0 rounded-[6px] bg-card/70 px-2.5 py-1.5 shadow-[var(--card-shadow)]" {...data}>
+      <div className="text-[10.5px] font-semibold tracking-[0.04em] text-fg-3 uppercase">{label}</div>
+      <div className="selectable truncate font-mono text-[11.5px] text-fg" title={url}>
+        {url}
+      </div>
     </div>
   );
 }
@@ -1052,11 +1193,11 @@ function PlanNotices({ plan }: { plan: SyncPlan }) {
  * A preview core found nothing to do for (T93, `plan.planEmpty`): one sentence instead of the change list,
  * then what was compared (files and their scope, the database left out, code GitHub deploys left out).
  */
-function EmptyPlan({ plan, view, error }: { plan: SyncPlan; view: EmptyPlanView; error?: string | undefined }) {
+function EmptyPlan({ plan, view, error, publicUrl }: { plan: SyncPlan; view: EmptyPlanView; error?: string | undefined; publicUrl: PublicUrlNoticeProps }) {
   const code = view.leftOut;
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready data-plan-empty={plan.direction}>
-      <PlanNotices plan={plan} />
+      <PlanNotices plan={plan} publicUrl={publicUrl} />
 
       <div className="flex flex-col items-center px-6 pt-5 pb-1 text-center" role="status">
         <div className="mb-3 flex size-11 items-center justify-center rounded-[12px] bg-green-soft text-green">

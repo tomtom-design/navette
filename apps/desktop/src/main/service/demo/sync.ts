@@ -1,4 +1,5 @@
 import {
+  bridgeSiteCheck,
   buildFilterRules,
   buildSearchReplacePairs,
   CancelledError,
@@ -6,7 +7,6 @@ import {
   confirmationPhrase,
   defaultDataDir,
   ftpEndpointLabel,
-  ftpHomeHostBlocker,
   HttpUrlSchema,
   isEnvironmentProtected,
   isPathInside,
@@ -18,12 +18,13 @@ import {
   planWpeApi,
   requiresConfirmation,
   serializeError,
-  sftpHomeHostBlocker,
+  sftpEndpointLabel,
   SYNC_PLAN_VERSION,
   toDbPlan,
   WPE_PURGE_CACHE_TYPES,
 } from '@navette/core';
 import type {
+  BridgeSiteCheck,
   DbTableInfo,
   Environment,
   FileChange,
@@ -43,6 +44,17 @@ import type { SyncBackend, SyncPlanInput } from '../backends.js';
 import { demoFileChanges, demoTables, int, rng } from './fixtures.js';
 import type { DemoTable } from './fixtures.js';
 import { sleep } from './sleep.js';
+
+/**
+ * NAVETTE_DEMO_SYNC_HOME (read on each preview): the home URL the WordPress on an SFTP / FTP server reports,
+ * which core's site check compares with the environment's public URL (CONTRACTS.md#sync-public-url-alias):
+ *  - `www`: the public URL's host with `www.` (the same site: "This site answers at https://www.…" and "Use");
+ *    a public URL already on www. matches;
+ *  - `other-site`: the WordPress at the root is another environment's (`staging.` + the host, or the host
+ *    without `staging.`): a blocker with a database step, a warning for files only.
+ * Unset: the environment's Site URL, else its public URL (as before).
+ */
+export const DEMO_SYNC_HOME_ENV = 'NAVETTE_DEMO_SYNC_HOME';
 
 export interface DemoSyncOptions {
   /** Delay multiplier (0 = instant, for tests). */
@@ -74,6 +86,8 @@ export interface DemoSyncOptions {
    * writes: its fictional URL is stored only in a scratch registry. Default: this user's home (tests: a temp one).
    */
   home?: string;
+  /** Process env read on each preview (NAVETTE_DEMO_SYNC_HOME). Default: process.env. */
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -96,6 +110,7 @@ export class DemoSync implements SyncBackend {
   private readonly registries = new Map<string, SiteRegistry>();
   /** The user's real Navette data dir: the demo stores no URL there. */
   private readonly realDataDir: string;
+  private readonly env: NodeJS.ProcessEnv;
 
   constructor(opts: DemoSyncOptions = {}) {
     this.speed = opts.speed ?? 1;
@@ -105,6 +120,7 @@ export class DemoSync implements SyncBackend {
     this.sftpPreflight = opts.sftpPreflight;
     this.ftpPreflight = opts.ftpPreflight;
     this.realDataDir = defaultDataDir({}, opts.home);
+    this.env = opts.env ?? process.env;
   }
 
   async tables(input: { site: Site; env: Environment; direction: SyncDirection; sshIdentity?: SshIdentitySettings }): Promise<DbTableInfo[]> {
@@ -136,7 +152,7 @@ export class DemoSync implements SyncBackend {
       if (env.host.type === 'ftp' && env.host.security === 'plain') ctx.warn(PLAIN_FTP_WARNING);
       await d(350);
       ctx.log('info', 'WordPress 6.9.1 · PHP 8.2.29 · wp-cli 2.12.0', { stream: 'stdout' });
-      return remoteEndpoint(env, input.remoteUrlHint);
+      return remoteEndpoint(env, demoServerHome(env, this.env[DEMO_SYNC_HOME_ENV]?.trim()) ?? input.remoteUrlHint);
     });
     const local = await ctx.step('Read local site', async () => {
       await d(150);
@@ -148,6 +164,23 @@ export class DemoSync implements SyncBackend {
       }
       return localEndpoint(site);
     });
+
+    // SFTP / FTP, as core's engine: the DB bridge must reach the public URL's site. Its www alias is the same site
+    // (INFO line); a genuine mismatch blocks a plan with a database step and is a warning for files only.
+    const blockers: string[] = [];
+    let detectedPublicUrl: SyncPlan['detectedPublicUrl'];
+    const siteCheck = bridgeSiteCheckOf(env, remote.url);
+    if (siteCheck?.relation === 'www-alias') {
+      ctx.info(siteCheck.message);
+      detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'www-alias' };
+    } else if (siteCheck?.relation === 'mismatch') {
+      (request.db ? blockers : warnings).push(siteCheck.message);
+      if (siteCheck.detectedUrl !== undefined) detectedPublicUrl = { url: siteCheck.detectedUrl, relation: 'mismatch' };
+    }
+    // Core's note when the Site URL is not the remote home (only NAVETTE_DEMO_SYNC_HOME makes them differ here).
+    if (env.url && env.url.replace(/\/+$/, '') !== remote.url) {
+      warnings.push(`Configured URL ${env.url} differs from the remote home URL ${remote.url}; using ${remote.url}`);
+    }
 
     let files: FilePlan | undefined;
     if (request.files) {
@@ -231,12 +264,12 @@ export class DemoSync implements SyncBackend {
       destination: direction === 'pull' ? { side: 'local', url: local.url } : { side: 'remote', url: remote.url },
       transport: { kind: env.host.type === 'sftp' || env.host.type === 'ftp' ? env.host.type : 'ssh', label },
       warnings,
-      // SFTP / FTP: the WordPress the DB bridge reaches must be the public URL's site (core's blockers, same wording).
-      blockers: [bridgeBlocker(env, remote.url)].filter((b): b is string => !!b),
+      blockers,
       requiresConfirmation: needsConfirm,
       planEmpty,
     };
     if (needsConfirm) plan.confirmationPhrase = confirmationPhrase(site, env);
+    if (detectedPublicUrl) plan.detectedPublicUrl = detectedPublicUrl;
     const wpeApi = planWpeApi(direction, env, input.wpeApi?.client);
     if (wpeApi) plan.wpeApi = wpeApi;
     if (files) plan.files = files;
@@ -507,11 +540,21 @@ export function hostLabel(env: Environment): string {
   }
 }
 
-/** Core's plan blocker when the DB bridge (SFTP, FTP) reached another site than the public URL's. */
-function bridgeBlocker(env: Environment, remoteHome: string): string | undefined {
-  if (env.host.type === 'sftp') return sftpHomeHostBlocker(env.host, remoteHome);
-  if (env.host.type === 'ftp') return ftpHomeHostBlocker(env.host, remoteHome);
+/** Core's site check of the DB bridge (SFTP, FTP): the remote home vs the public URL (same wording as core). */
+function bridgeSiteCheckOf(env: Environment, remoteHome: string): BridgeSiteCheck | undefined {
+  if (env.host.type === 'sftp') return bridgeSiteCheck(sftpEndpointLabel(env.host), env.host.publicUrl, remoteHome);
+  if (env.host.type === 'ftp') return bridgeSiteCheck(ftpEndpointLabel(env.host), env.host.publicUrl, remoteHome);
   return undefined;
+}
+
+/** The home URL an SFTP / FTP server's WordPress reports under NAVETTE_DEMO_SYNC_HOME (DEMO_SYNC_HOME_ENV); undefined otherwise. */
+export function demoServerHome(env: Environment, mode: string | undefined): string | undefined {
+  if ((mode !== 'www' && mode !== 'other-site') || (env.host.type !== 'sftp' && env.host.type !== 'ftp')) return undefined;
+  const u = new URL(env.host.publicUrl);
+  const bare = u.hostname.replace(/^www\./, '');
+  if (mode === 'www') u.hostname = `www.${bare}`;
+  else u.hostname = bare.startsWith('staging.') ? bare.slice('staging.'.length) : `staging.${bare}`;
+  return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
 }
 
 /**
