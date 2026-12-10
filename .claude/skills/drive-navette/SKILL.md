@@ -194,7 +194,9 @@ The demo engines read these from main's `process.env` on each call, so a test fl
   import started: core's "Still importing the database on the remote (1 min)…" heartbeat lines and warning, then
   DB_IMPORT_FAILED with `details: { importStarted: true, backup }`; Activity's `[data-job-problem="DB_IMPORT_FAILED"]`
   says the database may be partly imported, core's message names the backup; SFTP/FTP, pulls and files-only pushes
-  are unaffected).
+  are unaffected); T125: `slow-plan` (the preview waits 60 s on the server once connected, whatever the demo speed,
+  its last log line ending "(demo: slow server)": close the Pull/Push sheet or press Back meanwhile and main cancels
+  its `sync.plan` job, which Activity lists as cancelled).
 - `NAVETTE_DEMO_SYNC_HOME`: `www` (the server's WordPress answers on the public URL's www alias: "Use https://www.…")
   or `other-site` (another site's WordPress at the root: blocked with a database step; files only, a warning (a push
   to a protected environment is blocked), except T118's rule from engine T116: a push with Delete extraneous files on
@@ -214,6 +216,8 @@ The demo engines read these from main's `process.env` on each call, so a test fl
 
 Previews are saved job logs too (T109, kind `sync.plan`, file `…-<slug>-preview-<job id>.log`, the newest 50 kept
 apart from the 200): a failed one is in Activity with Show Log, a succeeded one is saved but not listed under Earlier.
+A preview stopped from its sheet (T125: `sync.cancelPlan(previewId)`, the id the sheet sent with `sync.plan`) is listed
+in Activity as cancelled while main keeps the job.
 
 ## Gotchas
 

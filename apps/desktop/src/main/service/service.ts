@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import {
   applyLocalImportPlan,
+  CancelledError,
   confirmationPhrase,
   DEFAULT_DB,
   DEFAULT_PHP,
@@ -72,6 +73,7 @@ import type {
   SiteThemeInfo,
   SiteUpdate,
   SyncHistoryItem,
+  SyncPlanOptions,
 } from '../../shared/types.js';
 import type { Backends, DeleteSiteBackend, SyncBackend } from './backends.js';
 import { createConnections } from './connections.js';
@@ -266,6 +268,13 @@ function agreesWith(known: RuntimeSiteStatus, fresh: RuntimeSiteStatus): boolean
 /** Stands in for the admin password while planning (core requires one; a plan never contains it). */
 const PLAN_PASSWORD_PLACEHOLDER = 'navette-plan-placeholder';
 
+/** T125: a sync preview a sheet asked for under its own id: its plan job, then the plan it built; `stopped` by the sheet. */
+interface SheetPreview {
+  jobId?: string;
+  planId?: string;
+  stopped: boolean;
+}
+
 /** Core history entry → a row of the site's history (a git deploy keeps what its row shows, not its URL). */
 function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
   const d = historyEntryKind(h) === 'deploy' ? h.deploy : undefined;
@@ -359,6 +368,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
 
   /** Previews that may still run (single use, expire after planTtl). */
   const plans = new Map<string, { plan: SyncPlan; expiresAt: number }>();
+  /**
+   * T125: previews a Pull/Push sheet asked for under its own id (SyncPlanOptions.previewId), so that closing it stops
+   * them: the plan job while it is built, then the plan it built (until that plan runs, is dropped or expires).
+   * `stopped`: the sheet stopped it (before main queued the job, none is queued).
+   */
+  const previews = new Map<string, SheetPreview>();
   const planTtl = opts.planTtlMs ?? 15 * 60_000;
   const statuses = new Map<string, RuntimeSiteStatus>();
   /** Runtime-edit previews (single use, expire after planTtl), and failed changes that can be reverted. */
@@ -1000,6 +1015,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const dropPlan = (planId: string) => {
     plans.delete(planId);
     void sync.discard?.(planId).catch(() => undefined);
+  };
+
+  /** T125: a sheet's preview whose plan ran, was dropped or expired has nothing left to stop. */
+  const forgetSettledPreviews = () => {
+    for (const [id, p] of previews) if (p.planId && !plans.has(p.planId)) previews.delete(id);
   };
 
   /** WP Engine API client for a sync of this environment (WP Engine only, when configured). */
@@ -1837,41 +1857,62 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     },
 
     sync: {
-      plan: async (request: SyncRequest) => {
-        const site = await requireSite(request.siteId);
-        const env = requireEnv(site, request.envId);
-        if (environmentNeedsInstall(env)) {
-          throw new NavetteError('ENV_NEEDS_INSTALL', `Set the WP Engine install name for ${env.name} first.`);
+      plan: async (request: SyncRequest, planOpts: SyncPlanOptions = {}) => {
+        // T125: known before anything is awaited, so a cancel the sheet sends right after its request finds it.
+        const previewId = planOpts.previewId;
+        const preview: SheetPreview | undefined = previewId ? { stopped: false } : undefined;
+        if (previewId && preview) {
+          forgetSettledPreviews();
+          previews.set(previewId, preview);
         }
-        // Demo only: Local's log hint stands in for the remote home URL (the real engine probes it).
-        const hints: SiteHints = await local.hints(site).catch(() => ({}));
-        const remoteUrlHint = env.url ?? hints[env.id]?.urlHint;
-        const wpeApi = await wpeApiFor(env);
-        const { sshIdentity } = await settings.get();
-        const job = hub.run(
-          {
-            kind: 'sync.plan',
-            title: `Preview ${request.direction} ${request.direction === 'pull' ? 'from' : 'to'} ${env.name}`,
-            meta: { siteId: site.id, envId: env.id, action: 'plan', direction: request.direction },
-          },
-          // The registry: an environment without a URL gets the remote home after a successful sync (T82).
-          (ctx) => sync.plan({ request, site, env, ...(remoteUrlHint ? { remoteUrlHint } : {}), ...(wpeApi ? { wpeApi } : {}), sshIdentity, registry }, ctx),
-        );
-        const snap = await job.done;
-        if (snap.status !== 'succeeded' || !job.result) {
-          // A changed SFTP host key keeps its fingerprints: the sheet shows them and offers "Trust the New Key";
-          // an untrusted or changed FTPS certificate keeps its details and a trust id ("Trust This Certificate…").
-          throw ftp.previewError(site, env, snap.error) ?? rendererJobError(snap.error, 'SYNC_PLAN_FAILED', 'Could not build the preview');
+        try {
+          const site = await requireSite(request.siteId);
+          const env = requireEnv(site, request.envId);
+          if (environmentNeedsInstall(env)) {
+            throw new NavetteError('ENV_NEEDS_INSTALL', `Set the WP Engine install name for ${env.name} first.`);
+          }
+          // Demo only: Local's log hint stands in for the remote home URL (the real engine probes it).
+          const hints: SiteHints = await local.hints(site).catch(() => ({}));
+          const remoteUrlHint = env.url ?? hints[env.id]?.urlHint;
+          const wpeApi = await wpeApiFor(env);
+          const { sshIdentity } = await settings.get();
+          // Stopped while main read the site: nothing is queued.
+          if (preview?.stopped) throw new CancelledError('Cancelled by user');
+          const job = hub.run(
+            {
+              kind: 'sync.plan',
+              title: `Preview ${request.direction} ${request.direction === 'pull' ? 'from' : 'to'} ${env.name}`,
+              meta: { siteId: site.id, envId: env.id, action: 'plan', direction: request.direction },
+            },
+            // The registry: an environment without a URL gets the remote home after a successful sync (T82).
+            (ctx) => sync.plan({ request, site, env, ...(remoteUrlHint ? { remoteUrlHint } : {}), ...(wpeApi ? { wpeApi } : {}), sshIdentity, registry }, ctx),
+          );
+          if (preview) preview.jobId = job.id;
+          const snap = await job.done;
+          if (snap.status !== 'succeeded' || !job.result) {
+            // A changed SFTP host key keeps its fingerprints: the sheet shows them and offers "Trust the New Key";
+            // an untrusted or changed FTPS certificate keeps its details and a trust id ("Trust This Certificate…").
+            throw ftp.previewError(site, env, snap.error) ?? rendererJobError(snap.error, 'SYNC_PLAN_FAILED', 'Could not build the preview');
+          }
+          const plan = job.result;
+          // Stopped as the engine finished it: the engine forgets it (and its connection), nothing can run it.
+          if (preview?.stopped) {
+            dropPlan(plan.id);
+            throw new CancelledError('Cancelled by user');
+          }
+          // Never let an engine lower protection: core's rule decides.
+          if (requiresConfirmation(request.direction, env)) {
+            plan.requiresConfirmation = true;
+            plan.confirmationPhrase = confirmationPhrase(site, env);
+          }
+          for (const [id, p] of plans) if (p.expiresAt < now()) dropPlan(id);
+          plans.set(plan.id, { plan, expiresAt: now() + planTtl });
+          if (preview) preview.planId = plan.id;
+          return plan;
+        } catch (err) {
+          if (previewId && previews.get(previewId) === preview) previews.delete(previewId);
+          throw err;
         }
-        const plan = job.result;
-        // Never let an engine lower protection: core's rule decides.
-        if (requiresConfirmation(request.direction, env)) {
-          plan.requiresConfirmation = true;
-          plan.confirmationPhrase = confirmationPhrase(site, env);
-        }
-        for (const [id, p] of plans) if (p.expiresAt < now()) dropPlan(id);
-        plans.set(plan.id, { plan, expiresAt: now() + planTtl });
-        return plan;
       },
 
       execute: async (planId, execOpts) => {
@@ -1963,6 +2004,24 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         const { site, backend } = await ignoreTarget(siteId, relPath);
         const { removed } = await backend.ignoreRemove(site, relPath);
         return { removed, list: ignoreView(await backend.ignoreList(site)) };
+      },
+
+      // T125: only what the sheet asked for under this id; any other job is cancelled through jobs.cancel.
+      cancelPlan: (previewId) => {
+        const preview = previews.get(previewId);
+        if (!preview) return Promise.resolve(false);
+        if (preview.planId) {
+          // Built by then: dropped, unless it already runs (execute took it out of the store; the run is the user's).
+          previews.delete(previewId);
+          const waiting = plans.has(preview.planId);
+          if (waiting) dropPlan(preview.planId);
+          return Promise.resolve(waiting);
+        }
+        if (preview.stopped) return Promise.resolve(false);
+        preview.stopped = true;
+        // The engine sees the job's signal: core's transports stop, the backend lets go of the connection.
+        if (preview.jobId) hub.cancel(preview.jobId);
+        return Promise.resolve(true);
       },
     },
 

@@ -100,9 +100,14 @@ export const DEMO_SYNC_HOME_ENV = 'NAVETTE_DEMO_SYNC_HOME';
  *    its ssh link once the remote `wp db import` started: core's heartbeat lines ("Still importing the database
  *    on the remote (1 min)…"), its warning, then DB_IMPORT_FAILED (`details: { importStarted: true, backup }`,
  *    the message naming the database backup taken before the push).
+ *  - `slow-plan` (T125): the preview waits on the server for DEMO_SLOW_PLAN_MS once connected, whatever the demo
+ *    speed, until its job is cancelled (closing the Pull/Push sheet or Back while it is built stops it in main).
  * Unset (or another value): none of these.
  */
 export const DEMO_SYNC_SCENARIO_ENV = 'NAVETTE_DEMO_SYNC';
+
+/** NAVETTE_DEMO_SYNC=slow-plan: how long the preview waits once connected (a cancel ends it at once). */
+export const DEMO_SLOW_PLAN_MS = 60_000;
 
 export type DemoSyncScenario =
   | 'name-collision'
@@ -113,7 +118,8 @@ export type DemoSyncScenario =
   | 'wpe-backup-timeout'
   | 'bridge-leftovers'
   | 'plan-stale'
-  | 'import-interrupted';
+  | 'import-interrupted'
+  | 'slow-plan';
 
 const DEMO_SYNC_SCENARIOS: readonly DemoSyncScenario[] = [
   'name-collision',
@@ -125,6 +131,7 @@ const DEMO_SYNC_SCENARIOS: readonly DemoSyncScenario[] = [
   'bridge-leftovers',
   'plan-stale',
   'import-interrupted',
+  'slow-plan',
 ];
 
 /** The scenario NAVETTE_DEMO_SYNC picks; undefined when unset or unknown. */
@@ -290,6 +297,11 @@ export class DemoSync implements SyncBackend {
         this.cleanedBridges.add(key);
       }
       ctx.log('info', 'WordPress 6.9.1 · PHP 8.2.29 · wp-cli 2.12.0', { stream: 'stdout' });
+      // T125: a slow server, so that a test can close the sheet while the preview is built (the job's signal ends it).
+      if (scenario === 'slow-plan') {
+        ctx.info(`Waiting for ${endpoint} (demo: slow server)`);
+        await sleep(DEMO_SLOW_PLAN_MS, ctx.signal);
+      }
       return remoteEndpoint(env, demoServerHome(env, this.env[DEMO_SYNC_HOME_ENV]?.trim()) ?? input.remoteUrlHint);
     });
     const local = await ctx.step('Read local site', async () => {

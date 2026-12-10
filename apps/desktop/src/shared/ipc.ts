@@ -95,6 +95,7 @@ const METHOD_TABLE = {
   'sync.ignoreList': true,
   'sync.ignoreAdd': true,
   'sync.ignoreRemove': true,
+  'sync.cancelPlan': true,
   'deploy.detect': true,
   'deploy.plan': true,
   'deploy.run': true,

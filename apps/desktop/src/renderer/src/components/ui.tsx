@@ -500,7 +500,7 @@ export function SheetAlert({
   );
 }
 
-/** `hint`: the tooltip when closing does more than close (T124: "Close and drop the preview…"); the name stays "Close". */
+/** `hint`: the tooltip when closing does more than close (T124: "Close and stop the preview…"); the name stays "Close". */
 export function CloseButton({ onClick, hint }: { onClick: () => void; hint?: string | undefined }) {
   return <IconButton icon={X} label="Close" onClick={onClick} {...(hint ? { title: hint } : {})} />;
 }

@@ -24,6 +24,14 @@ export function isBackgroundJob(job: Pick<JobSnapshot, 'kind'>): boolean {
   );
 }
 
+/**
+ * Jobs the Activity drawer lists: every foreground job; a background one when it failed, and a preview stopped from its
+ * sheet (T125: closing the Pull/Push sheet, or Back, while the preview is built cancels its job in main).
+ */
+export function isListedInActivity(job: Pick<JobSnapshot, 'kind' | 'status'>): boolean {
+  return !isBackgroundJob(job) || job.status === 'failed' || (job.kind === 'sync.plan' && job.status === 'cancelled');
+}
+
 type SiteJob = Pick<JobSnapshot, 'kind' | 'title' | 'status' | 'createdAt' | 'meta'>;
 
 /** The site's queued or running foreground jobs (start, stop, sync, setup, deploy, runtime edit…), newest first. */

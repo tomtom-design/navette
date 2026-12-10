@@ -58,9 +58,9 @@ export interface SyncSheetClose {
 const STARTING = 'The site keeps starting (see Activity).';
 
 /**
- * The Pull/Push sheet's ways out in each phase (T124). Closing never stops a start or a run: they are the user's. Nor
- * does it stop a preview being built: the sheet stops waiting and drops it (main still finishes it), so the hints say
- * "drop", never "stop".
+ * The Pull/Push sheet's ways out in each phase (T124). Closing never stops a start or a run: they are the user's. A
+ * preview being built stops (T125: its plan job is cancelled in main, which lets go of the connection), and so does
+ * Back, so the hints say "stop".
  */
 export function syncSheetClose({ step, flow, running, direction }: SyncSheetCloseInput): SyncSheetClose {
   const doing = direction === 'pull' ? 'pulling' : 'pushing';
@@ -68,7 +68,7 @@ export function syncSheetClose({ step, flow, running, direction }: SyncSheetClos
   if (step === 'configure') return { escape: true, holdsWork: false };
   if (flow === 'starting') return { escape: false, holdsWork: true, closeHint: `Close without ${doing}. ${STARTING}`, backHint: `Back to the options. ${STARTING}` };
   if (flow === 'planning') {
-    return { escape: false, holdsWork: true, closeHint: `Close and drop the preview. Nothing is ${direction}ed.`, backHint: 'Back to the options. The preview is dropped.' };
+    return { escape: false, holdsWork: true, closeHint: `Close and stop the preview. Nothing is ${direction}ed.`, backHint: 'Back to the options. The preview stops.' };
   }
   return { escape: false, holdsWork: true, closeHint: `Close without ${doing}.` };
 }

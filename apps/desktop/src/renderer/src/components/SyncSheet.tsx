@@ -51,7 +51,7 @@ import { openActivity, openSetup } from '../lib/actions';
 import { OUTSIDE_CLICK_CLOSES, syncSheetClose } from '../lib/sheet-dismiss';
 import { api, ApiError, errorMessage } from '../lib/api';
 import { bytes, capitalize, count, hostOf, plural } from '../lib/format';
-import { localReadiness, StartThenPlan } from '../lib/start-then-plan';
+import { localReadiness, StartThenPlan, stoppablePlan } from '../lib/start-then-plan';
 import type { StartThenPlanState } from '../lib/start-then-plan';
 import { activeJobForSite, getState, setState, useStore, waitForJob } from '../lib/store';
 import type { State } from '../lib/store';
@@ -188,7 +188,8 @@ export function SyncSheet({
         },
       ),
   );
-  // Closing the sheet stops waiting; a start already queued keeps running (it shows in Activity).
+  // Closing the sheet stops waiting, and a preview being built in main (T125); a start already queued keeps running
+  // (it shows in Activity).
   const sheetOpen = useRef(true);
   useEffect(() => {
     sheetOpen.current = true;
@@ -285,7 +286,12 @@ export function SyncSheet({
     setUrlError(undefined);
     setStaleNote(undefined);
     setConfirmation('');
-    const buildPlan = () => api.sync.plan(r);
+    // T125: closing the sheet, Back or another preview while main builds this one stops it there (its job is cancelled).
+    const buildPlan = stoppablePlan(
+      (previewId) => api.sync.plan(r, { previewId }),
+      (previewId) => api.sync.cancelPlan(previewId),
+      () => `preview_${crypto.randomUUID()}`,
+    );
     await (start ? flowCtl.startAndPlan(buildPlan) : flowCtl.preview(buildPlan));
   };
 

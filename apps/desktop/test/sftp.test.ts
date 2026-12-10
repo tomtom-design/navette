@@ -487,7 +487,9 @@ describe('real adapter (fakes: no connection, no `security`)', () => {
     });
     const t = await createTestService({ sites: sites() });
     const site = (await t.registry.getSite('site_acme'))!;
-    await expect(backend.plan({ request: req(), site, env: site.environments[0]! }, {} as JobContext)).rejects.toMatchObject({ code: 'SFTP_HOSTKEY_MISMATCH' });
+    // A job's context always has its signal (T125: a failed plan is told apart from a cancelled one).
+    const ctx = { signal: new AbortController().signal } as JobContext;
+    await expect(backend.plan({ request: req(), site, env: site.environments[0]! }, ctx)).rejects.toMatchObject({ code: 'SFTP_HOSTKEY_MISMATCH' });
     // T109: the data dir (bridge records, FTP mtimes) too; the ~/.navette migration only when the launch allows it.
     expect(created[0]!.transportOptions).toEqual({ sftp: { knownHostsFile: '/d/sftp_known_hosts.json' }, dataDir: '/d', migrateFromHome: false });
   });

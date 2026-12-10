@@ -6,6 +6,7 @@ import { isListedSavedLog } from '../../../shared/job-logs';
 import type { JobLogHeader } from '../../../shared/job-logs';
 import { OP_ACCOUNT_REQUIRED, opAccountsOf } from '../../../shared/op-ref';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
+import { isListedInActivity } from '../../../shared/site-jobs';
 import { runtimeProblem } from '../../../shared/runtime-problem';
 import { isNothingToDo, isPlanOutOfDate, isSyncResult, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
 import { syncSkippedGroups } from '../../../shared/sync-safety';
@@ -13,7 +14,7 @@ import type { JobEvent, JobSnapshot } from '../../../shared/types';
 import { openJobLog } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { bytes, clockTime, duration, relativeTime } from '../lib/format';
-import { addJobEvents, isActive, isBackgroundJob, jobSummary, setState, toast, useStore } from '../lib/store';
+import { addJobEvents, isActive, jobSummary, setState, toast, useStore } from '../lib/store';
 import { CertificateTrust, PlainFtpLine } from './FtpParts';
 import { EnvOpAccountChoice, HostKeyChanged, ProblemBox } from './SftpParts';
 import { hasProblemDetails, SkippedChanges, SyncProblemDetails } from './SyncSafetyParts';
@@ -35,7 +36,7 @@ export function ActivityDrawer() {
   const [height, setHeight] = useState(() => Number(localStorage.getItem('navette.activityHeight')) || 340);
 
   const jobs = useMemo(() => {
-    const list = Object.values(jobsMap).filter((j) => !isBackgroundJob(j) || j.status === 'failed');
+    const list = Object.values(jobsMap).filter(isListedInActivity);
     return list.sort((a, b) => Number(isActive(b)) - Number(isActive(a)) || b.createdAt - a.createdAt);
   }, [jobsMap]);
   const visible = filter === 'active' ? jobs.filter(isActive) : jobs;

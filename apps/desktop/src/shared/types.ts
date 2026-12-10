@@ -284,6 +284,14 @@ export interface SyncExecuteOptions {
   confirmation?: string;
 }
 
+/**
+ * T125: `previewId`, a fresh id the Pull/Push sheet picks for each preview it asks for, so that closing it (or Back)
+ * while the preview is built stops that preview in main (`sync.cancelPlan`). Without one, nothing can stop it.
+ */
+export interface SyncPlanOptions {
+  previewId?: string;
+}
+
 export interface SyncTablesRequest {
   siteId: string;
   envId: string;
@@ -657,7 +665,7 @@ export interface NavetteService {
     revertChange(siteId: string, planId: string): Promise<JobSnapshot>;
   };
   sync: {
-    plan(request: SyncRequest): Promise<SyncPlan>;
+    plan(request: SyncRequest, opts?: SyncPlanOptions): Promise<SyncPlan>;
     execute(planId: string, opts?: SyncExecuteOptions): Promise<JobSnapshot>;
     tables(request: SyncTablesRequest): Promise<DbTableInfo[]>;
     history(siteId: string): Promise<SyncHistoryItem[]>;
@@ -676,6 +684,12 @@ export interface NavetteService {
     ignoreAdd(siteId: string, relPath: string): Promise<IgnoreAddResult>;
     /** Remove the lines whose rule is that anchored path (with or without the folder slash); comments are kept. */
     ignoreRemove(siteId: string, relPath: string): Promise<IgnoreRemoveResult>;
+    /**
+     * T125: stop the preview asked for under `previewId` (SyncPlanOptions): its plan job is cancelled (the engine lets go
+     * of its connection), or the plan it built meanwhile is dropped. Nothing else: false when there is nothing left
+     * to stop (unknown id, a preview that failed or was stopped, a plan already running or discarded).
+     */
+    cancelPlan(previewId: string): Promise<boolean>;
   };
   /** Git deploy of an environment's code (theme via the WP Engine GitHub Action). No path or command from the renderer. */
   deploy: {

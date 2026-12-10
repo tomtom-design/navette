@@ -83,6 +83,8 @@ type Behaviour = {
   planError?: NavetteError;
   /** Like core (T56): after the run, store this remote home on an environment without `url` through `deps.registry`. */
   storeHome?: string;
+  /** The preview hangs until its job is cancelled, then ends with the signal's reason (core's transports, T125). */
+  planUntilCancelled?: boolean;
 };
 
 class FakeSession implements SyncSessionLike {
@@ -97,6 +99,9 @@ class FakeSession implements SyncSessionLike {
     this.calls.push('plan');
     ctx.info('dry run');
     if (this.behaviour.planError) return Promise.reject(this.behaviour.planError);
+    if (this.behaviour.planUntilCancelled) {
+      return new Promise((_resolve, reject) => ctx.signal.addEventListener('abort', () => reject(ctx.signal.reason as Error), { once: true }));
+    }
     return Promise.resolve(corePlan(request, this.behaviour));
   }
   async execute(plan: CoreSyncPlan, _ctx: JobContext, opts?: { confirmation?: string }): Promise<SyncResult> {
@@ -244,6 +249,36 @@ describe('CoreSyncBackend (real engine adapter, fake SSH session)', () => {
     expect(t.backend.openSessions).toBe(0);
     expect(await t.service.sync.discard(plan.id)).toBe(false);
     await expect(t.service.sync.execute(plan.id)).rejects.toMatchObject({ code: 'PLAN_NOT_FOUND' });
+  });
+
+  it('a preview stopped from its sheet (T125) closes its session, unless a shown preview still holds it', async () => {
+    const behaviour: Behaviour = { planUntilCancelled: true };
+    const t = await setup(behaviour);
+    const until = async (ok: () => boolean) => {
+      for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 0));
+    };
+    const pending = t.service.sync.plan(pullReq, { previewId: 'preview_r1' });
+    pending.catch(() => undefined);
+    await until(() => !!t.sessions[0]?.calls.includes('plan'));
+    expect(await t.service.sync.cancelPlan('preview_r1')).toBe(true);
+    await expect(pending).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(t.sessions[0]!.closed).toBe(true);
+    expect(t.backend.openSessions).toBe(0);
+
+    // A preview shown in another sheet keeps the session: stopping a second one on it leaves it open.
+    behaviour.planUntilCancelled = false;
+    const kept = await t.service.sync.plan(pullReq);
+    behaviour.planUntilCancelled = true;
+    const second = t.service.sync.plan(pullReq, { previewId: 'preview_r2' });
+    second.catch(() => undefined);
+    await until(() => t.sessions[1]!.calls.length === 2);
+    expect(await t.service.sync.cancelPlan('preview_r2')).toBe(true);
+    await expect(second).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(t.sessions[1]!.closed).toBe(false);
+    expect(t.backend.openSessions).toBe(1);
+    const job = await t.service.sync.execute(kept.id);
+    expect((await t.done(job.id)).status).toBe('succeeded');
+    expect(t.sessions[1]!.calls).toEqual(['plan', 'plan', 'execute']);
   });
 
   it('closes idle sessions and re-authenticates to run a preview whose session was closed', async () => {

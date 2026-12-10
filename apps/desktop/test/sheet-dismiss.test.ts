@@ -48,13 +48,14 @@ describe('syncSheetClose (Pull/Push: Escape, X, Back, menu commands)', () => {
     });
   });
 
-  it('building the preview: Escape does nothing; X and Back say they drop it (main may finish it, nobody runs it)', () => {
+  it('building the preview: Escape does nothing; X and Back say they stop it (T125: main cancels its job)', () => {
     expect(syncSheetClose(at({ step: 'preview', flow: 'planning', direction: 'push' }))).toEqual({
       escape: false,
       holdsWork: true,
-      closeHint: 'Close and drop the preview. Nothing is pushed.',
-      backHint: 'Back to the options. The preview is dropped.',
+      closeHint: 'Close and stop the preview. Nothing is pushed.',
+      backHint: 'Back to the options. The preview stops.',
     });
+    expect(syncSheetClose(at({ step: 'preview', flow: 'planning' })).closeHint).toBe('Close and stop the preview. Nothing is pulled.');
   });
 
   it('a preview shown (or a start that failed): Escape does nothing; X closes without running it', () => {

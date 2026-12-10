@@ -9,6 +9,9 @@
  *    └─ site not running ──▶ needs-start ──startAndPlan()──▶ starting ──▶ planning ──▶ ready
  *                                                               └─ start failed ──▶ error (retry: startAndPlan)
  *
+ * cancel() (the sheet closes), reset() (Back, another direction) and a new preview stop waiting and abort the signal
+ * handed to the plan function: a preview still being built is stopped in main (stoppablePlan, T125). A start is not.
+ *
  * Pure: every effect is injected (no React, no IPC), so it runs in vitest's node environment.
  */
 import type { SiteSetupState } from '../../../shared/adopt';
@@ -83,6 +86,34 @@ export interface StartThenPlanDeps {
 
 const FINAL: ReadonlySet<JobStatus> = new Set(['succeeded', 'failed', 'cancelled']);
 
+/** Builds the preview; `signal` aborts once it is no longer wanted. */
+export type PlanFn<P> = (signal: AbortSignal) => Promise<P>;
+
+/**
+ * T125: a preview main builds as a job, stopped in main when the flow drops it. `run` sends the request under a fresh
+ * preview id; when `signal` aborts before main answered (the sheet closed, Back, another preview), `stop` asks main to
+ * stop that preview: its plan job is cancelled, or the plan built meanwhile dropped. Once main answered, nothing is
+ * sent: the sheet discards a plan it shows itself. A failed stop is ignored (nothing is left to show it).
+ */
+export function stoppablePlan<P>(
+  run: (previewId: string) => Promise<P>,
+  stop: (previewId: string) => Promise<unknown>,
+  newPreviewId: () => string,
+): PlanFn<P> {
+  return (signal) => {
+    const previewId = newPreviewId();
+    let answered = false;
+    const onAbort = () => {
+      if (!answered) void stop(previewId).catch(() => undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    return run(previewId).finally(() => {
+      answered = true;
+      signal.removeEventListener('abort', onAbort);
+    });
+  };
+}
+
 function toFlowError(err: unknown): FlowError {
   const message = err instanceof Error ? err.message : String(err);
   const code = (err as { code?: unknown } | null)?.code;
@@ -109,8 +140,11 @@ export class StartThenPlan<P> {
     return this.state;
   }
 
-  /** Build the preview, unless the site must be started first (then wait for startAndPlan). */
-  async preview(plan: () => Promise<P>): Promise<StartThenPlanState<P>> {
+  /**
+   * Build the preview, unless the site must be started first (then wait for startAndPlan). `plan` gets a signal that
+   * aborts once this preview is no longer wanted (cancel, reset, another preview).
+   */
+  async preview(plan: PlanFn<P>): Promise<StartThenPlanState<P>> {
     const gen = this.begin();
     if (this.readiness() === 'needs-start') {
       return this.set(gen, { phase: 'needs-start', cause: 'stopped' });
@@ -119,7 +153,7 @@ export class StartThenPlan<P> {
   }
 
   /** Start the site (or join a start in progress), wait for it, then build the preview. */
-  async startAndPlan(plan: () => Promise<P>): Promise<StartThenPlanState<P>> {
+  async startAndPlan(plan: PlanFn<P>): Promise<StartThenPlanState<P>> {
     const gen = this.begin();
     const signal = this.abort!.signal;
     this.set(gen, { phase: 'starting' });
@@ -148,17 +182,18 @@ export class StartThenPlan<P> {
     this.set(gen, { phase: 'idle' });
   }
 
-  /** Stop waiting (sheet closed). The start job itself keeps running; it is the user's. */
+  /** Stop waiting (sheet closed). The start job itself keeps running; it is the user's. A preview being built stops (T125). */
   cancel(): void {
     this.generation++;
     this.abort?.abort();
     this.abort = undefined;
   }
 
-  private async plan(gen: number, plan: () => Promise<P>, afterStart: boolean): Promise<StartThenPlanState<P>> {
+  private async plan(gen: number, plan: PlanFn<P>, afterStart: boolean): Promise<StartThenPlanState<P>> {
+    const signal = this.abort!.signal;
     this.set(gen, { phase: 'planning', afterStart });
     try {
-      const result = await plan();
+      const result = await plan(signal);
       return this.set(gen, { phase: 'ready', plan: result });
     } catch (err) {
       if (!this.live(gen)) return this.state;

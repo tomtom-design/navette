@@ -314,7 +314,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'runtime.planChange': z.tuple([IdSchema, RuntimeChangeInputSchema]),
   'runtime.applyChange': z.tuple([IdSchema, IdSchema]),
   'runtime.revertChange': z.tuple([IdSchema, IdSchema]),
-  'sync.plan': z.tuple([SyncRequestSchema]),
+  // T125: the sheet's own id for this preview (stopped with sync.cancelPlan); never a job id.
+  'sync.plan': z.tuple([SyncRequestSchema, z.object({ previewId: IdSchema.optional() }).strict().optional()]),
   'sync.execute': z.tuple([IdSchema, z.object({ confirmation: z.string().max(200).optional() }).strict().optional()]),
   'sync.tables': z.tuple([z.object({ siteId: IdSchema, envId: IdSchema, direction: SyncDirectionSchema }).strict()]),
   'sync.history': id,
@@ -323,6 +324,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sync.ignoreList': id,
   'sync.ignoreAdd': z.tuple([IdSchema, IgnorePathSchema]),
   'sync.ignoreRemove': z.tuple([IdSchema, IgnorePathSchema]),
+  // T125: a preview id the sheet sent with sync.plan; main cancels only the plan job (or drops the plan) of that preview.
+  'sync.cancelPlan': id,
   // Git deploy: ids only (main keeps the plan; repo, checkout and commands never come from the renderer).
   'deploy.detect': id,
   'deploy.plan': z.tuple([IdSchema, IdSchema]),

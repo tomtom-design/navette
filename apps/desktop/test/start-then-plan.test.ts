@@ -1,6 +1,6 @@
 import { NavetteError } from '@navette/core';
 import { describe, expect, it } from 'vitest';
-import { localReadiness, StartThenPlan } from '../src/renderer/src/lib/start-then-plan.js';
+import { localReadiness, StartThenPlan, stoppablePlan } from '../src/renderer/src/lib/start-then-plan.js';
 import type { FlowJob, StartThenPlanDeps, StartThenPlanState } from '../src/renderer/src/lib/start-then-plan.js';
 import type { JobSnapshot, RuntimeState } from '../src/shared/types.js';
 import { upsertJob, waitForJob } from '../src/renderer/src/lib/store.js';
@@ -227,6 +227,119 @@ describe('StartThenPlan', () => {
     slow.resolve(PLAN);
     await pending;
     expect(c.phases()).toEqual(['planning']); // the late plan never lands
+  });
+});
+
+/**
+ * T125: the sheet's preview is a job in main. Closing the sheet (cancel), Back or a direction change (reset) and a new
+ * preview stop it there through `sync.cancelPlan(previewId)`, once, only while it is being built.
+ */
+describe('stoppablePlan: a preview being built is stopped in main', () => {
+  function stopHarness(site: RuntimeState = 'running') {
+    const h = harness(site);
+    const requests: string[] = [];
+    const stops: string[] = [];
+    const answers: Array<Deferred<Plan>> = [];
+    let n = 0;
+    const build = stoppablePlan<Plan>(
+      (previewId) => {
+        requests.push(previewId);
+        const d = deferred<Plan>();
+        answers.push(d);
+        return d.promise;
+      },
+      (previewId) => {
+        stops.push(previewId);
+        return Promise.resolve(true);
+      },
+      () => `preview_${++n}`,
+    );
+    return { ...h, build, requests, stops, answers };
+  }
+
+  it('closing the sheet while the preview is built stops it in main, once; its late answer never lands', async () => {
+    const h = stopHarness();
+    const pending = h.flow.preview(h.build);
+    expect(h.flow.current).toEqual({ phase: 'planning', afterStart: false });
+    expect(h.requests).toEqual(['preview_1']);
+    h.flow.cancel(); // the sheet unmounts (X, Cancel)
+    expect(h.stops).toEqual(['preview_1']);
+    h.flow.cancel();
+    h.flow.reset();
+    expect(h.stops).toEqual(['preview_1']); // once
+    h.answers[0]!.resolve(PLAN);
+    await pending;
+    expect(h.phases()).toEqual(['planning', 'idle']);
+  });
+
+  it('Back (or another direction) while the preview is built stops it too', async () => {
+    const h = stopHarness();
+    const pending = h.flow.preview(h.build);
+    h.flow.reset();
+    expect(h.stops).toEqual(['preview_1']);
+    expect(h.flow.current).toEqual({ phase: 'idle' });
+    h.answers[0]!.reject(new NavetteError('CANCELLED', 'Cancelled by user'));
+    await pending;
+    expect(h.flow.current).toEqual({ phase: 'idle' }); // the cancelled job's error is not shown either
+  });
+
+  it('a preview already shown is not stopped in main (the sheet discards the plan it shows)', async () => {
+    const h = stopHarness();
+    const pending = h.flow.preview(h.build);
+    h.answers[0]!.resolve(PLAN);
+    expect(await pending).toEqual({ phase: 'ready', plan: PLAN });
+    h.flow.reset();
+    h.flow.cancel();
+    expect(h.stops).toEqual([]);
+  });
+
+  it('a new preview stops the one still being built, and only that one; each gets its own id', async () => {
+    const h = stopHarness();
+    const first = h.flow.preview(h.build);
+    const second = h.flow.preview(h.build);
+    expect(h.requests).toEqual(['preview_1', 'preview_2']);
+    expect(h.stops).toEqual(['preview_1']);
+    h.answers[1]!.resolve(PLAN);
+    h.answers[0]!.resolve({ id: 'plan_old' });
+    expect(await second).toEqual({ phase: 'ready', plan: PLAN });
+    await first;
+    expect(h.flow.current).toEqual({ phase: 'ready', plan: PLAN });
+    expect(h.stops).toEqual(['preview_1']);
+  });
+
+  it('closing while the site starts stops nothing in main (no preview asked yet; the start keeps going)', async () => {
+    const h = stopHarness('stopped');
+    const run = h.flow.startAndPlan(h.build);
+    await tick();
+    h.flow.cancel();
+    await run;
+    expect(h.requests).toEqual([]);
+    expect(h.stops).toEqual([]);
+  });
+
+  it('closing after the start, while the preview is built, stops it', async () => {
+    const h = stopHarness('stopped');
+    const run = h.flow.startAndPlan(h.build);
+    await tick();
+    h.finishStart('succeeded');
+    await tick();
+    expect(h.flow.current).toEqual({ phase: 'planning', afterStart: true });
+    h.flow.cancel();
+    expect(h.stops).toEqual(['preview_1']);
+    h.answers[0]!.reject(new NavetteError('CANCELLED', 'Cancelled by user'));
+    await run;
+  });
+
+  it('a stop main refuses is swallowed (the sheet is gone; nothing to show)', async () => {
+    const h = harness('running');
+    const build = stoppablePlan<Plan>(
+      () => new Promise<Plan>(() => undefined),
+      () => Promise.reject(new Error('bridge gone')),
+      () => 'preview_x',
+    );
+    void h.flow.preview(build);
+    expect(() => h.flow.cancel()).not.toThrow();
+    await tick(); // no unhandled rejection
   });
 });
 

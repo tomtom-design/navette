@@ -3,7 +3,7 @@
  *
  * One SyncSession = one ssh master = one authentication (e.g. one 1Password approval), shared by
  * the table picker, the preview and the execution of the same site + environment. Sessions are
- * closed after execute, when a preview is discarded, when idle, and on quit.
+ * closed after execute, when a preview is discarded or stopped while it is built (T125), when idle, and on quit.
  */
 import { addNavetteIgnorePath, NavetteError, pendingBridgeLeftovers, readNavetteIgnore, readSyncHistory, removeNavetteIgnorePath, SyncSession } from '@navette/core';
 import type {
@@ -118,7 +118,14 @@ export class CoreSyncBackend implements SyncBackend {
 
   async plan(input: SyncPlanInput, ctx: JobContext): Promise<SyncPlan> {
     const pooled = await this.acquire(input.site, input.env, input.wpeApi, input.sshIdentity, input.registry);
-    const plan = await this.using(pooled, () => pooled.session.plan(input.request, ctx));
+    let plan: SyncPlan;
+    try {
+      plan = await this.using(pooled, () => pooled.session.plan(input.request, ctx));
+    } catch (err) {
+      // T125: a preview stopped from its sheet (its job cancelled): core's transports stopped, the connection goes too.
+      if (ctx.signal.aborted) await this.releaseIfUnused(pooled);
+      throw err;
+    }
     this.plans.set(plan.id, { key: pooled.key, deps: pooled.deps, core: plan });
     return plan;
   }
@@ -240,6 +247,13 @@ export class CoreSyncBackend implements SyncBackend {
     const pooled = this.pool.get(key);
     this.pool.delete(key);
     if (pooled) await pooled.session.close().catch(() => undefined);
+  }
+
+  /** Close a pooled session no call is using and no kept preview will run on (a shown preview keeps it). */
+  private async releaseIfUnused(pooled: PooledSession): Promise<void> {
+    if (this.pool.get(pooled.key) !== pooled || pooled.busy > 0) return;
+    if ([...this.plans.values()].some((p) => p.key === pooled.key)) return;
+    await this.closeKey(pooled.key);
   }
 
   private dropPlansFor(key: string): void {

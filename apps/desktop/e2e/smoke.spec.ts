@@ -248,6 +248,65 @@ test('pull sheet: a click outside never closes it, Escape only on its first scre
   await expect(sheet).toBeHidden();
 });
 
+test('closing the sheet or Back while the preview is built stops it in main: Activity lists it as cancelled, nothing notified (demo, T125)', async ({ page, navette }) => {
+  await ensureRuntime(page, 'running');
+  const sheet = page.getByRole('dialog', { name: `Pull ${SITE}` });
+  const close = sheet.getByRole('button', { name: 'Close', exact: true });
+  type Job = { id: string; kind: string; status: string };
+  const previews = async () => (await bridge<Job[]>(page, 'jobs.list', [])).filter((j) => j.kind === 'sync.plan');
+  const before = new Set((await previews()).map((j) => j.id));
+  const newPreviews = async () => (await previews()).filter((j) => !before.has(j.id));
+  const demoSync = (mode: string | undefined) =>
+    navette.app.evaluate((_electron, m) => {
+      if (m === undefined) delete process.env.NAVETTE_DEMO_SYNC;
+      else process.env.NAVETTE_DEMO_SYNC = m;
+    }, mode);
+  /** Open the sheet on staging and start a preview that waits on the (demo) server until it is cancelled. */
+  const startPreview = async () => {
+    await toolbar(page, 'Pull').click();
+    await sheet.getByRole('button', { name: /^Staging/ }).click();
+    await sheet.getByRole('button', { name: 'Preview Pull' }).click();
+    await expect(sheet.getByText('Building preview…')).toBeVisible();
+    await expect(sheet.getByText(/\(demo: slow server\)$/)).toBeVisible(); // main's plan job is running
+  };
+  try {
+    await demoSync('slow-plan');
+
+    // X while it is built: says it stops the preview, and does.
+    await startPreview();
+    await expect(close).toHaveAttribute('title', 'Close and stop the preview. Nothing is pulled.');
+    await expect(sheet.getByRole('button', { name: 'Back', exact: true })).toHaveAttribute('title', 'Back to the options. The preview stops.');
+    await close.click();
+    await expect(sheet).toBeHidden();
+    await expect.poll(async () => (await newPreviews()).map((j) => j.status)).toEqual(['cancelled']);
+
+    // Activity lists the stopped preview as cancelled.
+    await sidebar(page).getByRole('button', { name: 'Activity (⌘J)' }).click();
+    const activity = page.getByRole('region', { name: 'Activity' });
+    await activity.getByRole('button', { name: /^Preview pull from staging/i }).first().click();
+    await expect(activity.getByText(/^Cancelled · /)).toBeVisible();
+    await activity.getByRole('button', { name: 'Close (⌘J)' }).click();
+    await expect(activity).toBeHidden();
+
+    // Back while it is built: the options again, and that preview stopped too.
+    await startPreview();
+    await sheet.getByRole('button', { name: 'Back', exact: true }).click();
+    await expect(sheet.getByRole('button', { name: 'Preview Pull' })).toBeVisible();
+    await expect.poll(async () => (await newPreviews()).map((j) => j.status)).toEqual(['cancelled', 'cancelled']);
+    await close.click();
+    await expect(sheet).toBeHidden();
+
+    // No notification for either (T71 skips cancelled jobs).
+    const ids = (await newPreviews()).map((j) => j.id);
+    const notified = await navette.app.evaluate(() =>
+      ((globalThis as { __navetteNotifications?: { recorded: Array<{ jobId: string }> } }).__navetteNotifications?.recorded ?? []).map((n) => n.jobId),
+    );
+    expect(notified.filter((id) => ids.includes(id))).toEqual([]);
+  } finally {
+    await demoSync(undefined);
+  }
+});
+
 test('nothing to push: the empty preview says so and Push stays disabled; run anyway, it ends as a neutral outcome (T93)', async ({ page }) => {
   await ensureRuntime(page, 'running');
   await toolbar(page, 'Push').click();
