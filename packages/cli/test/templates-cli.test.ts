@@ -141,6 +141,27 @@ describe('navette templates', () => {
     });
   });
 
+  it('show and list --json mask a token in the repo URL (username or password)', async () => {
+    const FAKE_TOKEN = 'ghp_FAKEexampleTOKEN0000';
+    const file = await templateFile({ ...starterTemplate(`https://${FAKE_TOKEN}@tpl.example.invalid/org/repo.git`), id: 'with-token', name: 'With Token' });
+    expect(await runCli(['templates', 'add', file], memoryIO())).toBe(0);
+
+    let io = memoryIO();
+    expect(await runCli(['templates', 'show', 'with-token'], io)).toBe(0);
+    expect(io.stdout()).not.toContain(FAKE_TOKEN);
+    expect(JSON.parse(io.stdout())).toMatchObject({ id: 'with-token', repo: { url: 'https://***@tpl.example.invalid/org/repo.git' } });
+
+    io = memoryIO();
+    expect(await runCli(['templates', 'list', '--json'], io)).toBe(0);
+    expect(io.stdout()).not.toContain(FAKE_TOKEN);
+    expect((JSON.parse(io.stdout()) as Array<{ repo: { url: string } }>)[0]?.repo.url).toBe('https://***@tpl.example.invalid/org/repo.git');
+
+    io = memoryIO();
+    expect(await runCli(['templates', 'list'], io)).toBe(0);
+    expect(io.stdout()).not.toContain(FAKE_TOKEN);
+    expect(io.stdout()).toContain('https://***@tpl.example.invalid/org/repo.git');
+  });
+
   it('add refuses an invalid template, listing the problem', async () => {
     const io = memoryIO();
     expect(await runCli(['templates', 'add', await templateFile({ ...starterTemplate('/r.git'), themePath: '../escape' })], io)).toBe(1);
@@ -154,6 +175,21 @@ describe('navette new --template', () => {
     const repo = await makeStarterRepo(path.join(base, 'repos'));
     await new TemplateStore(dataDir).put(starterTemplate(repo.bare, over));
   }
+
+  it('--dry-run never prints a token in the template repo URL (human or --json)', async () => {
+    const FAKE_TOKEN = 'ghp_FAKEexampleTOKEN0000';
+    await new TemplateStore(dataDir).put(starterTemplate(`https://${FAKE_TOKEN}@tpl.example.invalid/org/repo.git`, { id: 'starter' }));
+
+    let io = memoryIO();
+    expect(await runCli([...NEW_ARGS, '--template', 'starter', '--dry-run'], io)).toBe(0);
+    expect(io.stdout()).not.toContain(FAKE_TOKEN);
+    expect(io.stdout()).toContain('from https://***@tpl.example.invalid/org/repo.git');
+
+    io = memoryIO();
+    expect(await runCli([...NEW_ARGS, '--template', 'starter', '--dry-run', '--json'], io)).toBe(0);
+    expect(io.stdout()).not.toContain(FAKE_TOKEN);
+    expect(JSON.parse(io.stdout())).toMatchObject({ template: { repo: 'https://***@tpl.example.invalid/org/repo.git (main)' } });
+  });
 
   it('--dry-run shows the template steps; nothing cloned or written', async () => {
     await storeTemplate();

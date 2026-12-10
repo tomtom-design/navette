@@ -170,22 +170,41 @@ function gitEnv(o: TemplateToolOptions): Record<string, string | undefined> {
   };
 }
 
-/** Credentials in an https URL (`https://user:token@host/…`): redacted from every log line and error. */
-function urlSecrets(url: string): string[] {
+/**
+ * Credentials in an http/https URL, redacted from every log line and error: the password, and the
+ * username when it is at least 8 characters long (raw and percent-decoded, each when different from
+ * the other). A token is always long; an ordinary username (`git`, `oauth2`, …) is short, so this
+ * length gate keeps those common words out of the redaction list instead of blanking them from every
+ * log line. ssh://, scp-like (`git@host:path`) and local paths return []: an ssh user is not a secret.
+ */
+export function urlSecrets(url: string): string[] {
+  let u: URL;
   try {
-    const u = new URL(url);
-    return [u.password, u.password ? decodeURIComponent(u.password) : ''].filter(Boolean);
+    u = new URL(url);
   } catch {
     return [];
   }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return [];
+  // A malformed %-sequence (`%zz`) makes decodeURIComponent throw: keep the raw form only.
+  const decoded = (v: string): string => {
+    try {
+      return decodeURIComponent(v);
+    } catch {
+      return v;
+    }
+  };
+  const secrets = [u.password, u.password ? decoded(u.password) : ''];
+  if (u.username.length >= 8) secrets.push(u.username, decoded(u.username));
+  return [...new Set(secrets.filter(Boolean))];
 }
 
-/** The URL for display: no password. */
+/** The URL for display: an http/https URL's userinfo (username and/or password), if any, replaced by `***`. */
 export function displayRepoUrl(url: string): string {
   try {
     const u = new URL(url);
-    if (u.password) {
-      u.password = '***';
+    if ((u.protocol === 'http:' || u.protocol === 'https:') && (u.username || u.password)) {
+      u.username = '***';
+      u.password = '';
       return u.toString();
     }
   } catch {

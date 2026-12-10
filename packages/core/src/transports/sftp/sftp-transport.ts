@@ -12,6 +12,7 @@ import { legacyBridgeKeys } from '../shared/bridge-journal.js';
 import { BridgedTransport } from '../shared/bridged-transport.js';
 import type { BridgedTransportOptions, RemoteTree } from '../shared/bridged-transport.js';
 import { bridgeEndpointKey, bridgeHomeHostBlocker, checkBridgePublicUrl, normalizeRemoteRoot } from '../shared/remote-checks.js';
+import { StepTimer } from '../shared/step-timeout.js';
 import { errMessage } from '../shared/tree.js';
 import { RemoteTreeFs, SftpSession } from './sftp-client.js';
 import type { HostKeyPolicy, SftpConnectOptions } from './sftp-client.js';
@@ -27,6 +28,11 @@ export interface SftpTransportOptions extends BridgedTransportOptions {
   hostKeyPolicy?: HostKeyPolicy;
   /** Session factory (tests: a fake SFTP session over a local directory). */
   openSession?: (opts: SftpConnectOptions) => Promise<SftpSession>;
+  /**
+   * Ceiling of the removal of the partial temp files an interrupted transfer left, the reconnect included
+   * (default 60 s; a fixed ceiling, not an inactivity countdown). A cancel stops it too.
+   */
+  tempCleanupTimeoutMs?: number;
 }
 
 /**
@@ -76,8 +82,19 @@ function sftpHostOf(env: Environment): SftpHost {
   return env.host;
 }
 
-/** Budget of the fresh connection that removes the temp files an interrupted transfer left. */
+/** Default ceiling of the removal of the temp files an interrupted transfer left, its reconnect included. */
 const TEMP_CLEANUP_TIMEOUT_MS = 60_000;
+
+/** `work`, or the abort reason of `signal` as soon as it aborts (`work` is left to settle on its own). */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const reason = (): Error => (signal.reason instanceof Error ? signal.reason : new NavetteError('CANCELLED', 'Cancelled'));
+    const onAbort = (): void => reject(reason());
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
 
 export class SftpTransport extends BridgedTransport<SftpHost, SftpSession, SftpTransportOptions> {
   readonly kind = 'sftp' as const;
@@ -124,25 +141,48 @@ export class SftpTransport extends BridgedTransport<SftpHost, SftpSession, SftpT
 
   /**
    * After every transfer: the temp files a write could not remove (its connection lost, e.g. closed by a
-   * step timeout) are removed over a live or fresh connection; one that still cannot be is reported.
-   * Never throws.
+   * step timeout) are removed over a live or fresh connection (no leftover sweep on it), within a fixed
+   * ceiling (tempCleanupTimeoutMs) that the reconnect counts against, and until the job is cancelled. On
+   * expiry or cancel the cleanup's session is closed (a removal the server never answers fails with it) and
+   * what is left is reported: the job always ends. Never throws.
    */
   protected override async afterTransfer(ctx: JobContext): Promise<void> {
     if (this.tempLeftovers.size === 0) return;
+    const timer = new StepTimer(this.label, ctx.signal);
+    // A fixed ceiling (not an inactivity countdown) for the whole cleanup, the reconnect included.
+    timer.enter('transfer', this.opts.tempCleanupTimeoutMs ?? TEMP_CLEANUP_TIMEOUT_MS, { idle: false });
     let session: SftpSession | undefined;
-    try {
-      session = await this.remote(undefined, AbortSignal.timeout(TEMP_CLEANUP_TIMEOUT_MS));
-    } catch (err) {
-      ctx.warn(`Could not reconnect to ${this.label} to remove ${this.tempLeftovers.size} partial temp file(s) (${errMessage(err)}): ${this.leftoverList()}`);
-      return;
-    }
-    for (const tmp of [...this.tempLeftovers]) {
-      try {
-        await session.unlinkMaybe(tmp);
-        this.tempLeftovers.delete(tmp);
-      } catch (err) {
-        ctx.warn(`Could not remove the partial temp file ${tmp} on ${this.label} (${errMessage(err)}): delete it manually`);
+    const stop = (): void => this.endSession(session);
+    timer.signal.addEventListener('abort', stop, { once: true });
+    const work = (async () => {
+      const s = await this.cleanupRemote(timer.signal);
+      session = s;
+      if (timer.signal.aborted) {
+        stop(); // opened after the cleanup gave up
+        return;
       }
+      for (const tmp of [...this.tempLeftovers]) {
+        if (timer.signal.aborted) return;
+        try {
+          await s.unlinkMaybe(tmp);
+          this.tempLeftovers.delete(tmp);
+        } catch (err) {
+          if (timer.signal.aborted) return;
+          ctx.warn(`Could not remove the partial temp file ${tmp} on ${this.label} (${errMessage(err)}): delete it manually`);
+        }
+      }
+    })();
+    try {
+      await untilAborted(work, timer.signal);
+    } catch (err) {
+      // Out of budget, cancelled, or no connection: `work` settles on its own (its session closed).
+      if (this.tempLeftovers.size > 0) {
+        ctx.warn(`Could not remove ${this.tempLeftovers.size} partial temp file(s) on ${this.label} (${errMessage(err)}): ${this.leftoverList()}`);
+      }
+      return;
+    } finally {
+      timer.signal.removeEventListener('abort', stop);
+      timer.dispose();
     }
     if (this.tempLeftovers.size === 0) ctx.info(`Removed the partial temp file(s) of the interrupted transfer on ${this.label}`);
   }

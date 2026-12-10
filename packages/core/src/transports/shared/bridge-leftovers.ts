@@ -1,11 +1,12 @@
 /*
  * pendingBridgeLeftovers (contract ftp-real-host-followups, "Leftover DB bridges"): the DB bridges an
- * earlier run recorded for a host but could not confirm as deleted. Read-only (opens no connection): it
- * only reads the local bridge journal (ftp_bridges.json / sftp_bridges.json, in the same data dir as the
- * transports: the default one when none is given), keyed by bridgeEndpointKey (host + port + user + root,
- * whatever the scheme), migrating a legacy scheme-specific key it finds (bridge-journal.ts, exact old keys
- * included). Actual cleanup happens on the next successful connection (BridgedTransport.sweepLeftoverBridges);
- * this is only the read side, for the environment card.
+ * earlier run recorded for a host but could not confirm as deleted. Read-only (opens no connection, never
+ * writes): it only reads the local bridge journal (ftp_bridges.json / sftp_bridges.json, in the same data dir
+ * as the transports: the default one when none is given), keyed by bridgeEndpointKey (host + port + user +
+ * root, whatever the scheme), matching a legacy scheme-specific key it finds in memory only (BridgeJournal.peek,
+ * exact old keys included; the journal's writers persist that migration). Actual cleanup happens on the next
+ * successful connection (BridgedTransport.sweepLeftoverBridges); this is only the read side, for the
+ * environment card.
  */
 import type { FtpHost, SftpHost } from '../../types/index.js';
 import { BridgeJournal, legacyBridgeKeys } from './bridge-journal.js';
@@ -40,6 +41,6 @@ export async function pendingBridgeLeftovers(
 ): Promise<Array<{ path: string; recordedAt: string }>> {
   const fileName: TransportDataFileName = host.type === 'ftp' ? 'ftp_bridges.json' : 'sftp_bridges.json';
   const file = opts.bridgeJournalFile ?? transportDataFile(fileName, { dataDir: opts.dataDir });
-  const entries = await new BridgeJournal(file).list(endpointKeyOf(host), legacyBridgeKeys(host));
+  const entries = await new BridgeJournal(file).peek(endpointKeyOf(host), legacyBridgeKeys(host));
   return entries.map((e) => ({ path: e.path, recordedAt: e.recordedAt }));
 }

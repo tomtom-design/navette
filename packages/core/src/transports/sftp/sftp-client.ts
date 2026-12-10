@@ -13,9 +13,9 @@
 import { createHash } from 'node:crypto';
 import { Client } from 'ssh2';
 import type { SFTPWrapper, SftpError } from 'ssh2';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { NavetteError } from '../../errors.js';
-import { pinId, readPinFile, writePinFile } from '../shared/pins.js';
+import { pinId, readPinFile, SftpKnownHostsSchema, writePinFile } from '../shared/pins.js';
 import { remoteAbs } from '../shared/remote-checks.js';
 import type { EntryKind, ListedEntry, TreeFs, WriteAttrs } from '../shared/tree.js';
 import { errMessage, isMissingError, kindFromMode, tempNameFor } from '../shared/tree.js';
@@ -56,10 +56,7 @@ export interface SftpConnectOptions {
   onLogin?: () => void;
 }
 
-const KnownHostsSchema = z.object({
-  version: z.literal(1),
-  hosts: z.record(z.string(), z.object({ fingerprint: z.string(), addedAt: z.string() })),
-});
+const KnownHostsSchema = SftpKnownHostsSchema;
 type KnownHosts = z.infer<typeof KnownHostsSchema>;
 
 export function hostKeyFingerprint(key: Buffer): string {

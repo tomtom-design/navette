@@ -2,8 +2,9 @@
  * T108 criterion 5 (core part): one location for the FTP/SFTP transport files, Navette's data dir.
  * `TransportOptions.dataDir` gives the defaults of ftp_tls_pins.json, ftp_bridges.json, ftp_mtimes.json,
  * sftp_bridges.json and sftp_known_hosts.json (explicit per-file options still win); the files of
- * ~/.navette are copied there once (0600), never over an existing file, the originals left alone.
- * Temp HOME and data dir only.
+ * ~/.navette are copied there once (0600), the originals left alone. A pin or bridge record file the data dir
+ * already has is merged entry by entry (T116 item 6: a union, newest wins per entry, atomic 0600); the
+ * other files are never written over. Temp HOME and data dir only.
  */
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -164,26 +165,118 @@ describe('transport files in the data dir (T108 criterion 5)', () => {
     await writeFile(homeFile('ftp_mtimes.json'), '{"from":"home mtimes"}\n');
     await writeFile(homeFile('unrelated.json'), '{}\n');
     await mkdir(dataDir, { recursive: true });
-    await writeFile(path.join(dataDir, 'sftp_known_hosts.json'), '{"from":"data dir"}\n');
+    // ftp_mtimes.json is per-file state, never merged: an existing one is kept as it is.
+    await writeFile(path.join(dataDir, 'ftp_mtimes.json'), '{"from":"data dir"}\n');
 
     // Through a transport: before its first connection.
     await ftpConnectOptions({ dataDir, ftp: { home } });
 
     expect(await readFile(path.join(dataDir, 'ftp_tls_pins.json'), 'utf8')).toBe(await readFile(homeFile('ftp_tls_pins.json'), 'utf8'));
     expect(await mode(path.join(dataDir, 'ftp_tls_pins.json'))).toBe(0o600);
-    expect(await readFile(path.join(dataDir, 'ftp_mtimes.json'), 'utf8')).toBe('{"from":"home mtimes"}\n');
-    expect(await mode(path.join(dataDir, 'ftp_mtimes.json'))).toBe(0o600);
-    expect(await readFile(path.join(dataDir, 'sftp_known_hosts.json'), 'utf8')).toBe('{"from":"data dir"}\n'); // not overwritten
+    expect(await readFile(path.join(dataDir, 'sftp_known_hosts.json'), 'utf8')).toBe('{"from":"home"}\n');
+    expect(await mode(path.join(dataDir, 'sftp_known_hosts.json'))).toBe(0o600);
+    expect(await readFile(path.join(dataDir, 'ftp_mtimes.json'), 'utf8')).toBe('{"from":"data dir"}\n'); // not overwritten
     await expect(stat(path.join(dataDir, 'unrelated.json'))).rejects.toMatchObject({ code: 'ENOENT' });
     // Originals left alone.
-    expect(await readFile(homeFile('sftp_known_hosts.json'), 'utf8')).toBe('{"from":"home"}\n');
+    expect(await readFile(homeFile('ftp_mtimes.json'), 'utf8')).toBe('{"from":"home mtimes"}\n');
     expect(await mode(homeFile('ftp_tls_pins.json'))).toBe(0o644);
 
     // Once: a file removed from the data dir later is not copied again.
-    await unlink(path.join(dataDir, 'ftp_mtimes.json'));
+    await unlink(path.join(dataDir, 'sftp_known_hosts.json'));
     expect((await migrateTransportFilesFromHome(dataDir, { home })).copied).toEqual([]);
     await sftpConnectOptions({ dataDir, sftp: { home } });
-    await expect(stat(path.join(dataDir, 'ftp_mtimes.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(stat(path.join(dataDir, 'sftp_known_hosts.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('migration merges pins and bridge records into the data dir files that exist (T116 item 6): a union, newest wins per entry, atomic 0600', async () => {
+    const { home, dataDir } = await dirs();
+    const homeFile = (n: string): string => path.join(home, '.navette', n);
+    const dataFile = (n: string): string => path.join(dataDir, n);
+    const OLD = '2026-01-01T00:00:00.000Z';
+    const MID = '2026-03-01T00:00:00.000Z';
+    const NEW = '2026-06-01T00:00:00.000Z';
+    // SFTP host keys: a pinned only by the CLI (home), d only by the app (data dir); b newer at home, c newer in the data dir.
+    await writeFile(
+      homeFile('sftp_known_hosts.json'),
+      JSON.stringify({
+        version: 1,
+        hosts: {
+          '[a.example.test]:22': { fingerprint: 'SHA256:home-a', addedAt: OLD },
+          '[b.example.test]:22': { fingerprint: 'SHA256:home-b', addedAt: NEW },
+          '[c.example.test]:22': { fingerprint: 'SHA256:home-c', addedAt: OLD },
+        },
+      }),
+    );
+    await mkdir(dataDir, { recursive: true });
+    await writeFile(
+      dataFile('sftp_known_hosts.json'),
+      JSON.stringify({
+        version: 1,
+        hosts: {
+          '[b.example.test]:22': { fingerprint: 'SHA256:data-b', addedAt: MID },
+          '[c.example.test]:22': { fingerprint: 'SHA256:data-c', addedAt: NEW },
+          '[d.example.test]:22': { fingerprint: 'SHA256:data-d', addedAt: MID },
+        },
+      }),
+      { mode: 0o644 },
+    );
+    // FTPS pins: one only at home, one older at home.
+    await writeFile(
+      homeFile('ftp_tls_pins.json'),
+      JSON.stringify({ version: 1, pins: { '[a.example.test]:21': { fingerprint256: 'AA', addedAt: OLD }, '[b.example.test]:21': { fingerprint256: 'B0', addedAt: OLD } } }),
+    );
+    await writeFile(dataFile('ftp_tls_pins.json'), JSON.stringify({ version: 1, pins: { '[b.example.test]:21': { fingerprint256: 'B1', addedAt: NEW } } }));
+    // Bridge records: home still under the pre-T108 label; one path in both (newest wins), one in each.
+    const key = bridgeEndpointKey({ host: 'files.example.test', port: 21, user: 'deploy', root: '/public_html' });
+    const rec = (c: string, recordedAt: string, pid: number): Record<string, unknown> => ({
+      path: `/public_html/${c.repeat(32)}.php`,
+      stateFile: `.nvb-${'a'.repeat(32)}`,
+      expires: 1,
+      pid,
+      recordedAt,
+    });
+    await writeFile(
+      homeFile('ftp_bridges.json'),
+      JSON.stringify({ version: 1, endpoints: { 'ftpes://deploy@files.example.test/public_html': [rec('x', OLD, 1), rec('y', OLD, 1)] } }),
+    );
+    await writeFile(dataFile('ftp_bridges.json'), JSON.stringify({ version: 1, endpoints: { [key]: [rec('x', NEW, 2), rec('z', MID, 2)] } }));
+
+    const res = await migrateTransportFilesFromHome(dataDir, { home });
+    expect(res.errors).toEqual([]);
+    expect([...res.merged].sort()).toEqual(['ftp_bridges.json', 'ftp_tls_pins.json', 'sftp_known_hosts.json']);
+
+    const known = JSON.parse(await readFile(dataFile('sftp_known_hosts.json'), 'utf8')) as { hosts: Record<string, { fingerprint: string }> };
+    expect(Object.fromEntries(Object.entries(known.hosts).map(([k, v]) => [k, v.fingerprint]))).toEqual({
+      '[a.example.test]:22': 'SHA256:home-a',
+      '[b.example.test]:22': 'SHA256:home-b',
+      '[c.example.test]:22': 'SHA256:data-c',
+      '[d.example.test]:22': 'SHA256:data-d',
+    });
+    const pins = JSON.parse(await readFile(dataFile('ftp_tls_pins.json'), 'utf8')) as { pins: Record<string, { fingerprint256: string }> };
+    expect(Object.fromEntries(Object.entries(pins.pins).map(([k, v]) => [k, v.fingerprint256]))).toEqual({ '[a.example.test]:21': 'AA', '[b.example.test]:21': 'B1' });
+    const bridges = JSON.parse(await readFile(dataFile('ftp_bridges.json'), 'utf8')) as { endpoints: Record<string, Array<{ path: string; pid: number }>> };
+    expect(Object.keys(bridges.endpoints)).toEqual([key]);
+    expect(Object.fromEntries(bridges.endpoints[key]!.map((e) => [path.posix.basename(e.path, '.php')[0], e.pid]))).toEqual({ x: 2, y: 1, z: 2 });
+    for (const n of ['sftp_known_hosts.json', 'ftp_tls_pins.json', 'ftp_bridges.json']) expect(await mode(dataFile(n))).toBe(0o600);
+    // What the transports read.
+    const ftpHost: FtpHost = { type: 'ftp', host: 'files.example.test', user: 'deploy', root: '/public_html', secretRef: 'keychain:navette.ftp/deploy@files.example.test:21', publicUrl: PUBLIC_URL };
+    expect(await pendingBridgeLeftovers(ftpHost, { dataDir })).toHaveLength(3);
+
+    // Once.
+    expect(await migrateTransportFilesFromHome(dataDir, { home })).toEqual({ copied: [], merged: [], errors: [] });
+  });
+
+  it('migration never merges a damaged pin file: reported, the data dir file untouched, tried again next time', async () => {
+    const { home, dataDir } = await dirs();
+    await writeFile(path.join(home, '.navette', 'sftp_known_hosts.json'), '{"from":"home"}\n');
+    await mkdir(dataDir, { recursive: true });
+    const good = JSON.stringify({ version: 1, hosts: { '[d.example.test]:22': { fingerprint: 'SHA256:data-d', addedAt: '2026-03-01T00:00:00.000Z' } } });
+    await writeFile(path.join(dataDir, 'sftp_known_hosts.json'), good);
+    const res = await migrateTransportFilesFromHome(dataDir, { home });
+    expect(res.errors).toEqual([expect.stringMatching(/^cannot merge .*sftp_known_hosts\.json into .*: the ~\/\.navette copy is not a valid pin file \(version: /)]);
+    expect(res.merged).toEqual([]);
+    expect(await readFile(path.join(dataDir, 'sftp_known_hosts.json'), 'utf8')).toBe(good);
+    await expect(stat(path.join(dataDir, HOME_MIGRATION_MARKER))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('migration off (migrateFromHome: false), and the list of files it covers', async () => {

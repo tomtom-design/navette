@@ -11,9 +11,9 @@
  * Data connections must resume the control connection's TLS session (bound to the certificate checked
  * above) or present that same certificate; otherwise FTP_TLS_DATA_MISMATCH, which is never pinnable.
  */
-import { z } from 'zod';
+import type { z } from 'zod';
 import { NavetteError } from '../../errors.js';
-import { pinId, readPinFile, writePinFile } from '../shared/pins.js';
+import { FtpTlsPinsSchema, pinId, readPinFile, writePinFile } from '../shared/pins.js';
 import { errMessage } from '../shared/tree.js';
 
 export type FtpSecurity = 'ftps-explicit' | 'ftps-implicit' | 'plain';
@@ -245,10 +245,7 @@ export function checkFtpDataChannel(
 // Pins file
 // ---------------------------------------------------------------------------
 
-const PinsSchema = z.object({
-  version: z.literal(1),
-  pins: z.record(z.string(), z.object({ fingerprint256: z.string(), addedAt: z.string() })),
-});
+const PinsSchema = FtpTlsPinsSchema;
 type Pins = z.infer<typeof PinsSchema>;
 
 function loadPins(file: string): Promise<Pins> {

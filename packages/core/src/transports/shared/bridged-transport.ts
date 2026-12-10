@@ -29,9 +29,12 @@
  * The bridge journal is keyed by `bridgeKey` (host + port + user + root, whatever the scheme: contract
  * ftp-real-host-followups), not by the display `label`, so a leftover recorded under one scheme (FTPS) is
  * still cleaned up on a later connection under another (plain FTP) at the same host, port, user and root.
- * Records under the old label keys are found too (`legacyKeys`, bridge-journal.ts). The sweep of those
- * leftovers at connect is best effort: when it times out, the connection is opened again and the sweep is
- * tried at the next connection (the records are kept).
+ * Records under the old label keys are found too (`legacyKeys`, bridge-journal.ts). The in-process guard of
+ * the bridges in use is keyed the same way, so another transport at the same endpoint under another label
+ * never sweeps one. The sweep of those leftovers at connect is best effort: when it times out (or the
+ * connection is lost), it stops at once, claims nothing about the entries it could not verify, the connection
+ * is opened again and the sweep is tried at the next connection (the records are kept). The reconnects of a
+ * cleanup (bridge removal, temp file removal, FTP put-back: cleanupRemote) never sweep.
  *
  * Subclasses (SftpTransport, FtpTransport) open the session (host key / TLS checks, login) and provide
  * the remote tree; error codes carry their protocol prefix (`SFTP_DISCONNECTED`, `FTP_INSECURE_HTTP`...).
@@ -205,7 +208,10 @@ const STATE_FILE_RE = /^\.nvb-[a-f0-9]{32}$/;
 /** tempNameFor(<bridge file name>). */
 const TEMP_FILE_RE = /^\.[a-z2-7]{32}_php\.navette-[0-9a-f]{8}\.tmp$/;
 
-/** Bridges uploaded by this process and not yet removed (`<endpoint label>|<remote path>`). */
+/**
+ * Bridges uploaded by this process and not yet removed (`<bridgeKey>|<remote path>`: keyed like the journal,
+ * so another transport at the same endpoint under another label never sweeps one in use).
+ */
 const liveInProcess = new Set<string>();
 
 function stripTrailingSlash(u: string): string {
@@ -384,6 +390,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     if (!dataDir) return;
     const res = await migrateTransportFilesFromHome(dataDir, { home: this.opts.home });
     for (const name of res.copied) ctx?.info(`Copied ~/.navette/${name} to ${dataDir}`);
+    for (const name of res.merged) ctx?.info(`Merged ~/.navette/${name} into ${dataDir}`);
     for (const e of res.errors) ctx?.warn(`Could not move Navette's transport files from ~/.navette to ${dataDir} (${e}): tried again next time`);
   }
 
@@ -395,10 +402,14 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     await this.remote(ctx, ctx.signal);
   }
 
-  /** The live session, (re)connecting when needed. `signal` may differ from ctx.signal (cleanup). */
-  protected async remote(ctx: JobContext | undefined, signal: AbortSignal): Promise<S> {
+  /**
+   * The live session, (re)connecting when needed. `signal` may differ from ctx.signal (cleanup).
+   * `opts.sweep: false`: a new connection skips the leftover sweep (cleanupRemote).
+   */
+  protected async remote(ctx: JobContext | undefined, signal: AbortSignal, opts: { sweep?: boolean } = {}): Promise<S> {
     if (this.closed) throw new NavetteError('TRANSPORT_CLOSED', `${this.protocol.name} transport already closed`);
     if (this.session?.alive) return this.session;
+    const sweep = opts.sweep !== false;
     this.connecting ??= (async () => {
       this.beforeConnect(ctx);
       await this.prepareDataDir(ctx);
@@ -410,9 +421,15 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       ctx?.info(`${first ? 'Connecting to' : 'Reconnecting to'} ${this.label}`);
       let session = await this.openChecked(password, ctx, signal);
       this.session = session;
-      if (!this.swept) {
+      if (!this.swept && sweep) {
         this.swept = true;
-        const outcome = await this.sweepWithinBudget(session, ctx, signal);
+        let outcome: string | undefined;
+        try {
+          outcome = await this.sweepWithinBudget(session, ctx, signal);
+        } catch (err) {
+          this.swept = false; // cancelled: tried again at the next connection
+          throw err;
+        }
         if (outcome !== undefined) {
           // Best effort, never fatal: the records are kept, and the next connection tries again.
           this.swept = false;
@@ -431,6 +448,19 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     } finally {
       this.connecting = undefined;
     }
+  }
+
+  /**
+   * The live session for a cleanup (bridge removal, temp file removal, FTP put-back), within `signal`: a new
+   * connection skips the leftover sweep, which would spend the cleanup's budget on another job's records.
+   */
+  protected cleanupRemote(signal: AbortSignal): Promise<S> {
+    return this.remote(undefined, signal, { sweep: false });
+  }
+
+  /** Close a session (a cleanup that ran out of budget or was cancelled): its stuck command fails. */
+  protected endSession(session: S | undefined): void {
+    this.kill(session);
   }
 
   /** Open a session (connect and login steps) and check the remote root (list step); closed on failure. */
@@ -472,8 +502,9 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
   }
 
   /**
-   * The leftover sweep at connect, within the `remove-bridge` budget (a timeout closes `session`): undefined
-   * when done, else what stopped it ('timed out', or the connection lost). A cancel is rethrown.
+   * The leftover sweep at connect, within the `remove-bridge` budget (a timeout closes `session` and stops
+   * the sweep): undefined when done, else what stopped it ('timed out', or the connection lost). A cancel is
+   * rethrown.
    */
   private async sweepWithinBudget(session: S, ctx: JobContext | undefined, signal: AbortSignal): Promise<string | undefined> {
     let expired = false;
@@ -482,7 +513,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
         signal,
         async (timer) => {
           timer.enter('remove-bridge', this.stepMs('remove-bridge'));
-          await timer.race(this.sweepLeftoverBridges(session, ctx));
+          await timer.race(this.sweepLeftoverBridges(session, ctx, timer.signal));
           expired = timer.signal.aborted;
         },
         () => this.kill(session),
@@ -491,7 +522,8 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       if (signal.aborted) throw err;
       return (err as { code?: unknown }).code === 'SYNC_STEP_TIMEOUT' ? 'timed out' : `failed (${errMessage(err)})`;
     }
-    if (expired && !signal.aborted) return 'timed out';
+    if (signal.aborted) throw abortError(signal);
+    if (expired) return 'timed out';
     return session.alive ? undefined : 'stopped: the connection was lost';
   }
 
@@ -712,6 +744,11 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     this.bridgeUrlOverride = next;
   }
 
+  /** The in-process guard's key of a bridge (liveInProcess): the journal's key, not the display label. */
+  private liveKey(remotePath: string): string {
+    return `${this.bridgeKey}|${remotePath}`;
+  }
+
   /** Short form of a bridge path for messages (the random name is not printed in full). */
   private redactedPath(b: { file: BridgeFile } | { path: string }): string {
     const name = 'file' in b ? b.file.name : path.posix.basename(b.path, '.php');
@@ -763,8 +800,12 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     }
   }
 
-  /** Delete the bridges an earlier run recorded for this environment but could not verify as deleted. Never throws. */
-  private async sweepLeftoverBridges(session: S, ctx: JobContext | undefined): Promise<void> {
+  /**
+   * Delete the bridges an earlier run recorded for this environment but could not verify as deleted. Never
+   * throws. Stops as soon as `signal` aborts (its step timed out or the job was cancelled) or the session is
+   * lost: the entries it could not verify stay recorded, and nothing is said about them here.
+   */
+  private async sweepLeftoverBridges(session: S, ctx: JobContext | undefined, signal: AbortSignal): Promise<void> {
     const journal = this.journal();
     let entries: BridgeJournalEntry[];
     try {
@@ -774,7 +815,9 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       return;
     }
     const now = Math.floor(Date.now() / 1000);
+    const stopped = (): boolean => signal.aborted || !session.alive;
     for (const e of entries) {
+      if (stopped()) return;
       const name = path.posix.basename(e.path);
       // Only ever delete what a bridge record can name: <root>/<32 chars>.php, its .nvb- state file and the
       // temp name it was uploaded under.
@@ -783,7 +826,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
         await journal.remove(this.bridgeKey, e.path).catch(() => undefined);
         continue;
       }
-      if (liveInProcess.has(`${this.label}|${e.path}`)) continue;
+      if (liveInProcess.has(this.liveKey(e.path))) continue;
       // Possibly in use by another Navette process (CLI and app at the same time) until it expires.
       if (e.pid !== process.pid && processAlive(e.pid) && e.expires + MAX_CLOCK_SKEW_SECONDS > now) continue;
       try {
@@ -791,13 +834,17 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
         await session.unlinkMaybe(remoteJoin(this.root, e.stateFile)).catch(() => undefined);
         // A refused delete of the temp leftover keeps the record (tried again at the next connection).
         const tempGone = e.tempFile === undefined || (await session.unlinkMaybe(remoteJoin(this.root, e.tempFile)).then(() => true, () => false));
-        if (tempGone && (await this.bridgeGone(session, e.path))) {
+        if (stopped()) return; // unverified: kept as it is
+        const gone = await this.bridgeGone(session, e.path);
+        if (stopped()) return;
+        if (tempGone && gone) {
           await journal.remove(this.bridgeKey, e.path);
           ctx?.warn(`Deleted a DB bridge left behind by an earlier run on ${this.label} (${this.redactedPath(e)})`);
         } else {
           ctx?.error(`A DB bridge left behind by an earlier run is still on ${this.label} (${this.redactedPath(e)}): delete it manually`);
         }
       } catch (err) {
+        if (stopped()) return;
         ctx?.warn(`Could not delete a DB bridge left behind by an earlier run on ${this.label} (${this.redactedPath(e)}): ${errMessage(err)}`);
       }
     }
@@ -836,7 +883,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     const client = new BridgeClient(this.publicUrl(), file, { skewSeconds: skew, ...(this.opts.fetch ? { fetch: this.opts.fetch } : {}) });
     const deployed: DeployedBridge = { file, remotePath, statePath: remoteJoin(this.root, stateFile), tempPath, client, deployedAt: Date.now() };
     this.live.set(remotePath, deployed);
-    liveInProcess.add(`${this.label}|${remotePath}`);
+    liveInProcess.add(this.liveKey(remotePath));
     try {
       // Recorded before the upload, temp name included: a crash or a dropped connection at any point leaves
       // a record of everything to delete at the next connection.
@@ -876,7 +923,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       if (deployed.tempPath !== undefined && this.uploadNeverStarted(err)) {
         // Nothing reached the server (FTP: no data connection, STOR never sent): nothing to remove or record.
         this.live.delete(remotePath);
-        liveInProcess.delete(`${this.label}|${remotePath}`);
+        liveInProcess.delete(this.liveKey(remotePath));
         await this.journal()
           .remove(this.bridgeKey, remotePath)
           .catch(() => undefined);
@@ -924,7 +971,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     } catch (err) {
       outcome = { removed: false, lastErr: err };
     }
-    liveInProcess.delete(`${this.label}|${b.remotePath}`);
+    liveInProcess.delete(this.liveKey(b.remotePath));
     if (outcome.removed) {
       this.live.delete(b.remotePath);
       await this.journal()
@@ -949,7 +996,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
     let lastErr: unknown;
     if (fresh) await this.session?.end().catch(() => undefined);
     // In the common case a final request already made the bridge delete itself (state included).
-    const present = await this.remote(undefined, signal)
+    const present = await this.cleanupRemote(signal)
       .then(async (s) => !(await this.bridgeGone(s, b.remotePath)))
       .catch(() => true);
     if (present) {
@@ -972,7 +1019,7 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
           await this.session.end().catch(() => undefined);
           this.session = undefined;
         }
-        const s = await this.remote(undefined, signal);
+        const s = await this.cleanupRemote(signal);
         let unlinkErr: unknown;
         await s.unlinkMaybe(b.remotePath).catch((err: unknown) => {
           unlinkErr = err;

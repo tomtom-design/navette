@@ -4,8 +4,20 @@
  * empty one, a damaged one is an error (a pin must never be silently dropped).
  */
 import { readFile } from 'node:fs/promises';
-import type { z } from 'zod';
+import { z } from 'zod';
 import { atomicWriteFile, isNotFound } from '../../util/fs.js';
+
+/** `sftp_known_hosts.json`: the pinned SFTP host key of each `[host]:port` (pinId). */
+export const SftpKnownHostsSchema = z.object({
+  version: z.literal(1),
+  hosts: z.record(z.string(), z.object({ fingerprint: z.string(), addedAt: z.string() })),
+});
+
+/** `ftp_tls_pins.json`: the pinned FTPS certificate fingerprint of each `[host]:port` (pinId). */
+export const FtpTlsPinsSchema = z.object({
+  version: z.literal(1),
+  pins: z.record(z.string(), z.object({ fingerprint256: z.string(), addedAt: z.string() })),
+});
 
 /** Key of a pin: `[host]:port`. */
 export function pinId(host: string, port: number): string {

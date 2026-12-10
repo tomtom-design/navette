@@ -23,7 +23,7 @@ export function registerTemplateCommands(program: Command, io: CliIO): void {
     .action(async (opts: { json?: boolean }, cmd: Command) => {
       const list = await templateStoreFrom(cmd, io).list();
       if (opts.json) {
-        io.out(JSON.stringify(list, null, 2));
+        io.out(JSON.stringify(list.map(redactedTemplate), null, 2));
         return;
       }
       if (list.length === 0) {
@@ -39,7 +39,7 @@ export function registerTemplateCommands(program: Command, io: CliIO): void {
     .action(async (id: string, _opts: unknown, cmd: Command) => {
       const t = await templateStoreFrom(cmd, io).get(id);
       if (!t) throw new Error(`no template "${id}" (see navette templates list)`);
-      io.out(JSON.stringify(t, null, 2));
+      io.out(JSON.stringify(redactedTemplate(t), null, 2));
     });
 
   templates
@@ -66,6 +66,11 @@ export function registerTemplateCommands(program: Command, io: CliIO): void {
 
 function repoLabel(t: SiteTemplate): string {
   return `${displayRepoUrl(t.repo.url)}${t.repo.branch ? ` (${t.repo.branch})` : ''}`;
+}
+
+/** `t` with `repo.url` masked (see `displayRepoUrl`): a template is only ever dumped as JSON this way. */
+function redactedTemplate(t: SiteTemplate): SiteTemplate {
+  return { ...t, repo: { ...t.repo, url: displayRepoUrl(t.repo.url) } };
 }
 
 async function readTemplateFile(file: string): Promise<Record<string, unknown>> {

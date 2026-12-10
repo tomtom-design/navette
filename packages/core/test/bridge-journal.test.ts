@@ -3,17 +3,20 @@
  * host + port + user + root, whatever the scheme (bridgeEndpointKey), so a leftover recorded under one
  * scheme (e.g. explicit FTPS) is found and cleaned up on a later connection under another (plain FTP) at
  * the same host, port, user and root. Entries recorded under the old scheme-specific label
- * (`ftpes://user@host[:port]/root`...) are migrated to the new key the first time the file is loaded.
+ * (`ftpes://user@host[:port]/root`...) are migrated to the new key by the journal's writers (the sweep's
+ * list, add, remove).
  *
  * pendingBridgeLeftovers reads that record (no connection) for a given host: the environment card's
- * "N leftover DB bridge(s)" note.
+ * "N leftover DB bridge(s)" note. It is read-only (T116 item 10): legacy keys are matched in memory, the
+ * file is never rewritten.
  */
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { bridgeEndpointKey, pendingBridgeLeftovers } from '../src/index.js';
 import type { FtpHost, SftpHost } from '../src/index.js';
+import { BridgeJournal, legacyBridgeKeys } from '../src/transports/shared/bridge-journal.js';
 
 let home: string;
 beforeEach(async () => {
@@ -108,7 +111,25 @@ describe('pendingBridgeLeftovers', () => {
     expect(res).toEqual([{ path: e.path, recordedAt: e.recordedAt }]);
   });
 
-  it('migrates the legacy key on disk (atomic rewrite, mode 0600), merging with any new-key entries', async () => {
+  it('is read-only (T116 item 10): a legacy key is matched in memory, the file is left exactly as it was', async () => {
+    const file = path.join(home, 'ftp_bridges.json');
+    const legacy = entry({ path: '/public_html/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.php' });
+    const fresh = entry({ path: '/public_html/cccccccccccccccccccccccccccccccc.php' });
+    const key = bridgeEndpointKey({ host: 'files.example.test', port: 21, user: 'deploy', root: '/public_html' });
+    const text = JSON.stringify({ version: 1, endpoints: { 'ftpes://deploy@files.example.test/public_html': [legacy], [key]: [fresh] } });
+    await writeFile(file, text, { mode: 0o644 });
+    const past = new Date('2026-01-01T00:00:00.000Z');
+    await utimes(file, past, past);
+    const res = await pendingBridgeLeftovers(ftpHost(), { bridgeJournalFile: file });
+    expect(res).toHaveLength(2);
+    expect(res).toEqual(expect.arrayContaining([{ path: legacy.path, recordedAt: legacy.recordedAt }, { path: fresh.path, recordedAt: fresh.recordedAt }]));
+    expect(await readFile(file, 'utf8')).toBe(text);
+    const st = await stat(file);
+    expect(st.mtimeMs).toBe(past.getTime());
+    expect(st.mode & 0o777).toBe(0o644);
+  });
+
+  it('the journal writers (the sweep\'s list) migrate the legacy key on disk (atomic rewrite, mode 0600), merging with any new-key entries', async () => {
     const file = path.join(home, 'ftp_bridges.json');
     const legacy = entry({ path: '/public_html/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.php' });
     const fresh = entry({ path: '/public_html/cccccccccccccccccccccccccccccccc.php' });
@@ -118,7 +139,7 @@ describe('pendingBridgeLeftovers', () => {
       JSON.stringify({ version: 1, endpoints: { 'ftpes://deploy@files.example.test/public_html': [legacy], [key]: [fresh] } }),
       { mode: 0o600 },
     );
-    await pendingBridgeLeftovers(ftpHost(), { bridgeJournalFile: file }); // triggers the migration on load
+    expect(await new BridgeJournal(file).list(key, legacyBridgeKeys(ftpHost()))).toHaveLength(2);
     const onDisk = JSON.parse(await readFile(file, 'utf8')) as { endpoints: Record<string, unknown[]> };
     expect(Object.keys(onDisk.endpoints)).toEqual([key]);
     expect(onDisk.endpoints[key]).toHaveLength(2);
@@ -145,13 +166,16 @@ describe('legacy keys with an @ in the user name, and IPv6 hosts (T108 review #4
     ['an IPv6 host, an @ in the user name and a port', 'ftpes://deploy@example.test@2001:db8::1:2121/public_html', ftpHost({ user: 'deploy@example.test', host: '2001:db8::1', port: 2121 })],
   ];
   for (const [what, legacyKey, host] of cases) {
-    it(`a record under an old key is found and rewritten to the new key: ${what}`, async () => {
+    it(`a record under an old key is found (read-only), and rewritten to the new key by the writers: ${what}`, async () => {
       const file = path.join(home, `${host.type}_bridges.json`);
       const e = entry();
-      await writeFile(file, JSON.stringify({ version: 1, endpoints: { [legacyKey]: [e], 'ftpes://other@elsewhere.test/public_html': [entry({ path: '/x' })] } }));
+      const text = JSON.stringify({ version: 1, endpoints: { [legacyKey]: [e], 'ftpes://other@elsewhere.test/public_html': [entry({ path: '/x' })] } });
+      await writeFile(file, text);
       expect(await pendingBridgeLeftovers(host, { bridgeJournalFile: file })).toEqual([{ path: e.path, recordedAt: e.recordedAt }]);
+      expect(await readFile(file, 'utf8')).toBe(text);
       const port = host.type === 'ftp' ? (host.port ?? 21) : (host.port ?? 22);
       const key = bridgeEndpointKey({ host: host.host, port, user: host.user, root: host.root });
+      expect(await new BridgeJournal(file).list(key, legacyBridgeKeys(host))).toEqual([e]);
       const onDisk = JSON.parse(await readFile(file, 'utf8')) as { endpoints: Record<string, unknown[]> };
       expect(onDisk.endpoints[key]).toHaveLength(1);
       expect(Object.keys(onDisk.endpoints)).not.toContain(legacyKey);

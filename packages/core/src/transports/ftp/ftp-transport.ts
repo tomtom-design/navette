@@ -192,7 +192,7 @@ export class FtpTransport extends BridgedTransport<FtpHost, FtpSession, FtpTrans
   protected remoteTree(session: () => FtpSession): RemoteTree {
     return new FtpTreeFs(session, this.root, this.label, {
       mtimes: this.mtimes(),
-      cleanupSession: () => this.remote(undefined, AbortSignal.timeout(60_000)),
+      cleanupSession: () => this.cleanupRemote(AbortSignal.timeout(60_000)),
       notes: this.notes,
     });
   }

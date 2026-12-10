@@ -10,11 +10,16 @@
  * Keyed by bridgeEndpointKey (host + port + user + root, whatever the scheme: contract
  * ftp-real-host-followups, "Leftover DB bridges"). Records written before that key existed carry the old
  * scheme-specific label (`ftpes://user@host[:port]/root`...) as their key: migrateLegacyKeys rewrites them
- * to the new key the first time the file is loaded (merged with anything already there, de-duplicated by
- * path), and the rewrite is persisted (best effort; the in-memory copy is migrated either way). The user
- * part runs to the last `@` (cPanel users are `name@domain`) and a bracketed IPv6 host parses too; the old
- * labels wrote IPv6 hosts without brackets (`sftp://u@::1:2222/root`), which no parser can split safely:
- * `list` also takes the exact old keys of its host (legacyBridgeKeys) and folds them into the new key.
+ * to the new key whenever the file is loaded (merged with anything already there, de-duplicated by path).
+ * The writers (`list`, the sweep's read, `add`, `remove`, `mergeFrom`) persist that rewrite (best effort;
+ * the in-memory copy is migrated either way); `peek` (pendingBridgeLeftovers, the environment card) never
+ * writes: it matches the legacy keys in memory only (T116). The user part runs to the last `@` (cPanel
+ * users are `name@domain`) and a bracketed IPv6 host parses too; the old labels wrote IPv6 hosts without
+ * brackets (`sftp://u@::1:2222/root`), which no parser can split safely: `list` and `peek` also take the
+ * exact old keys of their host (legacyBridgeKeys) and fold them into the new key.
+ *
+ * `mergeFrom` merges the records of another copy of the file (the `~/.navette` one, data-dir.ts): a union
+ * by endpoint and path, the newest `recordedAt` winning for a path recorded in both.
  */
 import { readFile } from 'node:fs/promises';
 import { z } from 'zod';
@@ -130,25 +135,47 @@ function migrateLegacyKeys(j: Journal): boolean {
   return changed;
 }
 
-async function load(file: string): Promise<Journal> {
+/** A journal from its text; undefined when damaged. */
+function parseJournal(text: string): Journal | undefined {
+  try {
+    return JournalSchema.parse(JSON.parse(text));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The file's records, legacy keys migrated in memory (`migrated`: whether there were any). Never writes: the
+ * writers persist the migration. A missing or damaged file is an empty record (a damaged record must not
+ * block database operations: it only lists leftovers).
+ */
+async function load(file: string): Promise<{ j: Journal; migrated: boolean }> {
   let text: string;
   try {
     text = await readFile(file, 'utf8');
   } catch {
-    return { version: 1, endpoints: {} };
+    return { j: { version: 1, endpoints: {} }, migrated: false };
   }
-  let j: Journal;
-  try {
-    j = JournalSchema.parse(JSON.parse(text));
-  } catch {
-    // A damaged record must not block database operations: start over (it only lists leftovers).
-    return { version: 1, endpoints: {} };
-  }
-  if (migrateLegacyKeys(j)) {
-    // Best effort: the in-memory copy is migrated either way, so a failed write is tried again next time.
-    await save(file, j).catch(() => undefined);
-  }
-  return j;
+  const j = parseJournal(text);
+  if (!j) return { j: { version: 1, endpoints: {} }, migrated: false };
+  return { j, migrated: migrateLegacyKeys(j) };
+}
+
+/** Folds the exact old keys of `endpoint` (legacyBridgeKeys) into it, in memory: whether any was there. */
+function foldLegacyKeys(j: Journal, endpoint: string, legacyKeys: readonly string[]): boolean {
+  const found = legacyKeys.filter((k) => k !== endpoint && Object.hasOwn(j.endpoints, k));
+  for (const k of found) mergeKey(j, k, endpoint);
+  return found.length > 0;
+}
+
+function entriesOf(j: Journal, endpoint: string): BridgeJournalEntry[] {
+  return Object.hasOwn(j.endpoints, endpoint) ? [...(j.endpoints[endpoint] ?? [])] : [];
+}
+
+/** `recordedAt` in ms; an unreadable one counts as the oldest. */
+function recordedMs(e: BridgeJournalEntry): number {
+  const t = Date.parse(e.recordedAt);
+  return Number.isFinite(t) ? t : -Infinity;
 }
 
 async function save(file: string, j: Journal): Promise<void> {
@@ -160,24 +187,31 @@ export class BridgeJournal {
   constructor(readonly file: string) {}
 
   /**
-   * The entries of `endpoint`. Entries still under one of `legacyKeys` (legacyBridgeKeys: the exact old keys
-   * of that endpoint) are first folded into it, and the file rewritten (best effort).
+   * The entries of `endpoint`, for the sweep that deletes them. Entries still under one of `legacyKeys`
+   * (legacyBridgeKeys: the exact old keys of that endpoint) are first folded into it, and any migration is
+   * persisted (best effort).
    */
   list(endpoint: string, legacyKeys: readonly string[] = []): Promise<BridgeJournalEntry[]> {
     return serialized(this.file, async () => {
-      const j = await load(this.file);
-      const found = legacyKeys.filter((k) => k !== endpoint && Object.hasOwn(j.endpoints, k));
-      if (found.length > 0) {
-        for (const k of found) mergeKey(j, k, endpoint);
-        await save(this.file, j).catch(() => undefined);
-      }
-      return Object.hasOwn(j.endpoints, endpoint) ? [...(j.endpoints[endpoint] ?? [])] : [];
+      const { j, migrated } = await load(this.file);
+      if (foldLegacyKeys(j, endpoint, legacyKeys) || migrated) await save(this.file, j).catch(() => undefined);
+      return entriesOf(j, endpoint);
     });
+  }
+
+  /**
+   * The entries of `endpoint`, read-only (pendingBridgeLeftovers): legacy keys, its own exact old ones
+   * included, are matched in memory only; the file is never written.
+   */
+  async peek(endpoint: string, legacyKeys: readonly string[] = []): Promise<BridgeJournalEntry[]> {
+    const { j } = await load(this.file);
+    foldLegacyKeys(j, endpoint, legacyKeys);
+    return entriesOf(j, endpoint);
   }
 
   add(endpoint: string, entry: BridgeJournalEntry): Promise<void> {
     return serialized(this.file, async () => {
-      const j = await load(this.file);
+      const { j } = await load(this.file);
       const list = (Object.hasOwn(j.endpoints, endpoint) ? j.endpoints[endpoint] : undefined) ?? [];
       j.endpoints[endpoint] = [...list.filter((e) => e.path !== entry.path), entry];
       await save(this.file, j);
@@ -186,11 +220,43 @@ export class BridgeJournal {
 
   remove(endpoint: string, remotePath: string): Promise<void> {
     return serialized(this.file, async () => {
-      const j = await load(this.file);
+      const { j, migrated } = await load(this.file);
       const list = Object.hasOwn(j.endpoints, endpoint) ? j.endpoints[endpoint] : undefined;
-      if (!list?.some((e) => e.path === remotePath)) return;
+      if (!list?.some((e) => e.path === remotePath)) {
+        if (migrated) await save(this.file, j).catch(() => undefined);
+        return;
+      }
       j.endpoints[endpoint] = list.filter((e) => e.path !== remotePath);
       await save(this.file, j);
+    });
+  }
+
+  /**
+   * Merges the records of another copy of this file (`text`: the `~/.navette` one, data-dir.ts) into this
+   * one: a union by endpoint and path, legacy keys migrated; for a path recorded in both, the newest
+   * `recordedAt` wins (a tie keeps this file's). Written atomically (0600) when anything changed; returns
+   * whether it did. A damaged `text` merges nothing (as a damaged record lists nothing).
+   */
+  mergeFrom(text: string): Promise<boolean> {
+    return serialized(this.file, async () => {
+      const incoming = parseJournal(text);
+      if (!incoming) return false;
+      migrateLegacyKeys(incoming);
+      const { j, migrated } = await load(this.file);
+      let changed = migrated;
+      for (const [endpoint, list] of Object.entries(incoming.endpoints)) {
+        const own = entriesOf(j, endpoint);
+        for (const e of list) {
+          const i = own.findIndex((x) => x.path === e.path);
+          if (i < 0) own.push(e);
+          else if (recordedMs(e) > recordedMs(own[i]!)) own[i] = e;
+          else continue;
+          changed = true;
+        }
+        if (own.length > 0) j.endpoints[endpoint] = own;
+      }
+      if (changed) await save(this.file, j);
+      return changed;
     });
   }
 }

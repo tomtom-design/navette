@@ -6,16 +6,23 @@
  * defaults were under `~/.navette/`.
  *
  * Migration: once per data dir, each of these files present under `~/.navette/` and missing from the data
- * dir is copied there (mode 0600). Nothing is ever overwritten, and the `~/.navette` originals stay as they
- * are. A marker file in the data dir records that it ran (a file deleted from the data dir later is not
- * copied again). Into the default data dir only when it is the user's own (NAVETTE_DATA_DIR unset, see
+ * dir is copied there (mode 0600). When the data dir already has one (the app kept its pins there before
+ * T108), the pins and bridge records are merged entry by entry (T116): a union, the newest entry winning
+ * (`addedAt` of a pin, `recordedAt` of a bridge record; a tie keeps the data dir's), written atomically
+ * (0600) when anything changed. A pin file either side cannot read is never merged (reported, tried again
+ * next time). `ftp_mtimes.json` is never written over. The `~/.navette` originals stay as they are. A marker
+ * file in the data dir records that it ran (a file deleted from the data dir later is not copied again).
+ * Into the default data dir only when it is the user's own (NAVETTE_DATA_DIR unset, see
  * homeMigrationTarget): a scratch data dir never receives the user's `~/.navette` files.
  */
 import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import type { z } from 'zod';
 import { defaultDataDir, NAVETTE_DATA_DIR_ENV } from '../../registry/paths.js';
 import { atomicWriteFile, isNotFound } from '../../util/fs.js';
+import { BridgeJournal } from './bridge-journal.js';
+import { FtpTlsPinsSchema, SftpKnownHostsSchema, writePinFile } from './pins.js';
 
 /** The transport files (pins, bridge records, FTP modification times). */
 export const TRANSPORT_DATA_FILES = ['ftp_tls_pins.json', 'ftp_bridges.json', 'ftp_mtimes.json', 'sftp_bridges.json', 'sftp_known_hosts.json'] as const;
@@ -62,29 +69,85 @@ export function homeMigrationTarget(opts: {
 export interface HomeMigrationResult {
   /** Files copied by this call (none when the migration had already run). */
   copied: TransportDataFileName[];
+  /** Files of the data dir that this call merged the `~/.navette` entries into (pins, bridge records). */
+  merged: TransportDataFileName[];
   /** Failures (the migration runs again next time). */
   errors: string[];
 }
+
+/** A pin record: `{ <pinId>: { ..., addedAt } }`. */
+type PinRecord = Record<string, { addedAt: string }>;
+
+/** `addedAt` in ms; an unreadable one counts as the oldest. */
+function addedMs(e: { addedAt: string }): number {
+  const t = Date.parse(e.addedAt);
+  return Number.isFinite(t) ? t : -Infinity;
+}
+
+/**
+ * Merges the pins of `data` (the `~/.navette` copy) into the pin file `dest`: a union, the newest `addedAt`
+ * winning for a pin in both (a tie keeps `dest`'s). Throws when either file is not a valid pin file (never
+ * merged: a pin must never be silently dropped). Returns whether `dest` changed (then written atomically,
+ * 0600).
+ */
+async function mergePinFile(dest: string, data: Buffer, schema: z.ZodType<object>, field: 'hosts' | 'pins'): Promise<boolean> {
+  const parse = (text: string, what: string): Record<string, unknown> => {
+    try {
+      return schema.parse(JSON.parse(text)) as Record<string, unknown>;
+    } catch (err) {
+      const issue = (err as { issues?: Array<{ path?: PropertyKey[]; message?: string }> }).issues?.[0];
+      const why = issue ? `${(issue.path ?? []).map(String).join('.') || 'top level'}: ${issue.message ?? 'invalid'}` : (err as Error).message;
+      throw new Error(`${what} is not a valid pin file (${why})`, { cause: err });
+    }
+  };
+  const incoming = parse(data.toString('utf8'), 'the ~/.navette copy');
+  let text: string;
+  try {
+    text = await readFile(dest, 'utf8');
+  } catch (err) {
+    if (!isNotFound(err)) throw err;
+    text = JSON.stringify({ version: 1, [field]: {} });
+  }
+  const own = parse(text, dest);
+  const merged: PinRecord = { ...(own[field] as PinRecord) };
+  let changed = false;
+  for (const [id, pin] of Object.entries(incoming[field] as PinRecord)) {
+    const mine = Object.hasOwn(merged, id) ? merged[id] : undefined;
+    if (mine && addedMs(pin) <= addedMs(mine)) continue;
+    merged[id] = pin;
+    changed = true;
+  }
+  if (changed) await writePinFile(dest, { ...own, [field]: merged });
+  return changed;
+}
+
+/** How a file the data dir already has takes the `~/.navette` entries (none: never written over). */
+const MERGES: Partial<Record<TransportDataFileName, (dest: string, data: Buffer) => Promise<boolean>>> = {
+  'sftp_known_hosts.json': (dest, data) => mergePinFile(dest, data, SftpKnownHostsSchema, 'hosts'),
+  'ftp_tls_pins.json': (dest, data) => mergePinFile(dest, data, FtpTlsPinsSchema, 'pins'),
+  'ftp_bridges.json': (dest, data) => new BridgeJournal(dest).mergeFrom(data.toString('utf8')),
+  'sftp_bridges.json': (dest, data) => new BridgeJournal(dest).mergeFrom(data.toString('utf8')),
+};
 
 /** One migration at a time per data dir within this process. */
 const running = new Map<string, Promise<HomeMigrationResult>>();
 
 /**
- * Copy, once, the transport files of `<home>/.navette/` that `dataDir` does not have (0600; never
- * overwrites; the originals are kept). Never throws: problems are returned in `errors`, and the marker is
- * then not written, so the next call tries again.
+ * Copy, once, the transport files of `<home>/.navette/` that `dataDir` does not have (0600; the originals are
+ * kept), and merge the pins and bridge records into the ones it has (see the header). Never throws: problems
+ * are returned in `errors`, and the marker is then not written, so the next call tries again.
  */
 export function migrateTransportFilesFromHome(dataDir: string, opts: { home?: string | undefined } = {}): Promise<HomeMigrationResult> {
   const key = path.resolve(dataDir);
   const pending = running.get(key);
-  if (pending) return pending.then(() => ({ copied: [], errors: [] }));
+  if (pending) return pending.then(() => ({ copied: [], merged: [], errors: [] }));
   const run = migrate(key, opts.home ?? homedir()).finally(() => running.delete(key));
   running.set(key, run);
   return run;
 }
 
 async function migrate(dataDir: string, home: string): Promise<HomeMigrationResult> {
-  const result: HomeMigrationResult = { copied: [], errors: [] };
+  const result: HomeMigrationResult = { copied: [], merged: [], errors: [] };
   const marker = path.join(dataDir, HOME_MIGRATION_MARKER);
   try {
     await readFile(marker);
@@ -111,13 +174,25 @@ async function migrate(dataDir: string, home: string): Promise<HomeMigrationResu
       await writeFile(dest, data, { mode: 0o600, flag: 'wx' }); // `wx`: never over an existing file
       await chmod(dest, 0o600);
       result.copied.push(name);
+      continue;
     } catch (err) {
-      if ((err as { code?: unknown }).code !== 'EEXIST') result.errors.push(`cannot copy ${name} to ${dataDir}: ${(err as Error).message}`);
+      if ((err as { code?: unknown }).code !== 'EEXIST') {
+        result.errors.push(`cannot copy ${name} to ${dataDir}: ${(err as Error).message}`);
+        continue;
+      }
+    }
+    // The data dir has its own: merged entry by entry, or (FTP modification times) kept as it is.
+    const merge = MERGES[name];
+    if (!merge) continue;
+    try {
+      if (await merge(dest, data)) result.merged.push(name);
+    } catch (err) {
+      result.errors.push(`cannot merge ${path.join(from, name)} into ${dest}: ${(err as Error).message}`);
     }
   }
   if (result.errors.length === 0) {
     try {
-      await atomicWriteFile(marker, JSON.stringify({ version: 1, from, migratedAt: new Date().toISOString(), copied: result.copied }, null, 2) + '\n', { mode: 0o600 });
+      await atomicWriteFile(marker, JSON.stringify({ version: 1, from, migratedAt: new Date().toISOString(), copied: result.copied, merged: result.merged }, null, 2) + '\n', { mode: 0o600 });
     } catch (err) {
       result.errors.push(`cannot write ${marker}: ${(err as Error).message}`);
     }
