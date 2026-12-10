@@ -513,6 +513,30 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
     expect(await processesUsing(controlDir)).toEqual([]);
   });
 
+  it('T111: a step that times out kills its ssh child; cleanup reuses the real master, which still answers; nothing is left behind', async () => {
+    const ctx = createTestContext();
+    // 1 ms: the import step times out on its first command (the private dir's mkdir), over the live master.
+    const t = new SshTransport(envSsh, { controlDir, tmpDir: path.join(dataDir, 'scratch'), stepTimeoutsMs: { 'db-import': 1 } });
+    const sql = path.join(dataDir, 't111.sql');
+    await writeFile(sql, '-- nothing to import\n');
+    try {
+      await t.probe(ctx);
+      const err = await t.dbImport(sql, ctx).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(err).toMatchObject({ code: 'SYNC_STEP_TIMEOUT', details: { step: 'db-import', endpoint: t.label } });
+      expect(ctx.lines).toContain(`[debug] The ssh connection to ${t.label} still answers: cleaning up over it`);
+      expect((await t.run('echo still-up', ctx)).stdout.trim()).toBe('still-up');
+    } finally {
+      await t.close();
+    }
+    expect(await processesUsing(controlDir)).toEqual([]);
+    expect(await readdir(controlDir)).toEqual([]);
+    expect((await remote('ls -A /home/testsite/.navette-tmp 2>/dev/null || true')).trim()).toBe('');
+    await rm(sql, { force: true });
+  });
+
   it('T89: the probe reports the DB server; a DB push translates only the collations the remote does not know', async () => {
     // ssh-wp's server (mariadb:11 in docker-compose.yml), read independently of the code under test.
     const raw = (await remoteWp('db query "SELECT VERSION()" --skip-column-names')).trim();

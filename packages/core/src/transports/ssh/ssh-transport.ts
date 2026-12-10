@@ -12,9 +12,26 @@
  * An apply of a previewed plan (`transferFiles` with `allowed`) makes exactly the planned changes: each
  * path re-checked on both sides first, writes through `rsync --files-from`, then deletions from the
  * explicit list (see planned.ts); rsync never compares or deletes on its own then.
+ *
+ * Every plan/sync step has its own named timeout (T111, step-timeout.ts; defaults SSH_STEP_TIMEOUTS_MS):
+ * connect, probe (and the verify probe), list (rsync dry run, the remote helper's checks), backup (the
+ * push backup download), transfer, remote-delete (the remote helper's deletions), db-export, db-import and
+ * cache-flush. The streaming ones count only time without progress: any byte rsync, ssh or the remote
+ * command writes on stdout/stderr (rsync runs with `--progress`: a moving transfer prints at least once a
+ * second; the paths helper answers each path as it goes), the dump bytes of a streamed export, the growing
+ * remote file of an export through a file. Two commands legitimately say nothing for long and get a fixed
+ * ceiling instead: the rsync dry run of a plan (silent while it compares unchanged files: a push itemizes
+ * only changes, a pull first builds the whole file list), SSH_DRY_RUN_CEILING_MS; and the remote
+ * `wp db import`, past the point of no return, at least SSH_IMPORT_MIN_CEILING_MS (sshImportBudgetMs). A
+ * dead link still fails within about a minute: ssh's own keepalive (ServerAliveInterval 15 s,
+ * ServerAliveCountMax 4, SSH_DEFAULT_OPTIONS) ends the connection. A timeout kills the ssh/rsync child (its
+ * process group) and fails with SYNC_STEP_TIMEOUT; one past the import's point of no return says the
+ * database may be partially imported (details.importStarted; the engine adds its backup). The master that
+ * child used may be stuck: cleanup (remote temp files) reuses it only once a round trip over it answers,
+ * else the master is stopped and cleanup opens a fresh connection.
  */
 import { randomBytes } from 'node:crypto';
-import { access, lstat, mkdir, rm, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
@@ -26,6 +43,8 @@ import { isPathInside, tildify } from '../../util/paths.js';
 import { dbServerFromVersion } from '../../util/sql-collations.js';
 import { createDumpSink, sanitizeDumpFile } from '../../util/sql-dump.js';
 import { compileFilters } from '../shared/filter.js';
+import { isStepTimeout, StepTimer, SYNC_STEP_TIMEOUTS_MS } from '../shared/step-timeout.js';
+import type { SyncStepName } from '../shared/step-timeout.js';
 import { localNameRules, nameFold } from '../shared/local-names.js';
 import type { LocalNameRules } from '../shared/local-names.js';
 import type {
@@ -115,6 +134,73 @@ export interface SshTransportOptions {
   home?: string;
   /** How the local disk compares names, for pulls (default: detected per volume, see local-names.ts). */
   localNameRules?: LocalNameRules;
+  /** Per-step timeouts in ms (default SSH_STEP_TIMEOUTS_MS; 0: none). */
+  stepTimeoutsMs?: Partial<Record<SyncStepName, number>>;
+  /**
+   * Fixed ceiling of the rsync dry run of a plan (a `list` step), in ms (default SSH_DRY_RUN_CEILING_MS;
+   * 0: none). Not an inactivity countdown: the dry run is silent while it compares unchanged files.
+   */
+  dryRunCeilingMs?: number;
+  /** Least ceiling of the remote `wp db import`, in ms (default SSH_IMPORT_MIN_CEILING_MS; see sshImportBudgetMs). */
+  importMinCeilingMs?: number;
+}
+
+/**
+ * Default step timeouts of SshTransport: SYNC_STEP_TIMEOUTS_MS, except `connect` (90 s: the first
+ * connection may wait for a 1Password approval; ssh's own ConnectTimeout of 20 s bounds the TCP connect).
+ */
+export const SSH_STEP_TIMEOUTS_MS: Readonly<Record<SyncStepName, number>> = { ...SYNC_STEP_TIMEOUTS_MS, connect: 90_000 };
+
+/**
+ * Fixed ceiling of the rsync dry run of a plan (and of the file list refreshed before an apply): 6 h. It
+ * prints nothing while it compares unchanged files (a push itemizes only changes; a pull, protocol 29,
+ * first builds the whole file list), so an inactivity countdown would cut a large site's plan; a dead link
+ * is ended by ssh's keepalive within about a minute, this only bounds a remote rsync that hangs for good.
+ */
+export const SSH_DRY_RUN_CEILING_MS = 6 * 3600_000;
+
+/**
+ * Slowest import rate assumed for the remote `wp db import` (it reports no progress): 256 KiB/s of SQL,
+ * far below what MySQL imports a WordPress dump at (several MB/s, even with heavy indexes).
+ */
+export const SSH_IMPORT_MIN_BYTES_PER_S = 256 * 1024;
+
+/**
+ * Least ceiling of the remote `wp db import`: 6 h, the limit before T111. The import is past the point of
+ * no return (it replaces tables as it goes) and may legitimately wait long (a lock behind a host backup, a
+ * throttled host): it is never cut on a guessed rate alone.
+ */
+export const SSH_IMPORT_MIN_CEILING_MS = 6 * 3600_000;
+
+/**
+ * Ceiling of the remote `wp db import` of a `bytes` dump: the most of the `db-import` step's budget,
+ * `minCeilingMs` (default SSH_IMPORT_MIN_CEILING_MS) and the time the dump needs at
+ * SSH_IMPORT_MIN_BYTES_PER_S (a 10 GiB dump: about 11 h). A step budget of 0 (or not finite): no timeout.
+ */
+export function sshImportBudgetMs(stepMs: number, bytes: number, minCeilingMs: number = SSH_IMPORT_MIN_CEILING_MS): number {
+  if (!(stepMs > 0) || !Number.isFinite(stepMs)) return stepMs;
+  return Math.max(stepMs, minCeilingMs, Math.ceil((bytes / SSH_IMPORT_MIN_BYTES_PER_S) * 1000));
+}
+
+/** Longest round trip that proves a master still works before cleanup reuses it (after a step timed out). */
+const MASTER_CHECK_MS = 15_000;
+/** How often an export into a remote file checks that the file grows (at most; less for short budgets). */
+const EXPORT_POLL_MS = 15_000;
+
+/** What a step gives the operation it runs (see SshTransport.inStep). */
+interface StepRun {
+  /** Aborts on the step's timeout (and on cancel, when cancellable): give it to exec. */
+  signal: AbortSignal;
+  /** Progress: restarts the countdown of a step that counts inactivity. */
+  touch: () => void;
+}
+
+/** How a step runs (SshTransport.inStep): `cancellable` (default true), another budget `ms`, `idle`. */
+interface StepOptions {
+  cancellable?: boolean;
+  ms?: number;
+  /** false: `ms` is a fixed ceiling that progress does not restart (StepTimer.enter). */
+  idle?: boolean;
 }
 
 const MARK_JSON = 'NAVETTE_JSON:';
@@ -238,7 +324,11 @@ export class SshTransport implements Transport {
   readonly endpoint: SshEndpoint;
   readonly label: string;
   private readonly opts: SshTransportOptions;
-  private readonly controlPath: string;
+  /** Control socket of the ssh master; a new one after a stuck master is retired (retireMaster). */
+  private controlPath: string;
+  private readonly controlDir: string;
+  /** A step timed out since the master last answered: cleanup checks it first (cleanupConnection). */
+  private suspect = false;
   /**
    * Last pull plan onto an insensitive local disk: local spelling -> remote spelling of the paths whose
    * names differ (case / Unicode form only). The apply sends the remote names, rsync writes them in place.
@@ -258,8 +348,66 @@ export class SshTransport implements Transport {
     this.label = endpointLabel(this.endpoint);
     this.opts = opts;
     this.identityMode = sshIdentityMode(this.endpoint);
-    const dir = opts.controlDir ?? path.join(opts.home ?? homedir(), '.navette', 'cm');
-    this.controlPath = path.join(dir, randomBytes(5).toString('hex'));
+    this.controlDir = opts.controlDir ?? path.join(opts.home ?? homedir(), '.navette', 'cm');
+    this.controlPath = this.newControlPath();
+  }
+
+  private newControlPath(): string {
+    return path.join(this.controlDir, randomBytes(5).toString('hex'));
+  }
+
+  /** The timeout of a step, in ms (0: none). */
+  stepMs(step: SyncStepName): number {
+    return this.opts.stepTimeoutsMs?.[step] ?? SSH_STEP_TIMEOUTS_MS[step];
+  }
+
+  /**
+   * Run `work` as the named step (step-timeout.ts): its countdown starts now; `touch` restarts it (steps
+   * that count inactivity); a timeout aborts `signal` (exec kills the ssh/rsync process group) and fails
+   * with SYNC_STEP_TIMEOUT. Not `cancellable`: the job's cancel does not reach it. `ms`: another budget;
+   * `idle: false`: a fixed ceiling, whatever the step (StepTimer.enter).
+   */
+  private async inStep<T>(step: SyncStepName, ctx: JobContext | undefined, work: (s: StepRun) => Promise<T>, opts: StepOptions = {}): Promise<T> {
+    const timer = new StepTimer(this.label, opts.cancellable === false ? undefined : ctx?.signal);
+    timer.enter(step, opts.ms ?? this.stepMs(step), opts.idle !== undefined ? { idle: opts.idle } : {});
+    try {
+      return await timer.race(work({ signal: timer.signal, touch: () => timer.touch() }));
+    } catch (err) {
+      if (isStepTimeout(err)) this.suspect = true;
+      throw err;
+    } finally {
+      timer.dispose();
+    }
+  }
+
+  /** A remote command as the named step: no timeout of its own (the step's), its output is progress. */
+  private stepRun(
+    step: SyncStepName,
+    command: string,
+    ctx: JobContext | undefined,
+    opts: Partial<ExecOptions> & StepOptions = {},
+  ): Promise<ExecResult> {
+    const { cancellable, ms, idle, ...rest } = opts;
+    return this.inStep(
+      step,
+      ctx,
+      (s) =>
+        this.run(command, ctx, {
+          ...rest,
+          timeoutMs: undefined,
+          signal: s.signal,
+          onData: (n, stream) => {
+            s.touch();
+            rest.onData?.(n, stream);
+          },
+        }),
+      { ...(cancellable !== undefined ? { cancellable } : {}), ...(ms !== undefined ? { ms } : {}), ...(idle !== undefined ? { idle } : {}) },
+    );
+  }
+
+  /** rsync as the named step: its output (itemized lines, `--progress`, errors) is progress. */
+  private rsyncStep(step: SyncStepName, args: string[], ctx: JobContext, opts: Partial<ExecOptions> = {}, stepOpts: StepOptions = {}): Promise<ExecResult> {
+    return this.inStep(step, ctx, (s) => this.rsyncExec(args, ctx, { ...opts, signal: s.signal, onData: () => s.touch() }), stepOpts);
   }
 
   /**
@@ -279,9 +427,9 @@ export class SshTransport implements Transport {
   }
 
   /** ssh argv (options only) shared by direct ssh calls and rsync's -e. */
-  sshArgs(): string[] {
+  sshArgs(controlPath: string = this.controlPath): string[] {
     return buildSshArgs(this.endpoint, {
-      controlPath: this.controlPath,
+      controlPath,
       ...(this.opts.controlPersist !== undefined ? { controlPersist: this.opts.controlPersist } : {}),
       ...(this.opts.home !== undefined ? { home: this.opts.home } : {}),
     });
@@ -320,7 +468,8 @@ export class SshTransport implements Transport {
     };
     if (ctx) {
       execOpts.log ??= ctx;
-      if (cancellable) execOpts.signal = ctx.signal;
+      // A step's signal (inStep) already follows the job's cancel when the step is cancellable.
+      if (cancellable) execOpts.signal ??= ctx.signal;
     }
     return exec(this.sshPath(), [...this.sshArgs(), '-T', sshDestination(this.endpoint), command], execOpts);
   }
@@ -340,10 +489,15 @@ export class SshTransport implements Transport {
       ctx.info(`SSH identity: Navette's key ${tildify(identity.publicKeyPath, home)} (ssh -F ${tildify(identity.configPath, home)})`);
     }
     try {
-      // 90 s: the first connection may wait for a 1Password approval. `echo` is a shell builtin, so it
-      // also works on restricted shells (WP Engine gateway).
-      await this.run('echo navette-ok', ctx, { timeoutMs: 90_000, stdoutLevel: 'debug', logCommand: false });
+      // The `connect` step (90 s by default: the first connection may wait for a 1Password approval).
+      // `echo` is a shell builtin, so it also works on restricted shells (WP Engine gateway).
+      await this.stepRun('connect', 'echo navette-ok', ctx, { stdoutLevel: 'debug', logCommand: false });
     } catch (err) {
+      if (isStepTimeout(err)) {
+        // The master may be half-way up (authenticated, or still waiting for an approval): it goes too.
+        await this.retireMaster();
+        throw err;
+      }
       if (err instanceof ExecError && err.code === 'EXEC_NONZERO') {
         const stderr = err.result?.stderr.trim() ?? '';
         const hint =
@@ -361,13 +515,13 @@ export class SshTransport implements Transport {
     this.connected = true;
   }
 
-  async probe(ctx: JobContext, opts: { refresh?: boolean } = {}): Promise<RemoteSiteInfo> {
+  async probe(ctx: JobContext, opts: { refresh?: boolean; step?: 'probe' | 'verify' } = {}): Promise<RemoteSiteInfo> {
     if (this.info && !opts.refresh) return this.info;
     await this.connect(ctx);
     const ep = this.endpoint;
     let res: ExecResult;
     try {
-      res = await this.run(probeCommand(ep), ctx, { input: PROBE_PHP_FILE, logCommand: false, stdoutLevel: 'debug' });
+      res = await this.stepRun(opts.step ?? 'probe', probeCommand(ep), ctx, { input: PROBE_PHP_FILE, logCommand: false, stdoutLevel: 'debug' });
     } catch (err) {
       const stderr = err instanceof ExecError ? (err.result?.stderr ?? '') : '';
       if (/does not seem to be a WordPress installation|wp-config\.php/i.test(stderr)) {
@@ -429,10 +583,10 @@ export class SshTransport implements Transport {
     return `${home}/.navette-tmp`;
   }
 
-  private async ensureRemoteDir(dir: string, ctx: JobContext): Promise<void> {
+  private async ensureRemoteDir(dir: string, ctx: JobContext, step: SyncStepName): Promise<void> {
     // WP Engine's _wpeprivate already exists and is protected (and not ours to chmod).
     const mode = this.endpoint.hostType === 'wpengine' ? [] : ['-m', '700'];
-    await this.run(remoteCommand(['mkdir', '-p', ...mode, dir]), ctx);
+    await this.stepRun(step, remoteCommand(['mkdir', '-p', ...mode, dir]), ctx);
   }
 
   private async rsyncExec(args: string[], ctx: JobContext, opts: Partial<ExecOptions> = {}): Promise<ExecResult> {
@@ -479,15 +633,23 @@ export class SshTransport implements Transport {
       itemizeUnchanged: pullFold !== undefined,
     });
     try {
-      await this.rsyncExec(args, ctx, {
-        capture: false,
-        onLine: (line, stream) => {
-          if (stream !== 'stdout') return;
-          const { change, entry } = parseItemizeLine(line);
-          if (change) changes.push(change);
-          if (pullFold && entry) entries.push(entry);
+      // The `list` step with a fixed ceiling (SSH_DRY_RUN_CEILING_MS), not an inactivity countdown: the dry
+      // run prints nothing while it compares unchanged files. A dead link is ended by ssh's keepalive.
+      await this.rsyncStep(
+        'list',
+        args,
+        ctx,
+        {
+          capture: false,
+          onLine: (line, stream) => {
+            if (stream !== 'stdout') return;
+            const { change, entry } = parseItemizeLine(line);
+            if (change) changes.push(change);
+            if (pullFold && entry) entries.push(entry);
+          },
         },
-      });
+        { ms: this.opts.dryRunCeilingMs ?? SSH_DRY_RUN_CEILING_MS, idle: false },
+      );
     } catch (err) {
       throw this.rsyncError(err, 'File comparison (dry run) failed');
     }
@@ -511,7 +673,7 @@ export class SshTransport implements Transport {
    */
   private async assertPushNames(spec: FileTransferSpec, changes: readonly FileChange[], fold: (p: string) => string, ctx: JobContext): Promise<void> {
     const listing = new Map<string, string[]>();
-    await this.remoteHelper('list', planFolders(changes), ctx, (dir, a) => {
+    await this.remoteHelper('list', planFolders(changes), ctx, 'list', (dir, a) => {
       if (a.n) listing.set(dir, a.n);
     });
     assertPushNameRules(changes, listingManifest(listing, compileFilters(spec.filters)), fold, this.label);
@@ -546,7 +708,7 @@ export class SshTransport implements Transport {
     ctx.progress(0, opts.totalBytes, { unit: 'bytes' });
     let res: ExecResult;
     try {
-      res = await this.rsyncExec(args, ctx, {
+      res = await this.rsyncStep('transfer', args, ctx, {
         capture: false,
         onLine: (line, stream) => {
           if (stream !== 'stdout') return;
@@ -611,7 +773,7 @@ export class SshTransport implements Transport {
     const all = [...writes, ...allowed.delete];
 
     // 1. Re-check every planned path, right before acting.
-    const remoteStates = await this.remoteStates(pull ? [...new Set([...writes.map(src), ...allowed.delete])] : all, ctx);
+    const remoteStates = await this.remoteStates(pull ? [...new Set([...writes.map(src), ...allowed.delete])] : all, ctx, 'list');
     const localStates = await localStatesOf(local, all, ctx.signal);
     const states: PlannedStates = pull
       ? { source: (p) => remoteStates.get(src(p)) ?? 'none', dest: (p) => localStates.get(p) ?? 'none' }
@@ -652,7 +814,7 @@ export class SshTransport implements Transport {
         }
       };
       if (pull) await local.delete(paths, ctx.signal, onOutcome);
-      else await this.remoteHelper('delete', paths, ctx, (p, a) => onOutcome(p, a.r));
+      else await this.remoteHelper('delete', paths, ctx, 'remote-delete', (p, a) => onOutcome(p, a.r));
       return left;
     };
 
@@ -754,7 +916,7 @@ export class SshTransport implements Transport {
    */
   private async vanishedStillOnSource(spec: FileTransferSpec, paths: readonly string[], ctx: JobContext): Promise<string | undefined> {
     if (spec.direction === 'pull') {
-      const states = await this.remoteStates(paths, ctx);
+      const states = await this.remoteStates(paths, ctx, 'list');
       return paths.find((p) => {
         const s = states.get(p);
         return s !== undefined && s !== 'none' && s !== 'unsafe';
@@ -804,7 +966,7 @@ export class SshTransport implements Transport {
     });
     let res: ExecResult;
     try {
-      res = await this.rsyncExec(args, ctx, {
+      res = await this.rsyncStep('transfer', args, ctx, {
         capture: false,
         okExitCodes: [0, 23, 24],
         onLine: (line, stream) => {
@@ -842,10 +1004,10 @@ export class SshTransport implements Transport {
     return out;
   }
 
-  /** PathState of each remote path (the paths helper's `stat`, in batches), by path. */
-  private async remoteStates(paths: readonly string[], ctx: JobContext): Promise<Map<string, PathState>> {
+  /** PathState of each remote path (the paths helper's `stat`, in batches, each call as `step`), by path. */
+  private async remoteStates(paths: readonly string[], ctx: JobContext, step: SyncStepName): Promise<Map<string, PathState>> {
     const out = new Map<string, PathState>();
-    await this.remoteHelper('stat', paths, ctx, (p, a) => out.set(p, a.r as PathState));
+    await this.remoteHelper('stat', paths, ctx, step, (p, a) => out.set(p, a.r as PathState));
     return out;
   }
 
@@ -853,15 +1015,23 @@ export class SshTransport implements Transport {
    * Run the remote paths helper over `paths` in batches (REMOTE_PATHS_BATCH per call). `onAnswer` gets
    * each answer as soon as its line arrives, so what a helper did before it died or a later batch failed is
    * never lost; that failure is REMOTE_HELPER_FAILED listing the paths in an unknown state (runPathBatches).
+   * Each call is one `step` (`remote-delete`, `list`, `backup`: each answer is progress); a step timeout
+   * fails with SYNC_STEP_TIMEOUT carrying the same report (done / unknown / notTried).
    */
-  private async remoteHelper(op: RemotePathsOp, paths: readonly string[], ctx: JobContext, onAnswer: (p: string, a: RemotePathAnswer) => void): Promise<void> {
+  private async remoteHelper(
+    op: RemotePathsOp,
+    paths: readonly string[],
+    ctx: JobContext,
+    step: SyncStepName,
+    onAnswer: (p: string, a: RemotePathAnswer) => void,
+  ): Promise<void> {
     await runPathBatches<RemotePathAnswer>({
       paths,
       size: REMOTE_PATHS_BATCH,
       what: `Could not ${op === 'stat' ? 'check' : op} files on ${this.label}`,
       signal: ctx.signal,
       onAnswer,
-      run: (chunk, answer) => this.remoteHelperCall(op, chunk, ctx, answer),
+      run: (chunk, answer) => this.remoteHelperCall(op, chunk, ctx, step, answer),
     });
   }
 
@@ -870,15 +1040,20 @@ export class SshTransport implements Transport {
    * expected root: the helper does nothing unless realpath(getcwd()) is that root), answers read line by
    * line. Resolves once every path has an answer; else throws (the answers already given stay given).
    */
-  private async remoteHelperCall(op: RemotePathsOp, chunk: readonly string[], ctx: JobContext, answer: (j: number, a: RemotePathAnswer) => void): Promise<void> {
+  private async remoteHelperCall(
+    op: RemotePathsOp,
+    chunk: readonly string[],
+    ctx: JobContext,
+    step: SyncStepName,
+    answer: (j: number, a: RemotePathAnswer) => void,
+  ): Promise<void> {
     const reader = new RemotePathsReader(op, chunk.length);
     let failure: unknown;
     try {
-      await this.wp(['eval-file', '-', '--skip-wordpress'], ctx, {
+      await this.stepRun(step, remoteWpCommand(this.endpoint, ['eval-file', '-', '--skip-wordpress']), ctx, {
         input: remotePathsPhp(op, this.endpoint.root, chunk),
         logCommand: false,
         log: stderrOnly(ctx),
-        timeoutMs: 600_000,
         onLine: (line, stream) => {
           if (stream !== 'stdout') return;
           const a = reader.push(line);
@@ -886,7 +1061,7 @@ export class SshTransport implements Transport {
         },
       });
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (ctx.signal.aborted || isStepTimeout(err)) throw err;
       failure = err;
     }
     const refusal = reader.refusal;
@@ -926,7 +1101,7 @@ export class SshTransport implements Transport {
     if (left.length > 0) {
       // Gone from the remote (missing), or copied once more: one missing entry can make an openrsync sender
       // skip others.
-      const states = await this.remoteStates(left, ctx);
+      const states = await this.remoteStates(left, ctx, 'backup');
       const retry = left.filter((p) => ['file', 'symlink', 'other'].includes(states.get(p) ?? 'none'));
       const again = new Set(retry);
       missing.push(...left.filter((p) => !again.has(p)));
@@ -944,12 +1119,14 @@ export class SshTransport implements Transport {
     return { warnings: [], missing };
   }
 
+  /** The `backup` step: `--progress` makes a moving download print (its lines are progress, never logged). */
   private async downloadList(files: readonly string[], destDir: string, ctx: JobContext): Promise<void> {
     const list = path.join(await this.scratchDir(), `files-from-${randomBytes(4).toString('hex')}`);
     await writeFile(list, filesFromList(files), { mode: 0o600 });
     try {
-      await this.rsyncExec(
-        ['-lptz', '--from0', `--files-from=${list}`, '-e', this.remoteShell(), this.remoteSpec(this.endpoint.root + '/'), destDir.replace(/\/+$/, '') + '/'],
+      await this.rsyncStep(
+        'backup',
+        ['-lptz', '--progress', '--from0', `--files-from=${list}`, '-e', this.remoteShell(), this.remoteSpec(this.endpoint.root + '/'), destDir.replace(/\/+$/, '') + '/'],
         ctx,
         { okExitCodes: [0, 23, 24] },
       );
@@ -962,10 +1139,9 @@ export class SshTransport implements Transport {
 
   async dbTables(ctx: JobContext): Promise<DbTableInfo[]> {
     // --all-tables: exactly what a full `wp db export` contains (plugin and unprefixed tables too).
-    const res = await this.wp(['db', 'size', '--tables', '--all-tables', '--size_format=b', '--format=json'], ctx, {
-      stdoutLevel: 'debug',
-      logCommand: false,
-    });
+    await this.connect(ctx);
+    const command = remoteWpCommand(this.endpoint, ['db', 'size', '--tables', '--all-tables', '--size_format=b', '--format=json']);
+    const res = await this.stepRun('probe', command, ctx, { stdoutLevel: 'debug', logCommand: false });
     return parseDbSizeJson(res.stdout);
   }
 
@@ -980,21 +1156,22 @@ export class SshTransport implements Transport {
         await this.streamExport(remoteCommand([...remoteWpWords(this.endpoint, args), '|', 'gzip', '-c']), destFile, ctx);
         return;
       } catch (err) {
-        if (ctx.signal.aborted || strategy === 'stream') throw err;
+        // A stalled export is no restricted shell: no second (as long) attempt through a file.
+        if (ctx.signal.aborted || strategy === 'stream' || isStepTimeout(err)) throw err;
         ctx.warn(`Streaming export failed (${err instanceof Error ? err.message.split('\n')[0] : String(err)}); retrying through a temporary file`);
       }
     }
     await this.fileExport(destFile, ctx, opts);
   }
 
+  /** The `db-export` step: every byte of the dump (or of stderr) is progress. */
   private async streamExport(command: string, destFile: string, ctx: JobContext): Promise<void> {
     await mkdir(path.dirname(destFile), { recursive: true, mode: 0o700 });
     const sink = createDumpSink(destFile, { inputGzip: true, outputGzip: true });
     try {
-      await Promise.all([
-        this.run(command, ctx, { stdoutTo: sink.input, timeoutMs: 6 * 3600_000 }),
-        sink.done,
-      ]);
+      await this.inStep('db-export', ctx, (s) =>
+        Promise.all([this.run(command, ctx, { stdoutTo: sink.input, timeoutMs: undefined, signal: s.signal, onData: () => s.touch() }), sink.done]),
+      );
     } catch (err) {
       sink.input.destroy();
       await sink.done.catch(() => undefined);
@@ -1015,12 +1192,23 @@ export class SshTransport implements Transport {
     const scratch = await this.scratchDir();
     const localPlain = path.join(scratch, path.basename(remoteFile));
     try {
-      await this.ensureRemoteDir(dir, ctx);
+      await this.ensureRemoteDir(dir, ctx, 'db-export');
       // --replace (mysqldump): REPLACE INTO instead of INSERT, like the push export. While a pull's dump is
       // imported, the live local WordPress can re-create rows (transients) between CREATE TABLE and the data;
       // a plain INSERT would then abort the import with a duplicate key.
-      await this.wp(['db', 'export', remoteFile, '--replace', ...exportTableArgs(opts)], ctx, { timeoutMs: 6 * 3600_000 });
-      await this.rsyncExec(['-tz', '-e', this.remoteShell(), this.remoteSpec(remoteFile), localPlain], ctx, {
+      const exportCommand = remoteWpCommand(this.endpoint, ['db', 'export', remoteFile, '--replace', ...exportTableArgs(opts)]);
+      await this.inStep('db-export', ctx, async (s) => {
+        // The export writes nothing on the wire while it runs: its growing file is the progress.
+        const watching = new AbortController();
+        const watch = this.watchGrowth(remoteFile, s, watching.signal, ctx);
+        try {
+          return await this.run(exportCommand, ctx, { timeoutMs: undefined, signal: s.signal, onData: () => s.touch() });
+        } finally {
+          watching.abort();
+          await watch;
+        }
+      });
+      await this.rsyncStep('db-export', ['-tz', '--progress', '-e', this.remoteShell(), this.remoteSpec(remoteFile), localPlain], ctx, {
         okExitCodes: [0],
       });
       const { complete, bytes } = await sanitizeDumpFile(localPlain, destFile, { outputGzip: true });
@@ -1035,14 +1223,21 @@ export class SshTransport implements Transport {
     }
   }
 
+  /**
+   * The `db-import` step: the upload counts time without progress (`--progress`); the remote `wp db import`
+   * says nothing while it runs, so it gets a fixed ceiling of at least 6 h that grows with the dump
+   * (sshImportBudgetMs). A timeout there is past the point of no return: SYNC_STEP_TIMEOUT says the database
+   * may be partially imported (`details.importStarted`).
+   */
   async dbImport(srcFile: string, ctx: JobContext): Promise<void> {
     await this.connect(ctx);
     const dir = await this.privateDir(ctx);
     const remoteFile = `${dir}/navette-${timestamp()}-${randomBytes(3).toString('hex')}.sql`;
+    const bytes = (await stat(srcFile)).size;
     try {
-      await this.ensureRemoteDir(dir, ctx);
+      await this.ensureRemoteDir(dir, ctx, 'db-import');
       ctx.info(`Uploading database to ${remoteFile}`);
-      await this.rsyncExec(['-tz', '--progress', '-e', this.remoteShell(), srcFile, this.remoteSpec(remoteFile)], ctx, {
+      await this.rsyncStep('db-import', ['-tz', '--progress', '-e', this.remoteShell(), srcFile, this.remoteSpec(remoteFile)], ctx, {
         okExitCodes: [0],
         capture: false,
       });
@@ -1050,7 +1245,23 @@ export class SshTransport implements Transport {
       // Point of no return: an interrupted import would leave the remote DB half-written, so the import
       // itself is not cancellable (cancel takes effect once it finishes).
       ctx.info('Importing database on the remote (cannot be cancelled once started)');
-      await this.wp(['db', 'import', remoteFile], ctx, { cancellable: false, timeoutMs: 6 * 3600_000 });
+      try {
+        // A fixed ceiling of at least 6 h (sshImportBudgetMs): `wp db import` says nothing while it runs.
+        await this.stepRun('db-import', remoteWpCommand(this.endpoint, ['db', 'import', remoteFile]), ctx, {
+          cancellable: false,
+          ms: sshImportBudgetMs(this.stepMs('db-import'), bytes, this.opts.importMinCeilingMs),
+          idle: false,
+        });
+      } catch (err) {
+        if (!isStepTimeout(err)) throw err;
+        ctx.warn(`The import may still be running on ${this.label}: check the site before syncing again`);
+        // Past the point of no return: never a bare timeout (the engine adds the database backup).
+        throw new NavetteError(
+          'SYNC_STEP_TIMEOUT',
+          `${err.message}. The database on ${this.label} may be partially imported (the import may also still be running): check the site before syncing again`,
+          { cause: err, details: { ...err.details, importStarted: true } },
+        );
+      }
     } finally {
       await this.removeRemote(remoteFile, ctx);
     }
@@ -1058,14 +1269,15 @@ export class SshTransport implements Transport {
 
   async flushCaches(ctx: JobContext): Promise<string[]> {
     const warnings: string[] = [];
+    const flush = (args: string[]): Promise<ExecResult> => this.stepRun('cache-flush', remoteWpCommand(this.endpoint, args), ctx, { cancellable: false });
     try {
-      await this.wp(['cache', 'flush'], ctx, { cancellable: false });
+      await flush(['cache', 'flush']);
     } catch (err) {
       warnings.push(`Object cache flush failed: ${firstLine(err)}`);
     }
     if (this.endpoint.hostType === 'wpengine') {
       try {
-        await this.wp(['page-cache', 'flush'], ctx, { cancellable: false });
+        await flush(['page-cache', 'flush']);
       } catch (err) {
         warnings.push(`WP Engine page cache flush unavailable (wp page-cache flush): ${firstLine(err)}`);
       }
@@ -1074,13 +1286,100 @@ export class SshTransport implements Transport {
     return warnings;
   }
 
-  /** Remove a remote temp file; never throws, ignores cancellation. */
+  /**
+   * Remove a remote temp file; never throws, ignores cancellation. After a step timed out it runs over the
+   * master only once that answers, else over a fresh connection (cleanupConnection).
+   */
   async removeRemote(remoteFile: string, ctx: JobContext | undefined): Promise<void> {
     if (this.closed) return;
     try {
+      await this.cleanupConnection(ctx);
       await this.run(remoteCommand(['rm', '-f', remoteFile]), ctx, { cancellable: false, timeoutMs: CLEANUP_TIMEOUT_MS });
     } catch (err) {
       ctx?.warn(`Could not remove remote temp file ${remoteFile}: ${firstLine(err)}`);
+    }
+  }
+
+  /**
+   * Before a cleanup command, when a step timed out since the master last answered: reuse the master only
+   * if a round trip over it answers within MASTER_CHECK_MS (or the `connect` budget, if shorter); else stop
+   * it (retireMaster), and the cleanup command opens a fresh connection (ControlMaster=auto).
+   */
+  private async cleanupConnection(ctx: JobContext | undefined): Promise<void> {
+    if (!this.suspect) return;
+    const connectMs = this.stepMs('connect');
+    const ms = connectMs > 0 && Number.isFinite(connectMs) ? Math.min(connectMs, MASTER_CHECK_MS) : MASTER_CHECK_MS;
+    try {
+      await this.run('echo navette-ok', undefined, { cancellable: false, timeoutMs: ms, logCommand: false, capture: false });
+      this.suspect = false;
+      ctx?.debug(`The ssh connection to ${this.label} still answers: cleaning up over it`);
+    } catch {
+      ctx?.info(`The ssh connection to ${this.label} no longer answers: cleaning up over a fresh connection`);
+      await this.retireMaster();
+    }
+  }
+
+  /**
+   * Stop the current ssh master, if any (`ssh -O exit`, then its socket is removed), and move to a new
+   * control path: the next command opens a fresh connection.
+   */
+  private async retireMaster(): Promise<void> {
+    const old = this.controlPath;
+    const args = this.sshArgs(old);
+    this.controlPath = this.newControlPath();
+    this.suspect = false;
+    try {
+      await access(old);
+    } catch {
+      return; // no master there
+    }
+    await exec(this.sshPath(), [...args, '-O', 'exit', sshDestination(this.endpoint)], {
+      logCommand: false,
+      timeoutMs: 5_000,
+      okExitCodes: [0, 255],
+    }).catch(() => undefined);
+    await rm(old, { force: true }).catch(() => undefined);
+  }
+
+  /**
+   * While a remote command writes `remoteFile`: its size, polled over the master (`wc -c`, at most every
+   * EXPORT_POLL_MS), restarts the step's countdown whenever it grew. Failed polls (no file yet, no `wc`) are
+   * ignored: the step then counts as before. Resolves once `stop` aborts.
+   */
+  private async watchGrowth(remoteFile: string, s: StepRun, stop: AbortSignal, ctx: JobContext): Promise<void> {
+    const budget = this.stepMs('db-export');
+    const every = budget > 0 && Number.isFinite(budget) ? Math.max(50, Math.min(EXPORT_POLL_MS, Math.floor(budget / 4))) : EXPORT_POLL_MS;
+    const wait = (): Promise<void> =>
+      new Promise((resolve) => {
+        const done = (): void => {
+          clearTimeout(t);
+          stop.removeEventListener('abort', done);
+          resolve();
+        };
+        const t = setTimeout(done, every);
+        stop.addEventListener('abort', done, { once: true });
+      });
+    let last = -1;
+    for (;;) {
+      if (stop.aborted || s.signal.aborted) return;
+      await wait();
+      if (stop.aborted || s.signal.aborted) return;
+      try {
+        const res = await this.run(remoteCommand(['wc', '-c', remoteFile]), ctx, {
+          cancellable: false,
+          signal: AbortSignal.any([stop, s.signal]),
+          timeoutMs: Math.max(every * 2, 1_000),
+          logCommand: false,
+          log: { log: () => undefined },
+        });
+        const size = Number.parseInt(res.stdout.trim(), 10);
+        if (Number.isFinite(size) && size > last) {
+          if (last >= 0) s.touch();
+          last = size;
+        }
+      } catch {
+        // no file yet, or no `wc` on a restricted shell: not progress
+      }
     }
   }
 

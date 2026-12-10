@@ -6,6 +6,7 @@ import type { SiteRegistry } from '../registry/registry.js';
 import type { LocalTarget } from '../runtime/types.js';
 import type { FileChange, FileChangeCounts, FilterRule, Transport } from '../transports/types.js';
 import type { TransportOptions } from '../transports/index.js';
+import type { SyncStepName } from '../transports/shared/step-timeout.js';
 import type { Environment, Site, SyncDirection, SyncRequest } from '../types/index.js';
 import type { WpeApiClient } from '../wpengine/client.js';
 import type { SearchReplacePair } from './search-replace.js';
@@ -180,8 +181,16 @@ export interface SyncDeps {
   transport?: Transport;
   transportOptions?: TransportOptions;
   now?: () => Date;
-  /** HTTP status of a URL for the verify step (default: fetch, redirects not followed). */
-  httpStatus?: (url: string) => Promise<number>;
+  /**
+   * HTTP status of a URL for the verify step (default: fetch, redirects not followed). `opts.signal` aborts
+   * when the `verify` step times out.
+   */
+  httpStatus?: (url: string, opts?: { signal?: AbortSignal }) => Promise<number>;
+  /**
+   * Timeouts in ms of the steps the engine runs itself (`wpe-backup-point`, `cache-purge`, `verify`;
+   * default SYNC_STEP_TIMEOUTS_MS; 0: none). The transport's steps take theirs from `transportOptions`.
+   */
+  stepTimeoutsMs?: Partial<Record<SyncStepName, number>>;
   /** WP Engine API (backup point before / cache purge after a push to a WP Engine install). */
   wpeApi?: WpeApiClient;
   /**

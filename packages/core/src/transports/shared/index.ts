@@ -10,6 +10,6 @@ export type { BridgedTransportOptions } from './bridged-transport.js';
 export { HOME_MIGRATION_MARKER, migrateTransportFilesFromHome, TRANSPORT_DATA_FILES, transportDataFile } from './data-dir.js';
 export type { HomeMigrationResult, TransportDataFileName } from './data-dir.js';
 export { pendingBridgeLeftovers } from './bridge-leftovers.js';
-export { StepTimer, SYNC_STEP_TIMEOUTS_MS, syncStepTimeoutError } from './step-timeout.js';
+export { isStepTimeout, StepTimer, SYNC_STEP_TIMEOUTS_MS, syncStepTimeoutError } from './step-timeout.js';
 export type { SyncStepName, SyncStepTimeoutDetails } from './step-timeout.js';
 export type { ConnectionTestSecret } from './connection-test.js';

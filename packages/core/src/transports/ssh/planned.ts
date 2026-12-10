@@ -24,6 +24,7 @@ import path from 'node:path';
 import { NavetteError } from '../../errors.js';
 import type { FileAction, FileChange, FileKind, PlannedFileChanges, SkippedFileChange } from '../types.js';
 import { assertNoNameCollisions, nameCollisions } from '../shared/local-names.js';
+import { isStepTimeout } from '../shared/step-timeout.js';
 import type { FilterMatcher } from '../shared/filter.js';
 import type { Manifest } from '../shared/tree.js';
 
@@ -296,7 +297,8 @@ export class RemotePathsReader {
  * A batch that fails (or answers only part of its paths) stops there with REMOTE_HELPER_FAILED: the answers
  * already given (this batch's and the earlier ones') stay given; `details.unknown` = this batch's paths
  * without an answer (done or not: unknown), `details.notTried` = the later batches' paths, `details.done` =
- * how many paths were answered.
+ * how many paths were answered. A call that timed out stops the same way but stays SYNC_STEP_TIMEOUT (its
+ * message and details, plus this report); a cancel (`signal`) is rethrown as is.
  */
 export async function runPathBatches<A>(o: {
   paths: readonly string[];
@@ -320,6 +322,7 @@ export async function runPathBatches<A>(o: {
         o.onAnswer(chunk[j]!, a);
       });
     } catch (err) {
+      // A cancel: the job ends as cancelled.
       if (o.signal?.aborted) throw err;
       failure = err;
     }
@@ -334,6 +337,13 @@ export async function runPathBatches<A>(o: {
     if (done > 0 || !nothingDone) notes.push(`${done} path(s) done before it stopped`);
     if (unknown.length > 0) notes.push(`unknown state: ${unknown.slice(0, 10).join(', ')}${unknown.length > 10 ? `, ... (${unknown.length - 10} more)` : ''}`);
     if (notTried.length > 0) notes.push(`${notTried.length} path(s) not tried`);
+    if (isStepTimeout(failure)) {
+      // A call that timed out stays SYNC_STEP_TIMEOUT (its step), with the same report.
+      throw new NavetteError('SYNC_STEP_TIMEOUT', `${failure.message}${notes.length > 0 ? `. ${notes.join('; ')}` : ''}`, {
+        cause: failure,
+        details: { ...failure.details, done, unknown, notTried },
+      });
+    }
     throw new NavetteError('REMOTE_HELPER_FAILED', `${o.what}: ${reason}${notes.length > 0 ? `. ${notes.join('; ')}` : ''}`, {
       ...(failure !== undefined ? { cause: failure } : {}),
       details: { done, unknown, notTried },

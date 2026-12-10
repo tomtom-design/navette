@@ -39,6 +39,11 @@ export interface ExecOptions {
   /** Called for each (unredacted) output line. */
   onLine?: (line: string, stream: 'stdout' | 'stderr') => void;
   /**
+   * Called for each chunk of output, `stdoutTo` included (progress signal: bytes arrive before a line is
+   * complete, and a piped stdout gives no lines).
+   */
+  onData?: (bytes: number, stream: 'stdout' | 'stderr') => void;
+  /**
    * Spawn the child in its own process group (`detached`) and signal the whole group on
    * timeout/abort, so grandchildren die too (rsync spawns ssh). Default false.
    */
@@ -136,8 +141,17 @@ export function exec(cmd: string, args: readonly string[] = [], opts: ExecOption
     const stderrSplitter = makeSplitter('stderr', opts.stderrLevel ?? 'info');
 
     let stdoutDone: Promise<void> = Promise.resolve();
-    if (opts.stdoutTo) stdoutDone = finished(child.stdout!.pipe(opts.stdoutTo));
-    else child.stdout!.on('data', (c: Buffer) => stdoutSplitter.push(c));
+    const onData = opts.onData;
+    if (onData) {
+      // An extra 'data' listener next to pipe() sees every chunk too (and does not change the flow).
+      child.stdout!.on('data', (c: Buffer) => onData(c.length, 'stdout'));
+      child.stderr!.on('data', (c: Buffer) => onData(c.length, 'stderr'));
+    }
+    if (opts.stdoutTo) {
+      stdoutDone = finished(child.stdout!.pipe(opts.stdoutTo));
+      // Awaited on 'close'; it may fail before that (a killed child cuts a gzip stream short): not unhandled.
+      stdoutDone.catch(() => undefined);
+    } else child.stdout!.on('data', (c: Buffer) => stdoutSplitter.push(c));
     child.stderr!.on('data', (c: Buffer) => stderrSplitter.push(c));
 
     if (opts.input !== undefined && child.stdin) {

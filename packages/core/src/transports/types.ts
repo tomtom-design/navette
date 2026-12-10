@@ -147,8 +147,12 @@ export interface Transport {
   readonly label: string;
   /** Open the connection (one authentication for the whole session). Idempotent. */
   connect(ctx: JobContext): Promise<void>;
-  /** Reachability + "is it WordPress" + URLs/paths/prefix. Cached per instance unless `refresh`. */
-  probe(ctx: JobContext, opts?: { refresh?: boolean }): Promise<RemoteSiteInfo>;
+  /**
+   * Reachability + "is it WordPress" + URLs/paths/prefix. Cached per instance unless `refresh`. `step`: the
+   * step a timeout of the probe reports (SSH: `probe`, or `verify` for the check after a push; default
+   * `probe`); transports with their own steps (the DB bridge) ignore it.
+   */
+  probe(ctx: JobContext, opts?: { refresh?: boolean; step?: 'probe' | 'verify' }): Promise<RemoteSiteInfo>;
   /** What a transfer would change, without changing anything (dry run). */
   planFiles(spec: FileTransferSpec, ctx: JobContext): Promise<FileChangeSet>;
   /**

@@ -9,17 +9,24 @@
  * the API limits it the same way). A 429 on the object purge is a plain failure warning; a 429 on the
  * page purge gets the same "may be stale" warning and is still recorded as a purge so the next push
  * also waits.
+ *
+ * Both are named steps (T111, step-timeout.ts): `wpe-backup-point` is a fixed ceiling for the request and
+ * the whole wait (30 min by default: the API reports no progress, only `requested` then `in_progress`, and
+ * each poll has its own request timeout, so a dead API fails fast); `cache-purge` bounds each purge (180 s:
+ * a request, one honoured Retry-After of up to 120 s, the retry). A timeout is SYNC_STEP_TIMEOUT: it stops
+ * the push before anything is written (backup point), or is a warning like any purge failure.
  */
 import { NavetteError, serializeError } from '../errors.js';
 import type { JobContext } from '../jobs/job.js';
+import { isStepTimeout, StepTimer, SYNC_STEP_TIMEOUTS_MS, syncStepTimeoutError } from '../transports/shared/step-timeout.js';
 import type { Environment, Site, SyncDirection } from '../types/index.js';
 import { WpeApiError } from '../wpengine/client.js';
 import type { WpeApiClient, WpeCacheType } from '../wpengine/client.js';
 import { recordWpePagePurge, secondsSinceWpePagePurge } from '../wpengine/purge-store.js';
 import type { SyncBackup, SyncPlan, SyncWpeApiPlan } from './types.js';
 
-/** How long a push waits for WP Engine to finish its backup point. */
-export const WPE_BACKUP_POINT_TIMEOUT_MS = 30 * 60_000;
+/** How long a push waits for WP Engine to finish its backup point (the `wpe-backup-point` step's default). */
+export const WPE_BACKUP_POINT_TIMEOUT_MS = SYNC_STEP_TIMEOUTS_MS['wpe-backup-point'];
 export const WPE_PURGE_CACHE_TYPES: readonly WpeCacheType[] = ['object', 'page'];
 /** WP Engine allows one page-cache purge per install every 5 minutes. */
 export const WPE_PAGE_PURGE_WINDOW_SECONDS = 300;
@@ -58,22 +65,49 @@ export function wpeApiSteps(plan: Pick<SyncPlan, 'direction' | 'wpeApi'>, env: E
   return { client, install: env.host.install, backupPoint: live.backupPoint, purgeCache: live.purgeCache };
 }
 
-/** Create a WP Engine backup point and wait for it. Failure → SYNC_BACKUP_FAILED (the push must stop). */
-export async function createWpeBackupPoint(steps: WpeApiSteps, scope: string, site: Site, ctx: JobContext): Promise<SyncBackup> {
+/**
+ * Create a WP Engine backup point and wait for it, as the `wpe-backup-point` step (`opts.timeoutMs`, default
+ * WPE_BACKUP_POINT_TIMEOUT_MS; 0: none). Failure → SYNC_BACKUP_FAILED, timeout → SYNC_STEP_TIMEOUT: either
+ * way the push must stop.
+ */
+export async function createWpeBackupPoint(
+  steps: WpeApiSteps,
+  scope: string,
+  site: Site,
+  ctx: JobContext,
+  opts: { timeoutMs?: number } = {},
+): Promise<SyncBackup> {
   const description = `Navette: before a push of ${scope} from ${site.slug}`;
+  const ms = opts.timeoutMs ?? WPE_BACKUP_POINT_TIMEOUT_MS;
+  const timer = new StepTimer(steps.install, ctx.signal);
+  timer.enter('wpe-backup-point', ms);
   try {
-    ctx.info(`Requesting a WP Engine backup point of ${steps.install}`);
-    const { id } = await steps.client.createBackup(steps.install, description, { ctx });
-    await steps.client.waitForBackup(steps.install, id, { timeoutMs: WPE_BACKUP_POINT_TIMEOUT_MS, ctx });
+    const call = { ctx, signal: timer.signal };
+    const id = await timer.race(
+      (async () => {
+        ctx.info(`Requesting a WP Engine backup point of ${steps.install}`);
+        const { id } = await steps.client.createBackup(steps.install, description, call);
+        // The step is the ceiling; the client's own deadline is the same (never shorter, never none).
+        await steps.client.waitForBackup(steps.install, id, { ...call, timeoutMs: ms > 0 && Number.isFinite(ms) ? ms : Number.MAX_SAFE_INTEGER });
+        return id;
+      })(),
+    );
     ctx.info(`WP Engine backup point ${id} of ${steps.install} completed`);
     return { kind: 'wpe-backup-point', name: id, description: `WP Engine backup point of ${steps.install} before the push` };
   } catch (err) {
     if (ctx.signal.aborted) throw err;
+    const timedOut = isStepTimeout(err) ? err : err instanceof WpeApiError && err.code === 'WPE_BACKUP_TIMEOUT' ? syncStepTimeoutError('wpe-backup-point', ms, steps.install) : undefined;
+    if (timedOut) {
+      ctx.warn(`WP Engine backup point of ${steps.install} timed out: push aborted, nothing was written`);
+      throw timedOut;
+    }
     const e = serializeError(err);
     throw new NavetteError('SYNC_BACKUP_FAILED', `WP Engine backup point failed: ${e.message} (push aborted: nothing was written)`, {
       cause: err,
       ...(e.code || e.details ? { details: { ...(e.code ? { code: e.code } : {}), ...e.details } } : {}),
     });
+  } finally {
+    timer.dispose();
   }
 }
 
@@ -82,6 +116,8 @@ export interface PurgeWpeCachesOptions {
   dataDir: string;
   /** Clock (tests). */
   now?: () => Date;
+  /** Budget of each purge, the `cache-purge` step (default SYNC_STEP_TIMEOUTS_MS; 0: none). */
+  stepTimeoutMs?: number;
 }
 
 /** Purge object + page caches. Returns warnings (a purge failure never fails the push). */
@@ -98,8 +134,10 @@ export async function purgeWpeCaches(steps: WpeApiSteps, ctx: JobContext, opts: 
         continue;
       }
     }
+    const timer = new StepTimer(steps.install, ctx.signal);
+    timer.enter('cache-purge', opts.stepTimeoutMs ?? SYNC_STEP_TIMEOUTS_MS['cache-purge']);
     try {
-      await steps.client.purgeCache(steps.install, type, { ctx });
+      await timer.race(steps.client.purgeCache(steps.install, type, { ctx, signal: timer.signal }));
       ctx.info(`Purged the WP Engine ${type} cache of ${steps.install}`);
       if (type === 'page') await recordWpePagePurge(opts.dataDir, steps.install, nowMs);
     } catch (err) {
@@ -115,6 +153,8 @@ export async function purgeWpeCaches(steps: WpeApiSteps, ctx: JobContext, opts: 
       const msg = `WP Engine ${type} cache purge failed: ${err instanceof Error ? err.message : String(err)}`;
       ctx.warn(msg);
       warnings.push(msg);
+    } finally {
+      timer.dispose();
     }
   }
   return warnings;

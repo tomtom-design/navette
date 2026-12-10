@@ -6,8 +6,10 @@
  * - (9) push name rules: a plan touching remote names the local disk would merge refuses.
  */
 import { describe, expect, it } from 'vitest';
+import { NavetteError } from '../src/index.js';
 import type { PlannedFileChanges } from '../src/index.js';
 import { nameFold } from '../src/transports/shared/local-names.js';
+import { syncStepTimeoutError } from '../src/transports/shared/step-timeout.js';
 import type { Manifest } from '../src/transports/shared/tree.js';
 import { assertPushNameRules, planApply, RemotePathsReader, remotePathsPhp, runPathBatches } from '../src/transports/ssh/planned.js';
 import type { PathState, PlannedStates } from '../src/transports/ssh/planned.js';
@@ -169,6 +171,56 @@ describe('(8) remote file helper: NDJSON answers, root check, batches', () => {
     expect(answered).toEqual(['p0', 'p1', 'p2']);
     expect(err).toMatchObject({ code: 'REMOTE_HELPER_FAILED', details: { done: 3, unknown: ['p3'], notTried: ['p4'] } });
     expect((err as Error).message).toMatch(/the helper died/);
+  });
+
+  it('batches: a call that times out stays SYNC_STEP_TIMEOUT (its step) and keeps the report: done, unknown state, not tried (T111 review)', async () => {
+    const timeout = syncStepTimeoutError('remote-delete', 120_000, 'deploy@fake.test:/srv/site');
+    const answered: string[] = [];
+    const err = await runPathBatches<string>({
+      paths: ['p0', 'p1', 'p2', 'p3', 'p4'],
+      size: 2,
+      what: 'Could not delete files on deploy@fake.test',
+      signal: new AbortController().signal,
+      run: (chunk, answer) => {
+        if (chunk[0] === 'p2') {
+          answer(0, 'deleted');
+          return Promise.reject(timeout);
+        }
+        chunk.forEach((_, j) => answer(j, 'deleted'));
+        return Promise.resolve();
+      },
+      onAnswer: (p) => answered.push(p),
+    }).then(
+      () => {
+        throw new Error('expected a failure');
+      },
+      (e: unknown) => e as Error,
+    );
+    expect(answered).toEqual(['p0', 'p1', 'p2']);
+    expect(err).toMatchObject({
+      code: 'SYNC_STEP_TIMEOUT',
+      details: { step: 'remote-delete', seconds: 120, endpoint: 'deploy@fake.test:/srv/site', done: 3, unknown: ['p3'], notTried: ['p4'] },
+    });
+    expect(err.message).toBe(`${timeout.message}. 3 path(s) done before it stopped; unknown state: p3; 1 path(s) not tried`);
+    expect(err.cause).toBe(timeout);
+  });
+
+  it('batches: a cancel is rethrown as is (no report: the job ends as cancelled)', async () => {
+    const ac = new AbortController();
+    const cancel = new NavetteError('CANCELLED', 'Cancelled');
+    const err = await runPathBatches<string>({
+      paths: ['p0', 'p1', 'p2'],
+      size: 2,
+      what: 'Could not delete files on deploy@fake.test',
+      signal: ac.signal,
+      run: (chunk, answer) => {
+        answer(0, 'deleted');
+        ac.abort(cancel);
+        return Promise.reject(cancel);
+      },
+      onAnswer: () => undefined,
+    }).catch((e: unknown) => e);
+    expect(err).toBe(cancel);
   });
 });
 

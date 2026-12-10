@@ -14,6 +14,8 @@ import { ftpEndpointLabel } from '../transports/ftp/ftp-transport.js';
 import { sftpEndpointLabel } from '../transports/sftp/sftp-transport.js';
 import { bridgeSiteCheck } from '../transports/shared/remote-checks.js';
 import type { BridgeSiteCheck } from '../transports/shared/remote-checks.js';
+import { StepTimer, SYNC_STEP_TIMEOUTS_MS } from '../transports/shared/step-timeout.js';
+import type { SyncStepName } from '../transports/shared/step-timeout.js';
 import type { DbTableInfo, FileChange, FileChangeSet, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
 import { environmentNeedsInstall, HttpUrlSchema, isEnvironmentProtected, SyncRequestSchema } from '../types/index.js';
 import type { Environment, SyncRequest } from '../types/index.js';
@@ -81,6 +83,11 @@ export class SyncSession {
 
   private now(): Date {
     return this.deps.now?.() ?? new Date();
+  }
+
+  /** The timeout of a step the engine runs itself, in ms (0: none). */
+  private stepMs(step: SyncStepName): number {
+    return this.deps.stepTimeoutsMs?.[step] ?? SYNC_STEP_TIMEOUTS_MS[step];
   }
 
   private getTransport(): Transport {
@@ -392,7 +399,8 @@ export class SyncSession {
 
       // 2b. WP Engine backup point (API): after Navette's own backup; a failure aborts before anything is written.
       if (wpe?.backupPoint) {
-        backups.push(await ctx.step('WP Engine backup point', () => createWpeBackupPoint(wpe, describeScope(plan), site, ctx)));
+        const timeoutMs = this.stepMs('wpe-backup-point');
+        backups.push(await ctx.step('WP Engine backup point', () => createWpeBackupPoint(wpe, describeScope(plan), site, ctx, { timeoutMs })));
       }
 
       // 3. Files -----------------------------------------------------------
@@ -468,7 +476,11 @@ export class SyncSession {
             if (!remoteInfo.db) ctx.info(`${env.name} did not report its database server: checking collations against ${DB_BASELINE_LABEL}`);
             const translated = await translatedDumpFor(upload, remoteInfo.db ?? DB_BASELINE, ctx);
             if (translated) await rm(upload, { force: true });
-            await transport.dbImport(translated ?? upload, ctx);
+            try {
+              await transport.dbImport(translated ?? upload, ctx);
+            } catch (err) {
+              throw withDbBackup(err, backups);
+            }
           }
           const included = dbPlan.tables.filter((t) => t.included).length;
           resultDb = { tables: included, searchReplacePairs: dbPlan.searchReplace.length, ...(dropped.length ? { droppedTables: dropped } : {}) };
@@ -482,7 +494,7 @@ export class SyncSession {
       }
       if (wpe?.purgeCache) {
         await ctx.step('Purge WP Engine cache', async () => {
-          warnings.push(...(await purgeWpeCaches(wpe, ctx, { dataDir, now: () => this.now() })));
+          warnings.push(...(await purgeWpeCaches(wpe, ctx, { dataDir, now: () => this.now(), stepTimeoutMs: this.stepMs('cache-purge') })));
         });
       }
 
@@ -614,7 +626,8 @@ export class SyncSession {
       checks.push(await this.httpCheck(localBefore.url, 'local site responds', true));
     } else {
       if (plan.db) {
-        const after = await transport.probe(ctx, { refresh: true });
+        // SSH: a probe that hangs here times out as the `verify` step.
+        const after = await transport.probe(ctx, { refresh: true, step: 'verify' });
         checks.push(
           { name: 'remote home', ok: after.home === remoteBefore.home, detail: `${after.home} (expected ${remoteBefore.home})` },
           { name: 'remote siteurl', ok: after.siteUrl === remoteBefore.siteUrl, detail: `${after.siteUrl} (expected ${remoteBefore.siteUrl})` },
@@ -625,9 +638,15 @@ export class SyncSession {
     return { ok: checks.every((c) => c.ok), checks };
   }
 
+  /**
+   * One HTTP check of the `verify` step: a GET that does not answer within the step's budget is a failed
+   * check whose detail is the SYNC_STEP_TIMEOUT message (like any other failed GET: never a failed sync).
+   */
   private async httpCheck(url: string, name: string, local: boolean): Promise<VerifyCheck> {
+    const timer = new StepTimer(url);
+    timer.enter('verify', this.stepMs('verify'));
     try {
-      const status = await (this.deps.httpStatus ?? defaultHttpStatus)(url + '/');
+      const status = await timer.race((this.deps.httpStatus ?? defaultHttpStatus)(url + '/', { signal: timer.signal }));
       return { name, ok: status >= 200 && status < 400, detail: `GET ${url}/ → HTTP ${status}` };
     } catch (err) {
       const msg = err instanceof Error ? (err.cause instanceof Error ? err.cause.message : err.message) : String(err);
@@ -636,6 +655,8 @@ export class SyncSession {
         return { name, ok: true, detail: `GET ${url}/ skipped (TLS: ${msg})` };
       }
       return { name, ok: false, detail: `GET ${url}/ failed: ${msg}` };
+    } finally {
+      timer.dispose();
     }
   }
 }
@@ -722,6 +743,20 @@ function shortReason(err: unknown): string {
   const first = (err instanceof Error ? err.message : String(err)).split('\n')[0]?.trim() ?? '';
   const masked = first.replace(/\/\/[^/\s@]+@/g, '//***@');
   return (masked.length > 200 ? `${masked.slice(0, 199)}…` : masked) || 'unknown error';
+}
+
+/**
+ * A push import that failed once the remote import had started (`details.importStarted`: SSH's timeout past
+ * the point of no return) may have left the destination database partially imported: the error then names
+ * the database backup taken before the push (same code, `details.backup`). Any other error as is.
+ */
+function withDbBackup(err: unknown, backups: readonly SyncBackup[]): unknown {
+  const backup = backups.find((b) => b.kind === 'remote-db')?.path;
+  if (!(err instanceof NavetteError) || err.details?.importStarted !== true || backup === undefined) return err;
+  return new NavetteError(err.code, `${err.message}. Its database from before the push is backed up in ${backup}`, {
+    cause: err,
+    details: { ...err.details, backup },
+  });
 }
 
 /** Same logging/steps, but a signal that never aborts: for rollbacks/cleanup after a cancel. */
@@ -953,9 +988,9 @@ export function toDbPlan(
   return plan;
 }
 
-/** HTTP status of a URL without following redirects (3xx counts as reachable). */
-export async function defaultHttpStatus(url: string): Promise<number> {
-  const res = await fetch(url, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+/** HTTP status of a URL without following redirects (3xx counts as reachable); `opts.signal`, else 30 s. */
+export async function defaultHttpStatus(url: string, opts: { signal?: AbortSignal } = {}): Promise<number> {
+  const res = await fetch(url, { method: 'GET', redirect: 'manual', signal: opts.signal ?? AbortSignal.timeout(30_000) });
   await res.body?.cancel().catch(() => undefined);
   return res.status;
 }

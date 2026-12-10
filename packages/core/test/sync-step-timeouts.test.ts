@@ -220,7 +220,15 @@ describe('SYNC_STEP_TIMEOUT (T108 criterion 3)', () => {
       'remove-bridge': 'while removing the DB bridge from',
       transfer: 'without progress while transferring files with',
       'db-export': 'without progress while exporting the database from',
-      'db-import': 'while importing the database into',
+      'db-import': 'without progress while importing the database into',
+      // T111 additions (SSH / WP Engine)
+      probe: 'while reading the WordPress settings of',
+      backup: 'without progress while backing up files from',
+      'wpe-backup-point': 'while waiting for the WP Engine backup point of',
+      'remote-delete': 'without progress while deleting files on',
+      'cache-flush': 'while flushing the caches of',
+      'cache-purge': 'while purging the WP Engine cache of',
+      verify: 'while verifying',
     };
     for (const step of Object.keys(SYNC_STEP_TIMEOUTS_MS) as SyncStepName[]) {
       const err = syncStepTimeoutError(step, SYNC_STEP_TIMEOUTS_MS[step], 'ftpes://u@ftp.example.test/public_html');
