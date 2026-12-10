@@ -102,6 +102,10 @@ export const SCREENSHOT_SCENES = [
   // Nothing to push (T93): a files-only push of Themes to a staging whose theme GitHub deploys finds nothing to
   // send; the preview says so (what was compared, the theme left out) and Push stays disabled.
   'push-nothing-to-do',
+  // Environment sheet (T100): Edit Environment closed (Escape) after switching the host type, unsaved: it asks
+  // "Discard changes?" (Keep Editing the default); a test whose root isn't WordPress offers the folder that is.
+  'env-discard-prompt',
+  'env-ftp-suggested-roots',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

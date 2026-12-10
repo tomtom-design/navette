@@ -1,5 +1,6 @@
 import { CircleAlert, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
+import type { ReactNode } from 'react';
 import { certName, ftpProblem, PLAIN_FTP_WARNING, shortDate, tlsReasonText } from '../../../shared/ftp';
 import type { FtpCertificateDetails, FtpTestView } from '../../../shared/ftp';
 import type { SftpProblem, SftpSecretMode } from '../../../shared/sftp';
@@ -147,8 +148,11 @@ export function CertificateTrust({
   );
 }
 
-/** What Test Connection found: the TLS state (encrypted and trusted how, or plain), the login, the WordPress root. */
-export function FtpTestResult({ outcome }: { outcome: FtpTestOutcome }) {
+/**
+ * What Test Connection found: the TLS state (encrypted and trusted how, or plain), the login, the WordPress
+ * root. `onUseRoot`: "Use This Folder" on a suggested root; `footer`: below a good result (the form's "Not saved yet").
+ */
+export function FtpTestResult({ outcome, onUseRoot, footer }: { outcome: FtpTestOutcome; onUseRoot?: (path: string) => void; footer?: ReactNode }) {
   if (outcome.kind === 'idle' || outcome.kind === 'certificate') return null;
   if (outcome.kind === 'testing') return <TestingLine source={outcome.source} typed={outcome.typed} data-ftp-test="testing" />;
   if (outcome.kind === 'error') return <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} data-ftp-test="error" />;
@@ -183,8 +187,9 @@ export function FtpTestResult({ outcome }: { outcome: FtpTestOutcome }) {
           {tls.validTo && <span className="mt-0.5 block text-[11.5px] text-fg-2">Expires {shortDate(tls.validTo)}</span>}
         </Line>
       )}
-      <RootLine root={r.root} />
+      <RootLine root={r.root} onUseRoot={onUseRoot} />
       {r.demo && <DemoNote />}
+      {footer}
     </div>
   );
 }

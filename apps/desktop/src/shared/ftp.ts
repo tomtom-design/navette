@@ -76,7 +76,11 @@ export interface FtpTestView {
     subject?: string;
     validTo?: string;
   };
-  root: { path: string; exists: boolean; looksLikeWordPress: boolean; found: string[] };
+  /**
+   * `suggestedRoots` (core, T99): when the root exists but isn't WordPress, the usual docroots below it
+   * that look like WordPress, as absolute paths ("Use This Folder").
+   */
+  root: { path: string; exists: boolean; looksLikeWordPress: boolean; found: string[]; suggestedRoots?: string[] };
   demo?: boolean;
 }
 
@@ -249,6 +253,17 @@ export function ftpProblem(code: string | undefined, source?: SftpSecretMode): S
       return {
         title: 'The server’s certificate changed',
         fix: 'It isn’t the certificate you trusted before. That happens when a certificate is renewed, but it can also mean someone is intercepting the connection: check with your host before trusting the new certificate.',
+      };
+    case 'FTP_TLS_SESSION_REUSE':
+      return {
+        title: 'The server refused the encrypted transfer connection',
+        fix: 'It requires each file transfer to reuse the login connection’s encryption session, and Navette couldn’t. Ask your host whether that requirement can be relaxed for your account, or use SFTP.',
+      };
+    case 'FTP_TLS_DATA_MISMATCH':
+      // Never offered for trusting (no "Trust This Certificate…"): the login connection's certificate is the trusted one.
+      return {
+        title: 'The transfer connection presented a different certificate',
+        fix: 'The server’s transfer connection presented another certificate than the login connection. That can mean someone is intercepting the connection, so Navette stopped and never trusts it automatically. Try from another network, then ask your host.',
       };
     case 'FTP_TLS_PINS_INVALID':
       return {

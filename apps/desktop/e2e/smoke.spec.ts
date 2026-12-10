@@ -378,7 +378,10 @@ test('SFTP environment: added with a Keychain password, connection tested, a cha
     });
   }
 
-  await sheet.getByRole('button', { name: 'Add Environment' }).click();
+  // A good test of a form not saved yet says so, with its button at hand (T100).
+  const unsaved = ok.locator('[data-env-unsaved]');
+  await expect(unsaved).toContainText('Not saved yet');
+  await unsaved.getByRole('button', { name: 'Add Environment' }).click();
   await expect(sheet).toBeHidden();
   await expect(main(page).getByText('files.ateliernord.example')).toBeVisible();
 
@@ -396,6 +399,8 @@ test('FTP environment: FTPS by default, connection tested, an untrusted certific
   await openSite(page);
   await main(page).getByRole('button', { name: 'Add Environment' }).first().click();
   const sheet = page.getByRole('dialog', { name: 'Add environment' });
+  // Scoped to the sheet's own primary button: a test result's "Not saved yet" also offers "Add Environment".
+  const footer = sheet.locator('[data-sheet-footer]');
   await expect(sheet.getByRole('radio', { name: 'Development' })).toBeChecked();
   await sheet.getByRole('radio', { name: 'FTP', exact: true }).click();
   await expect(sheet.getByRole('radio', { name: 'FTPS (TLS)' })).toBeChecked();
@@ -442,13 +447,13 @@ test('FTP environment: FTPS by default, connection tested, an untrusted certific
   await sheet.getByRole('radio', { name: 'Plain FTP — not encrypted' }).click();
   const optIn = sheet.getByRole('checkbox', { name: /Allow plain FTP for this environment/ });
   await expect(sheet.locator('[data-ftp-plain="opt-in"]')).toContainText('The password and every file travel unencrypted');
-  await expect(sheet.getByRole('button', { name: 'Add Environment' })).toBeDisabled();
+  await expect(footer.getByRole('button', { name: 'Add Environment' })).toBeDisabled();
   await optIn.click();
-  await expect(sheet.getByRole('button', { name: 'Add Environment' })).toBeEnabled();
+  await expect(footer.getByRole('button', { name: 'Add Environment' })).toBeEnabled();
   await sheet.getByRole('switch').last().click(); // Protection
   await expect(sheet.locator('[data-ftp-plain="blocked"]')).toBeVisible();
   await expect(sheet.getByRole('radio', { name: 'Plain FTP — not encrypted' })).toBeDisabled();
-  await expect(sheet.getByRole('button', { name: 'Add Environment' })).toBeDisabled();
+  await expect(footer.getByRole('button', { name: 'Add Environment' })).toBeDisabled();
   // Main refuses it too, whatever the form says.
   const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
   const draft = { host: 'ftp.ateliernord.example', user: 'ateliernord', root: '/public_html', publicUrl: 'https://dev.ateliernord.example', security: 'plain', allowInsecureFtp: true, protected: true, secret: { kind: 'keychain' } };
@@ -456,7 +461,7 @@ test('FTP environment: FTPS by default, connection tested, an untrusted certific
   await sheet.getByRole('switch').last().click();
   await sheet.getByRole('radio', { name: 'FTPS (TLS)' }).click();
 
-  await sheet.getByRole('button', { name: 'Add Environment' }).click();
+  await footer.getByRole('button', { name: 'Add Environment' }).click();
   await expect(sheet).toBeHidden();
   await expect(main(page).getByText('ftp.ateliernord.example')).toBeVisible();
   await expect(main(page).getByText('FTPS', { exact: true })).toBeVisible();
@@ -470,6 +475,129 @@ test('FTP environment: FTPS by default, connection tested, an untrusted certific
   await edit.getByRole('button', { name: 'Remove', exact: true }).click();
   await expect(edit).toBeHidden();
   await expect(main(page).getByText('ftp.ateliernord.example')).toHaveCount(0);
+});
+
+test('Edit Environment: trusting a certificate keeps the sheet and its edits; unsaved edits are never closed silently (demo, T100)', async ({ page, navette }) => {
+  await openSite(page);
+  const siteId = (await debugState<{ selectedSiteId?: string }>(page))?.selectedSiteId ?? '';
+  const storedHost = async () => {
+    const sites = await bridge<Array<{ id: string; environments: Array<{ host: { type: string; host?: string; port?: number; root?: string } }> }>>(page, 'sites.list', []);
+    return sites.find((s) => s.id === siteId)?.environments.find((e) => e.host.host === 'files.ateliernord.example')?.host;
+  };
+  const addButton = () => main(page).getByRole('button', { name: 'Add Environment' }).first();
+  const add = page.getByRole('dialog', { name: 'Add environment' });
+  const prompt = page.getByRole('alertdialog', { name: 'Discard changes?' });
+
+  // Nothing typed yet: Escape closes without asking.
+  await addButton().click();
+  await expect(add).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(add).toBeHidden();
+
+  // An SFTP environment on port 22, its root the account's home (how the edits of T100 started).
+  await addButton().click();
+  await add.getByRole('radio', { name: 'SFTP only' }).click();
+  await add.getByRole('textbox', { name: 'Host name' }).fill('files.ateliernord.example');
+  await add.getByRole('textbox', { name: 'Port' }).fill('22');
+  await add.getByRole('textbox', { name: 'User' }).fill('ateliernord');
+  await add.getByRole('textbox', { name: 'WordPress root' }).fill('/');
+  await add.getByRole('textbox', { name: 'Public URL' }).fill('https://dev.ateliernord.example');
+  await add.getByRole('radio', { name: 'Keychain' }).click();
+  await add.getByLabel('Password', { exact: true }).fill('demo-only-password');
+  await add.getByRole('button', { name: 'Add Environment' }).click();
+  await expect(add).toBeHidden();
+  expect(await storedHost()).toMatchObject({ type: 'sftp', port: 22, root: '/' });
+
+  const edit = page.getByRole('dialog', { name: 'Edit environment' });
+  await main(page).getByRole('button', { name: 'Edit environment' }).last().click();
+  // FTP: the port at SFTP's default follows the new type's (a custom one would stay).
+  await edit.getByRole('radio', { name: 'FTP', exact: true }).click();
+  await expect(edit.getByRole('textbox', { name: 'Port' })).toHaveValue('21');
+  await edit.getByLabel('Password', { exact: true }).fill('demo-only-password');
+
+  // A self-signed certificate, trusted: the sheet stays open with every edit, and tests again.
+  await navette.app.evaluate(() => {
+    process.env.NAVETTE_DEMO_FTP = 'self-signed';
+  });
+  const ok = edit.locator('[data-ftp-test="ok"]');
+  try {
+    await edit.getByRole('button', { name: 'Test Connection' }).click();
+    const card = edit.locator('[data-ftp-cert="untrusted"]');
+    await card.getByRole('button', { name: 'Trust This Certificate…' }).click();
+    await card.getByRole('button', { name: 'Trust Certificate', exact: true }).click();
+    await expect(ok.locator('[data-ftp-fingerprint="pinned"]')).toBeVisible();
+  } finally {
+    await navette.app.evaluate(() => {
+      delete process.env.NAVETTE_DEMO_FTP;
+    });
+  }
+  await expect(edit).toBeVisible();
+  await expect(edit.getByRole('radio', { name: 'FTP', exact: true })).toBeChecked();
+  await expect(edit.getByRole('textbox', { name: 'Port' })).toHaveValue('21');
+  await expect(ok.locator('[data-env-unsaved]')).toContainText('Not saved yet');
+  await expect(ok.locator('[data-env-unsaved]').getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
+
+  // "/" isn't WordPress; the folder below it that is: Use This Folder sets the root and tests again.
+  const suggestion = ok.locator('[data-suggested-root="/public_html"]');
+  await expect(suggestion).toContainText('WordPress found in /public_html');
+  await suggestion.getByRole('button', { name: 'Use This Folder' }).click();
+  await expect(edit.getByRole('textbox', { name: 'WordPress root' })).toHaveValue('/public_html');
+  await expect(ok).toContainText('/public_html looks like WordPress');
+  await expect(ok.locator('[data-env-unsaved]')).toContainText('Not saved yet');
+
+  // Settings… (menu) doesn't replace a form with unsaved edits.
+  await navette.app.evaluate(({ Menu }) => {
+    type Item = { label: string; click: () => void; submenu?: { items: Item[] } | null };
+    const find = (items: Item[]): Item | undefined => items.map((i) => (i.label === 'Settings…' ? i : find(i.submenu?.items ?? []))).find(Boolean);
+    find((Menu.getApplicationMenu()?.items ?? []) as unknown as Item[])?.click();
+  });
+  await page.waitForTimeout(300);
+  await expect(page.getByRole('dialog', { name: 'Settings' })).toHaveCount(0);
+  await expect(edit).toBeVisible();
+
+  // Escape asks; Keep Editing is the default button (Return), and Escape on the question keeps editing too.
+  await page.keyboard.press('Escape');
+  await expect(prompt).toBeVisible();
+  await expect(prompt).toContainText('Your changes to Development aren’t saved.');
+  await expect(prompt.getByRole('button', { name: 'Keep Editing' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(prompt).toBeHidden();
+  await page.keyboard.press('Escape');
+  await expect(prompt).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(prompt).toBeHidden();
+  await expect(edit).toBeVisible();
+  await expect(edit.getByRole('textbox', { name: 'WordPress root' })).toHaveValue('/public_html');
+  await expect(edit.getByRole('radio', { name: 'FTP', exact: true })).toBeChecked();
+
+  // A transfer connection with another certificate: plain words, and nothing to trust.
+  await edit.getByRole('textbox', { name: 'Host name' }).fill('intercepted.ateliernord.example');
+  await edit.getByRole('button', { name: 'Test Connection' }).click();
+  const failed = edit.locator('[data-ftp-test="error"]');
+  await expect(failed).toContainText('The transfer connection presented a different certificate');
+  await expect(failed).toContainText('never trusts it automatically');
+  await expect(edit.getByRole('button', { name: /^Trust/ })).toHaveCount(0);
+  await edit.getByRole('textbox', { name: 'Host name' }).fill('files.ateliernord.example');
+
+  // The close button and a click outside ask too; Discard closes, and nothing was saved.
+  await edit.getByRole('button', { name: 'Close' }).click();
+  await expect(prompt).toBeVisible();
+  await prompt.getByRole('button', { name: 'Keep Editing' }).click();
+  await page.mouse.click(8, 400);
+  await expect(prompt).toBeVisible();
+  await prompt.getByRole('button', { name: 'Keep Editing' }).click();
+  await edit.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(prompt).toBeVisible();
+  await prompt.getByRole('button', { name: 'Discard' }).click();
+  await expect(edit).toBeHidden();
+  expect(await storedHost()).toMatchObject({ type: 'sftp', port: 22, root: '/' });
+
+  // Leave the shared app state as found (an untouched sheet closes without asking).
+  await main(page).getByRole('button', { name: 'Edit environment' }).last().click();
+  await edit.getByRole('button', { name: 'Remove Environment' }).click();
+  await edit.getByRole('button', { name: 'Remove', exact: true }).click();
+  await expect(edit).toBeHidden();
+  expect(await storedHost()).toBeUndefined();
 });
 
 test('new site: a blank WordPress is planned, created (demo) and shown in Navette', async ({ page }) => {

@@ -51,10 +51,15 @@ export const test = base.extend<{ page: Page }, { navette: Navette }>({
 
 export { expect };
 
-/** Close any open sheet (Escape) and the activity drawer, so each test starts from the plain window. */
+/**
+ * Close any open sheet (Escape; a form with unsaved edits asks "Discard changes?": Discard) and the activity
+ * drawer, so each test starts from the plain window.
+ */
 export async function resetUi(page: Page): Promise<void> {
-  for (let i = 0; i < 3 && (await page.getByRole('dialog').count()) > 0; i++) {
-    await page.keyboard.press('Escape');
+  for (let i = 0; i < 4 && (await page.getByRole('dialog').count()) > 0; i++) {
+    const discard = page.getByRole('alertdialog', { name: 'Discard changes?' });
+    if (await discard.isVisible()) await discard.getByRole('button', { name: 'Discard' }).click();
+    else await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
   }
   await expect(page.getByRole('dialog')).toHaveCount(0);

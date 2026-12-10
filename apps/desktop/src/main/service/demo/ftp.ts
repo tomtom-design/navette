@@ -7,6 +7,13 @@
  *  - a host containing "notls" with FTPS chosen: FTP_TLS_UNSUPPORTED (the server only speaks plain FTP);
  *  - a user containing "invalid", or the typed password "wrong-password": FTP_AUTH_FAILED;
  *  - a root containing "missing": the root does not exist; containing "empty": it exists but is not WordPress;
+ *    `/` (the FTP account's home): it exists, isn't WordPress, and WordPress is found in `/public_html`
+ *    (`root.suggestedRoots`, T99); a root containing "account": in `<root>/public_html` and `<root>/www`;
+ *  - after the login, the listing's data connection (FTPS only), when NAVETTE_DEMO_FTP says so or the host
+ *    names it: `session-reuse` / a host containing "noreuse": FTP_TLS_SESSION_REUSE (the server requires
+ *    TLS session reuse the connection could not give, details `{ reply }`); `data-mismatch` / a host
+ *    containing "intercepted": FTP_TLS_DATA_MISMATCH (the data connection presents another certificate
+ *    than the control one, details `{ host, port, controlFingerprint256, dataFingerprint256 }`; never pinnable);
  *  - certificates are valid through the system CAs (trust `ca`, pins not consulted) unless
  *    NAVETTE_DEMO_FTP (read on each connection) says otherwise, or the host contains "self-signed":
  *      `self-signed`: the server presents a self-signed certificate: FTP_TLS_UNTRUSTED until the user
@@ -67,9 +74,14 @@ export class DemoFtp implements FtpBackend {
       throw new NavetteError('FTP_AUTH_FAILED', `${endpoint(host)}: 530 Login incorrect`);
     }
     await sleep(300 * this.speed, opts.signal);
+    this.dataChannel(host.host, ftpPort(host), tls);
     const root = host.root.replace(/\/+$/, '') || '/';
     if (/missing/i.test(root)) return { tls, root: { path: root, exists: false, looksLikeWordPress: false, found: [] } };
     if (/empty/i.test(root)) return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: ['wp-content'] } };
+    if (root === '/') return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/public_html'] } };
+    if (/account/i.test(root)) {
+      return { tls, root: { path: root, exists: true, looksLikeWordPress: false, found: [], suggestedRoots: [`${root}/public_html`, `${root}/www`] } };
+    }
     return { tls, root: { path: root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] } };
   }
 
@@ -102,7 +114,8 @@ export class DemoFtp implements FtpBackend {
     if (h.security === 'plain' && (env.protected ?? env.name === 'production')) {
       throw new NavetteError('FTP_INSECURE', `${env.name} is protected: plain FTP is refused, use FTPS`);
     }
-    await this.connect(h.host, ftpPort(h), h.security ?? 'ftps-explicit');
+    const tls = await this.connect(h.host, ftpPort(h), h.security ?? 'ftps-explicit');
+    this.dataChannel(h.host, ftpPort(h), tls);
   }
 
   reset(): void {
@@ -157,6 +170,26 @@ export class DemoFtp implements FtpBackend {
     return { ...base, trust: 'pinned', fingerprint256: actual };
   }
 
+  /** The listing's data connection (FTPS): core's FTP_TLS_SESSION_REUSE and FTP_TLS_DATA_MISMATCH, when asked for. */
+  private dataChannel(host: string, port: number, tls: FtpConnectionTest['tls']): void {
+    if (tls.trust === 'none' || !tls.fingerprint256) return;
+    const id = `${host}:${port}`;
+    const mode = this.env[DEMO_FTP_ENV]?.trim();
+    if (mode === 'session-reuse' || /noreuse/i.test(host)) {
+      throw new NavetteError('FTP_TLS_SESSION_REUSE', `${id}: the server requires TLS session reuse on data connections, which this connection could not provide`, {
+        details: { reply: '425 Unable to build data connection: TLS session of data connection not resumed.' },
+      });
+    }
+    if (mode === 'data-mismatch' || /intercepted/i.test(host)) {
+      const data = fingerprint(id, 'data');
+      throw new NavetteError(
+        'FTP_TLS_DATA_MISMATCH',
+        `A data connection to ${id} presented another TLS certificate than the control connection (${data}): possible interception, transfer refused`,
+        { details: { host, port, controlFingerprint256: tls.fingerprint256, dataFingerprint256: data } },
+      );
+    }
+  }
+
   /** Like core's resolver: a missing 1Password field or Keychain item fails before connecting. */
   private resolveSecret(ref: string | undefined): void {
     if (!ref) throw new SecretError('SECRET_REF_INVALID', 'No password and no secret reference to test the connection with');
@@ -177,7 +210,7 @@ function endpoint(h: FtpTestHost): string {
 }
 
 /** A stable SHA-256 fingerprint per host and certificate (`AB:CD:…`, Node's fingerprint256 format). */
-function fingerprint(id: string, generation: number | 'ca'): string {
+function fingerprint(id: string, generation: number | 'ca' | 'data'): string {
   const hex = createHash('sha256').update(`navette-demo-ftps:${id}:${generation}`).digest('hex').toUpperCase();
   return hex.match(/../g)!.join(':');
 }

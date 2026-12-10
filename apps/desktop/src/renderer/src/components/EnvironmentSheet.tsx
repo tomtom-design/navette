@@ -2,6 +2,8 @@ import { ChevronDown, ChevronRight, GitBranch, Lock, Plus, Trash2 } from 'lucide
 import { useEffect, useMemo, useState } from 'react';
 import { candidatesFor, codeDeployOf, codeDeployProblem, codeLabel, draftOf, sameCodeDeploy } from '../../../shared/deploy';
 import type { CodeDeployCandidate, CodeDeployDetection, CodeDeployDraft } from '../../../shared/deploy';
+import { envFormDirty, portAfterSwitch } from '../../../shared/env-form';
+import type { EnvFormDraft } from '../../../shared/env-form';
 import { certificateDetailsOf, ftpDefaultPort, ftpHostOf, ftpHostProblem, ftpPort, ftpProblem } from '../../../shared/ftp';
 import type { FtpDraft, FtpSecurity } from '../../../shared/ftp';
 import { hostKeyDetailsOf, isInsecurePublicUrl, SFTP_DEFAULT_PORT, sftpHostProblem, sftpProblem, sftpSecretMode, sftpSecretProblem } from '../../../shared/sftp';
@@ -20,7 +22,7 @@ import type { FtpTestOutcome } from './FtpParts';
 import { HostKeyChanged, PasswordField, SftpTestResult } from './SftpParts';
 import type { SftpTestOutcome } from './SftpParts';
 import { Banner } from './SyncSheet';
-import { Button, Checkbox, CloseButton, Segmented, Sheet, SheetFooter, Switch, TextField } from './ui';
+import { Button, Checkbox, CloseButton, Segmented, Sheet, SheetAlert, SheetFooter, Switch, TextField } from './ui';
 import { WpeInstallFinder } from './WpeInstallFinder';
 
 type HostType = Host['type'];
@@ -142,6 +144,53 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const [code, setCode] = useState<CodeDeployDraft>(() => draftOf(existing?.codeDeploy));
   const [detection, setDetection] = useState<CodeDeployDetection>();
 
+  /** Every value the form edits; `initialDraft`: as the sheet opened. Closing a draft that differs asks first (T100). */
+  const formDraft: EnvFormDraft = {
+    name,
+    type,
+    install,
+    wpeSiteId: wpeRefs.wpeSiteId,
+    wpeAccountId: wpeRefs.wpeAccountId,
+    host,
+    port,
+    user,
+    root,
+    wpCli,
+    publicUrl,
+    allowInsecure,
+    security,
+    allowPlain,
+    secretMode,
+    opRef,
+    password,
+    identity,
+    url,
+    protected: prot,
+    codeOn,
+    code,
+  };
+  const [initialDraft] = useState(formDraft);
+  const dirty = envFormDirty(initialDraft, formDraft);
+  /** "Discard changes?" over the sheet (Escape, a click outside, Cancel or the close button on a dirty form). */
+  const [discardPrompt, setDiscardPrompt] = useState(false);
+  const requestClose = () => {
+    if (discardPrompt) setDiscardPrompt(false); // Escape or a click outside while it asks: Keep Editing
+    else if (dirty) setDiscardPrompt(true);
+    else close();
+  };
+  // Menu and tray commands that replace sheets leave a form with unsaved edits open.
+  useEffect(() => {
+    setState({ sheetUnsaved: dirty });
+    return () => setState({ sheetUnsaved: false });
+  }, [dirty]);
+
+  /** "Use This Folder" (a suggested WordPress root): test again once the root it set is on screen. */
+  const [retest, setRetest] = useState(0);
+  useEffect(() => {
+    if (retest > 0) void (type === 'ftp' ? testFtp() : testSftp());
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per "Use This Folder", after the stale-result reset above
+  }, [retest]);
+
   // Read-only scan of the site's git checkouts (main): offers a detected GitHub Action deploy.
   useEffect(() => {
     let live = true;
@@ -256,9 +305,30 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
 
   /** FTPS choice; a port left at the previous choice's default follows the new one (21 ↔ 990). */
   const changeSecurity = (next: FtpSecurity) => {
-    if (port && Number(port) === ftpDefaultPort(security)) setPort(String(ftpDefaultPort(next)));
+    setPort(portAfterSwitch(port, { type, security }, { type, security: next }));
     setSecurity(next);
   };
+
+  /** Host type; an empty port or one at the previous type's default follows the new type (a custom port stays). */
+  const changeType = (next: HostType) => {
+    setPort(portAfterSwitch(port, { type, security }, { type: next, security }));
+    setType(next);
+  };
+
+  const chooseRoot = (path: string) => {
+    setRoot(path);
+    setRetest((n) => n + 1);
+  };
+
+  /** After a good test of edits not saved yet: the result says so, with Save at hand. */
+  const unsavedNote = dirty ? (
+    <div className="mt-2 flex items-center justify-end gap-2.5 border-t border-sep pt-2" data-env-unsaved>
+      <span className="text-[12px] text-fg-2">Not saved yet</span>
+      <Button size="sm" variant="primary" disabled={problems.length > 0} loading={saving} onClick={() => void save()}>
+        {existing ? 'Save' : 'Add Environment'}
+      </Button>
+    </div>
+  ) : undefined;
 
   /** `secretRef` of the saved host: the 1Password reference, the password just saved to the Keychain, or the saved item. */
   const remoteSecretRef = async (): Promise<string> => {
@@ -361,13 +431,13 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   };
 
   return (
-    <Sheet onClose={close} width={560} label={existing ? 'Edit environment' : 'Add environment'}>
+    <Sheet onClose={requestClose} width={560} label={existing ? 'Edit environment' : 'Add environment'} className="relative">
       <div className="flex shrink-0 items-center gap-3 border-b border-sep px-5 py-3.5">
         <div className="min-w-0 flex-1">
           <div className="text-[15px] font-semibold">{existing ? `Edit ${capitalize(existing.name)}` : 'Add Environment'}</div>
           <div className="text-[12px] text-fg-2">{site.name}</div>
         </div>
-        <CloseButton onClick={close} />
+        <CloseButton onClick={requestClose} />
       </div>
       <form
         className="scroll-thin min-h-0 flex-1 space-y-3.5 overflow-y-auto px-5 py-4"
@@ -403,7 +473,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
         <FormRow label="Host">
           <Segmented<HostType>
             value={type}
-            onChange={setType}
+            onChange={changeType}
             options={[
               { value: 'wpengine', label: 'WP Engine' },
               { value: 'ssh', label: 'SSH + WP-CLI' },
@@ -538,7 +608,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
                     ftpOutcome.kind === 'certificate' ? (
                       <CertificateTrust className="mt-2" siteId={site.id} code={ftpOutcome.code} details={ftpOutcome.details} onTrusted={(fp) => void testFtp(fp)} />
                     ) : (
-                      <FtpTestResult outcome={ftpOutcome} />
+                      <FtpTestResult outcome={ftpOutcome} onUseRoot={chooseRoot} footer={unsavedNote} />
                     )
                   ) : testOutcome.kind === 'hostkey' ? (
                     <HostKeyChanged
@@ -549,7 +619,7 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
                       onTrusted={(approved) => void testSftp(approved)}
                     />
                   ) : (
-                    <SftpTestResult outcome={testOutcome} />
+                    <SftpTestResult outcome={testOutcome} onUseRoot={chooseRoot} footer={unsavedNote} />
                   )}
                 </FormRow>
               </>
@@ -637,13 +707,23 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
           ) : null
         }
       >
-        <Button size="lg" onClick={close}>
+        <Button size="lg" onClick={requestClose}>
           Cancel
         </Button>
         <Button size="lg" variant="primary" disabled={problems.length > 0} loading={saving} onClick={() => void save()}>
           {existing ? 'Save' : 'Add Environment'}
         </Button>
       </SheetFooter>
+      {discardPrompt && (
+        <SheetAlert
+          title="Discard changes?"
+          message={existing ? `Your changes to ${capitalize(existing.name)} aren’t saved.` : 'This environment isn’t added yet.'}
+          cancelLabel="Keep Editing"
+          confirmLabel="Discard"
+          onCancel={() => setDiscardPrompt(false)}
+          onConfirm={close}
+        />
+      )}
     </Sheet>
   );
 }

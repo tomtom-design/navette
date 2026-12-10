@@ -887,6 +887,28 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
       10_000,
     );
   },
+  async 'env-discard-prompt'() {
+    // Edit Production on Studio Pivot (SFTP), the host type switched to FTP, then Escape: asked before discarding.
+    if (!(await sftpEnvScene())) return false;
+    if (!clickIn('[role="radio"]', 'FTP')) return false;
+    const ftpChosen = () => [...document.querySelectorAll('[role="dialog"] [role="radio"][aria-checked="true"]')].some((r) => r.textContent?.trim() === 'FTP');
+    if (!(await waitFor(ftpChosen))) return false;
+    await wait(100);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    return waitFor(() => !!document.querySelector('[role="dialog"] [role="alertdialog"]'));
+  },
+  async 'env-ftp-suggested-roots'() {
+    // Add Environment (FTP) with the account's home as its root: the demo finds WordPress in /public_html below it.
+    if (!(await ftpEnvScene())) return false;
+    if (!typeInto('WordPress root', '/')) return false;
+    await wait(100);
+    if (!clickButton('Test Connection')) return false;
+    const until = '[role="dialog"] [data-ftp-test="ok"] [data-suggested-root]';
+    if (!(await waitFor(() => !!document.querySelector(until)))) return false;
+    document.querySelector(until)?.scrollIntoView({ block: 'center' });
+    await wait(150);
+    return true;
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');

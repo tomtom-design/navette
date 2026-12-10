@@ -287,6 +287,35 @@ describe('Test Connection on the demo backend', () => {
     expect(t.service.hub.list().every((j) => j.kind === 'ftp.test')).toBe(true);
   });
 
+  it('suggested WordPress roots below a root that isn’t WordPress (T99), and the data-connection errors (T98, T99)', async () => {
+    const t = await createTestService({ sites: sites() });
+    const test = (d: Partial<FtpDraft> = {}) => t.service.environments.testFtp('site_acme', draft(d));
+    expect((await test({ root: '/' })).root).toEqual({ path: '/', exists: true, looksLikeWordPress: false, found: [], suggestedRoots: ['/public_html'] });
+    expect((await test({ root: '/home/account' })).root.suggestedRoots).toEqual(['/home/account/public_html', '/home/account/www']);
+    expect((await test()).root).not.toHaveProperty('suggestedRoots');
+    const reuse = await rejectsWith(test({ host: 'noreuse.lighthouse.example' }), 'FTP_TLS_SESSION_REUSE');
+    expect(reuse.message).toMatch(/requires TLS session reuse/);
+    const mismatch = await rejectsWith(test({ host: 'intercepted.lighthouse.example' }), 'FTP_TLS_DATA_MISMATCH');
+    // Never offered for trusting: no certificate details, no trust id.
+    expect(certificateDetailsOf(mismatch)).toBeUndefined();
+    expect(mismatch.details).toBeUndefined();
+    // Plain FTP has no data-connection TLS to check.
+    expect((await test({ host: 'intercepted.lighthouse.example', security: 'plain', allowInsecureFtp: true })).tls.trust).toBe('none');
+  });
+
+  it('NAVETTE_DEMO_FTP=session-reuse / data-mismatch fail the listing after the login, previews included', async () => {
+    for (const [mode, code] of [
+      ['session-reuse', 'FTP_TLS_SESSION_REUSE'],
+      ['data-mismatch', 'FTP_TLS_DATA_MISMATCH'],
+    ] as const) {
+      const t = await createTestService({ sites: sites([ftpEnv()]), ftpEnv: { NAVETTE_DEMO_FTP: mode } });
+      await rejectsWith(t.service.environments.testFtp('site_acme', draft()), code);
+      await rejectsWith(t.ftp.preflight(ftpEnv()), code);
+      // The login comes first: a refused password is still FTP_AUTH_FAILED.
+      await rejectsWith(t.service.environments.testFtp('site_acme', draft({ user: 'invalid-keeper' })), 'FTP_AUTH_FAILED');
+    }
+  });
+
   it('the Keychain item a test uses: typed password, else Navette’s item for this user, host and port', async () => {
     const seen: Array<[string | undefined, number | undefined]> = [];
     const t = await createTestService({
@@ -427,6 +456,8 @@ describe('error mapping', () => {
     'FTP_DISCONNECTED',
     'FTP_LIST_UNSUPPORTED',
     'FTP_LIST_FAILED',
+    'FTP_TLS_SESSION_REUSE',
+    'FTP_TLS_DATA_MISMATCH',
   ];
 
   it('every FTP code has a plain title and fix (never the raw code); bridge and secret codes name FTP', () => {
@@ -448,6 +479,23 @@ describe('error mapping', () => {
     expect(ftpProblem('SECRET_NOT_FOUND', 'op')!.title).toMatch(/1Password/);
     expect(ftpProblem('SFTP_AUTH_FAILED')).toBeUndefined();
     expect(ftpProblem(undefined)).toBeUndefined();
+  });
+
+  it('the data-connection errors in plain words: session reuse, and a different certificate that is never trusted', () => {
+    expect(ftpProblem('FTP_TLS_SESSION_REUSE')).toEqual({
+      title: 'The server refused the encrypted transfer connection',
+      fix: 'It requires each file transfer to reuse the login connection’s encryption session, and Navette couldn’t. Ask your host whether that requirement can be relaxed for your account, or use SFTP.',
+    });
+    const mismatch = ftpProblem('FTP_TLS_DATA_MISMATCH')!;
+    expect(mismatch.title).toBe('The transfer connection presented a different certificate');
+    expect(mismatch.fix).toMatch(/another certificate than the login connection/);
+    expect(mismatch.fix).toMatch(/intercepting/);
+    expect(mismatch.fix).toMatch(/never trusts it automatically/);
+    expect(mismatch.fix).not.toMatch(/trust it in|Trust This/);
+    // Its details are never read as a certificate to pin.
+    const details = { host: HOST, port: 21, controlFingerprint256: 'AA:BB', dataFingerprint256: 'CC:DD' };
+    expect(certificateDetailsOf({ code: 'FTP_TLS_DATA_MISMATCH', details })).toBeUndefined();
+    expect(certificateDetailsOf({ code: 'FTP_TLS_DATA_MISMATCH', details: { ...details, fingerprint256: 'CC:DD' } })).toBeUndefined();
   });
 
   it('a plain-FTP warning core puts in a plan is not shown twice', () => {

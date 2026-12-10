@@ -1,5 +1,6 @@
-import { AlertTriangle, CheckCircle2, CircleAlert, Info, KeyRound, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CircleAlert, FolderCheck, Info, KeyRound, ShieldAlert } from 'lucide-react';
 import { useState } from 'react';
+import type { ReactNode } from 'react';
 import { missingWordPressParts, sftpProblem } from '../../../shared/sftp';
 import type { SftpHostKeyDetails, SftpProblem, SftpSecretMode, SftpTestView, SftpTrustTarget } from '../../../shared/sftp';
 import { ApiError, api, errorMessage } from '../lib/api';
@@ -129,8 +130,11 @@ export type SftpTestOutcome =
   | { kind: 'hostkey'; details: SftpHostKeyDetails }
   | { kind: 'error'; problem: SftpProblem; detail?: string };
 
-/** What Test Connection found: the host key (pinned now, or known), the login, the WordPress root. */
-export function SftpTestResult({ outcome }: { outcome: SftpTestOutcome }) {
+/**
+ * What Test Connection found: the host key (pinned now, or known), the login, the WordPress root.
+ * `onUseRoot`: "Use This Folder" on a suggested root; `footer`: below a good result (the form's "Not saved yet").
+ */
+export function SftpTestResult({ outcome, onUseRoot, footer }: { outcome: SftpTestOutcome; onUseRoot?: (path: string) => void; footer?: ReactNode }) {
   if (outcome.kind === 'idle' || outcome.kind === 'hostkey') return null;
   if (outcome.kind === 'testing') return <TestingLine source={outcome.source} typed={outcome.typed} data-sftp-test="testing" />;
   if (outcome.kind === 'error') return <ProblemBox className="mt-2" problem={outcome.problem} detail={outcome.detail} data-sftp-test="error" />;
@@ -156,8 +160,9 @@ export function SftpTestResult({ outcome }: { outcome: SftpTestOutcome }) {
           {r.hostKey.fingerprint}
         </span>
       </Line>
-      <RootLine root={r.root} />
+      <RootLine root={r.root} onUseRoot={onUseRoot} />
       {r.demo && <DemoNote />}
+      {footer}
     </div>
   );
 }
@@ -176,10 +181,14 @@ export function TestingLine({ source, typed, ...data }: { source: SftpSecretMode
   );
 }
 
-/** What a connection test found at the WordPress root. */
-export function RootLine({ root }: { root: SftpTestView['root'] }) {
+/**
+ * What a connection test found at the WordPress root; when it isn't WordPress, the folders below it that
+ * are (core's `suggestedRoots`), each with "Use This Folder" (`onUseRoot`: the form sets its root).
+ */
+export function RootLine({ root, onUseRoot }: { root: SftpTestView['root'] & { suggestedRoots?: string[] | undefined }; onUseRoot?: ((path: string) => void) | undefined }) {
   const missing = missingWordPressParts(root.found);
-  return !root.exists ? (
+  const suggested = root.exists && !root.looksLikeWordPress ? (root.suggestedRoots ?? []) : [];
+  const line = !root.exists ? (
     <Line warn>
       <span className="font-mono text-[12px]">{root.path}</span> doesn’t exist on the server: check the WordPress root.
     </Line>
@@ -192,6 +201,25 @@ export function RootLine({ root }: { root: SftpTestView['root'] }) {
     <Line warn>
       <span className="font-mono text-[12px]">{root.path}</span> doesn’t look like WordPress: no {missing.join(', ')}.
     </Line>
+  );
+  if (suggested.length === 0) return line;
+  return (
+    <>
+      {line}
+      {suggested.map((p) => (
+        <div key={p} className="flex items-center gap-2 py-[2px]" data-suggested-root={p}>
+          <FolderCheck className="size-4 shrink-0 text-green" strokeWidth={2.2} />
+          <div className="min-w-0 flex-1">
+            WordPress found in <span className="selectable font-mono text-[12px] break-all">{p}</span>
+          </div>
+          {onUseRoot && (
+            <Button size="sm" onClick={() => onUseRoot(p)}>
+              Use This Folder
+            </Button>
+          )}
+        </div>
+      ))}
+    </>
   );
 }
 

@@ -584,8 +584,9 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
   const s = getState();
   const siteId = s.selectedSiteId;
   // Commands that open over Settings or About (or replace Settings) get through; their own openers refuse other sheets.
+  // A sheet with unsaved edits stays (T100: never replaced, its edits never silently lost).
   const overSheets: MenuCommand[] = ['settings.open', 'import.local', 'about.open', 'updates.show', 'release-notes.open', 'update-notes.open'];
-  if (s.sheet && !overSheets.includes(command)) return;
+  if (s.sheet && (s.sheetUnsaved || !overSheets.includes(command))) return;
   switch (command) {
     case 'quick-open':
       setState({ quickOpen: !s.quickOpen });

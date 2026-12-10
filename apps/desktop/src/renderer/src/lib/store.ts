@@ -129,6 +129,11 @@ export interface State {
   search: string;
   sidebarHidden: boolean;
   sheet?: Sheet;
+  /**
+   * The open sheet holds edits not saved yet (T100: the environment form sets it). Menu and tray commands
+   * that replace sheets (Settings…, Import from Local…, Check for Updates…) then leave it open.
+   */
+  sheetUnsaved?: boolean;
   quickOpen: boolean;
   /** Prefilled query when the quick switcher opens (screenshots). */
   quickQuery?: string;

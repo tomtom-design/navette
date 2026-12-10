@@ -362,10 +362,15 @@ export function Sheet({
   );
 }
 
+/**
+ * `data-sheet-footer` scopes a test to the sheet's own primary/cancel buttons, distinct from any
+ * same-named button a result panel shows above the footer (T100: "Add Environment" / "Save" next to
+ * "Not saved yet").
+ */
 export function SheetFooter({ children, left, top }: { children: ReactNode; left?: ReactNode; /** A full-width row above the buttons (a typed confirmation). */ top?: ReactNode }) {
   if (top) {
     return (
-      <div className="shrink-0 space-y-2.5 border-t border-sep bg-group/60 px-5 py-3">
+      <div className="shrink-0 space-y-2.5 border-t border-sep bg-group/60 px-5 py-3" data-sheet-footer>
         <div className="text-[12px] text-fg-2">{top}</div>
         <div className="flex items-center gap-2">
           <div className="min-w-0 flex-1 text-[12px] text-fg-2">{left}</div>
@@ -375,9 +380,68 @@ export function SheetFooter({ children, left, top }: { children: ReactNode; left
     );
   }
   return (
-    <div className="flex shrink-0 items-center gap-2 border-t border-sep bg-group/60 px-5 py-3">
+    <div className="flex shrink-0 items-center gap-2 border-t border-sep bg-group/60 px-5 py-3" data-sheet-footer>
       <div className="min-w-0 flex-1 text-[12px] text-fg-2">{left}</div>
       {children}
+    </div>
+  );
+}
+
+/**
+ * A question over the sheet it belongs to, like a macOS alert sheet (T100: "Discard changes?"). Render it
+ * inside a `Sheet` with `className="relative"`. The default button (`cancelLabel`, rightmost) has the focus,
+ * so Return picks it, and Tab stays between the two buttons. The parent sheet's onClose (Escape, a click
+ * outside) should call `onCancel` while it shows. The focus goes back where it was when it goes.
+ */
+export function SheetAlert({
+  title,
+  message,
+  cancelLabel,
+  confirmLabel,
+  onCancel,
+  onConfirm,
+}: {
+  title: string;
+  message: ReactNode;
+  cancelLabel: string;
+  confirmLabel: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const card = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const before = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
+    card.current?.querySelector<HTMLButtonElement>('[data-alert-default]')?.focus({ preventScroll: true });
+    return () => {
+      if (before?.isConnected) before.focus({ preventScroll: true });
+    };
+  }, []);
+  return (
+    <div className="anim-fade absolute inset-0 z-10 flex items-start justify-center bg-[var(--overlay)] pt-[72px]">
+      <div
+        ref={card}
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={title}
+        className="anim-sheet w-[320px] rounded-[12px] bg-raised px-5 pt-4 pb-3.5 shadow-[var(--sheet-shadow)]"
+        onKeyDown={(e) => {
+          if (e.key !== 'Tab') return;
+          // Two buttons: Tab and Shift-Tab go from one to the other, never to the form behind.
+          const buttons = [...(card.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])];
+          const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+          e.preventDefault();
+          buttons[(at + (e.shiftKey ? buttons.length - 1 : 1)) % buttons.length]?.focus();
+        }}
+      >
+        <div className="text-[13px] font-semibold">{title}</div>
+        <div className="mt-1 text-[12px] leading-snug text-fg-2">{message}</div>
+        <div className="mt-4 flex justify-end gap-2">
+          <Button onClick={onConfirm}>{confirmLabel}</Button>
+          <Button variant="primary" onClick={onCancel} data-alert-default>
+            {cancelLabel}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
