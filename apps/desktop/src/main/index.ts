@@ -13,7 +13,8 @@ import { Broadcaster } from './broadcast.js';
 import { debugSwitches, packagedDebugGuard } from './debug.js';
 import { withToolPaths } from './env.js';
 import { registerIpc } from './ipc.js';
-import { launchMode, offersWhatsNew } from './launch-mode.js';
+import { launchMode, loginShellPlan, offersWhatsNew } from './launch-mode.js';
+import { describeLoginPath, LoginPathCache, loginPathReader } from './login-path.js';
 import { buildAppMenu, contextMenuTemplate } from './menu.js';
 import { electronNotificationPort } from './notification-electron.js';
 import { FocusTracker, JobNotifier, notificationPort, NOTIFICATIONS_GLOBAL } from './notifier.js';
@@ -32,6 +33,7 @@ import { createNavetteService } from './service/service.js';
 import type { NavetteServiceHost } from './service/service.js';
 import { nodeExists } from './service/shell.js';
 import { BrowserCatalog, detectBrowsers, fixtureBrowserCatalog, nodeBrowserProbe } from './service/browsers.js';
+import { FIXTURE_HOST_TOOLS, HostTools, nodeHostToolsProbe } from './service/host-tools.js';
 import { RECORDED_OPENS_GLOBAL, urlOpeners } from './url-opener.js';
 import { desktopEffects, RECORDED_EFFECTS_GLOBAL } from './desktop-effects.js';
 import { RECORDED_TRASH_GLOBAL, trashAdapter } from './trash.js';
@@ -58,6 +60,16 @@ const screenshotDir = launch.screenshotDir;
  */
 const background = launch.background;
 if (launch.warning) console.warn(`[navette] ${launch.warning}`);
+/**
+ * T94: the PATH of host commands that run the user's own tooling (a template's npm, from T76): read once from the
+ * login shell now, in parallel with startup (at most 3 s), and kept; after a timeout, its first consumer reads it once
+ * more (at most 15 s). Background launches and screenshot mode never start the login shell (the fallback; fixture
+ * values on screen). process.env.PATH stays as set above.
+ */
+const loginPath = new LoginPathCache(loginPathReader(loginShellPlan(launch, process.env)), {
+  onRead: (lp, kind) => console.log(`[navette] ${describeLoginPath(lp, kind)}`),
+});
+void loginPath.start();
 if (screenshotDir) {
   // Before anything touches the data dir (Chromium profile included): scratch data only.
   try {
@@ -434,6 +446,8 @@ async function main(): Promise<void> {
       openUri: opens.openUri,
     },
     browsers: browserCatalog(),
+    // T94: host command PATH and Settings › Runtime › Node and npm (fixture values in screenshot mode).
+    hostTools: new HostTools({ path: loginPath, probe: nodeHostToolsProbe(), home: homedir(), ...(screenshotDir ? { fixture: FIXTURE_HOST_TOOLS } : {}) }),
     // Saved job logs' Copy (T70): main writes the log (or the selection the renderer sent).
     clipboard: { writeText: effects.writeClipboard },
     // Delete Site (T72): the checked site folder to the Trash; its context menu item opens the sheet in the window.

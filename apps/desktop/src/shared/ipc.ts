@@ -33,6 +33,7 @@ const METHOD_TABLE = {
   'settings.editors': true,
   'settings.terminals': true,
   'settings.browsers': true,
+  'settings.hostTools': true,
   'settings.chooseSitesRoot': true,
   'settings.resetSitesRoot': true,
   'settings.setFavorite': true,

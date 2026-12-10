@@ -97,6 +97,8 @@ export const SCREENSHOT_SCENES = [
   // not set up yet, which gets Remove from Navette (nothing deleted on disk). Neither runs: demo, nothing deleted.
   'delete-site',
   'remove-from-navette',
+  // Node and npm (T94): Settings › Runtime with the node and npm main found in the host command PATH (fixture values).
+  'settings-runtime',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

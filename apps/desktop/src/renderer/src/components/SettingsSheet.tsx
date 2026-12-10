@@ -4,12 +4,14 @@ import { isGeckoBrowser, knownBrowser } from '../../../shared/browsers';
 import type { BrowserChoices, SiteBrowserSetting } from '../../../shared/browsers';
 import type { EditorInfo, PerformanceMode, Settings, SettingsPatch, TerminalInfo, ThemePreference } from '../../../shared/types';
 import { DEFAULT_SITES_ROOT } from '../../../shared/adopt';
+import { HOST_TOOLS_HINT } from '../../../shared/host-tools';
+import type { HostToolView, HostToolsView } from '../../../shared/host-tools';
 import { openAbout, openShell } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
 import { tildify } from '../lib/format';
 import { setState, toast, useStore } from '../lib/store';
 import type { Sheet as SheetState } from '../lib/store';
-import { Badge, Button, CloseButton, cx, Group, Row, Segmented, Sheet, SheetFooter, StatusDot, Switch, TextField } from './ui';
+import { Badge, Button, CloseButton, cx, Group, Row, Segmented, Sheet, SheetFooter, Spinner, StatusDot, Switch, TextField } from './ui';
 import { WpeApiSection } from './WpeApiSettings';
 import { ConnectionsTab } from './ConnectionsTab';
 import { UpdatesPanel } from './Updates';
@@ -211,6 +213,7 @@ export function SettingsSheet({ tab: initialTab }: { tab?: Extract<SheetState, {
                 </span>
                 <span className="ml-2 text-[11.5px] text-fg-3">8080/8443 while Local holds 80/443</span>
               </Row>
+              <NodeToolsRow />
             </Group>
             {health && health.problems.length > 0 && (
               <div className="space-y-1.5">
@@ -405,6 +408,92 @@ function BrowserField({ value, choices, onChange }: { value: SiteBrowserSetting;
         </div>
       )}
     </Field>
+  );
+}
+
+/** A kept answer comes back at once; past this, main is reading the login shell (up to 15 s): say so. */
+const SHELL_READ_NOTICE_MS = 250;
+
+/**
+ * Settings › Runtime › Node and npm (T94): where main found them in the PATH of host commands (the login shell's,
+ * read at launch), as display strings; Read Again asks the login shell again. Nothing is sent but that flag. While
+ * main reads the shell (the one re-read after a launch read that timed out, or Read Again), the row says so.
+ */
+function NodeToolsRow() {
+  const [view, setView] = useState<HostToolsView>();
+  const [busy, setBusy] = useState(true);
+  const [reading, setReading] = useState(false);
+  const [error, setError] = useState<string>();
+  const read = async (readAgain: boolean) => {
+    setBusy(true);
+    const notice = setTimeout(() => setReading(true), SHELL_READ_NOTICE_MS);
+    try {
+      setView(await (readAgain ? api.settings.hostTools({ readAgain: true }) : api.settings.hostTools()));
+      setError(undefined);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      clearTimeout(notice);
+      setReading(false);
+      setBusy(false);
+    }
+  };
+  useEffect(() => {
+    void read(false);
+  }, []);
+
+  // Found tools grouped by folder (node and npm usually share one), then the missing ones.
+  const found = new Map<string, HostToolView[]>();
+  for (const t of view?.tools ?? []) if (t.dir) found.set(t.dir, [...(found.get(t.dir) ?? []), t]);
+  const missing = view?.tools.filter((t) => !t.dir) ?? [];
+  const label = (t: HostToolView) => (t.version ? `${t.name} ${t.version}` : t.name);
+
+  return (
+    <Row label="Node and npm">
+      <div
+        className="flex items-center gap-3 py-0.5"
+        data-host-tools={reading ? 'reading' : busy ? 'loading' : view ? 'ready' : 'error'}
+        data-host-tools-source={reading ? undefined : view?.source}
+      >
+        <div className="min-w-0 flex-1 space-y-1.5">
+          {reading && (
+            <span className="inline-flex items-center gap-1.5 text-fg-2" data-host-tools-reading>
+              <Spinner />
+              Reading your shell’s PATH…
+            </span>
+          )}
+          {!view && !busy && error && <div className="text-[12px] text-red">{error}</div>}
+          {!reading && [...found].map(([dir, tools]) => (
+            <div key={dir} className="min-w-0" data-host-tool-dir>
+              <span className="inline-flex items-center gap-1.5">
+                <StatusDot state="running" className="size-[7px]" />
+                <span className="tabular">{tools.map(label).join(' · ')}</span>
+              </span>
+              <div className="selectable truncate pl-[13px] font-mono text-[11.5px] text-fg-2" title={dir}>
+                {dir}
+              </div>
+            </div>
+          ))}
+          {!reading && missing.length > 0 && (
+            <div data-host-tool-missing={missing.map((t) => t.name).join(' ')}>
+              <span className="inline-flex items-center gap-1.5">
+                <StatusDot state="error" className="size-[7px]" />
+                {found.size ? `${missing.map((t) => t.name).join(' and ')} not found` : 'Not found'}
+              </span>
+              <div className="mt-0.5 pl-[13px] text-[11.5px] leading-snug text-fg-3">{HOST_TOOLS_HINT}</div>
+            </div>
+          )}
+          {!reading && view?.note && (
+            <div className="text-[11.5px] leading-snug text-fg-3" data-host-tools-note>
+              {`Login shell’s PATH not used (${view.note}): searched Navette’s default folders.`}
+            </div>
+          )}
+        </div>
+        <Button size="sm" onClick={() => void read(true)} loading={busy && !!view && !reading} disabled={busy} title="Read PATH from your login shell again">
+          Read Again
+        </Button>
+      </div>
+    </Row>
   );
 }
 

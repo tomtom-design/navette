@@ -23,6 +23,7 @@ import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
 import type { BrowserChoices, SiteBrowserSetting } from './browsers.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
 import type { DeleteSiteOptions, DeleteSitePlanView } from './delete-site.js';
+import type { HostToolsView } from './host-tools.js';
 import type { NewSiteChoicesView, NewSiteCreateOptions, NewSiteDraft, NewSitePlanView } from './new-site.js';
 import type { WhatsNewOffer } from './release-notes.js';
 import type { RuntimeChange, RuntimeChangePlanView, RuntimeChoicesView } from './runtime-edit.js';
@@ -447,6 +448,11 @@ export interface NavetteService {
     terminals(): Promise<TerminalInfo[]>;
     /** Settings › Open sites in (T64): the installed browsers, detected again (read-only), with their icons; no paths. */
     browsers(): Promise<BrowserChoices>;
+    /**
+     * Settings › Runtime › Node and npm (T94): where node and npm are in the PATH of host commands (the login shell's,
+     * read at launch), as display strings. `readAgain` asks the login shell again. Never takes a path.
+     */
+    hostTools(opts?: { readAgain?: true }): Promise<HostToolsView>;
     /** Folder picker shown by main; resolves with the settings (unchanged when cancelled). */
     chooseSitesRoot(): Promise<Settings>;
     resetSitesRoot(): Promise<Settings>;

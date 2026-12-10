@@ -197,6 +197,8 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'settings.terminals': none,
   // T64: no argument; main detects the browsers and answers with names and icons (data: URLs), never paths.
   'settings.browsers': none,
+  // T94: Node and npm in the host command PATH; at most a Read Again flag (no path, no command either way).
+  'settings.hostTools': z.tuple([z.object({ readAgain: z.literal(true).optional() }).strict().optional()]),
   'settings.chooseSitesRoot': none,
   'settings.resetSitesRoot': none,
   // Favorites: a site id and a flag; main checks the site is in the registry before adding it.

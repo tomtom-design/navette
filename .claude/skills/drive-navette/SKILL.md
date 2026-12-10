@@ -100,7 +100,9 @@ snapshots, clicks, typing and screenshots work as usual; never call `show()`/`fo
 second instance, menu commands included); create no tray icon; skip native dialogs (**Choose…** returns "cancelled",
 logged in `drive logs`) and startup error boxes; never read or write the saved window state or the login item; offer
 no What's New or welcome line at launch and record no last seen version (`NAVETTE_BACKGROUND_WHATS_NEW=1` brings them
-back, as `e2e/release-notes.spec.ts` does). Screenshot mode implies it. It works in packaged builds too (it only hides). Simon's own launches (no variable) are
+back, as `e2e/release-notes.spec.ts` does); never start the user's login shell to read its PATH (T94: host commands
+and Settings › Runtime › Node and npm use the process PATH plus Homebrew's folders; `NAVETTE_LOGIN_SHELL=1` reads it
+anyway for a manual check). Screenshot mode implies it. It works in packaged builds too (it only hides). Simon's own launches (no variable) are
 unchanged.
 
 The launchers also start Electron from an **LSUIElement copy** of its bundle (APFS clone in
@@ -157,7 +159,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 136 PNGs = 68 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 138 PNGs = 69 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 

@@ -244,6 +244,14 @@ test('settings: tabs, appearance and the scratch data folder', async ({ page, na
 
   for (const tab of ['Runtime', 'Hosting', 'General']) {
     await sheet.getByRole('button', { name: tab, exact: true }).click();
+    if (tab !== 'Runtime') continue;
+    // T94: Node and npm from the host command PATH. A background launch never asks the login shell (fallback), Read Again neither.
+    const nodeRow = sheet.locator('[data-host-tools="ready"]');
+    await expect(nodeRow).toHaveAttribute('data-host-tools-source', 'fallback');
+    await expect(nodeRow.locator('[data-host-tools-note]')).toContainText('not read in a background launch');
+    await nodeRow.getByRole('button', { name: 'Read Again' }).click();
+    await expect(nodeRow).toHaveAttribute('data-host-tools-source', 'fallback');
+    await expect(nodeRow.getByRole('button', { name: 'Read Again' })).toBeEnabled();
   }
   await expect(sheet.getByRole('radio', { name: 'Auto', exact: true })).toBeVisible();
   await sheet.getByRole('button', { name: 'Done' }).click();

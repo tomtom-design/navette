@@ -35,6 +35,25 @@ export function launchMode(opts: { isPackaged: boolean; env: NodeJS.ProcessEnv }
   return { background, ...(screenshotDir ? { screenshotDir } : {}), ...(warning ? { warning } : {}) };
 }
 
+/** `NAVETTE_LOGIN_SHELL=1` makes a background launch read the login shell's PATH too (manual check); `0` stops any launch from it (T94). */
+export const NAVETTE_LOGIN_SHELL_ENV = 'NAVETTE_LOGIN_SHELL';
+
+export type LoginShellPlan = { kind: 'shell' } | { kind: 'fixture' } | { kind: 'fallback'; reason: string };
+
+/**
+ * Where the PATH of host commands comes from (T94, src/main/login-path.ts): the user's login shell for a launch a
+ * person made; never in background launches (agents, e2e: the fallback, unless NAVETTE_LOGIN_SHELL=1) nor in screenshot
+ * mode (fixture values, whatever the env says).
+ */
+export function loginShellPlan(mode: LaunchMode, env: NodeJS.ProcessEnv): LoginShellPlan {
+  if (mode.screenshotDir) return { kind: 'fixture' };
+  const raw = env[NAVETTE_LOGIN_SHELL_ENV]?.trim().toLowerCase() ?? '';
+  if (raw && ON.has(raw)) return { kind: 'shell' };
+  if (raw && OFF.has(raw)) return { kind: 'fallback', reason: `not read: ${NAVETTE_LOGIN_SHELL_ENV}=${raw}` };
+  if (mode.background) return { kind: 'fallback', reason: 'not read in a background launch' };
+  return { kind: 'shell' };
+}
+
 /**
  * What's New at launch (T88): offered to launches a person made. A background launch offers (and records)
  * nothing unless the e2e suite sets NAVETTE_BACKGROUND_WHATS_NEW=1; screenshot mode never (its scenes stage

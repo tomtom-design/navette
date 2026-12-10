@@ -857,6 +857,13 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await openFresh({ kind: 'delete', siteId: site.id });
     return waitFor(() => !!document.querySelector('[data-delete-sheet="remove"] ~ [data-delete-plan="ready"] [data-delete-remove="local"]'));
   },
+  async 'settings-runtime'() {
+    reset();
+    // Node and npm (T94): main's fixture values (a fictional nvm folder), never this Mac's PATH.
+    await show(shotSite('showcase'));
+    await openFresh({ kind: 'settings', tab: 'runtime' });
+    return waitFor(() => !!document.querySelector('[role="dialog"] [data-host-tools="ready"] [data-host-tool-dir]'));
+  },
   async 'job-log-failed'() {
     // The runtime-failed scene's change (MySQL → MariaDB fails while importing); run alone, that scene runs first.
     const site = shotSite('runtime');

@@ -89,6 +89,8 @@ import { DEFAULT_SETTINGS, SettingsStore } from './settings.js';
 import { ShellService } from './shell.js';
 import type { BrowserRoute, ShellAdapter, ShellContext } from './shell.js';
 import { BrowserCatalog } from './browsers.js';
+import { HostTools, nodeHostToolsProbe } from './host-tools.js';
+import { fallbackLoginPath, LoginPathCache } from '../login-path.js';
 import { knownBrowser } from '../../shared/browsers.js';
 import type { SiteBrowserSetting } from '../../shared/browsers.js';
 import { themeLaunch } from './theme.js';
@@ -172,6 +174,12 @@ export interface CreateServiceOptions {
    * background or screenshot launches unless the e2e suite asks). Absent or false: nothing offered or recorded.
    */
   whatsNew?: boolean;
+  /**
+   * Host tools (T94, src/main/service/host-tools.ts): the PATH of host commands that run the user's tooling (main: read
+   * once from the login shell at launch; the fallback in background launches, fixture values in screenshot mode) and
+   * Settings › Runtime › Node and npm. Absent: the process PATH plus Homebrew's folders, never a login shell.
+   */
+  hostTools?: HostTools;
 }
 
 /** What made main ask for runtime states and health again (T68): throttled to every 30 s. */
@@ -219,6 +227,13 @@ export interface NavetteServiceHost extends NavetteService {
    * changed behind the service (screenshot mode's demo reset). True when a refresh started.
    */
   readonly runtimeStates: { refresh(trigger: RuntimeRefreshTrigger): boolean; invalidate(): void };
+  /**
+   * T94: absolute folders to search first for host commands that run the user's own tooling (a template's npm, from
+   * T76 core's `extraPath`): the login shell's PATH read at launch (after a launch read that timed out, the first caller
+   * waits for one longer re-read, up to 15 s), else the fallback. Never applied to process.env.PATH:
+   * ddev, docker, rsync, ssh and git deploys keep their own resolution.
+   */
+  hostCommandPath(): Promise<string[]>;
 }
 
 const HISTORY_LIMIT = 50;
@@ -302,6 +317,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const local = new LocalData({ localDir: opts.local.dataDir, logsDir: opts.local.logsDir });
   const { runtime, sync, setup } = opts.backends;
   const home = opts.home ?? homedir();
+  const hostTools =
+    opts.hostTools ??
+    new HostTools({ path: new LoginPathCache(() => fallbackLoginPath(process.env.PATH, 'not read in this launch')), probe: nodeHostToolsProbe(), home });
 
   /** Previews that may still run (single use, expire after planTtl). */
   const plans = new Map<string, { plan: SyncPlan; expiresAt: number }>();
@@ -949,6 +967,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         healthAnswer.invalidate();
       },
     },
+    hostCommandPath: () => hostTools.dirs(),
     onEvent: (listener) => events.on(listener),
     dispose: () => {
       unsubscribeStatus?.();
@@ -980,6 +999,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       terminals: () => Promise.resolve(shell.terminals()),
       // Detected again each time Settings opens (read-only); names and icons only, never a path.
       browsers: () => browsers.choices(),
+      // T94: Node and npm in the host command PATH (display strings only); `readAgain` asks the login shell again.
+      hostTools: (o) => hostTools.view(o?.readAgain ? { readAgain: true } : {}),
       chooseSitesRoot: async () => {
         const current = await settings.get();
         if (!opts.chooseFolder) throw new NavetteError('DIALOG_UNAVAILABLE', 'No folder picker in this context.');

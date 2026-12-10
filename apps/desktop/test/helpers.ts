@@ -19,6 +19,7 @@ import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
 import type { ShellAdapter } from '../src/main/service/shell.js';
 import type { BrowserCatalog } from '../src/main/service/browsers.js';
+import type { HostTools } from '../src/main/service/host-tools.js';
 import type { IconFs, IconImageAdapter } from '../src/main/service/site-icon.js';
 import type { WpSiteInfo } from '../src/main/service/wp-site-info.js';
 
@@ -202,6 +203,8 @@ export async function createTestService(
     deleteSite?: (registry: SiteRegistry) => DeleteSiteBackend;
     trashItem?: (folder: string) => Promise<void>;
     siteCommand?: (command: MenuCommand, siteId: string) => void;
+    /** Host command PATH and Settings › Runtime › Node and npm (T94; default: the process PATH fallback, no login shell). */
+    hostTools?: HostTools;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -247,6 +250,7 @@ export async function createTestService(
     ...(opts.clipboard ? { clipboard: opts.clipboard } : {}),
     ...(opts.trashItem ? { trashItem: opts.trashItem } : {}),
     ...(opts.siteCommand ? { siteCommand: opts.siteCommand } : {}),
+    ...(opts.hostTools ? { hostTools: opts.hostTools } : {}),
     jobLogs: opts.jobLogs ?? false,
   });
   return { fx, service, registry, shell, clock, sftp, ftp, runtime };
