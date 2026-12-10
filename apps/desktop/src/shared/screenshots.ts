@@ -135,8 +135,9 @@ export const SCREENSHOT_SCENES = [
   'sync-listed-empty',
   // Site templates (T76, the demo's fictional templates): Settings › Templates listing them, one edited with its Check
   // found; New Site starting from Atelier Starter (theme folder and name from the site), its result card once created
-  // (what was done, what is left: licenses, a git remote), and Classic Theme (Yarn), whose commands step fails (yarn is
-  // not installed: core's PATH reason, and a link to Settings › Runtime › Node and npm).
+  // (what was done, and what is left: since T115 the template's own manual steps, then its notes), and Classic Theme
+  // (Yarn), whose commands step fails (yarn is not installed: core's PATH reason, and a link to Settings › Runtime ›
+  // Node and npm; no manual steps in it, so Navette's own, and its notes from the template it ran).
   'settings-templates',
   'settings-template-edit',
   'new-site-template',
@@ -163,6 +164,9 @@ export const SCREENSHOT_SCENES = [
   // transfer ports; the test's saved log (password source, connect, TLS, login, then the error) opens over the
   // environment sheet, which keeps the form as typed underneath (Done or Escape goes back to it).
   'env-ftp-test-log',
+  // Template notes and manual steps (T115, engine T113): Settings › Templates editing Atelier Starter, scrolled to its
+  // Notes and its Manual steps (each one moved up or down, removed; Add Step).
+  'settings-template-notes',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

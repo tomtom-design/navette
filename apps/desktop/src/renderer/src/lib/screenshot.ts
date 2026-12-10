@@ -1101,7 +1101,12 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     // Created again in each theme pass (main's demo reset removes the site in between).
     if (!(await scenes['new-site-template']())) return false;
     if (!clickIn('[data-new-site-create]')) return false;
-    return waitFor(() => !!document.querySelector('[data-new-site-phase="done"] [data-template-card="applied"]'), 25_000);
+    // T115: Left to do is the template's own steps, then its notes (the end of the card in view).
+    const until = '[data-new-site-phase="done"] [data-template-card="applied"] [data-template-manual="template"]';
+    if (!(await waitFor(() => !!document.querySelector(until) && !!document.querySelector('[data-template-card] [data-template-notes]'), 25_000))) return false;
+    document.querySelector('[role="dialog"] [data-template-notes]')?.scrollIntoView({ block: 'end' });
+    await wait(150);
+    return true;
   },
   async 'new-site-template-failed'() {
     if (!(await newTemplateSiteScene(SHOT_NEW_SITES.templateFailed))) return false;
@@ -1214,6 +1219,17 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     if (!clickIn(button)) return false;
     const over = () => document.querySelectorAll('[role="dialog"]').length === 2 && document.querySelector('[role="dialog"][aria-label="Job Log"]');
     return waitFor(() => !!over() && !!document.querySelector('[data-job-log="ready"] [role="alert"]') && !!document.querySelector('[data-log-line="error"]'));
+  },
+  async 'settings-template-notes'() {
+    // T115: Atelier Starter's notes and manual steps (demo fixtures) in its editor.
+    if (!(await scenes['settings-templates']())) return false;
+    const { templateId } = SHOT_NEW_SITES.template;
+    if (!clickIn(`[data-template-row="${templateId}"] button`, 'Edit')) return false;
+    const steps = `[role="dialog"] [data-template-form="${templateId}"] [data-template-manual-steps]`;
+    if (!(await waitFor(() => Number(document.querySelector(steps)?.getAttribute('data-template-manual-steps')) >= 4))) return false;
+    document.querySelector(steps)?.scrollIntoView({ block: 'center' });
+    await wait(150);
+    return true;
   },
   async 'env-bridge-leftovers'() {
     reset();

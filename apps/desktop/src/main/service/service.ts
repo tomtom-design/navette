@@ -677,6 +677,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       commands: template.commands.map((argv) => formatCommandLine(argv)),
       activateTheme: template.activate.theme,
       activatePlugins: [...template.activate.plugins],
+      // T115: the result card's "Left to do" and notes, also when the job fails (TEMPLATE_STEP_FAILED carries neither).
+      ...(template.notes?.trim() ? { notes: template.notes } : {}),
+      ...(template.manualSteps?.length ? { manualSteps: [...template.manualSteps] } : {}),
     };
     const job = hub.run(
       {

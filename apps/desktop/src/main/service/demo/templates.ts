@@ -8,6 +8,8 @@
  *  - a theme path is found when it is `.` or under wp-content/themes/;
  *  - a command whose program is not in DEMO_INSTALLED_COMMANDS fails the commands step with core's
  *    "is not installed (not found on PATH …)" reason: the `classic-yarn` template (yarn) shows it.
+ * Like core (T113), a result carries the template's notes and manual steps (T115): `atelier-starter` has both,
+ * `classic-yarn` notes only (its card falls back to the steps Navette derives).
  */
 import path from 'node:path';
 import { displayRepoUrl, formatCommand, NavetteError, parseSiteTemplate, TEMPLATE_STEP_IDS, TEMPLATE_STEPS } from '@navette/core';
@@ -36,6 +38,13 @@ export const DEMO_TEMPLATES: readonly SiteTemplateInput[] = [
       ['npm', 'run', 'build'],
     ],
     activate: { theme: true, plugins: ['starter-blocks'] },
+    notes: 'The studio’s boilerplate for brochure sites: a block theme built with Vite, and the starter-blocks plugin for its custom blocks.',
+    manualSteps: [
+      'Enter the Forms Pro license key in WP Admin › Forms › Settings.',
+      'Replace the placeholder logo in Appearance › Editor › Header.',
+      'Set the time zone and the date format in Settings › General.',
+      'Add the client’s repository as the theme’s git remote before the first push.',
+    ],
   },
   {
     id: 'classic-yarn',
@@ -51,6 +60,7 @@ export const DEMO_TEMPLATES: readonly SiteTemplateInput[] = [
       ['yarn', 'build'],
     ],
     activate: { theme: true, plugins: [] },
+    notes: 'Older classic theme, kept for sites that still use the classic editor. Its build needs Yarn 1.',
   },
 ];
 
@@ -231,7 +241,8 @@ export class DemoTemplates implements TemplateBackend {
           return `activated ${done.join(' and ')}`;
         });
       ctx.info('Demo backend: nothing was cloned, copied or run');
-      return { steps: ordered(), themeDir, demo: true };
+      // Like core: the template's notes and manual steps, when it has them.
+      return { steps: ordered(), themeDir, ...(t.notes ? { notes: t.notes } : {}), ...(t.manualSteps?.length ? { manualSteps: t.manualSteps } : {}), demo: true };
     } catch (err) {
       if (ctx.signal.aborted) throw err;
       const reason = err instanceof Error ? err.message : String(err);

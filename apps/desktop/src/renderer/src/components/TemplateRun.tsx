@@ -1,9 +1,11 @@
 /*
  * New Site › a site template's job (T76): its steps live (by step id: clone, theme, plugins, mu-plugins,
  * replace, git, commands, activate), then the result card: what was done, what was skipped or not run, why a
- * step failed (a failed commands step links to Settings › Runtime › Node and npm) and what is left to do.
+ * step failed (a failed commands step links to Settings › Runtime › Node and npm) and what is left to do: the
+ * template's own manual steps when it has any, else the ones Navette derives (T115), then the template's notes.
  */
-import { Check, CheckCircle2, ListTodo, Minus, Terminal, X } from 'lucide-react';
+import { Check, CheckCircle2, ListTodo, Minus, StickyNote, Terminal, X } from 'lucide-react';
+import { useState } from 'react';
 import { TEMPLATE_STEP_ORDER, TEMPLATE_STEP_TITLES, finishedTemplateSteps, templateCard, templateStepStates } from '../../../shared/templates';
 import type { TemplateCard, TemplateJobMeta, TemplateStepState } from '../../../shared/templates';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
@@ -141,17 +143,43 @@ function ResultCard({ card, name }: { card: TemplateCard; name: string }) {
       )}
 
       {card.manual.length > 0 && (
-        <div className="mt-2.5 border-t border-sep pt-2" data-template-manual>
+        <div className="mt-2.5 border-t border-sep pt-2" data-template-manual={card.manualFrom}>
           <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.02em] text-fg-2 uppercase">
             <ListTodo className="size-3.5" strokeWidth={2.2} />
             Left to do
           </div>
           <ul className="mt-1 list-disc space-y-0.5 pl-5 text-[12px] leading-snug">
-            {card.manual.map((m) => (
-              <li key={m}>{m}</li>
+            {card.manual.map((m, i) => (
+              <li key={`${i}:${m}`} className="selectable break-words">
+                {m}
+              </li>
             ))}
           </ul>
         </div>
+      )}
+      {card.notes && <TemplateNotes notes={card.notes} separated={card.manual.length === 0} />}
+    </div>
+  );
+}
+
+/** Past this, the notes show their first lines and "Show More". */
+const NOTES_SHORT = 280;
+
+/** The template's notes (T115): a short paragraph, its line breaks kept; long notes open on "Show More". */
+function TemplateNotes({ notes, separated }: { notes: string; separated: boolean }) {
+  const [open, setOpen] = useState(false);
+  const long = notes.length > NOTES_SHORT || notes.split('\n').length > 3;
+  return (
+    <div className={cx('mt-2', separated && 'border-t border-sep pt-2')} data-template-notes>
+      <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.02em] text-fg-2 uppercase">
+        <StickyNote className="size-3.5" strokeWidth={2.2} />
+        Notes
+      </div>
+      <p className={cx('selectable mt-1 text-[12px] leading-snug break-words whitespace-pre-line text-fg-2', long && !open && 'line-clamp-3')}>{notes}</p>
+      {long && (
+        <button type="button" className="mt-0.5 text-[11.5px] text-accent hover:underline" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+          {open ? 'Show Less' : 'Show More'}
+        </button>
       )}
     </div>
   );

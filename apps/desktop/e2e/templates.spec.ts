@@ -4,8 +4,9 @@
  * templates; a new one is added (Check finds its theme path, then reports a missing one) and saved. New Site
  * starts from it (theme folder and name follow the site's name), shows the template's steps after the site's,
  * and ends on the result card (what was done, what is left). The demo's yarn template stops at its commands
- * step: the card quotes the PATH reason and links to Settings › Runtime › Node and npm. Its own app (it creates
- * sites).
+ * step: the card quotes the PATH reason and links to Settings › Runtime › Node and npm. T115: a template's notes and
+ * manual steps are edited in Settings (added, moved, removed, limits said plainly), and New Site's "Left to do" lists
+ * them instead of Navette's own, its notes below. Its own app (it creates sites).
  */
 import { rm } from 'node:fs/promises';
 import type { ElectronApplication, Page } from '@playwright/test';
@@ -123,6 +124,9 @@ test('new site from a template: theme from the site, the steps, then the result 
   await expect(card.locator('[data-template-skipped]')).toHaveText('Skipped by the template: apply the replacements.');
   await expect(card.locator('[data-template-manual]')).toContainText('Enter the license keys of the premium plugins the template copied, in WP Admin.');
   await expect(card.locator('[data-template-manual]')).toContainText('Add a remote to the theme’s new git repository');
+  // A template without manual steps nor notes (T115): Navette's own list, no notes.
+  await expect(card.locator('[data-template-manual]')).toHaveAttribute('data-template-manual', 'navette');
+  await expect(card.locator('[data-template-notes]')).toHaveCount(0);
   await sheet.getByRole('button', { name: 'Show in Navette' }).click();
   await expect(sheet).toBeHidden();
   await expect(page.getByRole('main').getByRole('heading', { level: 1, name: 'Bluebird Pottery' })).toBeVisible();
@@ -144,10 +148,81 @@ test('a template whose commands step fails: the PATH reason, the site kept, a li
   await expect(card.locator('[data-template-failure]')).toContainText('yarn is not installed (not found on PATH');
   await expect(card.locator('[data-template-not-run]')).toContainText('activate the theme and plugins');
   await expect(card.locator('[data-template-manual]')).toContainText('Run yarn install, then yarn build in the theme folder.');
+  // No manual steps in this template: Navette's own; its notes come from the template it ran (no result on a failure).
+  await expect(card.locator('[data-template-manual]')).toHaveAttribute('data-template-manual', 'navette');
+  await expect(card.locator('[data-template-notes]')).toContainText('Older classic theme, kept for sites that still use the classic editor.');
   await expect(sidebar().getByRole('button', { name: /^Verger Rouge/ })).toBeVisible();
 
   await card.getByRole('button', { name: 'Check Node and npm…' }).click();
   const settings = page.getByRole('dialog', { name: 'Settings' });
   await expect(settings.locator('[data-host-tools]')).toBeVisible();
+  await resetUi(page);
+});
+
+test('notes and manual steps: edited in Settings › Templates, then New Site’s Left to do lists them (T115)', async () => {
+  await sidebar().getByRole('button', { name: 'Settings (⌘,)' }).click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  await settings.getByRole('button', { name: 'Templates', exact: true }).click();
+  const list = settings.locator('[data-templates="ready"]');
+  await expect(list.locator('[data-template-row="atelier-starter"]')).toContainText('4 manual steps');
+  await list.getByRole('button', { name: 'Edit Atelier Starter' }).click();
+  const form = settings.locator('[data-template-form="atelier-starter"]');
+  const step = (n: number) => form.getByRole('textbox', { name: `Manual step ${n}`, exact: true });
+  const steps = form.locator('[data-template-manual-step] input');
+  await expect(form.getByRole('textbox', { name: 'Notes' })).toHaveValue(/^The studio’s boilerplate for brochure sites/);
+  await expect(steps).toHaveCount(4);
+  await expect(step(1)).toHaveValue('Enter the Forms Pro license key in WP Admin › Forms › Settings.');
+
+  // Add a step (focused at the end), move it up, remove the first one.
+  await form.getByRole('button', { name: 'Add Step' }).click();
+  await expect(step(5)).toBeFocused();
+  await page.keyboard.type('Order the stock photos for the home page.');
+  await form.getByRole('button', { name: 'Move step 5 up' }).click();
+  await expect(step(4)).toHaveValue('Order the stock photos for the home page.');
+  await expect(step(5)).toHaveValue('Add the client’s repository as the theme’s git remote before the first push.');
+  await expect(form.getByRole('button', { name: 'Move step 1 up' })).toBeDisabled();
+  await expect(form.getByRole('button', { name: 'Move step 5 down' })).toBeDisabled();
+  await form.getByRole('button', { name: 'Remove step 1' }).click();
+  await expect(steps).toHaveCount(4);
+  await expect(step(1)).toHaveValue('Replace the placeholder logo in Appearance › Editor › Header.');
+
+  // Core's limits, said in plain words; Save waits until they are met.
+  const save = form.getByRole('button', { name: 'Save Template' });
+  const problems = form.locator('[data-template-field-problem]');
+  await step(2).fill('x'.repeat(501));
+  await expect(problems).toHaveText(['Manual step 2: 500 characters at most (now 501).']);
+  await expect(save).toBeDisabled();
+  await step(2).fill('Set the time zone in Settings › General.');
+  await form.getByRole('textbox', { name: 'Notes' }).fill('n'.repeat(4001));
+  await expect(problems).toHaveText(['Notes: 4,000 characters at most (now 4,001).']);
+  await expect(save).toBeDisabled();
+  await form.getByRole('textbox', { name: 'Notes' }).fill('Fictional studio boilerplate.\nAsk the design lead before changing the build.');
+  await expect(problems).toHaveCount(0);
+  // A blank step is dropped when saved.
+  await form.getByRole('button', { name: 'Add Step' }).click();
+  await save.click();
+  await expect(list.locator('[data-template-row="atelier-starter"]')).toContainText('4 manual steps');
+  await resetUi(page);
+
+  // New Site from it: the template's steps, in their order, instead of Navette's; then its notes.
+  await sidebar().getByRole('button', { name: 'New Site… (⌘N)' }).click();
+  const sheet = page.getByRole('dialog', { name: 'New Site' });
+  await sheet.getByRole('textbox', { name: 'Name', exact: true }).fill('Maple Lantern');
+  await sheet.getByRole('combobox', { name: 'Start from' }).selectOption('atelier-starter');
+  await sheet.getByRole('button', { name: 'Create Site' }).click();
+  const card = sheet.locator('[data-template-card="applied"]');
+  await expect(card).toBeVisible({ timeout: 30_000 });
+  const manual = card.locator('[data-template-manual="template"]');
+  await expect(manual.locator('li')).toHaveText([
+    'Replace the placeholder logo in Appearance › Editor › Header.',
+    'Set the time zone in Settings › General.',
+    'Order the stock photos for the home page.',
+    'Add the client’s repository as the theme’s git remote before the first push.',
+  ]);
+  await expect(manual).not.toContainText('Enter the license keys of the premium plugins'); // Navette's own: replaced, not merged
+  await expect(card.locator('[data-template-notes]')).toContainText('Fictional studio boilerplate.');
+  await expect(card.locator('[data-template-notes]')).toContainText('Ask the design lead before changing the build.');
+  await sheet.getByRole('button', { name: 'Show in Navette' }).click();
+  await expect(sheet).toBeHidden();
   await resetUi(page);
 });

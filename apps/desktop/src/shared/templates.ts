@@ -7,6 +7,10 @@
  *
  * A repository URL may carry a token (`https://user:token@host/…`): main only ever sends it masked
  * (`***`, core's displayRepoUrl), and a draft that sends the masked URL back keeps the stored one.
+ *
+ * T115 (engine T113): a template may hold notes (plain text) and manual steps (what is left to do by hand after it
+ * ran). The result card's "Left to do" lists the template's manual steps when it has any, else the ones Navette
+ * derives from what ran (licenses, a git remote…); its notes follow as a short paragraph.
  */
 import type { JobEvent, JobSnapshot, SerializedError, SiteTemplate, TemplateReplacement, TemplateStepId, TemplateStepResult } from '@navette/core';
 
@@ -49,6 +53,10 @@ export const DEFAULT_TEMPLATE_COMMANDS: readonly (readonly string[])[] = [
 ];
 /** Placeholders a replacement's `with` may hold (core's TEMPLATE_PLACEHOLDERS). */
 export const TEMPLATE_PLACEHOLDERS = ['{slug}', '{name}', '{localUrl}'] as const;
+/** Core's SiteTemplateSchema limits (T113): notes, one manual step (trimmed), manual steps per template. */
+export const TEMPLATE_NOTES_MAX = 4000;
+export const TEMPLATE_MANUAL_STEP_MAX = 500;
+export const TEMPLATE_MANUAL_STEPS_MAX = 50;
 
 // ---------------------------------------------------------------------------
 // IPC shapes
@@ -72,6 +80,10 @@ export interface TemplateDraft {
   gitMode: 'fresh' | 'none';
   commands: string[][];
   activate: { theme: boolean; plugins: string[] };
+  /** Plain text about the template (TEMPLATE_NOTES_MAX characters at most); absent: none. */
+  notes?: string;
+  /** What is left to do by hand once it ran, in order (each 1-TEMPLATE_MANUAL_STEP_MAX characters, TEMPLATE_MANUAL_STEPS_MAX at most). */
+  manualSteps?: string[];
 }
 
 /** "Check": a shallow clone that only looks for the theme path (core's checkTemplate), as the renderer shows it. */
@@ -125,6 +137,12 @@ export interface TemplateJobMeta {
   commands: string[];
   activateTheme: boolean;
   activatePlugins: string[];
+  /**
+   * The notes and manual steps of the template it ran (T115): a failed job has no result to carry them
+   * (TEMPLATE_STEP_FAILED's details do not), so the card reads them here.
+   */
+  notes?: string;
+  manualSteps?: string[];
 }
 
 /** The template part of a `site.create` result (main adds it): the job that applies it, or why none was queued. */
@@ -142,6 +160,7 @@ export function templateJobMeta(job: Pick<JobSnapshot, 'kind' | 'meta'> | undefi
   const m = job?.kind === TEMPLATE_JOB_KIND ? job.meta : undefined;
   if (!m || typeof m.siteId !== 'string' || typeof m.templateId !== 'string') return undefined;
   const strings = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  const manualSteps = strings(m.manualSteps).filter((x) => x.trim());
   return {
     siteId: m.siteId,
     templateId: m.templateId,
@@ -155,6 +174,8 @@ export function templateJobMeta(job: Pick<JobSnapshot, 'kind' | 'meta'> | undefi
     commands: strings(m.commands),
     activateTheme: m.activateTheme === true,
     activatePlugins: strings(m.activatePlugins),
+    ...(str(m.notes)?.trim() ? { notes: str(m.notes)! } : {}),
+    ...(manualSteps.length ? { manualSteps } : {}),
   };
 }
 
@@ -221,6 +242,27 @@ export function splitList(text: string): string[] {
     .split(/[\s,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+/**
+ * The notes field's problem in plain words, or undefined (core: TEMPLATE_NOTES_MAX characters; the form sends them
+ * trimmed, none when blank).
+ */
+export function templateNotesProblem(notes: string): string | undefined {
+  const n = notes.trim().length;
+  return n > TEMPLATE_NOTES_MAX ? `Notes: ${TEMPLATE_NOTES_MAX.toLocaleString('en-US')} characters at most (now ${n.toLocaleString('en-US')}).` : undefined;
+}
+
+/**
+ * The manual steps' first problem in plain words, or undefined. Blank steps are dropped when saved (core trims each
+ * one and refuses an empty one).
+ */
+export function manualStepsProblem(steps: readonly string[]): string | undefined {
+  const kept = steps.map((x) => x.trim()).filter(Boolean);
+  if (kept.length > TEMPLATE_MANUAL_STEPS_MAX) return `Manual steps: ${TEMPLATE_MANUAL_STEPS_MAX} at most (now ${kept.length}).`;
+  const long = steps.findIndex((x) => x.trim().length > TEMPLATE_MANUAL_STEP_MAX);
+  if (long !== -1) return `Manual step ${long + 1}: ${TEMPLATE_MANUAL_STEP_MAX} characters at most (now ${steps[long]!.trim().length}).`;
+  return undefined;
 }
 
 /** A theme slug problem, or undefined. */
@@ -305,8 +347,14 @@ export interface TemplateCard {
   };
   /** Not run because a step failed or the job was stopped. */
   notRun: TemplateCardLine[];
-  /** What is left to do by hand (licenses, activation, the build, a git remote). */
+  /**
+   * What is left to do by hand: the template's own manual steps when it has any (`manualFrom: 'template'`), else
+   * what Navette derives from what ran (licenses, activation, the build, a git remote).
+   */
   manual: string[];
+  manualFrom: 'template' | 'navette';
+  /** The template's notes (plain text). */
+  notes?: string;
 }
 
 /** The card of a finished `site.template` job (undefined while it runs). */
@@ -341,12 +389,23 @@ export function templateCard(
   if (meta.activatePlugins.length && notDone('activate')) manual.push(`Activate ${meta.activatePlugins.join(', ')} in WP Admin › Plugins.`);
   if (ok('git')) manual.push('Add a remote to the theme’s new git repository before you push it: Navette adds none.');
 
+  // The template's own (T115): its result carries them; a failed or stopped job has none, so the template it ran (meta).
+  const result = job.status === 'succeeded' ? (job.result as { notes?: unknown; manualSteps?: unknown } | undefined) : undefined;
+  const fromResult = Array.isArray(result?.manualSteps) ? result.manualSteps.filter((x): x is string => typeof x === 'string' && !!x.trim()) : [];
+  const templateSteps = fromResult.length ? fromResult : (meta.manualSteps ?? []);
+  const notes = (typeof result?.notes === 'string' && result.notes.trim() ? result.notes : meta.notes)?.trim();
+  // Shown once the template did something (it succeeded, or the theme was copied): a template that never applied
+  // leaves nothing to do but fix it.
+  const showManual = job.status === 'succeeded' || ok('theme');
+
   return {
     outcome: job.status === 'succeeded' ? 'applied' : job.status === 'cancelled' ? 'cancelled' : 'failed',
     done: pick('done'),
     skipped: pick('skipped'),
     ...(failedId ? { failed: { ...line(failedId), reason, nodeTools: failedId === 'commands' } } : {}),
     notRun: pick('not-run', 'cancelled', 'pending'),
-    manual: job.status === 'succeeded' || ok('theme') ? manual : [],
+    manual: showManual ? (templateSteps.length ? templateSteps : manual) : [],
+    manualFrom: templateSteps.length ? 'template' : 'navette',
+    ...(notes ? { notes } : {}),
   };
 }

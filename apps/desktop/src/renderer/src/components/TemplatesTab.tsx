@@ -3,26 +3,42 @@
  * main in core's TemplateStore (the data folder's templates.json, shared with the navette CLI). Add, edit and
  * remove them here; Check clones the repository into a temporary folder and only looks for the theme path. A
  * repository password never comes back from main: its URL shows `***`, and saving it unchanged keeps it.
+ * T115: a template's notes and manual steps (what is left to do by hand; New Site's "Left to do" lists them instead of
+ * the steps Navette derives), with core's limits checked here in plain words.
  */
-import { CheckCircle2, GitBranch, LayoutTemplate, Pencil, Plus, Trash2, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { ArrowDown, ArrowUp, CheckCircle2, GitBranch, LayoutTemplate, ListTodo, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_TEMPLATE_COMMANDS,
   formatCommandLine,
+  manualStepsProblem,
   parseCommands,
   splitList,
+  TEMPLATE_MANUAL_STEP_MAX,
+  TEMPLATE_MANUAL_STEPS_MAX,
+  TEMPLATE_NOTES_MAX,
   TEMPLATE_PLACEHOLDERS,
+  templateNotesProblem,
 } from '../../../shared/templates';
 import type { SiteTemplateView, TemplateCheckView, TemplateDraft } from '../../../shared/templates';
 import { api, ApiError, errorMessage } from '../lib/api';
 import { setState, toast } from '../lib/store';
-import { Badge, Button, Checkbox, cx, Group, Segmented, Spinner, TextField } from './ui';
+import { Badge, Button, Checkbox, cx, Group, IconButton, Segmented, Spinner, TextField } from './ui';
 
 interface ReplacementRow {
   files: string;
   find: string;
   with: string;
 }
+
+/** A manual step as typed; `key` keeps its field (focus, caret) when the steps are reordered. */
+interface StepRow {
+  key: number;
+  text: string;
+}
+
+let nextStepKey = 1;
+const stepRow = (text: string): StepRow => ({ key: nextStepKey++, text });
 
 /** The form's values (text as typed; lists and commands are parsed when saved or checked). */
 interface Form {
@@ -38,6 +54,8 @@ interface Form {
   commands: string;
   activateTheme: boolean;
   plugins: string;
+  notes: string;
+  manualSteps: StepRow[];
 }
 
 const EMPTY_FORM: Form = {
@@ -52,6 +70,8 @@ const EMPTY_FORM: Form = {
   commands: DEFAULT_TEMPLATE_COMMANDS.map((c) => formatCommandLine(c)).join('\n'),
   activateTheme: true,
   plugins: '',
+  notes: '',
+  manualSteps: [],
 };
 
 function formOf(t: SiteTemplateView): Form {
@@ -68,6 +88,8 @@ function formOf(t: SiteTemplateView): Form {
     commands: t.commands.map((c) => formatCommandLine(c)).join('\n'),
     activateTheme: t.activate.theme,
     plugins: t.activate.plugins.join(', '),
+    notes: t.notes ?? '',
+    manualSteps: (t.manualSteps ?? []).map(stepRow),
   };
 }
 
@@ -90,6 +112,13 @@ function draftOf(f: Form): { draft?: TemplateDraft; problem?: string } {
     }));
   const bad = replacements.findIndex((r) => !r.files.length || !r.find);
   if (bad !== -1) return { problem: `Replacement ${bad + 1}: enter the files and the text to find.` };
+  const notesProblem = templateNotesProblem(f.notes);
+  if (notesProblem) return { problem: notesProblem };
+  const stepsProblem = manualStepsProblem(f.manualSteps.map((r) => r.text));
+  if (stepsProblem) return { problem: stepsProblem };
+  // Blank steps are dropped; none at all, or blank notes: the template has none.
+  const notes = f.notes.trim();
+  const manualSteps = f.manualSteps.map((r) => r.text.trim()).filter(Boolean);
   return {
     draft: {
       ...(f.id ? { id: f.id } : {}),
@@ -102,6 +131,8 @@ function draftOf(f: Form): { draft?: TemplateDraft; problem?: string } {
       gitMode: f.gitMode,
       commands: commands.commands,
       activate: { theme: f.activateTheme, plugins: splitList(f.plugins) },
+      ...(notes ? { notes } : {}),
+      ...(manualSteps.length ? { manualSteps } : {}),
     },
   };
 }
@@ -114,6 +145,9 @@ const FIELD_NAMES: Array<[RegExp, string]> = [
   [/^replacements\.(\d+)/, 'Replacement'],
   [/^commands/, 'Commands'],
   [/^activate\.plugins/, 'Plugins to activate'],
+  [/^notes/, 'Notes'],
+  [/^manualSteps\.(\d+)/, 'Manual step'],
+  [/^manualSteps/, 'Manual steps'],
 ];
 
 /**
@@ -125,7 +159,7 @@ export function templateProblem(err: unknown): string {
   const field = (p: string) => {
     for (const [re, label] of FIELD_NAMES) {
       const m = re.exec(p);
-      if (m) return label === 'Replacement' ? `Replacement ${Number(m[1]) + 1}` : label;
+      if (m) return label === 'Replacement' || label === 'Manual step' ? `${label} ${Number(m[1]) + 1}` : label;
     }
     return p;
   };
@@ -235,6 +269,12 @@ export function TemplatesTab() {
                   )}
                   <span className={cx(t.themePath !== '.' && 'font-mono')}>{t.themePath === '.' ? 'theme at the repository root' : t.themePath}</span>
                   <span>{t.commands.length ? t.commands.map((c) => formatCommandLine(c)).join(' · ') : 'no commands'}</span>
+                  {t.manualSteps?.length ? (
+                    <span className="inline-flex items-center gap-1" data-template-row-steps={t.manualSteps.length}>
+                      <ListTodo className="size-3" strokeWidth={2} />
+                      {t.manualSteps.length === 1 ? '1 manual step' : `${t.manualSteps.length} manual steps`}
+                    </span>
+                  ) : null}
                 </div>
               </div>
               {removing === t.id ? (
@@ -282,6 +322,10 @@ function TemplateForm({ initial, onDone }: { initial: Form; onDone: (saved?: Sit
     setError(undefined);
   };
   const { draft, problem } = draftOf(f);
+  // Notes and manual steps say their problem next to the field (not again below the form).
+  const notesProblem = templateNotesProblem(f.notes);
+  const stepsProblem = manualStepsProblem(f.manualSteps.map((r) => r.text));
+  const shownProblem = problem && problem !== notesProblem && problem !== stepsProblem ? problem : undefined;
   // A result is about the repository and theme path it checked.
   const checkKey = `${f.url}\n${f.branch}\n${f.themePath}`;
   const [checkedKey, setCheckedKey] = useState<string>();
@@ -421,9 +465,34 @@ function TemplateForm({ initial, onDone }: { initial: Form; onDone: (saved?: Sit
         </FormRow>
       </Group>
 
-      {(error || (problem && f.name)) && (
+      <Group>
+        <FormRow
+          label="Notes"
+          hint={`Plain text about the template, shown with the result after New Site applies it. ${TEMPLATE_NOTES_MAX.toLocaleString('en-US')} characters at most.`}
+        >
+          <textarea
+            value={f.notes}
+            onChange={(e) => set({ notes: e.target.value })}
+            placeholder="What this template is for, what it expects"
+            rows={3}
+            aria-label="Notes"
+            className="w-full resize-y rounded-[6px] border border-input-border bg-input px-2 py-1.5 text-[12.5px] leading-snug text-fg placeholder:text-fg-3 focus:border-accent"
+            data-template-notes
+          />
+          <FieldProblem problem={notesProblem} />
+        </FormRow>
+        <FormRow
+          label="Manual steps"
+          hint={`What is left to do by hand once the template ran, in order. New Site lists them under “Left to do” instead of Navette’s own (licenses, activation, a git remote). ${TEMPLATE_MANUAL_STEP_MAX} characters each, ${TEMPLATE_MANUAL_STEPS_MAX} at most.`}
+        >
+          <ManualSteps rows={f.manualSteps} onChange={(manualSteps) => set({ manualSteps })} />
+          <FieldProblem problem={stepsProblem} />
+        </FormRow>
+      </Group>
+
+      {(error || (shownProblem && f.name)) && (
         <div className={cx('rounded-[8px] px-3 py-2 text-[12px] leading-snug', error ? 'bg-red-soft' : 'bg-fill text-fg-2')} data-template-problem>
-          {error ?? problem}
+          {error ?? shownProblem}
         </div>
       )}
       <div className="flex items-center justify-end gap-2">
@@ -434,6 +503,69 @@ function TemplateForm({ initial, onDone }: { initial: Form; onDone: (saved?: Sit
           </Button>
         </span>
       </div>
+    </div>
+  );
+}
+
+/** The manual steps list: one field per step, moved up or down, removed; Add Step adds one at the end (and focuses it). */
+function ManualSteps({ rows, onChange }: { rows: StepRow[]; onChange: (rows: StepRow[]) => void }) {
+  const [focusKey, setFocusKey] = useState<number>();
+  const list = useRef<HTMLOListElement>(null);
+  useEffect(() => {
+    if (focusKey === undefined) return;
+    list.current?.querySelector<HTMLInputElement>(`[data-step-key="${focusKey}"]`)?.focus();
+    setFocusKey(undefined);
+  }, [focusKey]);
+  const move = (i: number, by: -1 | 1) => {
+    const next = [...rows];
+    [next[i], next[i + by]] = [next[i + by]!, next[i]!];
+    onChange(next);
+  };
+  const full = rows.length >= TEMPLATE_MANUAL_STEPS_MAX;
+  return (
+    <div className="space-y-1.5" data-template-manual-steps={rows.length}>
+      {rows.length > 0 && (
+        <ol ref={list} className="space-y-1.5">
+          {rows.map((r, i) => (
+            <li key={r.key} className="flex items-center gap-1" data-template-manual-step={i + 1}>
+              <span className="w-5 shrink-0 text-right text-[11.5px] text-fg-3 tabular-nums">{i + 1}.</span>
+              <TextField
+                aria-label={`Manual step ${i + 1}`}
+                value={r.text}
+                placeholder="Enter the license key of…"
+                className={cx(r.text.trim().length > TEMPLATE_MANUAL_STEP_MAX && 'border-red-dot')}
+                onChange={(e) => onChange(rows.map((x, j) => (j === i ? { ...x, text: e.target.value } : x)))}
+                data-step-key={r.key}
+              />
+              <IconButton icon={ArrowUp} label={`Move step ${i + 1} up`} disabled={i === 0} onClick={() => move(i, -1)} />
+              <IconButton icon={ArrowDown} label={`Move step ${i + 1} down`} disabled={i === rows.length - 1} onClick={() => move(i, 1)} />
+              <IconButton icon={X} label={`Remove step ${i + 1}`} onClick={() => onChange(rows.filter((_x, j) => j !== i))} />
+            </li>
+          ))}
+        </ol>
+      )}
+      <Button
+        size="sm"
+        icon={Plus}
+        disabled={full}
+        title={full ? `${TEMPLATE_MANUAL_STEPS_MAX} steps at most` : undefined}
+        onClick={() => {
+          const row = stepRow('');
+          onChange([...rows, row]);
+          setFocusKey(row.key);
+        }}
+      >
+        Add Step
+      </Button>
+    </div>
+  );
+}
+
+function FieldProblem({ problem }: { problem: string | undefined }) {
+  if (!problem) return null;
+  return (
+    <div className="mt-1 text-[11.5px] leading-snug text-red" data-template-field-problem>
+      {problem}
     </div>
   );
 }
