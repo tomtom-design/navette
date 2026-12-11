@@ -164,7 +164,11 @@ export function ftpPlaceKey(p: FtpPlace): string {
   return `${p.user}@${p.host}:${p.port}`;
 }
 
-/** "Use Plain FTP" answered before host and user were filled in: it holds for the server they then name. */
+/**
+ * "Use Plain FTP" answered before host and user were filled in: it holds for the server they then name, only when no
+ * opted-in server is saved (a new environment, or one not opted in yet). On an environment saved for a server, such a
+ * confirmation never carries to another one (T129: plainFtpConfirmation asks again).
+ */
 export const PLAIN_FTP_ANY_PLACE = '*';
 
 /** The server a saved protected plain-FTP environment, opted in, was confirmed for (undefined otherwise). */
@@ -177,7 +181,8 @@ export function savedPlainFtpPlace(env: Pick<Environment, 'name' | 'protected' |
 /**
  * What Save and Test Connection do about a protected environment's plain-FTP opt-in (T127): it holds for the server
  * (host, user, port connected to) it was confirmed for, the saved one (`saved`, savedPlainFtpPlace) or the one "Use
- * Plain FTP" confirmed in this sheet (`confirmed`; PLAIN_FTP_ANY_PLACE before host and user were filled in).
+ * Plain FTP" confirmed in this sheet (`confirmed`; PLAIN_FTP_ANY_PLACE before host and user were filled in, which
+ * counts only without a saved server, T129).
  *  - `none`: not plain FTP opted in on a protected environment, or the saved server: nothing to confirm.
  *  - `confirmed`: confirmed in this sheet for this server: main gets `plainFtpConfirmed: true`.
  *  - `ask`: another server (host, user or port changed), or never confirmed: "Use plain FTP for this protected
@@ -185,6 +190,6 @@ export function savedPlainFtpPlace(env: Pick<Environment, 'name' | 'protected' |
  */
 export function plainFtpConfirmation(f: PlainFtpFields, place: string, o: { saved?: string | undefined; confirmed?: string | undefined }): 'none' | 'confirmed' | 'ask' {
   if (!plainOnProtected(f) || !f.allowPlain) return 'none';
-  if (o.confirmed === place || o.confirmed === PLAIN_FTP_ANY_PLACE) return 'confirmed';
+  if (o.confirmed === place || (o.confirmed === PLAIN_FTP_ANY_PLACE && o.saved === undefined)) return 'confirmed';
   return o.saved === place ? 'none' : 'ask';
 }

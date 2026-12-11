@@ -326,6 +326,10 @@ describe('T127: a protected plain-FTP opt-in holds for the server it was confirm
     expect(plainFtpConfirmation(fields(), A, { confirmed: A })).toBe('confirmed');
     // Confirmed before host and user were filled in: holds for the server they then name (the form's order).
     expect(plainFtpConfirmation(fields(), A, { confirmed: PLAIN_FTP_ANY_PLACE })).toBe('confirmed');
+    // T129: ...only without a saved opted-in server. On one saved for A, a confirmation given while host or user was
+    // empty never carries to another server (Save and Test ask again); back on A, nothing to confirm.
+    expect(plainFtpConfirmation(fields(), B, { saved: A, confirmed: PLAIN_FTP_ANY_PLACE })).toBe('ask');
+    expect(plainFtpConfirmation(fields(), A, { saved: A, confirmed: PLAIN_FTP_ANY_PLACE })).toBe('none');
     // Not plain FTP on a protected environment, or not opted in (the form's problem blocks Save and Test then): nothing.
     expect(plainFtpConfirmation(fields({ protected: false }), B, { saved: A })).toBe('none');
     expect(plainFtpConfirmation(fields({ security: 'ftps-explicit', allowPlain: false }), B, { saved: A })).toBe('none');

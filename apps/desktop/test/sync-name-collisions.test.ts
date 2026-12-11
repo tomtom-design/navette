@@ -8,13 +8,14 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { compileFilters, gitignoreLineToRule } from '@navette/core';
 import type { NameCollisionGroup, Site, SkippedFileChange, SyncPlan, SyncResult } from '@navette/core';
 import { afterAll, describe, expect, it } from 'vitest';
 import { dispatch } from '../src/main/ipc.js';
 import { rendererJobError } from '../src/main/service/sftp.js';
 import { CoreSyncBackend } from '../src/main/service/real/sync.js';
 import { DEMO_SYNC_SCENARIO_ENV, demoCollisionCandidates, demoCollisionFolders, excludedSpellingWarning } from '../src/main/service/demo/sync.js';
-import { ignoreErrorText, ignorePathProblem, isTopLevelIgnorePath, normalizeIgnoreInput, topLevelIgnoreWarning } from '../src/shared/ignore-list.js';
+import { handIgnoreLine, ignoreErrorText, ignorePathProblem, isTopLevelIgnorePath, normalizeIgnoreInput, topLevelIgnoreWarning } from '../src/shared/ignore-list.js';
 import {
   collisionFoldersOf,
   collisionGroupView,
@@ -23,6 +24,9 @@ import {
   KEEP_NEWEST_NOTE,
   keptCollisionsSummary,
   keptCollisionsView,
+  keptSameTimeFallback,
+  keptTieNote,
+  leftOutNotListed,
   nameCollisionDetails,
   sameTimeLeftOut,
   skipOptions,
@@ -194,17 +198,113 @@ describe('SYNC_NAME_COLLISION details (engine T122)', () => {
       },
     })!;
     expect(skipOptions(d).map((o) => o.label)).toEqual(['wp-content/uploads/']);
-    expect(unusableSkipOptions(d)).toEqual([`${odd}/`, 'wp-content/uploads/Star* / star*', 'wp-content/uploads/Scans\u00a0 / scans\u00a0']);
-    expect(unusableSkipHint([`${odd}/`])).toBe(
-      `Not listed: ${odd}/, whose name Navette can’t add to .navette-ignore (it holds * ? [ \\ or ends with a special space). To skip it, edit .navette-ignore in the site folder.`,
-    );
-    expect(unusableSkipHint(['a/', 'b/'])).toBe(
-      'Not listed: 2 folders whose names Navette can’t add to .navette-ignore (they hold * ? [ \\ or end with a special space). To skip one, edit .navette-ignore in the site folder.',
-    );
+    // T129: each with its real reason, and the lines a hand edit adds only where core reads them as exactly these paths.
+    expect(unusableSkipOptions(d)).toEqual([
+      { label: `${odd}/`, reason: 'wildcard', lines: ['/wp-content/uploads/gallery\\[old]/'] },
+      { label: 'wp-content/uploads/Star* / star*', reason: 'wildcard', names: true, lines: ['/wp-content/uploads/Star\\*/', '/wp-content/uploads/star\\*/'] },
+      { label: 'wp-content/uploads/Scans\u00a0 / scans\u00a0', reason: 'special-space', names: true },
+    ]);
     expect(unusableSkipHint([])).toBeUndefined();
     const problem = syncProblem('SYNC_NAME_COLLISION', 'sftp', { direction: 'pull', details: d && { paths: d.groups, groups: [], folders: d.folders, resolvable: false } });
     expect(problem?.skipOptions?.map((o) => o.label)).toEqual(['wp-content/uploads/']);
-    expect(problem?.skipHint).toBe(unusableSkipHint([`${odd}/`]));
+    expect(problem?.skipHint).toBe(
+      `Not listed: ${odd}/, which Navette can’t add to .navette-ignore: its path holds * ? [ or \\. To skip it, add this line to .navette-ignore in the site folder: /wp-content/uploads/gallery\\[old]/`,
+    );
+  });
+
+  describe('T129: the "Not listed" hint gives each folder’s real reason, and a hand edit only where core can honour it', () => {
+    const unusable = (groups: Array<{ paths: string[]; kind: 'files' | 'folders' | 'mixed' }>, folders: Array<{ path: string; groups: number }> = []) =>
+      unusableSkipOptions(nameCollisionDetails({ code: 'SYNC_NAME_COLLISION', details: { paths: groups.map((g) => g.paths), groups, folders, resolvable: false } })!);
+    const filesIn = (folder: string) => ({ paths: [`${folder}/Photo.jpg`, `${folder}/photo.jpg`], kind: 'files' as const });
+    /** Advice to write .navette-ignore by hand, in any wording. */
+    const HAND_EDIT = /\.navette-ignore in the site folder|edit \.navette-ignore|add (?:this|these|its|each)/;
+
+    it('a wildcard character (* ? [ \\): the exact line(s) to add, escaped as core and rsync read them', () => {
+      const star = unusable([{ paths: ['wp-content/uploads/Star*', 'wp-content/uploads/star*'], kind: 'folders' }]);
+      expect(unusableSkipHint(star)).toBe(
+        'Not listed: wp-content/uploads/Star* / star*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. To skip them, add these lines to .navette-ignore in the site folder:\n/wp-content/uploads/Star\\*/\n/wp-content/uploads/star\\*/',
+      );
+      // A backslash alone (no * ? [): rsync reads the pattern literally, so the line keeps it as is.
+      const slash = 'wp-content/uploads/a\\b';
+      expect(unusable([filesIn(slash)], [{ path: slash, groups: 1 }])).toEqual([{ label: `${slash}/`, reason: 'wildcard', lines: [`/${slash}/`] }]);
+      // A folder and a file whose names end with plain spaces: escaped, as the file would drop them.
+      expect(unusable([{ paths: ['wp-content/Old? ', 'wp-content/old? '], kind: 'mixed' }])[0]!.lines).toEqual(['/wp-content/Old\\?\\ ', '/wp-content/old\\?\\ ']);
+      // A backslash before a space: the file reads "\\ " as a space, so no line can say it; rename on the server.
+      const both = unusable([{ paths: ['wp-content/A\\ b*', 'wp-content/a\\ b*'], kind: 'folders' }]);
+      expect(both).toEqual([{ label: 'wp-content/A\\ b* / a\\ b*', reason: 'wildcard', names: true }]);
+      expect(unusableSkipHint(both)).toBe(
+        'Not listed: wp-content/A\\ b* / a\\ b*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. Rename one of them on the server, then preview again.',
+      );
+    });
+
+    it('a special space at the end of a name: a line of .navette-ignore drops it, so renaming on the server is the way', () => {
+      const nbsp = unusable([{ paths: ['wp-content/uploads/Scans\u00a0', 'wp-content/uploads/scans\u00a0'], kind: 'mixed' }]);
+      const hint = unusableSkipHint(nbsp)!;
+      expect(hint).toBe(
+        'Not listed: wp-content/uploads/Scans\u00a0 / scans\u00a0, which Navette can’t add to .navette-ignore: their names end with a special space (such as a no-break space), which a line of .navette-ignore drops. Rename one of them on the server, then preview again.',
+      );
+      expect(hint).not.toMatch(HAND_EDIT);
+    });
+
+    it('a control character: never a hand edit; the name is shown without it', () => {
+      // (A folder of sets whose path holds one is not even read from core's details: collisionFoldersOf.)
+      const scans = ['wp-content/uploads/Scan\u0007s', 'wp-content/uploads/scan\u0007s'];
+      const ctl = unusable([{ paths: scans, kind: 'folders' }]);
+      expect(ctl).toEqual([{ label: 'wp-content/uploads/Scan\u0007s / scan\u0007s', reason: 'control', names: true }]);
+      const hint = unusableSkipHint(ctl)!;
+      expect(hint).toBe(
+        'Not listed: wp-content/uploads/Scan\ufffds / scan\ufffds, which Navette can’t add to .navette-ignore: their paths hold a control character (such as a line break). Rename one of them on the server, then preview again.',
+      );
+      expect(hint).not.toMatch(HAND_EDIT);
+      // With a wildcard too: the control character decides (no line can hold it).
+      expect(unusable([{ paths: scans.map((p) => `${p}*`), kind: 'folders' }])[0]).toMatchObject({ reason: 'control' });
+      expect(unusable([{ paths: scans.map((p) => `${p}*`), kind: 'folders' }])[0]!.lines).toBeUndefined();
+    });
+
+    it('too long (over 1,024 characters): core reads a longer line, so adding it by hand works', () => {
+      const deep = `wp-content/uploads/${'deep/'.repeat(205)}x`;
+      expect(`${deep}/`.length).toBeGreaterThan(1024);
+      const long = unusable([filesIn(deep)], [{ path: deep, groups: 1 }]);
+      expect(long).toEqual([{ label: `${deep}/`, reason: 'too-long', lines: [`/${deep}/`] }]);
+      expect(unusableSkipHint(long)).toBe(
+        `Not listed: ${deep}/, which Navette can’t add to .navette-ignore: its path is longer than 1,024 characters. To skip it, add its path to .navette-ignore in the site folder yourself, as a line that starts with /.`,
+      );
+    });
+
+    it('a set at the top of the site folder: renaming on the server, never a hand edit that would leave it out everywhere', () => {
+      const top = unusable([{ paths: ['Backup*', 'backup*'], kind: 'mixed' }]);
+      expect(top).toEqual([{ label: 'Backup* / backup*', reason: 'wildcard', names: true, topLevel: true, lines: ['/Backup\\*', '/backup\\*'] }]);
+      const hint = unusableSkipHint(top)!;
+      expect(hint).toBe(
+        'Not listed: Backup* / backup*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. They are at the top of the site folder: rename one of them on the server, then preview again.',
+      );
+      expect(hint).not.toMatch(HAND_EDIT);
+    });
+
+    it('several: one line each, with its own reason; past three, how many more', () => {
+      const many = unusable(
+        [
+          filesIn('wp-content/uploads/gallery[old]'),
+          { paths: ['wp-content/uploads/Scan\u0007s', 'wp-content/uploads/scan\u0007s'], kind: 'folders' },
+          { paths: ['wp-content/Scans\u00a0', 'wp-content/scans\u00a0'], kind: 'mixed' },
+        ],
+        [{ path: 'wp-content/uploads/gallery[old]', groups: 1 }],
+      );
+      expect(many.map((o) => o.reason)).toEqual(['wildcard', 'control', 'special-space']);
+      expect(unusableSkipHint(many)).toBe(
+        [
+          'Not listed: 3 folders Navette can’t add to .navette-ignore.',
+          'wp-content/uploads/gallery[old]/: its path holds * ? [ or \\. To skip it, add this line to .navette-ignore in the site folder: /wp-content/uploads/gallery\\[old]/',
+          'wp-content/uploads/Scan\ufffds / scan\ufffds: their paths hold a control character (such as a line break). Rename one of them on the server, then preview again.',
+          'wp-content/Scans\u00a0 / scans\u00a0: their names end with a special space (such as a no-break space), which a line of .navette-ignore drops. Rename one of them on the server, then preview again.',
+        ].join('\n'),
+      );
+      const five = [...many, { label: 'a*/', reason: 'wildcard' as const, lines: ['/a\\*/'] }, { label: 'b*/', reason: 'wildcard' as const, lines: ['/b\\*/'] }];
+      const lines = unusableSkipHint(five)!.split('\n');
+      expect(lines[0]).toBe('Not listed: 5 folders Navette can’t add to .navette-ignore.');
+      expect(lines).toHaveLength(5);
+      expect(lines[4]).toBe('…and 2 more.');
+    });
   });
 
   it('a group’s names in full; names that differ only by accent encoding say so', () => {
@@ -272,7 +372,58 @@ describe('a keep-newest preview (engine T122)', () => {
       warnings: [newer, tie, '…and 12 more'],
       files: { nameCollisions: { groups: kept, folders } },
     } as unknown as SyncPlan;
-    expect(planWarnings(plan).map((w) => w.message)).toEqual([tie]);
+    // T129: core's "…and N more" after the tie line it lists, in plain words.
+    expect(planWarnings(plan).map((w) => w.message)).toEqual([tie, '12 more left-out files are not listed here: the Same name on this Mac section lists every set.']);
+  });
+
+  describe('T129: same-time ties from the plan’s groups (engine T128), core’s lines only for a plan without them', () => {
+    // 60 sets, one left-out file each: core's lines name the first 50, then "…and 10 more". Ties at 3 and 55.
+    const sets = Array.from({ length: 60 }, (_, i) => [`wp-content/uploads/s${i}/A.jpg`, `wp-content/uploads/s${i}/a.jpg`]);
+    const ties = new Set([3, 55]);
+    const line = (i: number) =>
+      `Left out ${sets[i]![1]}: same name as ${sets[i]![0]} on this Mac, ${ties.has(i) ? 'which has the same time and comes first by name' : 'which is newer'}`;
+    const lines = [...sets.slice(0, 50).map((_, i) => line(i)), '…and 10 more'];
+    const structured: NameCollisionGroup[] = sets.map((paths, i) => ({ paths, kind: 'files', kept: paths[0]!, ...(ties.has(i) ? { tie: true as const } : {}) }));
+    const older: NameCollisionGroup[] = structured.map(({ paths, kind, kept }) => ({ paths, kind, kept }));
+    const planOf = (groups: NameCollisionGroup[], warnings = lines) =>
+      ({ direction: 'pull', env: { name: 'staging', protected: false }, warnings, files: { nameCollisions: { groups, folders: [] } } }) as unknown as SyncPlan;
+    const marked = (groups: NameCollisionGroup[], warnings = lines) =>
+      keptCollisionsView(groups, keptSameTimeFallback(groups, warnings)).flatMap((v, i) => (v.sameTime ? [i] : []));
+
+    it('every tie is marked from the groups, the one past core’s 50 lines included; the summary says the rule', () => {
+      expect(marked(structured)).toEqual([3, 55]);
+      expect(marked(structured, [])).toEqual([3, 55]);
+      // Lines say nothing more once the groups carry ties (a stray tie line does not mark a set the groups don't).
+      expect(keptSameTimeFallback(structured, [...lines, line(10).replace('which is newer', 'which has the same time and comes first by name')])).toEqual(new Set());
+      expect(keptCollisionsSummary(60, marked(structured).length)).toBe('60 sets · newest of each kept (same time: the first by name)');
+      // Only past the 50 lines: still marked, still said.
+      const late = structured.map((g, i) => (i === 3 ? { paths: g.paths, kind: g.kind, kept: g.kept } : g));
+      expect(marked(late, lines.map((l) => l.replace('which has the same time and comes first by name', 'which is newer')))).toEqual([55]);
+    });
+
+    it('an older plan (no tie on its groups): core’s tie lines, so a tie past the 50 lines can’t be marked, and the section says so', () => {
+      expect(marked(older)).toEqual([3]);
+      expect(keptTieNote(older, lines)).toBe('Past the first 50 left-out files, a set whose files have the same time may not be marked.');
+      // Never for a plan with ties on its groups, nor without core's "…and N more", nor without a tie line (no plan with
+      // ties on its groups has one: nothing to say).
+      expect(keptTieNote(structured, lines)).toBeUndefined();
+      expect(keptTieNote(older, lines.slice(0, 50))).toBeUndefined();
+      expect(keptTieNote(older, lines.map((l) => l.replace('which has the same time and comes first by name', 'which is newer')))).toBeUndefined();
+    });
+
+    it('the notices: core’s tie lines, then how many more left-out files they don’t list; never core’s bare "…and N more"', () => {
+      expect(leftOutNotListed(lines)).toBe(10);
+      expect(leftOutNotListed(lines.slice(0, 50))).toBe(0);
+      const messages = planWarnings(planOf(structured)).map((w) => w.message);
+      expect(messages).toEqual([line(3), '10 more left-out files are not listed here: the Same name on this Mac section lists every set.']);
+      // No tie line listed: nothing is listed there, so nothing to add (the section lists every set).
+      const noTieLine = lines.map((l) => l.replace('which has the same time and comes first by name', 'which is newer'));
+      expect(planWarnings(planOf(structured, noTieLine)).map((w) => w.message)).toEqual([]);
+      expect(planWarnings(planOf(structured, [...lines.slice(0, 50), '…and 1 more'])).map((w) => w.message)).toEqual([
+        line(3),
+        '1 more left-out file is not listed here: the Same name on this Mac section lists every set.',
+      ]);
+    });
   });
 
   it('"Always excluded" leaves the site’s own ignore list out (listed apart)', () => {
@@ -339,10 +490,40 @@ describe('ignore list paths', () => {
     expect(ignorePathProblem('a'.repeat(1025))).toMatch(/too long/);
     // T127: core also refuses a name ending with whitespace other than a plain space (its line would not read back).
     expect(ignorePathProblem('wp-content/Scans\u00a0')).toMatch(/special space/);
+    // T129: never sent to edit the file by hand for it: a line of .navette-ignore drops that space.
+    expect(ignorePathProblem('wp-content/Scans\u00a0')).not.toMatch(/edit \.navette-ignore/);
     expect(ignorePathProblem('wp-content/Scans\u2003')).toMatch(/special space/);
     expect(ignorePathProblem('wp-content/Scans\u00a0/')).toBeUndefined();
     expect(ignorePathProblem('wp-content/Scans ')).toBeUndefined();
     expect(ignorePathProblem('wp-content/Scans\u00a0 ')).toBeUndefined();
+  });
+
+  it('T129: a hand-written line (handIgnoreLine) leaves out exactly its path, as core reads the file and rsync matches', () => {
+    // A path, and a near one the line must not leave out (what the line would also match unescaped, or read wrongly).
+    const cases: Array<[string, string]> = [
+      ['wp-content/uploads/gallery[old]/', 'wp-content/uploads/galleryo/'],
+      ['wp-content/uploads/Star*/', 'wp-content/uploads/Starry/'],
+      ['wp-content/Old? ', 'wp-content/Olds '],
+      ['wp-content/Old? ', 'wp-content/Old?'],
+      ['wp-content/a\\b/', 'wp-content/ab/'],
+      ['wp-content/a\\*b', 'wp-content/a\\xb'],
+      ['wp-content/a**b/c/', 'wp-content/axb/c/'],
+      [`wp-content/${'deep/'.repeat(205)}x/`, `wp-content/${'deep/'.repeat(205)}y/`],
+    ];
+    const bare = (p: string) => p.replace(/\/$/, '');
+    for (const [p, near] of cases) {
+      const line = handIgnoreLine(p);
+      expect(line, p).toBeDefined();
+      const rule = gitignoreLineToRule(line!);
+      expect(rule, line).toBeDefined();
+      const m = compileFilters([rule!]);
+      for (const dir of p.endsWith('/') ? [true] : [true, false]) {
+        expect(m.excluded(bare(p), dir), line).toBe(true);
+        expect(m.excluded(bare(near), dir), `${line} ${near}`).toBe(false);
+      }
+    }
+    // No line can say these: a control character, a special space at the end, a backslash before a space.
+    for (const p of ['a\u0007b/', 'a\nb', 'Scans\u00a0', 'a\\ b*/']) expect(handIgnoreLine(p), JSON.stringify(p)).toBeUndefined();
   });
 
   it('T127: a refusal from main is a plain sentence, never the raw IPC or zod string', () => {
@@ -440,7 +621,8 @@ describe('demo: name-collision with groups, folders and keep-newest; the in-memo
     // Core's groups (engine T126): each with its kind, files only here.
     expect(plan.files?.nameCollisions?.groups).toEqual([
       { paths: ['wp-content/uploads/2025/03/Logo.png', 'wp-content/uploads/2025/03/logo.png'], kind: 'files', kept: 'wp-content/uploads/2025/03/logo.png' },
-      { paths: [`${GF}/CV.pdf`, `${GF}/cv.pdf`], kind: 'files', kept: `${GF}/CV.pdf` },
+      // Same time on the server: kept by name order, and the plan says so (engine T128, T129: demo parity).
+      { paths: [`${GF}/CV.pdf`, `${GF}/cv.pdf`], kind: 'files', kept: `${GF}/CV.pdf`, tie: true },
       { paths: [`${GF}/${NFD}`, `${GF}/${NFC}`], kind: 'files', kept: `${GF}/${NFC}` },
     ]);
     expect(plan.files?.nameCollisions?.folders).toHaveLength(7);
@@ -602,6 +784,10 @@ describe('the demo’s copies of core (engine T122/T126)', () => {
     const engine = await source('sync/engine.ts');
     expect(engine).toContain("`Left out ${s.path}: same name as ${s.kept ?? 'another file'} on this Mac, ${sameTime.has(s.path) ? 'which has the same time and comes first by name' : 'which is newer'}`");
     expect(engine).toContain("`Left out ${s.path}: same name as ${s.kept ?? 'another file'} on this Mac, which is kept`");
+    // T129: its cap, as the demo's and the preview's (leftOutNotListed); the groups' tie (engine T128).
+    expect(engine).toContain('const LEFT_OUT_WARNINGS = 50;');
+    expect(engine).toContain('if (skipped.length > LEFT_OUT_WARNINGS) out.push(`…and ${skipped.length - LEFT_OUT_WARNINGS} more`);');
+    expect(names).toContain('...(g.some((p) => p !== kept && mtimeOf(p) === mtimeOf(kept)) ? { tie: true as const } : {})');
     // The WARN for another spelling of an excluded name (SFTP/FTP pulls).
     const bridged = await source('transports/shared/bridged-transport.ts');
     expect(bridged).toContain('ctx.warn(`${o.shown} is the same name on this Mac as the excluded ${o.excluded}: left out`)');

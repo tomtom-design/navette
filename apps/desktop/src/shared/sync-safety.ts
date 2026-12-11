@@ -9,7 +9,7 @@
  * Pure (type-only imports, and ./ignore-list's pure checks): shared by main, the renderer and the tests.
  */
 import type { CollisionFolder, NameCollisionGroup, SkippedFileChange, SyncPlan } from '@navette/core';
-import { ignorePathProblem, isTopLevelIgnorePath, NAVETTE_IGNORE_FILE } from './ignore-list.js';
+import { handIgnoreLine, IGNORE_PATH_MAX, ignorePathFaults, isTopLevelIgnorePath, NAVETTE_IGNORE_FILE } from './ignore-list.js';
 
 /**
  * Core: names on one side that this Mac's disk stores as one file; nothing was changed. Details (T122): `paths`
@@ -157,8 +157,38 @@ function allSkipOptions(d: SkipSource): SkipOption[] {
   return [...folders, ...own];
 }
 
-/** An option core would refuse (IGNORE_PATH_INVALID: a name holding `* ? [ \`, or ending with a special space). */
-const unusable = (o: SkipOption) => o.rules.some((r) => ignorePathProblem(r) !== undefined);
+/**
+ * T129: why Skip a Folder… can't offer an option: one of its rules breaks core's IGNORE_PATH_INVALID rules or main's
+ * length limit (ignorePathFaults). Most telling first: `control` (a control character), `special-space` (a name ending
+ * with whitespace other than a plain space), `other` (any other refusal; core's paths never hold one), `wildcard`
+ * (`* ? [ \`), `too-long` (over IGNORE_PATH_MAX). Only the last two can be written into .navette-ignore by hand.
+ */
+export type UnusableSkipReason = 'control' | 'special-space' | 'other' | 'wildcard' | 'too-long';
+
+/** T127/T129: an option left out of skipOptions, and why. */
+export interface UnusableSkipOption {
+  /** As skipOptions would list it. */
+  label: string;
+  reason: UnusableSkipReason;
+  /** A colliding set's own names (`…/Scans / scans`), not a folder holding sets of files. */
+  names?: true;
+  /** At the top of the site folder (SkipOption.topLevel): renaming on the server is the way, never a hand edit. */
+  topLevel?: true;
+  /**
+   * `wildcard` and `too-long`: the lines that leave out exactly its rules when typed into .navette-ignore by hand
+   * (handIgnoreLine); absent when a rule has no such line.
+   */
+  lines?: string[];
+}
+
+function unusableReason(rules: readonly string[]): UnusableSkipReason | undefined {
+  const faults = new Set(rules.flatMap(ignorePathFaults));
+  if (faults.size === 0) return undefined;
+  if (faults.has('control')) return 'control';
+  if (faults.has('special-space')) return 'special-space';
+  if ([...faults].some((f) => f !== 'wildcard' && f !== 'too-long')) return 'other';
+  return faults.has('wildcard') ? 'wildcard' : 'too-long';
+}
 
 /**
  * What Skip a Folder… offers (T123 over engine T126, CONTRACTS.md#sync-name-collisions): each folder holding groups of
@@ -167,23 +197,87 @@ const unusable = (o: SkipOption) => o.rules.some((r) => ignorePathProblem(r) !==
  * the site folder is marked `topLevel` (T127). Never an option core would refuse to write (T127: unusableSkipOptions).
  */
 export function skipOptions(d: SkipSource): SkipOption[] {
-  return allSkipOptions(d).filter((o) => !unusable(o));
+  return allSkipOptions(d).filter((o) => unusableReason(o.rules) === undefined);
 }
 
-/** T127: the options left out of skipOptions because core can't write them (their labels). */
-export function unusableSkipOptions(d: SkipSource): string[] {
-  return allSkipOptions(d)
-    .filter(unusable)
-    .map((o) => o.label);
+/** T127: the options left out of skipOptions because core can't write them; T129: with the reason and any hand-written lines. */
+export function unusableSkipOptions(d: SkipSource): UnusableSkipOption[] {
+  return allSkipOptions(d).flatMap((o): UnusableSkipOption[] => {
+    const reason = unusableReason(o.rules);
+    if (!reason) return [];
+    const lines = o.rules.map(handIgnoreLine).filter((l) => l !== undefined);
+    return [
+      {
+        label: o.label,
+        reason,
+        // A colliding set has two spellings or more; a folder of sets, one rule.
+        ...(o.rules.length > 1 ? { names: true as const } : {}),
+        ...(o.topLevel ? { topLevel: true as const } : {}),
+        ...((reason === 'wildcard' || reason === 'too-long') && lines.length === o.rules.length ? { lines } : {}),
+      },
+    ];
+  });
 }
 
-/** T127: the line under Skip a Folder… when some folders could not be listed; undefined when none. */
-export function unusableSkipHint(labels: readonly string[]): string | undefined {
-  if (labels.length === 0) return undefined;
-  if (labels.length === 1) {
-    return `Not listed: ${labels[0]}, whose name Navette can’t add to ${NAVETTE_IGNORE_FILE} (it holds * ? [ \\ or ends with a special space). To skip it, edit ${NAVETTE_IGNORE_FILE} in the site folder.`;
+/** Most options the hint names one by one (the rest are counted). */
+const UNUSABLE_SHOWN_MAX = 3;
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_SHOWN = /[\u0000-\u001f\u007f]/g;
+
+/** Why, in plain words ("its path holds …" / "their names end …"): a wildcard or control character may be in a parent folder. */
+function unusableWhy(o: UnusableSkipOption): string {
+  const [its, name, path, holds, ends, is] = o.names ? ['their', 'names', 'paths', 'hold', 'end', 'are'] : ['its', 'name', 'path', 'holds', 'ends', 'is'];
+  switch (o.reason) {
+    case 'control':
+      return `${its} ${path} ${holds} a control character (such as a line break)`;
+    case 'special-space':
+      return `${its} ${name} ${ends} with a special space (such as a no-break space), which a line of ${NAVETTE_IGNORE_FILE} drops`;
+    case 'wildcard':
+      return `${its} ${path} ${holds} * ? [ or \\`;
+    case 'too-long':
+      return `${its} ${path} ${is} longer than ${IGNORE_PATH_MAX.toLocaleString('en-US')} characters`;
+    default:
+      return `${o.names ? 'they are not plain paths' : 'it is not a plain path'} inside the site folder`;
   }
-  return `Not listed: ${labels.length.toLocaleString('en-US')} folders whose names Navette can’t add to ${NAVETTE_IGNORE_FILE} (they hold * ? [ \\ or end with a special space). To skip one, edit ${NAVETTE_IGNORE_FILE} in the site folder.`;
+}
+
+/**
+ * What to do instead: a hand edit of .navette-ignore only where core reads the line as exactly these paths (`lines`),
+ * never at the top of the site folder (every later pull and push would leave it out); else rename on the server.
+ */
+function unusableWhat(o: UnusableSkipOption): string {
+  const rename = o.names ? 'Rename one of them on the server, then preview again.' : 'Rename it on the server, then preview again.';
+  if (o.topLevel) return `${o.names ? 'They are' : 'It is'} at the top of the site folder: ${rename.charAt(0).toLowerCase()}${rename.slice(1)}`;
+  if (!o.lines) return rename;
+  const them = o.names ? 'them' : 'it';
+  // Too long but nothing to escape: the path as is, after a slash (the line would only repeat the long name).
+  if (o.reason === 'too-long' && o.lines.every((l) => !l.includes('\\'))) {
+    return `To skip ${them}, add ${o.names ? 'each path' : 'its path'} to ${NAVETTE_IGNORE_FILE} in the site folder yourself, as a line that starts with /.`;
+  }
+  const where = `${NAVETTE_IGNORE_FILE} in the site folder`;
+  return o.lines.length === 1 ? `To skip ${them}, add this line to ${where}: ${o.lines[0]}` : `To skip ${them}, add these lines to ${where}:\n${o.lines.join('\n')}`;
+}
+
+/**
+ * T127: the text under Skip a Folder… when some folders could not be listed; undefined when none. T129: each with its
+ * real reason, one per line past the first (the renderer keeps line breaks), at most UNUSABLE_SHOWN_MAX then how many
+ * more; a hand edit of .navette-ignore only where it works (unusableWhat). Control characters are shown as "\ufffd".
+ */
+export function unusableSkipHint(options: readonly UnusableSkipOption[]): string | undefined {
+  if (options.length === 0) return undefined;
+  const label = (o: UnusableSkipOption) => o.label.replace(CONTROL_SHOWN, '\ufffd');
+  if (options.length === 1) {
+    const o = options[0]!;
+    return `Not listed: ${label(o)}, which Navette can’t add to ${NAVETTE_IGNORE_FILE}: ${unusableWhy(o)}. ${unusableWhat(o)}`;
+  }
+  const shown = options.slice(0, UNUSABLE_SHOWN_MAX).map((o) => `${label(o)}: ${unusableWhy(o)}. ${unusableWhat(o)}`);
+  const more = options.length - shown.length;
+  return [
+    `Not listed: ${options.length.toLocaleString('en-US')} folders Navette can’t add to ${NAVETTE_IGNORE_FILE}.`,
+    ...shown,
+    ...(more > 0 ? [`…and ${more.toLocaleString('en-US')} more.`] : []),
+  ].join('\n');
 }
 
 /** One group as the list shows it: the folder its names share ('' at the root), then the names ("Logo.png / logo.png"). */
@@ -223,13 +317,17 @@ export interface KeptCollisionView {
   /** The full paths: kept first, then the left-out ones. */
   paths: string[];
   encodingOnly?: true;
-  /** T127: its files have the same time: core kept the first by name (UTF-8 byte order), not a newer one. */
+  /**
+   * T127: its files have the same time: core kept the first by name (UTF-8 byte order), not a newer one. T129: from the
+   * group's `tie` (engine T128), else core's tie lines (keptSameTimeFallback).
+   */
   sameTime?: true;
 }
 
 /**
  * A plan's `files.nameCollisions` groups as the preview lists them; groups without a kept file are left out.
- * `sameTime`: the left-out paths core kept another file for by name order (sameTimeLeftOut).
+ * A set is marked `sameTime` when its group carries `tie` (engine T128), or for a plan without it when one of its
+ * left-out paths is in `sameTime` (keptSameTimeFallback: core's tie lines).
  */
 export function keptCollisionsView(groups: readonly NameCollisionGroup[] | undefined, sameTime: ReadonlySet<string> = new Set()): KeptCollisionView[] {
   return (groups ?? []).flatMap((g): KeptCollisionView[] => {
@@ -244,7 +342,7 @@ export function keptCollisionsView(groups: readonly NameCollisionGroup[] | undef
         leftOut: others.map(name),
         paths: [g.kept, ...others],
         ...(v.encodingOnly ? { encodingOnly: true as const } : {}),
-        ...(others.some((p) => sameTime.has(p)) ? { sameTime: true as const } : {}),
+        ...(g.tie === true || others.some((p) => sameTime.has(p)) ? { sameTime: true as const } : {}),
       },
     ];
   });
@@ -498,18 +596,56 @@ const SAME_TIME_LEFT_OUT = /^Left out (.+): same name as .+ on this Mac, which h
  * Core's plan warning for each file a keep-newest pull leaves out because the kept one is newer ("Left out <path>:
  * same name as <kept> on this Mac, which is newer"), and its "…and N more" after 50: the preview lists them in its own
  * section (T123). A tie ("…which has the same time and comes first by name") is not one: it stays among the
- * warnings, so a pick by name order is never shown as the newest (T127).
+ * warnings, so a pick by name order is never shown as the newest (T127); after tie lines, "…and N more" is said in
+ * plain words (T129: leftOutNotListedText).
  */
 export function isLeftOutWarning(message: string): boolean {
   return /^Left out .+: same name as .+ on this Mac, which is newer$/s.test(message) || /^…and \d+ more$/.test(message);
 }
 
 /**
- * T127: the left-out paths core kept another file for by name order, from its tie lines (core sends no structured
- * flag; its first 50 "Left out …" lines only). The preview marks their sets.
+ * T127: the left-out paths core kept another file for by name order, from its tie lines (its first 50 "Left out …"
+ * lines only). Since T129 only for a plan whose groups carry no `tie` (keptSameTimeFallback).
  */
 export function sameTimeLeftOut(warnings: readonly string[]): Set<string> {
   return new Set(warnings.flatMap((w) => SAME_TIME_LEFT_OUT.exec(w)?.[1] ?? []));
+}
+
+/** Core's "Left out …" lines per plan (engine.ts LEFT_OUT_WARNINGS); then one "…and N more". */
+const LEFT_OUT_LINES = 50;
+
+/** T129: core's "…and N more" after its "Left out …" lines: the left-out files they don't name (0 without it). */
+export function leftOutNotListed(warnings: readonly string[]): number {
+  for (const w of warnings) {
+    const m = /^…and (\d+) more$/.exec(w);
+    if (m) return Number(m[1]);
+  }
+  return 0;
+}
+
+/** T129: in the notices, in place of core's "…and N more", after the tie lines they list (the section lists every set). */
+export function leftOutNotListedText(more: number): string {
+  return `${n(more, 'more left-out file is', 'more left-out files are')} not listed here: the Same name on this Mac section lists every set.`;
+}
+
+/** T129: whether the plan's groups say which sets are ties (engine T128): then core's tie lines add nothing. */
+const groupsCarryTies = (groups: readonly NameCollisionGroup[]): boolean => groups.some((g) => g.tie === true);
+
+/**
+ * T129: the left-out paths to mark from core's tie lines (sameTimeLeftOut), only for a plan whose groups carry no `tie`
+ * (an older core); empty otherwise, the groups say it (keptCollisionsView).
+ */
+export function keptSameTimeFallback(groups: readonly NameCollisionGroup[], warnings: readonly string[]): Set<string> {
+  return groupsCarryTies(groups) ? new Set() : sameTimeLeftOut(warnings);
+}
+
+/**
+ * T129: under the sets of a plan whose ties come from core's lines (no `tie` on its groups, a tie line among them) when
+ * core stopped after its first 50: a tie past them can't be marked. Undefined otherwise.
+ */
+export function keptTieNote(groups: readonly NameCollisionGroup[], warnings: readonly string[]): string | undefined {
+  if (groupsCarryTies(groups) || sameTimeLeftOut(warnings).size === 0 || leftOutNotListed(warnings) === 0) return undefined;
+  return `Past the first ${LEFT_OUT_LINES} left-out files, a set whose files have the same time may not be marked.`;
 }
 
 // ---------------------------------------------------------------------------

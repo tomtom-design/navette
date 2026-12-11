@@ -12,7 +12,10 @@ import {
   backupFailedPath,
   isLeftOutWarning,
   isListedEmptyWarning,
+  leftOutNotListed,
+  leftOutNotListedText,
   nameCollisionDetails,
+  sameTimeLeftOut,
   skippedCount,
   skipOptions,
   SYNC_BACKUP_FAILED,
@@ -53,6 +56,8 @@ export function planWarnings(plan: SyncPlan, publicUrl?: PublicUrlView): PlanWar
   const out: PlanWarning[] = [];
   const empty = plan.planEmpty === true;
   const keptCollisions = (plan.files?.nameCollisions?.groups.length ?? 0) > 0;
+  // T129: core's tie lines stay listed (T127).
+  const tieLines = keptCollisions && sameTimeLeftOut(plan.warnings).size > 0;
   // An empty plan overwrites nothing (its own empty state says so: emptyPlanView).
   if (plan.direction === 'push' && plan.env.protected && !empty) {
     const what = [plan.files && 'files', plan.db && 'database'].filter(Boolean).join(' and ');
@@ -68,8 +73,13 @@ export function planWarnings(plan: SyncPlan, publicUrl?: PublicUrlView): PlanWar
     if (/^Plain FTP\b/.test(message)) continue;
     // A source folder the server listed empty: the callout at the top of the preview (listedEmptyView, T81).
     if (isListedEmptyWarning(message)) continue;
-    // A keep-newest pull's "Left out …" lines (one per file): the preview's own section lists them (T123).
-    if (keptCollisions && isLeftOutWarning(message)) continue;
+    // A keep-newest pull's "Left out …" lines (one per file): the preview's own section lists them (T123). Core's
+    // "…and N more" in plain words after the tie lines listed here (T129), else nothing is listed here to add to.
+    if (keptCollisions && isLeftOutWarning(message)) {
+      const more = leftOutNotListed([message]);
+      if (more > 0 && tieLines) out.push({ level: 'info', message: leftOutNotListedText(more) });
+      continue;
+    }
     // A files-only plan's site check (T106): the mismatch box shows it with both URLs; else in plain words.
     const site = homeHostBlockerText(message);
     if (site !== undefined) {

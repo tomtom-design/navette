@@ -46,7 +46,17 @@ import {
   wpeApiLine,
 } from '../../../shared/sync-view';
 import type { EmptyPlanView, PublicUrlView, WarningLevel } from '../../../shared/sync-view';
-import { KEEP_NEWEST_NOTE, keptCollisionsSummary, keptCollisionsView, listedEmptyView, sameTimeLeftOut, skipOptions, unusableSkipHint, unusableSkipOptions } from '../../../shared/sync-safety';
+import {
+  KEEP_NEWEST_NOTE,
+  keptCollisionsSummary,
+  keptCollisionsView,
+  keptSameTimeFallback,
+  keptTieNote,
+  listedEmptyView,
+  skipOptions,
+  unusableSkipHint,
+  unusableSkipOptions,
+} from '../../../shared/sync-safety';
 import { openActivity, openSetup } from '../lib/actions';
 import { OUTSIDE_CLICK_CLOSES, syncSheetClose } from '../lib/sheet-dismiss';
 import { api, ApiError, errorMessage } from '../lib/api';
@@ -1121,9 +1131,11 @@ function PlanPreview({
   const keptSkipSource = f?.nameCollisions ? { groups: f.nameCollisions.groups.map((g) => g.paths), folderGroups: [], folders: f.nameCollisions.folders } : undefined;
   const keptSkipOptions = keptSkipSource ? skipOptions(keptSkipSource) : [];
   const keptSkipHint = keptSkipSource ? unusableSkipHint(unusableSkipOptions(keptSkipSource)) : undefined;
-  // T127: the sets core kept by name order (same time), from its tie lines; never presented as the newest.
-  const sameTime = sameTimeLeftOut(plan.warnings);
+  // T127: the sets core kept by name order (same time); never presented as the newest. T129: from the groups' `tie`
+  // (engine T128), core's tie lines only for a plan without it, and then a note when core stopped after 50 lines.
+  const sameTime = f?.nameCollisions ? keptSameTimeFallback(f.nameCollisions.groups, plan.warnings) : new Set<string>();
   const sameTimeSets = f?.nameCollisions ? keptCollisionsView(f.nameCollisions.groups, sameTime).filter((v) => v.sameTime).length : 0;
+  const tieNote = f?.nameCollisions ? keptTieNote(f.nameCollisions.groups, plan.warnings) : undefined;
   return (
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-5 py-4" data-plan-ready={plan.id}>
       {staleNote && <Banner level="info" message={staleNote} className="mb-3" data-plan-stale />}
@@ -1192,6 +1204,11 @@ function PlanPreview({
             {KEEP_NEWEST_NOTE}
           </div>
           <KeptCollisionList groups={f.nameCollisions.groups} sameTime={sameTime} />
+          {tieNote && (
+            <div className="border-t border-sep px-3.5 py-1.5 text-[11.5px] leading-snug text-fg-2" data-kept-tie-note>
+              {tieNote}
+            </div>
+          )}
           {(keptSkipOptions.length > 0 || keptSkipHint) && (
             <div className="border-t border-sep px-3.5 pt-0.5 pb-2">
               <NameCollisionActions

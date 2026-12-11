@@ -373,9 +373,11 @@ export class DemoSync implements SyncBackend {
         const resolved = collisions ? keepNewestOf(collisions) : undefined;
         if (resolved) {
           for (const c of resolved.kept) if (!changes.some((x) => x.path === c.path)) changes.push(c);
-          // Core's line, word for word (engine.ts leftOutWarnings): a tie says the kept file comes first by name.
+          // Core's line, word for word (engine.ts leftOutWarnings): a tie says the kept file comes first by name; the first
+          // 50, then "…and N more" (T129: demo parity).
           const which = (p: string) => (resolved.sameTime.has(p) ? 'which has the same time and comes first by name' : 'which is newer');
-          warnings.push(...resolved.skipped.map((x) => `Left out ${x.path}: same name as ${x.kept ?? 'another file'} on this Mac, ${which(x.path)}`));
+          warnings.push(...resolved.skipped.slice(0, DEMO_LEFT_OUT_LINES).map((x) => `Left out ${x.path}: same name as ${x.kept ?? 'another file'} on this Mac, ${which(x.path)}`));
+          if (resolved.skipped.length > DEMO_LEFT_OUT_LINES) warnings.push(`…and ${resolved.skipped.length - DEMO_LEFT_OUT_LINES} more`);
         }
         // A remote folder listed empty: every local file under it would be deleted (core warns in the preview).
         const listedEmpty = scenario === 'listed-empty' && direction === 'pull' && req.delete === true ? demoListedEmpty(paths) : undefined;
@@ -866,13 +868,17 @@ export function demoCollisionFolders(groups: ReadonlyArray<Pick<NameCollisionGro
 /** Core's `kind` of a demo group (local-names.ts collisionKind): the demo's groups are all files or all folders. */
 const kindOf = (c: DemoCollision): 'files' | 'folders' => (c.kind === 'file' ? 'files' : 'folders');
 
+/** Core's "Left out …" lines per plan (engine.ts LEFT_OUT_WARNINGS), then one "…and N more". */
+const DEMO_LEFT_OUT_LINES = 50;
+
 /**
  * keep-newest: each group keeps its newest file; the others are left out (reason `name-collision`, with the kept one).
- * `sameTime`: the left-out paths of a tie (core's plan warning says it kept the first by name).
+ * `sameTime`: the left-out paths of a tie (core's plan warning says it kept the first by name); its group carries
+ * `tie` (engine T128, T129: demo parity).
  */
 function keepNewestOf(groups: readonly DemoCollision[]): { groups: NameCollisionGroup[]; kept: FileChange[]; skipped: SkippedFileChange[]; sameTime: Set<string> } {
   return {
-    groups: groups.map((g) => ({ paths: g.paths, kind: 'files' as const, kept: g.newest })),
+    groups: groups.map((g) => ({ paths: g.paths, kind: 'files' as const, kept: g.newest, ...(g.sameTime ? { tie: true as const } : {}) })),
     kept: groups.map((g) => ({ path: g.newest, action: g.action, kind: 'file', bytes: g.bytes })),
     skipped: groups.flatMap((g) => g.paths.filter((p) => p !== g.newest).map((path): SkippedFileChange => ({ path, action: g.action, kind: 'file', reason: 'name-collision', kept: g.newest }))),
     sameTime: new Set(groups.flatMap((g) => (g.sameTime ? g.paths.filter((p) => p !== g.newest) : []))),

@@ -96,7 +96,8 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const [plainAsk, setPlainAsk] = useState<PlainFtpFields>();
   /**
    * T127: the server (host, user, port) "Use Plain FTP" confirmed in this sheet; PLAIN_FTP_ANY_PLACE when host or user
-   * was still empty (it then holds for the server the first Save or Test Connection names).
+   * was still empty (it then holds for the server the first Save or Test Connection names, only when no opted-in server
+   * is saved: T129, plainFtpConfirmation).
    */
   const [confirmedPlace, setConfirmedPlace] = useState<string>();
   /** T127: the Save or Test Connection that asked "Use plain FTP…?" again (another server): run once confirmed. */
@@ -218,7 +219,8 @@ export function EnvironmentSheet({ siteId, envId, findInstall }: { siteId: strin
   const confirmPlain = () => {
     setAllowPlain(true);
     setPlainAsk(undefined);
-    // T127: the confirmation holds for this server only (for the one host and user will name, while either is empty).
+    // T127: the confirmation holds for this server only (for the one host and user will name, while either is empty;
+    // never another than the saved one, T129).
     setConfirmedPlace(host && user ? place : PLAIN_FTP_ANY_PLACE);
     if (plainThen) setPlainResume({ then: plainThen });
     setPlainThen(undefined);

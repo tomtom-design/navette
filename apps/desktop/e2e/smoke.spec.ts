@@ -685,6 +685,26 @@ test('Edit Environment: a protected plain-FTP opt-in asks again for another host
     await expect(edit).toBeHidden();
     const kept = await bridge<{ environments: Array<{ id: string; host: { user: string; root: string } }> }>(page, 'sites.get', [siteId]);
     expect(kept.environments.find((e) => e.id === envId)!.host).toMatchObject({ user: 'ateliernord', root: '/www' });
+    // T129: "Use Plain FTP" answered while User is empty does not carry to another server: Save asks again; back on
+    // the saved server, it saves without a question.
+    await main(page).getByRole('button', { name: 'Edit environment' }).last().click();
+    const optIn = edit.getByRole('checkbox', { name: /Allow plain FTP for this environment/ });
+    await edit.getByRole('textbox', { name: 'User' }).fill('');
+    await optIn.click();
+    await expect(optIn).not.toBeChecked();
+    await optIn.click();
+    await ask.getByRole('button', { name: 'Use Plain FTP' }).click();
+    await expect(ask).toBeHidden();
+    await expect(optIn).toBeChecked();
+    await edit.getByRole('textbox', { name: 'User' }).fill('legacy');
+    await edit.locator('[data-sheet-footer]').getByRole('button', { name: 'Save' }).click();
+    await expect(ask).toBeVisible();
+    await ask.getByRole('button', { name: 'Cancel' }).click();
+    await expect(ask).toBeHidden();
+    await edit.getByRole('textbox', { name: 'User' }).fill('ateliernord');
+    await edit.locator('[data-sheet-footer]').getByRole('button', { name: 'Save' }).click();
+    await expect(edit).toBeHidden();
+    expect((await bridge<{ environments: Array<{ id: string; host: { user: string } }> }>(page, 'sites.get', [siteId])).environments.find((e) => e.id === envId)!.host).toMatchObject({ user: 'ateliernord' });
   } finally {
     await bridge(page, 'sites.update', [siteId, { removeEnvironments: [envId] }]);
   }
@@ -1172,9 +1192,10 @@ test('Skip a Folder… (T127): a colliding top-level folder warns and needs a co
     await sheet.getByRole('button', { name: /^Staging/ }).click();
     await sheet.getByRole('button', { name: 'Preview Pull' }).click();
     await expect(problem).toBeVisible();
-    // The folder whose name core refuses is not offered: the sheet says why and what to do instead.
+    // The folder whose name core refuses is not offered: the sheet says why and what to do instead (T129: its real
+    // reason, and the line core reads as exactly this folder).
     await expect(problem.locator('[data-skip-folder-hint]')).toHaveText(
-      `Not listed: ${odd}/, whose name Navette can’t add to .navette-ignore (it holds * ? [ \\ or ends with a special space). To skip it, edit .navette-ignore in the site folder.`,
+      `Not listed: ${odd}/, which Navette can’t add to .navette-ignore: its path holds * ? [ or \\. To skip it, add this line to .navette-ignore in the site folder: /wp-content/uploads/gallery\\[old]/`,
     );
     await problem.getByRole('button', { name: 'Skip a Folder…' }).click();
     const chooser = sheet.locator('[data-skip-folder-chooser]');

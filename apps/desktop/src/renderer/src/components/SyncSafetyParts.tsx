@@ -82,7 +82,8 @@ export function NameCollisionList({ groups }: { groups: string[][] }) {
  * only: `onKeepNewest` previews again with collisions keep-newest) and Skip a Folder…, which lists the folders holding
  * groups of files and the colliding folders themselves (shared/sync-safety.ts skipOptions) and adds the chosen one to
  * the site's ignore list (`onSkipped`: the sheet previews again). Nothing on the server changes either way. The options
- * come from core's details (the error's or the plan's), never typed. `hint` (T127): the folders that can't be listed.
+ * come from core's details (the error's or the plan's), never typed. `hint` (T127): the folders that can't be listed
+ * (T129: why, each, and what to do instead).
  */
 export function NameCollisionActions({
   siteId,
@@ -135,7 +136,8 @@ export function NameCollisionActions({
         )}
       </div>
       {hint && (
-        <div className="mt-1.5 text-[11.5px] leading-snug text-fg-2" data-skip-folder-hint>
+        // T129: one line per folder, and the lines to add to .navette-ignore each on its own.
+        <div className="mt-1.5 whitespace-pre-line break-words text-[11.5px] leading-snug text-fg-2" data-skip-folder-hint>
           {hint}
         </div>
       )}
@@ -279,7 +281,8 @@ const KEPT_SHOWN = 6;
 /**
  * A keep-newest preview's groups (T123): per set, its folder, the file kept and the ones left out, in full (long names
  * wrap, never cut). A set whose names look the same says its accents are encoded differently; one whose files have the
- * same time says the first by name was kept (T127: `sameTime`, from core's tie lines, sameTimeLeftOut).
+ * same time says the first by name was kept (T127; T129: the group's `tie`, engine T128, else `sameTime`: core's tie
+ * lines for a plan without it, keptSameTimeFallback).
  */
 export function KeptCollisionList({ groups, sameTime }: { groups: readonly NameCollisionGroup[]; sameTime?: ReadonlySet<string> }) {
   const views = keptCollisionsView(groups, sameTime);
