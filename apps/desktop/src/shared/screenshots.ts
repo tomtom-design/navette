@@ -192,6 +192,11 @@ export const SCREENSHOT_SCENES = [
   // "FTP (not encrypted)" in red above its typed confirmation.
   'env-ftp-plain-protected',
   'sync-plain-ftp',
+  // Backups in Recent Syncs (T141): Marché Lumière's past pull and push (the demo's, no other scene syncs that site), both
+  // rows' backups shown: the local database snapshot's name and the archive of local files (Reveal in Finder), then the
+  // production database (Reveal in Finder), the remote files' folder deleted since (Missing) and the WP Engine backup
+  // point's id with its description.
+  'recent-syncs-backups',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

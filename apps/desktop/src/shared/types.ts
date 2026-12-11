@@ -304,6 +304,26 @@ export interface SyncTablesRequest {
   direction: SyncDirection;
 }
 
+/**
+ * T141: a safety copy a Navette pull or push made before writing anything (core's SyncHistoryEntry.backups, in its
+ * order: Reveal in Finder names one by its index, never by its path). Core's kinds: `local-db-snapshot` (a DDEV
+ * snapshot, `name`), `local-files` (a .tar.gz) and `remote-db` (a .sql.gz) and `remote-files` (a folder), each a
+ * `path` in `<dataDir>/backups/<site>`, and `wpe-backup-point` (`name`: the WP Engine backup point's id).
+ */
+export interface SyncBackupItem {
+  kind: string;
+  /** Core's words ("Local database before the pull", "WP Engine backup point of … before the push"). */
+  description: string;
+  path?: string;
+  name?: string;
+  /**
+   * A backup with a `path`, checked by main when it lists the history: `present` (Reveal in Finder), `missing` (deleted
+   * since), `elsewhere` (not inside the realpath of Navette's backups folder: never revealed). Absent: not checked
+   * (a finished job's result, just made), or a backup with no file (a snapshot, a backup point).
+   */
+  state?: 'present' | 'missing' | 'elsewhere';
+}
+
 /** One row of a site's sync history: Navette's own syncs (core's history file) and Local's. */
 export interface SyncHistoryItem {
   id: string;
@@ -324,6 +344,8 @@ export interface SyncHistoryItem {
   skipped?: SkippedGroup[];
   /** Core's (engine T120) on a pull or push over plain FTP, failed ones included: the row's red "FTP (not encrypted)" line (T121). */
   securityWarnings?: SecurityWarning[];
+  /** T141: a Navette pull or push's backups, in core's order (failed ones keep those they made). Absent: none. */
+  backups?: SyncBackupItem[];
   jobId?: string;
   /** `deploy`: a Navette git deploy (its `direction` stays 'push'); absent: a pull or push. */
   kind?: 'deploy';
@@ -698,6 +720,13 @@ export interface NavetteService {
      * to stop (unknown id, a preview that failed or was stopped, a plan already running or discarded).
      */
     cancelPlan(previewId: string): Promise<boolean>;
+    /**
+     * T141: Reveal in Finder for a backup of a history row: its entry id and the backup's index, never a path. Main
+     * reads the path from the site's history and shows only a file or folder inside the realpath of
+     * `<dataDir>/backups` (BACKUP_OUTSIDE_BACKUPS otherwise); BACKUP_NOT_FOUND, BACKUP_NOT_A_FILE (a snapshot, a
+     * backup point), BACKUP_MISSING (deleted since).
+     */
+    revealBackup(siteId: string, historyId: string, index: number): Promise<void>;
   };
   /** Git deploy of an environment's code (theme via the WP Engine GitHub Action). No path or command from the renderer. */
   deploy: {

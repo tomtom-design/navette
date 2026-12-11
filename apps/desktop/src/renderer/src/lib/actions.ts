@@ -10,7 +10,7 @@ import { TEMPLATE_JOB_KIND } from '../../../shared/templates';
 import type { AppInfo, MenuCommand, ShellTarget, Site, SiteLinkTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
 import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
-import { api, errorMessage, onEvent } from './api';
+import { api, ApiError, errorMessage, onEvent } from './api';
 import { bundledReleaseNotes } from './changelog';
 import {
   aboutSheet,
@@ -181,6 +181,20 @@ export async function loadHistory(siteId: string): Promise<void> {
     setState((s) => ({ history: { ...s.history, [siteId]: entries } }));
   } catch {
     // history is best effort
+  }
+}
+
+/**
+ * T141: Reveal in Finder for a sync's backup, by history entry id and index (main finds the path and checks it). One
+ * deleted since: the history is read again, so its row says Missing.
+ */
+export async function revealBackup(siteId: string, historyId: string, index: number): Promise<void> {
+  try {
+    await api.sync.revealBackup(siteId, historyId, index);
+  } catch (err) {
+    const gone = err instanceof ApiError && err.code === 'BACKUP_MISSING';
+    toast({ kind: 'error', title: gone ? 'Backup not found' : 'Could not show the backup in Finder', message: errorMessage(err) });
+    if (gone) await loadHistory(siteId);
   }
 }
 

@@ -96,6 +96,7 @@ const METHOD_TABLE = {
   'sync.ignoreAdd': true,
   'sync.ignoreRemove': true,
   'sync.cancelPlan': true,
+  'sync.revealBackup': true,
   'deploy.detect': true,
   'deploy.plan': true,
   'deploy.run': true,

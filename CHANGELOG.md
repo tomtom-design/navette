@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The backups a pull or push makes before writing anything are now easy to find. When a pull or push ends, Activity lists them: a snapshot of the local database, an archive of the local files it overwrote, the server's database, a folder of the server's files it overwrote, and the WP Engine backup point. In Recent Syncs, Show Backups next to a pull or push lists them again. Reveal in Finder shows a file or folder in Navette's backups folder, a snapshot shows its name, and a WP Engine backup point its ID. A backup that was moved or deleted since says Missing.
+
 ## [0.1.8] - 2026-12-11
 
 ### Added

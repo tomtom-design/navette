@@ -2,6 +2,8 @@
  * Smoke suite over the built app (demo engines, scratch data). Targets roles and accessible names
  * only; each test sets up the state it needs, so tests can run alone (`-g`).
  */
+import { realpath, rm } from 'node:fs/promises';
+import path from 'node:path';
 import type { Locator, Page } from '@playwright/test';
 import { expect, resetUi, test } from './fixtures.ts';
 import type { Navette } from './fixtures.ts';
@@ -2111,6 +2113,70 @@ test('WP Admin logs in directly: a one-time login URL (token masked), /wp-admin/
     });
     await bridge(page, 'settings.update', [{ wpAdminAutoLogin: true }]);
   }
+});
+
+test('backups: a finished push lists them in Activity and Recent Syncs, Reveal in Finder by id and index (recorded, never done), one deleted since is Missing (demo, T141)', async ({ page, navette }) => {
+  test.setTimeout(60_000);
+  await openSite(page);
+  await ensureRuntime(page, 'running');
+  type Backup = { kind: string; path?: string; name?: string; state?: string };
+  type Row = { id: string; jobId?: string; backups?: Backup[] };
+  const site = (await bridge<Array<{ id: string; name: string }>>(page, 'sites.list', [])).find((s) => s.name === SITE)!;
+  // The demo's past syncs: a backup of every kind, one deleted since.
+  const past = (await bridge<Row[]>(page, 'sync.history', [site.id])).flatMap((h) => h.backups ?? []);
+  expect(new Set(past.map((b) => b.kind))).toEqual(new Set(['local-db-snapshot', 'local-files', 'remote-db', 'remote-files', 'wpe-backup-point']));
+  expect(past.filter((b) => b.state === 'missing')).toHaveLength(1);
+  const reveals = () =>
+    navette.app.evaluate(() => ((globalThis as { __navetteEffects?: Array<{ via: string; path?: string }> }).__navetteEffects ?? []).filter((e) => e.via === 'reveal'));
+  const before = (await reveals()).length;
+
+  // A push to staging (database included) through the sheet: once it ends, Activity lists what it backed up first.
+  await toolbar(page, 'Push').click();
+  const sheet = page.getByRole('dialog', { name: `Push ${SITE}` });
+  await sheet.getByRole('button', { name: /^Staging/ }).click();
+  await expect(sheet.getByRole('checkbox', { name: 'Database' })).toHaveAttribute('aria-checked', 'true');
+  await sheet.getByRole('button', { name: 'Preview Push' }).click();
+  await sheet.getByRole('button', { name: 'Push to Staging' }).click();
+  await expect(sheet).toBeHidden();
+  const activity = page.getByRole('region', { name: 'Activity' });
+  const box = activity.locator('[data-sync-backups]');
+  await expect(box).toContainText(/^\d+ backups? made before the push/, { timeout: 30_000 });
+  const dbLine = box.locator('[data-backup="remote-db"]');
+  await expect(dbLine).toContainText('staging database before the push');
+  await expect(dbLine).toContainText(/\d{8}T\d{6}Z-staging-pre-push\.sql\.gz/);
+
+  // The renderer names the backup by entry id and index; main reveals the file in the scratch data dir's backups.
+  const [latest] = await bridge<Row[]>(page, 'sync.history', [site.id]);
+  const db = latest!.backups!.find((b) => b.kind === 'remote-db')!;
+  expect(db.state).toBe('present');
+  expect(db.path!.startsWith(path.join(navette.scratch.dataDir, 'backups', 'atelier-nord') + path.sep)).toBe(true);
+  await dbLine.getByRole('button', { name: 'Reveal in Finder' }).click();
+  await expect.poll(async () => (await reveals()).slice(before)).toEqual([{ via: 'reveal', path: await realpath(db.path!) }]);
+  await activity.getByRole('button', { name: 'Close (⌘J)' }).click();
+  await expect(activity).toBeHidden();
+
+  // Recent Syncs: the row stays one line until Show Backups; then the same backups, Reveal for each file or folder.
+  const recent = main(page).locator('[data-recent-syncs]');
+  const toggle = recent.locator(`[data-backups-toggle="${latest!.id}"]`);
+  await expect(toggle).toHaveAccessibleName('Show Backups');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  const list = recent.locator(`[data-backup-list="${latest!.id}"]`);
+  await expect(list).toHaveCount(0);
+  await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  const recentDb = list.locator('[data-backup="remote-db"]');
+  await expect(recentDb).toHaveAttribute('data-backup-state', 'present');
+
+  // Deleted behind Navette's back: Reveal says so, the row reads Missing, and offers no Reveal any more.
+  await rm(db.path!);
+  await recentDb.getByRole('button', { name: 'Reveal in Finder' }).click();
+  await expect(page.getByText('Backup not found', { exact: true })).toBeVisible();
+  await expect(recentDb).toHaveAttribute('data-backup-state', 'missing');
+  await expect(recentDb.getByText('Missing', { exact: true })).toBeVisible();
+  await expect(recentDb.getByRole('button', { name: 'Reveal in Finder' })).toHaveCount(0);
+  expect((await reveals()).slice(before)).toHaveLength(1);
+  await toggle.click();
+  await expect(list).toHaveCount(0);
 });
 
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {

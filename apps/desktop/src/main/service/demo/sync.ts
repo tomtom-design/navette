@@ -1,4 +1,9 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import {
+  backupBaseName,
+  backupsDir,
   bridgeEndpointKey,
   bridgeSiteCheck,
   buildFilterRules,
@@ -7,6 +12,7 @@ import {
   codePathSelected,
   confirmationPhrase,
   defaultDataDir,
+  fileTimestamp,
   ftpEndpointLabel,
   gitignoreLineToRule,
   HttpUrlSchema,
@@ -40,6 +46,7 @@ import type {
   Site,
   SiteRegistry,
   SkippedFileChange,
+  SyncBackup,
   SyncDirection,
   SyncEndpointInfo,
   SshIdentitySettings,
@@ -173,6 +180,13 @@ export interface DemoSyncOptions {
   home?: string;
   /** Process env read on each preview (NAVETTE_DEMO_SYNC_HOME). Default: process.env. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * T141: Navette's data dir. Given, each site's history starts with two past syncs whose backups cover every kind
+   * (one deleted since), and a run's file backups get core's paths in `<dataDir>/backups/<site>`; their stand-in files
+   * (a line of text, never a copy of anything) are written only when it is not the user's real data dir. Omitted
+   * (tests): no past syncs, and a run's backups keep the demo's short paths.
+   */
+  dataDir?: string;
 }
 
 /**
@@ -184,6 +198,8 @@ export interface DemoSyncOptions {
  * successful run stores its (fictional) remote home as the URL of an environment without one, in the
  * registry the service hands in, so the card can show "Read from the server". Never in the user's
  * real data dir (a demo launch on it must not put a fictional URL on a real environment).
+ * T141: with a data dir, each site's history starts with past syncs (demoPastSyncs) and a run's file backups are
+ * stand-in files in `<dataDir>/backups/<site>` (never in the real data dir), so Reveal in Finder has something to show.
  */
 export class DemoSync implements SyncBackend {
   private readonly speed: number;
@@ -202,6 +218,11 @@ export class DemoSync implements SyncBackend {
   private readonly cleanedBridges = new Set<string>();
   /** T123: each site's `.navette-ignore` lines, in memory (never a file), until reset. */
   private readonly ignored = new Map<string, string[]>();
+  /** T141: Navette's data dir (backups' paths), and whether stand-in backup files may be written there. */
+  private readonly dataDir: string | undefined;
+  private readonly writesBackups: boolean;
+  /** T141: each site's past syncs, seeded once on first use. */
+  private readonly seeded = new Map<string, Promise<void>>();
 
   constructor(opts: DemoSyncOptions = {}) {
     this.speed = opts.speed ?? 1;
@@ -212,6 +233,9 @@ export class DemoSync implements SyncBackend {
     this.ftpPreflight = opts.ftpPreflight;
     this.realDataDir = defaultDataDir({}, opts.home);
     this.env = opts.env ?? process.env;
+    this.dataDir = opts.dataDir;
+    // Same check as storeEnvUrl's: nothing is ever written into the user's real data dir.
+    this.writesBackups = opts.dataDir !== undefined && !isPathInside(opts.dataDir, this.realDataDir);
   }
 
   async tables(input: { site: Site; env: Environment; direction: SyncDirection; sshIdentity?: SshIdentitySettings }): Promise<DbTableInfo[]> {
@@ -221,8 +245,38 @@ export class DemoSync implements SyncBackend {
     return demoTables(input.site.id, `${input.env.id}:${input.direction}`).map(({ name, bytes }) => ({ name, bytes }));
   }
 
-  history(site: Site, limit: number): Promise<SyncHistoryEntry[]> {
-    return Promise.resolve((this.historyBySite.get(site.id) ?? []).slice(0, limit));
+  async history(site: Site, limit: number): Promise<SyncHistoryEntry[]> {
+    await this.seed(site);
+    return (this.historyBySite.get(site.id) ?? []).slice(0, limit);
+  }
+
+  /** T141: the site's past syncs (demoPastSyncs), once, after anything already recorded (they are older). */
+  private seed(site: Site): Promise<void> {
+    const dataDir = this.dataDir;
+    if (dataDir === undefined) return Promise.resolve();
+    let done = this.seeded.get(site.id);
+    if (!done) {
+      done = (async () => {
+        const past = demoPastSyncs(site, backupsDir(dataDir, site.slug), this.now());
+        for (const s of past.standIns) await this.writeStandIn(s.path, s.folder);
+        this.historyBySite.set(site.id, [...(this.historyBySite.get(site.id) ?? []), ...past.entries]);
+      })();
+      this.seeded.set(site.id, done);
+    }
+    return done;
+  }
+
+  /** T141: a backup's stand-in (a line of text, gzipped for a .gz; a folder holds a README), only in a scratch data dir. */
+  private async writeStandIn(target: string, folder: boolean): Promise<void> {
+    if (!this.writesBackups) return;
+    const text = 'Navette demo: a stand-in for a backup. Nothing was copied; nothing here is real.\n';
+    try {
+      await mkdir(folder ? target : path.dirname(target), { recursive: true, mode: 0o700 });
+      if (folder) await writeFile(path.join(target, 'README.txt'), text, { mode: 0o600 });
+      else await writeFile(target, target.endsWith('.gz') ? gzipSync(text) : text, { mode: 0o600 });
+    } catch {
+      // A stand-in that cannot be written shows as missing.
+    }
   }
 
   /**
@@ -506,6 +560,8 @@ export class DemoSync implements SyncBackend {
     }
     const started = this.now();
     const historyId = newId('sync');
+    /** Like core: what the run backed up, recorded on its history entry even when it fails afterwards. */
+    const backups: SyncBackup[] = [];
     const record = (status: SyncHistoryEntry['status'], extra: Partial<SyncHistoryEntry> = {}) => {
       const ended = this.now();
       const entry: SyncHistoryEntry = {
@@ -533,7 +589,7 @@ export class DemoSync implements SyncBackend {
       this.historyBySite.set(plan.site.id, list);
     };
     try {
-      const result = await this.run(plan, ctx, started, historyId);
+      const result = await this.run(plan, ctx, started, historyId, backups);
       // Same check as screenshot mode's assertScreenshotDataDir: the real registry is skipped silently.
       const scratch = registry && !isPathInside(registry.dataDir, this.realDataDir) ? registry : undefined;
       const stored = await storeEnvUrl(plan, scratch, ctx, result.warnings);
@@ -543,18 +599,21 @@ export class DemoSync implements SyncBackend {
       return result;
     } catch (err) {
       const e = serializeError(err);
-      record(err instanceof CancelledError ? 'cancelled' : 'failed', { error: { ...(e.code ? { code: e.code } : {}), message: e.message } });
+      record(err instanceof CancelledError ? 'cancelled' : 'failed', { backups, error: { ...(e.code ? { code: e.code } : {}), message: e.message } });
       throw err;
     }
   }
 
-  private async run(plan: SyncPlan, ctx: JobContext, started: number, historyId: string): Promise<SyncResult & { demo: true }> {
+  private async run(plan: SyncPlan, ctx: JobContext, started: number, historyId: string, backups: SyncBackup[]): Promise<SyncResult & { demo: true }> {
     const d = (ms: number) => sleep(ms * this.speed, ctx.signal);
     const r = rng(`${plan.id}:run`);
     const pull = plan.direction === 'pull';
     const env = plan.env;
     const stamp = new Date(this.now()).toISOString().replace(/[-:]/g, '').slice(0, 15);
-    const backups: SyncResult['backups'] = [];
+    /** T141: core's backup folder and names with a data dir (stand-ins written there); else the demo's short path. */
+    const dir = this.dataDir !== undefined ? backupsDir(this.dataDir, plan.site.slug) : undefined;
+    /** A backup's path in log lines and messages: relative to the data dir (`backups/<site>/…`), never a scratch path. */
+    const shown = (p: string | undefined) => (p !== undefined && this.dataDir !== undefined && path.isAbsolute(p) ? path.relative(this.dataDir, p) : p);
     const listed = plan.files ? plan.files.entries.filter((e) => e.kind !== 'dir') : [];
 
     await ctx.step('Preflight', async () => {
@@ -582,6 +641,7 @@ export class DemoSync implements SyncBackend {
         throw demoBackupFailed(plan, listed);
       }
       const touched = listed.filter((c) => c.action !== 'add').length;
+      const at = new Date(this.now());
       if (pull) {
         if (plan.db) {
           const name = `navette-${stamp}-pre-pull`;
@@ -590,19 +650,28 @@ export class DemoSync implements SyncBackend {
           ctx.log('info', `Created database snapshot ${name} (3.4 MB, zstd)`, { stream: 'stdout' });
           backups.push({ kind: 'local-db-snapshot', name, description: 'Local database before the pull' });
         }
-        if (touched) backups.push({ kind: 'local-files', description: `${touched} local file(s) that the pull overwrites or deletes` });
+        if (touched) {
+          const file = dir !== undefined ? path.join(dir, `${backupBaseName(at, env.name, 'pre-pull')}-files.tar.gz`) : undefined;
+          if (file !== undefined) await this.writeStandIn(file, false);
+          backups.push({ kind: 'local-files', ...(file !== undefined ? { path: file } : {}), description: `${touched} local file(s) that the pull overwrites or deletes` });
+        }
       } else {
         if (plan.db) {
-          const file = `backups/${plan.site.slug}/${stamp}-${env.name}-pre-push.sql.gz`;
+          const file = dir !== undefined ? path.join(dir, `${backupBaseName(at, env.name, 'pre-push')}.sql.gz`) : `backups/${plan.site.slug}/${stamp}-${env.name}-pre-push.sql.gz`;
           ctx.log('info', `wp db export - --single-transaction | gzip  (on ${env.label})`, { stream: 'system' });
           for (let i = 1; i <= 4; i++) {
             await d(380);
             ctx.progress(i * 25, 100, { unit: '%', message: 'Downloading backup' });
           }
-          ctx.log('info', `Saved ${file} (${(int(r, 8, 40) / 2).toFixed(1)} MB)`, { stream: 'stdout' });
+          ctx.log('info', `Saved ${shown(file)} (${(int(r, 8, 40) / 2).toFixed(1)} MB)`, { stream: 'stdout' });
+          if (dir !== undefined) await this.writeStandIn(file, false);
           backups.push({ kind: 'remote-db', path: file, description: `${env.name} database before the push` });
         }
-        if (touched) backups.push({ kind: 'remote-files', description: `${touched} remote file(s) that the push overwrites or deletes` });
+        if (touched) {
+          const folder = dir !== undefined ? path.join(dir, `${backupBaseName(at, env.name, 'pre-push')}-files`) : undefined;
+          if (folder !== undefined) await this.writeStandIn(folder, true);
+          backups.push({ kind: 'remote-files', ...(folder !== undefined ? { path: folder } : {}), description: `${touched} remote file(s) that the push overwrites or deletes` });
+        }
       }
     });
 
@@ -688,7 +757,7 @@ export class DemoSync implements SyncBackend {
             }
             await d(300);
             ctx.warn(`The import may still be running on ${label}: check the site before syncing again`);
-            throw demoImportInterrupted(label, backups.find((b) => b.kind === 'remote-db')?.path);
+            throw demoImportInterrupted(label, shown(backups.find((b) => b.kind === 'remote-db')?.path));
           }
           ctx.log('info', "Success: Imported from 'STDIN'.", { stream: 'stdout' });
         }
@@ -1164,4 +1233,75 @@ export function fmtBytes(n: number): string {
     i++;
   }
   return `${v.toFixed(v < 10 ? 1 : 0)} ${units[i]}`;
+}
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * T141: a site's past demo syncs, newest first, as core records them, with a backup of every kind: a pull two days ago
+ * (a local database snapshot and an archive of the local files it overwrote) and a push six days ago to its protected
+ * environment (the remote database and a folder of the remote files it overwrote, then a WP Engine backup point on
+ * WP Engine). `standIns`: the files to write in `dir` (the push's folder of remote files is not among them: it was
+ * deleted since, so it shows as missing). Fictional; none for a site with no environment that can sync.
+ */
+export function demoPastSyncs(site: Site, dir: string, now: number): { entries: SyncHistoryEntry[]; standIns: Array<{ path: string; folder: boolean }> } {
+  const envs = site.environments.filter((e) => e.host.type !== 'wpengine' || !!e.host.install);
+  const first = envs[0];
+  if (!first) return { entries: [], standIns: [] };
+  const pullEnv = envs.find((e) => e.name === 'staging') ?? first;
+  const pushEnv = envs.find((e) => isEnvironmentProtected(e)) ?? first;
+  const r = rng(`${site.id}:past-syncs`);
+  const entry = (env: Environment, direction: SyncDirection, endedAt: number, durationMs: number, extra: Pick<SyncHistoryEntry, 'files' | 'db' | 'backups'>): SyncHistoryEntry => ({
+    id: newId('sync'),
+    planId: newId('plan'),
+    siteId: site.id,
+    siteSlug: site.slug,
+    envId: env.id,
+    envName: env.name,
+    direction,
+    status: 'succeeded',
+    startedAt: new Date(endedAt - durationMs).toISOString(),
+    endedAt: new Date(endedAt).toISOString(),
+    durationMs,
+    warnings: [],
+    ...extra,
+  });
+
+  const pullEnd = now - 51 * HOUR_MS;
+  const pulledAt = new Date(pullEnd - 70_000);
+  const pullTouched = int(r, 3, 12);
+  const archive = path.join(dir, `${backupBaseName(pulledAt, pullEnv.name, 'pre-pull')}-files.tar.gz`);
+  const pull = entry(pullEnv, 'pull', pullEnd, 84_000, {
+    files: { paths: ['wp-content'], delete: false, counts: { add: int(r, 4, 30), update: pullTouched, delete: 0, dirsAdded: 1, dirsDeleted: 0 }, bytes: int(r, 2_000_000, 40_000_000) },
+    db: { mode: 'full', tables: int(r, 12, 40) },
+    backups: [
+      { kind: 'local-db-snapshot', name: `navette-${fileTimestamp(pulledAt)}-pre-pull`, description: 'Local database before the pull' },
+      { kind: 'local-files', path: archive, description: `${pullTouched} local file(s) that the pull overwrites or deletes` },
+    ],
+  });
+
+  const pushEnd = now - 149 * HOUR_MS;
+  const pushedAt = new Date(pushEnd - 120_000);
+  const pushTouched = int(r, 2, 9);
+  const base = backupBaseName(pushedAt, pushEnv.name, 'pre-push');
+  const dbFile = path.join(dir, `${base}.sql.gz`);
+  const install = pushEnv.host.type === 'wpengine' ? pushEnv.host.install : undefined;
+  const push = entry(pushEnv, 'push', pushEnd, 141_000, {
+    files: { paths: ['wp-content/themes', 'wp-content/plugins'], delete: false, counts: { add: int(r, 1, 6), update: pushTouched, delete: 0, dirsAdded: 0, dirsDeleted: 0 }, bytes: int(r, 200_000, 4_000_000) },
+    db: { mode: 'full', tables: int(r, 12, 40) },
+    backups: [
+      { kind: 'remote-db', path: dbFile, description: `${pushEnv.name} database before the push` },
+      { kind: 'remote-files', path: path.join(dir, `${base}-files`), description: `${pushTouched} remote file(s) that the push overwrites or deletes` },
+      ...(install
+        ? [{ kind: 'wpe-backup-point', name: `${int(r, 10_000_000, 99_999_999)}`, description: `WP Engine backup point of ${install} before the push` }]
+        : []),
+    ],
+  });
+  return {
+    entries: [pull, push],
+    standIns: [
+      { path: archive, folder: false },
+      { path: dbFile, folder: false },
+    ],
+  };
 }

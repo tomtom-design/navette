@@ -1059,6 +1059,22 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(150);
     return true;
   },
+  async 'recent-syncs-backups'() {
+    // T141: the runtime site's Recent Syncs (no scene syncs it, so the demo's past pull and push are its newest rows),
+    // each row's backups shown: one of every kind, the push's folder of remote files deleted since (Missing).
+    reset();
+    const site = shotSite('runtime');
+    if (!site) return false;
+    await show(site);
+    const toggles = () => [...document.querySelectorAll<HTMLButtonElement>('[data-recent-syncs] [data-backups-toggle]')];
+    if (!(await waitFor(() => toggles().length >= 2))) return false;
+    for (const toggle of toggles()) if (toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+    const shown = (sel: string) => !!document.querySelector(`[data-recent-syncs] ${sel}`);
+    if (!(await waitFor(() => shown('[data-backup="wpe-backup-point"]') && shown('[data-backup-state="missing"]') && shown('[data-backup="local-db-snapshot"]')))) return false;
+    document.querySelector('[data-recent-syncs]')?.scrollIntoView({ block: 'end' });
+    await wait(150);
+    return true;
+  },
   async 'sync-listed-empty'() {
     reset();
     // Main sets NAVETTE_DEMO_SYNC=listed-empty: with Delete extraneous files on, the server lists wp-content/uploads/2024 empty.

@@ -53,7 +53,7 @@ pnpm --filter desktop drive click button "Push" --nth 0 --snap
 pnpm --filter desktop drive quit              # stops the app, deletes the session folder (--keep keeps it)
 ```
 
-Seeded data: **Atelier Nord** (registry, running, set up, WP Engine production `ateliernord` with protection, plus staging `ateliernordstg`). Its active theme has agent teams, so the theme card shows "Teams (resume) in Warp". The synthetic Local install offers **Harbor Bakery** (WP Engine install `harborbakery` resolved from Local's logs) and **Studio Lumen** in the import wizard.
+Seeded data: **Atelier Nord** (registry, running, set up, WP Engine production `ateliernord` with protection, plus staging `ateliernordstg`). Its active theme has agent teams, so the theme card shows "Teams (resume) in Warp". T141: the demo sync gives every site with an environment two past syncs in Recent Syncs (a pull two days ago, a push six days ago) whose backups cover every kind (snapshot, archive, database, files folder, WP Engine backup point); their stand-in files are written in `<data>/backups/<slug>/` (scratch data only), except the push's files folder, which shows as Missing. Reveal in Finder is recorded (`__navetteEffects`), never done. The synthetic Local install offers **Harbor Bakery** (WP Engine install `harborbakery` resolved from Local's logs) and **Studio Lumen** in the import wizard.
 
 | Command | What it does | Example |
 |---|---|---|
@@ -160,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 218 PNGs = 109 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 220 PNGs = 110 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 

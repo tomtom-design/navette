@@ -4,18 +4,20 @@
  * site is shown and after a deploy, never polled), merged newest first without duplicates
  * (src/shared/recent-syncs.ts). GitHub being unreachable costs one discreet line, never the rows.
  * Runs open on GitHub from main (`actionsRun` shell target: ids only from here). A Navette pull, push or deploy
- * whose log main saved has Show Log (T70: the log viewer, by job id).
+ * whose log main saved has Show Log (T70: the log viewer, by job id). A pull or push that backed something up has
+ * Show Backups (T141): its backups under the row, closed by default so the row stays one line.
  */
-import { ArrowDownToLine, ArrowUpFromLine, FileText, Rocket, ShieldOff, Workflow } from 'lucide-react';
-import { useEffect } from 'react';
+import { Archive, ArrowDownToLine, ArrowUpFromLine, FileText, Rocket, ShieldOff, Workflow } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { deployNoun } from '../../../shared/deploy';
 import { hasPlainFtpWarning, PLAIN_FTP_LABEL, PLAIN_FTP_RISK } from '../../../shared/ftp';
 import { deployOutcome, recentSyncs, runOutcome } from '../../../shared/recent-syncs';
 import type { RecentSyncRow } from '../../../shared/recent-syncs';
-import type { Site } from '../../../shared/types';
+import type { Site, SyncHistoryItem } from '../../../shared/types';
 import { loadDeployRuns, openJobLog, openShell } from '../lib/actions';
 import { capitalize, relativeTime } from '../lib/format';
 import { useStore } from '../lib/store';
+import { BackupList } from './SyncBackups';
 import { SkippedChanges } from './SyncSafetyParts';
 import { Badge, cx, Group, SectionTitle, Spinner } from './ui';
 
@@ -68,41 +70,73 @@ export function RecentSyncs({ site }: { site: Site }) {
 }
 
 function RecentRow({ row, siteId, noun }: { row: RecentSyncRow; siteId: string; noun: string }) {
-  if (row.kind === 'sync') {
-    const h = row.item;
-    // T121: a pull or push over plain FTP (core's securityWarnings on its history entry, failed ones too).
-    const plain = hasPlainFtpWarning(h);
-    const lines = !!h.skipped?.length || plain;
-    const head = (
-      <div className={cx('flex h-[36px] items-center gap-2.5 px-3', !lines && 'border-b border-sep last:border-b-0')} data-recent-row="sync">
-        <span className={cx('flex size-6 shrink-0 items-center justify-center rounded-[6px]', h.direction === 'pull' ? 'bg-accent-soft text-accent' : 'bg-orange-soft text-orange')}>
-          {h.direction === 'pull' ? <ArrowDownToLine className="size-3.5" strokeWidth={2.2} /> : <ArrowUpFromLine className="size-3.5" strokeWidth={2.2} />}
-        </span>
-        <span className="min-w-0 flex-1 truncate" title={h.scope ? [h.scope.files && 'Files', h.scope.db && 'Database'].filter(Boolean).join(' + ') : undefined}>
-          {h.direction === 'pull' ? 'Pulled from' : 'Pushed to'} <span className="font-medium">{capitalize(h.envName)}</span>
-          {h.source === 'local' && <span className="text-fg-3"> · via Local</span>}
-        </span>
-        {h.status !== 'succeeded' && <Badge tone={h.status === 'failed' ? 'red' : 'neutral'}>{capitalize(h.status)}</Badge>}
-        <ShowLog jobId={h.jobId} />
-        <When at={h.at} />
-      </div>
-    );
-    if (!lines) return head;
-    // Changes the sync skipped because they were not what the preview showed (T81): one expandable line per reason.
-    return (
-      <div className="border-b border-sep last:border-b-0">
-        {head}
-        {plain && (
-          <div className="-mt-1.5 flex items-center gap-1 pr-3 pb-1.5 pl-[46px] text-[11.5px] font-medium text-red" title={PLAIN_FTP_RISK} data-recent-plain-ftp>
-            <ShieldOff className="size-3 shrink-0" strokeWidth={2.2} />
-            {PLAIN_FTP_LABEL}
-          </div>
-        )}
-        {!!h.skipped?.length && <SkippedChanges groups={h.skipped} variant="inline" className={cx(!plain && '-mt-1.5', 'pr-3 pb-1.5 pl-[46px]')} />}
-      </div>
-    );
-  }
+  if (row.kind === 'sync') return <SyncRow item={row.item} siteId={siteId} />;
+  return <DeployRow row={row} siteId={siteId} noun={noun} />;
+}
 
+function SyncRow({ item: h, siteId }: { item: SyncHistoryItem; siteId: string }) {
+  const [backupsOpen, setBackupsOpen] = useState(false);
+  // T121: a pull or push over plain FTP (core's securityWarnings on its history entry, failed ones too).
+  const plain = hasPlainFtpWarning(h);
+  const backups = h.backups ?? [];
+  const showBackups = backupsOpen && backups.length > 0;
+  const lines = !!h.skipped?.length || plain || showBackups;
+  const head = (
+    <div className={cx('flex h-[36px] items-center gap-2.5 px-3', !lines && 'border-b border-sep last:border-b-0')} data-recent-row="sync">
+      <span className={cx('flex size-6 shrink-0 items-center justify-center rounded-[6px]', h.direction === 'pull' ? 'bg-accent-soft text-accent' : 'bg-orange-soft text-orange')}>
+        {h.direction === 'pull' ? <ArrowDownToLine className="size-3.5" strokeWidth={2.2} /> : <ArrowUpFromLine className="size-3.5" strokeWidth={2.2} />}
+      </span>
+      <span className="min-w-0 flex-1 truncate" title={h.scope ? [h.scope.files && 'Files', h.scope.db && 'Database'].filter(Boolean).join(' + ') : undefined}>
+        {h.direction === 'pull' ? 'Pulled from' : 'Pushed to'} <span className="font-medium">{capitalize(h.envName)}</span>
+        {h.source === 'local' && <span className="text-fg-3"> · via Local</span>}
+      </span>
+      {h.status !== 'succeeded' && <Badge tone={h.status === 'failed' ? 'red' : 'neutral'}>{capitalize(h.status)}</Badge>}
+      {backups.length > 0 && (
+        <button
+          type="button"
+          className={cx(
+            'inline-flex size-6 shrink-0 items-center justify-center rounded-[5px] hover:bg-fill hover:text-fg',
+            backupsOpen ? 'bg-fill text-fg' : 'text-fg-3',
+          )}
+          onClick={() => setBackupsOpen(!backupsOpen)}
+          aria-label="Show Backups"
+          aria-expanded={backupsOpen}
+          title={backupsOpen ? 'Hide Backups' : `Show Backups (${backups.length})`}
+          data-backups-toggle={h.id}
+        >
+          <Archive className="size-3.5" strokeWidth={2} />
+        </button>
+      )}
+      <ShowLog jobId={h.jobId} />
+      <When at={h.at} />
+    </div>
+  );
+  if (!lines) return head;
+  // Changes the sync skipped because they were not what the preview showed (T81): one expandable line per reason; then
+  // the backups, once shown (T141).
+  return (
+    <div className="border-b border-sep last:border-b-0">
+      {head}
+      {plain && (
+        <div className="-mt-1.5 flex items-center gap-1 pr-3 pb-1.5 pl-[46px] text-[11.5px] font-medium text-red" title={PLAIN_FTP_RISK} data-recent-plain-ftp>
+          <ShieldOff className="size-3 shrink-0" strokeWidth={2.2} />
+          {PLAIN_FTP_LABEL}
+        </div>
+      )}
+      {!!h.skipped?.length && <SkippedChanges groups={h.skipped} variant="inline" className={cx(!plain && '-mt-1.5', 'pr-3 pb-1.5 pl-[46px]')} />}
+      {showBackups && (
+        <BackupList
+          siteId={siteId}
+          historyId={h.id}
+          items={backups}
+          className={cx(!plain && !h.skipped?.length && '-mt-1', 'pr-3 pb-2 pl-[46px] text-[11.5px]')}
+        />
+      )}
+    </div>
+  );
+}
+
+function DeployRow({ row, siteId, noun }: { row: Exclude<RecentSyncRow, { kind: 'sync' }>; siteId: string; noun: string }) {
   const isRun = row.kind === 'run';
   const envName = isRun ? row.envName : row.item.envName;
   const envId = isRun ? row.envId : row.item.envId;

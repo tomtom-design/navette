@@ -72,10 +72,12 @@ import type {
   SiteHints,
   SiteThemeInfo,
   SiteUpdate,
+  SyncBackupItem,
   SyncHistoryItem,
   SyncPlanOptions,
 } from '../../shared/types.js';
 import type { Backends, DeleteSiteBackend, SyncBackend } from './backends.js';
+import { backupItems, revealableBackup } from './backups.js';
 import { createConnections } from './connections.js';
 import { checkTrashFolder } from './delete-guard.js';
 import { FileDeleteProgressStore, resumeView } from './delete-progress.js';
@@ -275,8 +277,11 @@ interface SheetPreview {
   stopped: boolean;
 }
 
-/** Core history entry → a row of the site's history (a git deploy keeps what its row shows, not its URL). */
-function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
+/**
+ * Core history entry → a row of the site's history (a git deploy keeps what its row shows, not its URL). T141: a pull
+ * or push's `backups`, each file or folder checked by main (backups.ts), in core's order.
+ */
+function historyItem(h: SyncHistoryEntry, backups?: SyncBackupItem[]): SyncHistoryItem {
   const d = historyEntryKind(h) === 'deploy' ? h.deploy : undefined;
   return {
     id: h.id,
@@ -299,7 +304,7 @@ function historyItem(h: SyncHistoryEntry): SyncHistoryItem {
             ...(d.conclusion !== undefined ? { conclusion: d.conclusion } : {}),
           },
         }
-      : { scope: { files: !!h.files, db: !!h.db }, ...skippedOf(h), ...securityWarningsOfEntry(h) }),
+      : { scope: { files: !!h.files, db: !!h.db }, ...skippedOf(h), ...securityWarningsOfEntry(h), ...(backups?.length ? { backups } : {}) }),
     ...(h.jobId ? { jobId: h.jobId } : {}),
   };
 }
@@ -1978,7 +1983,9 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       history: async (siteId) => {
         const site = await requireSite(siteId);
         const fromLocal = await local.history(site).catch(() => []);
-        const fromNavette = (await navetteHistory(site)).map(historyItem);
+        const fromNavette = await Promise.all(
+          (await navetteHistory(site)).map(async (h) => historyItem(h, historyEntryKind(h) === 'sync' ? await backupItems(opts.dataDir, h.backups) : undefined)),
+        );
         return [...fromNavette, ...fromLocal].sort((a, b) => b.at.localeCompare(a.at)).slice(0, HISTORY_LIMIT);
       },
 
@@ -2008,6 +2015,14 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         const { site, backend } = await ignoreTarget(siteId, relPath);
         const { removed } = await backend.ignoreRemove(site, relPath);
         return { removed, list: ignoreView(await backend.ignoreList(site)) };
+      },
+
+      // T141: a history entry id and a backup index from the renderer; the path comes from the site's history, and only
+      // a file or folder inside the realpath of <dataDir>/backups is shown (a background launch records it).
+      revealBackup: async (siteId, historyId, index) => {
+        const site = await requireSite(siteId);
+        const entry = (await navetteHistory(site)).find((h) => h.id === historyId && historyEntryKind(h) === 'sync');
+        opts.shell.revealInFinder(await revealableBackup(opts.dataDir, entry, index));
       },
 
       // T125: only what the sheet asked for under this id; any other job is cancelled through jobs.cancel.

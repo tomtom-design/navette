@@ -10,6 +10,7 @@ import { isListedInActivity } from '../../../shared/site-jobs';
 import { runtimeProblem } from '../../../shared/runtime-problem';
 import { isNothingToDo, isPlanOutOfDate, isSyncResult, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
 import { syncSkippedGroups } from '../../../shared/sync-safety';
+import { jobBackups } from '../../../shared/sync-backups';
 import type { JobEvent, JobSnapshot } from '../../../shared/types';
 import { openJobLog } from '../lib/actions';
 import { api, errorMessage } from '../lib/api';
@@ -18,6 +19,7 @@ import { addJobEvents, isActive, jobSummary, setState, toast, useStore } from '.
 import { CertificateTrust, PlainFtpLine } from './FtpParts';
 import { EnvOpAccountChoice, HostKeyChanged, ProblemBox } from './SftpParts';
 import { hasProblemDetails, SkippedChanges, SyncProblemDetails } from './SyncSafetyParts';
+import { SyncBackupsBox } from './SyncBackups';
 import { Button, cx, IconButton, Segmented } from './ui';
 
 type LogEvent = Extract<JobEvent, { type: 'log' }>;
@@ -328,6 +330,9 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   const skipped = useMemo(() => (job.status === 'succeeded' && job.kind.startsWith('sync.') && isSyncResult(job.result) ? syncSkippedGroups(job.result) : []), [job]);
   // T121: a preview, pull or push over plain FTP: its result's securityWarnings, else the environment's settings.
   const plainFtp = job.kind.startsWith('sync.') && plainFtpShown(job.result, env);
+  // T141: the backups a finished pull or push made (its history row's, with each file's state; else its result's).
+  const history = useStore((s) => (siteId ? s.history[siteId] : undefined));
+  const backups = useMemo(() => jobBackups(job, history), [job, history]);
 
   return (
     <>
@@ -393,6 +398,9 @@ function JobDetail({ job }: { job: JobSnapshot }) {
         )
       )}
       {skipped.length > 0 && <SkippedChanges className="mx-4 mb-2 shrink-0" groups={skipped} />}
+      {backups && siteId && (
+        <SyncBackupsBox className="mx-4 mb-2 shrink-0" siteId={siteId} historyId={backups.historyId} items={backups.items} direction={syncDirectionOf(job.kind)} />
+      )}
       {plainFtp && <PlainFtpLine className="mx-4 mb-2 shrink-0" />}
       {steps.length > 0 && (
         <div className="flex shrink-0 flex-wrap gap-1.5 px-4 pb-2">

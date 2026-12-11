@@ -1,0 +1,95 @@
+/*
+ * T141: a sync's backups as the renderer gets them, and where Reveal in Finder may look. Core records each backup of a
+ * pull or push in its history entry (SyncHistoryEntry.backups): a file or folder under `<dataDir>/backups/<site>`, a
+ * DDEV snapshot's name or a WP Engine backup point's id. The renderer names one by history entry id and index; main
+ * reads the path from the history and reveals it only when its realpath is inside the realpath of `<dataDir>/backups`
+ * (so neither `..` nor a symbolic link leads out, while a backups folder moved elsewhere behind a link still works).
+ */
+import { realpath } from 'node:fs/promises';
+import path from 'node:path';
+import { NavetteError } from '@navette/core';
+import type { SyncHistoryEntry } from '@navette/core';
+import { z } from 'zod';
+import type { SyncBackupItem } from '../../shared/types.js';
+
+export const BACKUP_NOT_FOUND = 'BACKUP_NOT_FOUND';
+export const BACKUP_NOT_A_FILE = 'BACKUP_NOT_A_FILE';
+export const BACKUP_MISSING = 'BACKUP_MISSING';
+export const BACKUP_OUTSIDE_BACKUPS = 'BACKUP_OUTSIDE_BACKUPS';
+
+/** Upper bound of a backup index over IPC (core makes at most a handful per sync). */
+export const BACKUP_INDEX_MAX = 63;
+
+/** What crosses the bridge for one backup (strict: core's fields and main's state, nothing else). */
+export const SyncBackupItemSchema = z
+  .object({
+    kind: z.string().min(1).max(64),
+    description: z.string().max(2000),
+    path: z.string().min(1).max(4096).optional(),
+    name: z.string().min(1).max(512).optional(),
+    state: z.enum(['present', 'missing', 'elsewhere']).optional(),
+  })
+  .strict();
+
+/** `<dataDir>/backups`: every site's backups folder is in it (core's backupsDir). */
+export function backupsRoot(dataDir: string): string {
+  return path.join(dataDir, 'backups');
+}
+
+/** `child` is strictly inside `parent` (both absolute and resolved): never `parent` itself. */
+function strictlyInside(child: string, parent: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+const realOrUndefined = (p: string): Promise<string | undefined> => realpath(p).catch(() => undefined);
+
+export type BackupLocation = { state: 'present'; real: string } | { state: 'missing' } | { state: 'elsewhere' };
+
+/**
+ * Where a backup's recorded path is: `present` (its realpath inside the realpath of the backups folder), `missing`
+ * (nothing there any more; the path itself points into the backups folder), or `elsewhere` (a relative path, or one
+ * that is, or resolves, outside it).
+ */
+export async function locateBackup(dataDir: string, recorded: string): Promise<BackupLocation> {
+  if (!path.isAbsolute(recorded)) return { state: 'elsewhere' };
+  const root = path.resolve(backupsRoot(dataDir));
+  const resolved = path.resolve(recorded);
+  const [rootReal, real] = await Promise.all([realOrUndefined(root), realOrUndefined(resolved)]);
+  if (real === undefined) {
+    const inside = strictlyInside(resolved, root) || (rootReal !== undefined && strictlyInside(resolved, rootReal));
+    return inside ? { state: 'missing' } : { state: 'elsewhere' };
+  }
+  return rootReal !== undefined && strictlyInside(real, rootReal) ? { state: 'present', real } : { state: 'elsewhere' };
+}
+
+/** An entry's backups for its history row, in core's order, each file or folder checked (absent when there are none). */
+export async function backupItems(dataDir: string, backups: SyncHistoryEntry['backups']): Promise<SyncBackupItem[] | undefined> {
+  if (backups.length === 0) return undefined;
+  return Promise.all(
+    backups.map(async (b) => {
+      const item = {
+        kind: b.kind,
+        description: b.description,
+        ...(b.path !== undefined ? { path: b.path, state: (await locateBackup(dataDir, b.path)).state } : {}),
+        ...(b.name !== undefined ? { name: b.name } : {}),
+      };
+      return SyncBackupItemSchema.parse(item);
+    }),
+  );
+}
+
+/** The real path Reveal in Finder may show for backup `index` of `entry`, or the reason it may not. */
+export async function revealableBackup(dataDir: string, entry: SyncHistoryEntry | undefined, index: number): Promise<string> {
+  const backup = entry?.backups[index];
+  if (!backup) throw new NavetteError(BACKUP_NOT_FOUND, 'This backup is no longer in the sync history.');
+  if (backup.path === undefined) {
+    throw new NavetteError(BACKUP_NOT_A_FILE, `${backup.description} is not a file: there is nothing to show in Finder.`);
+  }
+  const where = await locateBackup(dataDir, backup.path);
+  if (where.state === 'missing') throw new NavetteError(BACKUP_MISSING, `${path.basename(backup.path)} is no longer in Navette’s backups folder.`);
+  if (where.state === 'elsewhere') {
+    throw new NavetteError(BACKUP_OUTSIDE_BACKUPS, `${path.basename(backup.path)} is not in Navette’s backups folder: it is not shown in Finder.`);
+  }
+  return where.real;
+}

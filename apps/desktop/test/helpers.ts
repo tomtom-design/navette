@@ -203,6 +203,8 @@ export async function createTestService(
     syncEnv?: NodeJS.ProcessEnv;
     /** Sync backend (default: the demo one, which never connects); e.g. a spy around it (T125: discards). */
     sync?: (demo: DemoSync) => SyncBackend;
+    /** T141: the demo sync gets the fixture's data dir (past syncs, stand-in backup files), as in the app. Default: none. */
+    demoSyncDataDir?: boolean;
     /** Native context menu stand-in (sites.showMenu, shell.showOpenInMenu). */
     popupMenu?: (items: ContextMenuItem[]) => void;
     /** Installed browsers (T64; default: none detected). */
@@ -259,6 +261,7 @@ export async function createTestService(
           speed,
           now: () => clock.now,
           env: opts.syncEnv ?? {},
+          ...(opts.demoSyncDataDir ? { dataDir: fx.dataDir, home: path.join(fx.base, 'home') } : {}),
           localStatus: (site) => runtime.status(site),
           sftpPreflight: (env) => sftp.preflight(env),
           ftpPreflight: (env) => ftp.preflight(env),

@@ -26,6 +26,7 @@ import { WP_ADMIN_USER_MAX } from '../shared/wp-admin.js';
 import { channelFor, SERVICE_METHODS } from '../shared/ipc.js';
 import type { MethodArgs, ServiceMethod } from '../shared/ipc.js';
 import type { IpcResult, NavetteService } from '../shared/types.js';
+import { BACKUP_INDEX_MAX } from './service/backups.js';
 import { SettingsPatchSchema } from './service/settings.js';
 import { NotificationEmailSchema, WpeKeychainInputSchema, WpeRefsInputSchema } from './service/wpe.js';
 import { RELEASE_TAG_VERSION_RE } from './service/shell.js';
@@ -329,6 +330,9 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'sync.ignoreRemove': z.tuple([IdSchema, IgnorePathSchema]),
   // T125: a preview id the sheet sent with sync.plan; main cancels only the plan job (or drops the plan) of that preview.
   'sync.cancelPlan': id,
+  // T141: Reveal in Finder for a backup: the site id, its history entry id and the backup's index, never a path (main
+  // reads the path from the history and shows only what is inside the realpath of <dataDir>/backups).
+  'sync.revealBackup': z.tuple([IdSchema, IdSchema, z.number().int().nonnegative().max(BACKUP_INDEX_MAX)]),
   // Git deploy: ids only (main keeps the plan; repo, checkout and commands never come from the renderer).
   'deploy.detect': id,
   'deploy.plan': z.tuple([IdSchema, IdSchema]),

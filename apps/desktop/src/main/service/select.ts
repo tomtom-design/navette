@@ -152,6 +152,8 @@ export function createBackends(
   // Previews need the local site running, as with the real engine.
   const sync = new DemoSync({
     ...speed,
+    // T141: past syncs with backups of every kind; stand-in backup files only in a scratch data dir.
+    dataDir: deps.dataDir,
     localStatus: (site) => runtime.status(site),
     sshPreflight: (env, settings) => sshIdentity.preflight(env, settings),
     sftpPreflight: (env) => sftp.preflight(env),
