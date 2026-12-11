@@ -4,6 +4,7 @@ import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { summarizeChanges } from '../../src/index.js';
 import type {
+  DbSnapshotInfo,
   DbTableInfo,
   ExecResult,
   FileChange,
@@ -156,13 +157,19 @@ export class FakeLocal implements LocalTarget {
     this.calls.push('dbImport');
     return this.failImport ? Promise.reject(new Error('local import failed')) : Promise.resolve();
   }
+  /** Snapshots taken (what listSnapshots reports, newest first). */
+  snapshots: DbSnapshotInfo[] = [];
   snapshot(name: string): Promise<string> {
     this.calls.push(`snapshot:${name}`);
+    this.snapshots.unshift({ name, at: new Date().toISOString(), sizeBytes: DUMP.length });
     return Promise.resolve(name);
   }
   restoreSnapshot(name: string, _ctx?: JobContext): Promise<void> {
     this.calls.push(`restore:${name}`);
     return Promise.resolve();
+  }
+  listSnapshots(): Promise<DbSnapshotInfo[]> {
+    return Promise.resolve([...this.snapshots]);
   }
   async exportWithReplacements(pairs: { from: string; to: string }[], destFile: string): Promise<void> {
     this.calls.push(`exportWithReplacements:${pairs.length}`);

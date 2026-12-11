@@ -6,6 +6,7 @@
  * DdevRuntime.localTarget(site) returns one; tests may provide their own.
  */
 import type { Readable } from 'node:stream';
+import { z } from 'zod';
 import type { JobContext } from '../jobs/index.js';
 import type { SearchReplacePair } from '../sync/search-replace.js';
 import type { ExecResult } from '../util/exec.js';
@@ -44,6 +45,16 @@ export interface DbExportOptions {
   gzip?: boolean;
 }
 
+/** One local database snapshot, as `LocalTarget.listSnapshots` reports it. */
+export const DbSnapshotInfoSchema = z.object({
+  /** The name `restoreSnapshot` takes. */
+  name: z.string(),
+  /** ISO time the snapshot was written, when the runtime knows it. */
+  at: z.string().optional(),
+  sizeBytes: z.number().int().nonnegative().optional(),
+});
+export type DbSnapshotInfo = z.infer<typeof DbSnapshotInfoSchema>;
+
 /** What the sync engine needs from "the local side" of a site. */
 export interface LocalTarget {
   readonly site: Site;
@@ -65,6 +76,11 @@ export interface LocalTarget {
   /** Fast restorable snapshot of the local DB (pre-pull safety net). Returns the snapshot name. */
   snapshot(name: string, ctx: JobContext): Promise<string>;
   restoreSnapshot(name: string, ctx: JobContext): Promise<void>;
+  /**
+   * Every snapshot of the local DB (not only Navette's), newest first. Read-only: never starts the
+   * site nor runs a container (DDEV: reads the project's `.ddev/db_snapshots` folder on the host).
+   */
+  listSnapshots(ctx?: JobContext): Promise<DbSnapshotInfo[]>;
   /**
    * Search-replace pairs on a COPY of the local DB and write the result to `destFile` (.sql),
    * leaving the live local DB untouched. Used before a push.

@@ -99,7 +99,7 @@ export function registerSyncCommands(program: Command, io: CliIO): void {
         io.out(`No syncs recorded for ${site.slug}.`);
         return;
       }
-      io.out(table(['WHEN', 'DIRECTION', 'ENV', 'SCOPE', 'STATUS', 'FILES', 'TIME', 'NOTE'], entries.map(historyRow)));
+      io.out(formatHistory(entries));
     });
 }
 
@@ -450,6 +450,17 @@ export function formatResult(result: SyncResult, envName: string = result.envId)
 function printResult(result: SyncResult, envName: string, io: CliIO, json?: boolean): void {
   if (json) io.out(JSON.stringify(result, null, 2));
   else io.out(formatResult(result, envName));
+}
+
+/** The history table, each entry's backups (file path, snapshot or backup point name) on the lines under its row. */
+export function formatHistory(entries: SyncHistoryEntry[]): string {
+  const [header = '', rule = '', ...rows] = table(['WHEN', 'DIRECTION', 'ENV', 'SCOPE', 'STATUS', 'FILES', 'TIME', 'NOTE'], entries.map(historyRow)).split('\n');
+  const out = [header, rule];
+  entries.forEach((e, i) => {
+    out.push(rows[i] ?? '');
+    for (const b of e.backups) out.push(`    ${b.kind}: ${b.path ?? b.name ?? '?'}`);
+  });
+  return out.join('\n');
 }
 
 function historyRow(e: SyncHistoryEntry): string[] {

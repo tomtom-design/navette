@@ -5,6 +5,7 @@ import {
   DdevRuntime,
   DEFAULT_SITES_ROOT,
   describeRuntimeChange,
+  formatBytes,
   planAdoptLocalSite,
   planRuntimeChange,
   revertRuntimeChange,
@@ -17,6 +18,7 @@ import { registryFrom, verboseFrom } from '../context.js';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { runJob } from '../job-runner.js';
+import { whenLabel } from './backups.js';
 
 function setup(cmd: Command, io: CliIO) {
   const registry = registryFrom(cmd, io);
@@ -138,6 +140,28 @@ export function registerRuntimeCommands(program: Command, io: CliIO): void {
       const snapName = name ?? `navette-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}`;
       const made = await runJob(io, 'db.snapshot', `snapshot ${slug}`, (ctx) => runtime.localTarget(s).snapshot(snapName, ctx), verbose);
       io.out(`snapshot: ${made}`);
+    });
+  db.command('snapshots <slug>')
+    .description("List the local database's snapshots, newest first (all of them, not only Navette's); never starts the site")
+    .option('--json', 'print JSON')
+    .action(async (slug: string, opts: { json?: boolean }, cmd: Command) => {
+      const { runtime, site } = setup(cmd, io);
+      const s = await site(slug);
+      const list = await runtime.localTarget(s).listSnapshots();
+      if (opts.json) {
+        io.out(JSON.stringify(list, null, 2));
+        return;
+      }
+      if (list.length === 0) {
+        io.out(`No database snapshots for ${s.slug}.`);
+        return;
+      }
+      io.out(
+        table(
+          ['NAME', 'WHEN', 'SIZE'],
+          list.map((x) => [x.name, x.at ? whenLabel(x.at) : '?', x.sizeBytes !== undefined ? formatBytes(x.sizeBytes) : '?']),
+        ),
+      );
     });
 
   program

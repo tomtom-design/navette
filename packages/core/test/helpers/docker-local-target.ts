@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readdir, rm } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,7 @@ import type { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGunzip, createGzip } from 'node:zlib';
 import { exec, SiteSchema, wpSearchReplacePasses } from '../../src/index.js';
-import type { DbExportOptions, ExecResult, JobContext, LocalTarget, SearchReplacePair, Site } from '../../src/index.js';
+import type { DbExportOptions, DbSnapshotInfo, ExecResult, JobContext, LocalTarget, SearchReplacePair, Site } from '../../src/index.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 /**
@@ -187,6 +187,18 @@ export class DockerLocalTarget implements LocalTarget {
     // Full reset is right here: the snapshot is the complete DB.
     await dbRoot('DROP DATABASE IF EXISTS wordpress; CREATE DATABASE wordpress;', ctx, this.standIn);
     await this.dbImport(file, ctx);
+  }
+
+  /** The snapshot files in the shared host folder (names as written, i.e. already file-safe). */
+  async listSnapshots(): Promise<DbSnapshotInfo[]> {
+    const dir = dirname(this.snapshotPath('x'));
+    const names = await readdir(dir).catch(() => [] as string[]);
+    const out: DbSnapshotInfo[] = [];
+    for (const f of names.filter((n) => n.endsWith('.sql'))) {
+      const st = await stat(join(dir, f)).catch(() => undefined);
+      if (st) out.push({ name: f.slice(0, -'.sql'.length), at: st.mtime.toISOString(), sizeBytes: st.size });
+    }
+    return out.sort((a, b) => (b.at ?? '').localeCompare(a.at ?? ''));
   }
 
   async searchReplace(pairs: Pair[], ctx: JobContext, env?: Record<string, string>): Promise<void> {

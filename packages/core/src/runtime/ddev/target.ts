@@ -11,10 +11,11 @@ import type { SearchReplacePair } from '../../sync/search-replace.js';
 import type { Site } from '../../types/index.js';
 import type { ExecResult } from '../../util/exec.js';
 import { translatedDumpFor } from '../../util/sql-collations.js';
-import type { DbExportOptions, LocalTarget } from '../types.js';
+import type { DbExportOptions, DbSnapshotInfo, LocalTarget } from '../types.js';
 import type { DdevCli } from './cli.js';
 import { CONTAINER_ROOT, relativeDocroot, TMP_DIR_REL } from './paths.js';
 import { readProjectDbName } from './project.js';
+import { DDEV_SNAPSHOTS_DIR_REL, listDdevSnapshots } from './snapshots.js';
 import type { WebExec } from './web-exec.js';
 
 const DB_USER = 'root';
@@ -192,6 +193,11 @@ export class DdevLocalTarget implements LocalTarget {
 
   async restoreSnapshot(name: string, ctx: JobContext): Promise<void> {
     await this.cli.ddev(['snapshot', 'restore', name], { cwd: this.site.root, log: ctx, signal: ctx.signal, timeoutMs: 30 * 60_000 });
+  }
+
+  /** Reads `<root>/.ddev/db_snapshots` on the host: works on a stopped site, runs no `ddev` / container. */
+  listSnapshots(_ctx?: JobContext): Promise<DbSnapshotInfo[]> {
+    return listDdevSnapshots(path.join(this.site.root, DDEV_SNAPSHOTS_DIR_REL));
   }
 
   async searchReplace(pairs: SearchReplacePair[], ctx: JobContext): Promise<void> {

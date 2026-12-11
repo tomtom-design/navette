@@ -261,7 +261,10 @@ navette pull atelier-nord staging --db --dry-run                 # plan only
 navette pull atelier-nord staging --files wp-content/uploads     # only these paths
 navette push atelier-nord staging --files --db
 navette push atelier-nord production --db --confirm ateliernord  # protected: typed confirmation
-navette sync history atelier-nord --limit 5
+navette sync history atelier-nord --limit 5                      # with each sync's backup paths / snapshot names
+navette backups list atelier-nord                                # local backups (pre-pull/pre-push files and dumps, Navette's DB snapshots), sizes, total
+navette backups list --all                                       # backups and total size per site
+navette db snapshots atelier-nord                                # every local DB snapshot, read from disk (the site may be stopped)
 
 navette deploy detect atelier-nord                   # GitHub Action deploys found in the site's git checkouts
 navette deploy atelier-nord staging --dry-run        # what would be pushed to GitHub
@@ -318,6 +321,9 @@ Commands:
   push [options] <slug> <env>    Push files and/or database from the local site
                                  to an environment
   sync                           Sync history
+  backups                        Local backups of pushes and pulls (Navette's
+                                 backups folder) and Navette's database
+                                 snapshots
   ssh                            Navette's SSH identity (WP Engine hosts use
                                  Navette's own key)
   wpe                            WP Engine API (credentials from

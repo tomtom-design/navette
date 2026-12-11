@@ -1,3 +1,4 @@
+export * from './backups.js';
 export * from './code-deploy.js';
 export * from './engine.js';
 export * from './history.js';

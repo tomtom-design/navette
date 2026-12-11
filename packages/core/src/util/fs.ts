@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { mkdir, open, rename, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 export interface AtomicWriteOptions {
@@ -55,4 +55,37 @@ async function fsyncDir(dir: string): Promise<void> {
 /** True when the error is a Node "file not found" error. */
 export function isNotFound(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+/**
+ * Bytes of a file, or of every regular file under a folder (recursive). Symbolic links are not
+ * followed (a link inside the tree counts for nothing), and entries that vanish or can't be read
+ * while walking are skipped. Throws only when `p` itself can't be read.
+ */
+export async function treeBytes(p: string): Promise<number> {
+  const st = await lstat(p);
+  if (st.isFile()) return st.size;
+  if (!st.isDirectory()) return 0;
+  let total = 0;
+  const walk = async (dir: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const child = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(child);
+      else if (e.isFile()) {
+        const size = await lstat(child).then(
+          (s) => s.size,
+          () => 0,
+        );
+        total += size;
+      }
+    }
+  };
+  await walk(p);
+  return total;
 }

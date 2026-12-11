@@ -6,6 +6,7 @@ export * from './parse.js';
 export * from './paths.js';
 export * from './project.js';
 export * from './runtime.js';
+export * from './snapshots.js';
 export * from './target.js';
 export * from './web-exec.js';
 export * from './wpconfig.js';
