@@ -68,16 +68,17 @@ export function wpeApiSteps(plan: Pick<SyncPlan, 'direction' | 'wpeApi'>, env: E
 /**
  * Create a WP Engine backup point and wait for it, as the `wpe-backup-point` step (`opts.timeoutMs`, default
  * WPE_BACKUP_POINT_TIMEOUT_MS; 0: none). Failure → SYNC_BACKUP_FAILED, timeout → SYNC_STEP_TIMEOUT: either
- * way the push must stop.
+ * way the push (or the remote restore, `opts.operation`, T136) must stop.
  */
 export async function createWpeBackupPoint(
   steps: WpeApiSteps,
   scope: string,
   site: Site,
   ctx: JobContext,
-  opts: { timeoutMs?: number } = {},
+  opts: { timeoutMs?: number; operation?: 'push' | 'restore' } = {},
 ): Promise<SyncBackup> {
-  const description = `Navette: before a push of ${scope} from ${site.slug}`;
+  const op = opts.operation ?? 'push';
+  const description = op === 'push' ? `Navette: before a push of ${scope} from ${site.slug}` : `Navette: before a restore of ${scope} from backups (${site.slug})`;
   const ms = opts.timeoutMs ?? WPE_BACKUP_POINT_TIMEOUT_MS;
   const timer = new StepTimer(steps.install, ctx.signal);
   timer.enter('wpe-backup-point', ms);
@@ -93,16 +94,16 @@ export async function createWpeBackupPoint(
       })(),
     );
     ctx.info(`WP Engine backup point ${id} of ${steps.install} completed`);
-    return { kind: 'wpe-backup-point', name: id, description: `WP Engine backup point of ${steps.install} before the push` };
+    return { kind: 'wpe-backup-point', name: id, description: `WP Engine backup point of ${steps.install} before the ${op}` };
   } catch (err) {
     if (ctx.signal.aborted) throw err;
     const timedOut = isStepTimeout(err) ? err : err instanceof WpeApiError && err.code === 'WPE_BACKUP_TIMEOUT' ? syncStepTimeoutError('wpe-backup-point', ms, steps.install) : undefined;
     if (timedOut) {
-      ctx.warn(`WP Engine backup point of ${steps.install} timed out: push aborted, nothing was written`);
+      ctx.warn(`WP Engine backup point of ${steps.install} timed out: ${op} aborted, nothing was written`);
       throw timedOut;
     }
     const e = serializeError(err);
-    throw new NavetteError('SYNC_BACKUP_FAILED', `WP Engine backup point failed: ${e.message} (push aborted: nothing was written)`, {
+    throw new NavetteError('SYNC_BACKUP_FAILED', `WP Engine backup point failed: ${e.message} (${op} aborted: nothing was written)`, {
       cause: err,
       ...(e.code || e.details ? { details: { ...(e.code ? { code: e.code } : {}), ...e.details } } : {}),
     });

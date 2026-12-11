@@ -51,6 +51,7 @@ import type { SiteLock } from './history.js';
 import { writeAddedList } from './added-files.js';
 import { planCodeDeployFiles } from './code-deploy.js';
 import { buildFilterRules, normalizeSelectedPaths, readIgnoreFiles } from './ignore.js';
+import { environmentEndpoint } from './endpoint.js';
 import { buildSearchReplacePairs } from './search-replace.js';
 import { removeFailedSnapshot, snapshotNamesBefore } from './snapshot-cleanup.js';
 import { diffLocalTables, dropTablesSql, listLocalTables, tableList } from './tables.js';
@@ -504,9 +505,10 @@ export class SyncSession {
         skippedChanges = mergeSkipped(leftOut, res.skipped ?? []);
         if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, dest, ctx));
         resultFiles = { counts: res.counts, bytes: res.bytes };
-        if (direction === 'pull') {
-          addedList = await recordPullAdds(candidates, allowed, res, path.join(backupDir, `${backupBaseName(started, env.name, 'pre-pull')}-added.json.gz`), local.docroot, ctx, warnings);
-        }
+        // T133 / T136: what the sync added (pull: to the local site; push: to the remote, as sent from the
+        // local site), so restoring its backups removes it again.
+        const stage = direction === 'pull' ? 'pre-pull' : 'pre-push';
+        addedList = await recordAdds(direction, candidates, allowed, res, path.join(backupDir, `${backupBaseName(started, env.name, stage)}-added.json.gz`), local.docroot, ctx, warnings);
       }
 
       // 4. Database --------------------------------------------------------
@@ -554,7 +556,7 @@ export class SyncSession {
             try {
               await transport.dbImport(translated ?? upload, ctx);
             } catch (err) {
-              throw withDbBackup(err, backups);
+              throw withDbBackup(err, backups, { slug: site.slug, historyId });
             }
           }
           const included = dbPlan.tables.filter((t) => t.included).length;
@@ -617,6 +619,9 @@ export class SyncSession {
         if (addedList) entry.files.addedList = addedList;
       }
       if (plan.db) entry.db = { mode: plan.db.mode, tables: plan.db.tables.filter((t) => t.included).length };
+      // T136: where a push wrote, so a remote restore of its backups refuses another host.
+      const endpoint = direction === 'push' ? environmentEndpoint(env) : undefined;
+      if (endpoint) entry.endpoint = endpoint;
       if (skippedChanges.length > 0) entry.skipped = skippedChanges;
       if (securityWarnings) entry.securityWarnings = securityWarnings;
       if (failure !== undefined) {
@@ -835,14 +840,17 @@ function shortReason(err: unknown): string {
  * A push import that failed once the remote import had started (`details.importStarted`: SSH, whatever ended
  * its import past the point of no return: the ceiling, a dropped link, WP-CLI's error) may have left the
  * destination database partially imported: the error then names the database backup taken before the push
- * (same code, `details.backup`). Any other error as is.
+ * (same code, `details.backup`) and the command that puts it back (T136: `navette backups restore <slug>
+ * <pushHistoryId> --remote`, `details.remoteRestore.historyEntryId` = the push's history entry). Any other
+ * error as is.
  */
-function withDbBackup(err: unknown, backups: readonly SyncBackup[]): unknown {
+function withDbBackup(err: unknown, backups: readonly SyncBackup[], push: { slug: string; historyId: string }): unknown {
   const backup = backups.find((b) => b.kind === 'remote-db')?.path;
   if (!(err instanceof NavetteError) || err.details?.importStarted !== true || backup === undefined) return err;
-  return new NavetteError(err.code, `${err.message}. Its database from before the push is backed up in ${backup}`, {
+  const command = `navette backups restore ${push.slug} ${push.historyId} --remote`;
+  return new NavetteError(err.code, `${err.message}. Its database from before the push is backed up in ${backup}. To put it back: ${command}`, {
     cause: err,
-    details: { ...err.details, backup },
+    details: { ...err.details, backup, remoteRestore: { historyEntryId: push.historyId } },
   });
 }
 
@@ -1129,10 +1137,13 @@ async function removedOnFailure<T>(dest: string, write: () => Promise<T>): Promi
 /**
  * T133: after a pull's transfer, list the files and folders it added (the previewed adds it was allowed
  * to make, minus those the transport skipped) with their size and mtime as written locally, in the
- * sidecar `file` (contract backups-restore). Returns the sidecar's path, undefined when the pull added
- * nothing. Never fails the pull: a problem is one warning (a restore then leaves the added files in place).
+ * sidecar `file` (contract backups-restore). T136: a push lists the files it added to the remote the same
+ * way, with the size and mtime of the local files it sent. Returns the sidecar's path, undefined when the
+ * sync added nothing. Never fails the sync: a problem is one warning (restoring its backups then leaves the
+ * added files in place).
  */
-async function recordPullAdds(
+async function recordAdds(
+  direction: 'pull' | 'push',
   candidates: readonly FileChange[],
   allowed: Record<FileChange['action'], Set<string>>,
   res: FileTransferResult,
@@ -1152,10 +1163,10 @@ async function recordPullAdds(
       await rm(file, { force: true });
       return undefined;
     }
-    ctx.info(`Listed the ${n} file(s) and folder(s) this pull added: ${file}`);
+    ctx.info(`Listed the ${n} file(s) and folder(s) this ${direction} added: ${file}`);
     return file;
   } catch (err) {
-    warnings.push(`Could not list the files this pull added (${shortReason(err)}): restoring its backups will leave them in place`);
+    warnings.push(`Could not list the files this ${direction} added (${shortReason(err)}): restoring its backups will leave them in place`);
     return undefined;
   }
 }

@@ -17,6 +17,7 @@ import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { JobFailedError, runJob } from '../job-runner.js';
 import { ttyPrompt } from './sync.js';
+import { runRemoteRestore } from './backups-remote.js';
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -163,8 +164,8 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
 
 const PRINT_LIMIT = 40;
 
-/** A history entry a restore undoes: a pull, or a restore. */
-const undoable = (e: SyncHistoryEntry): boolean => historyEntryKind(e) === 'restore' || (historyEntryKind(e) === 'sync' && e.direction === 'pull');
+/** A history entry a restore undoes locally: a pull, or a local restore (a remote restore is direction push: --remote). */
+const undoable = (e: SyncHistoryEntry): boolean => e.direction === 'pull' && (historyEntryKind(e) === 'restore' || historyEntryKind(e) === 'sync');
 
 /**
  * Item ids: as given, or a sync history entry id = every local backup of that pull (or restore) still on
@@ -320,6 +321,9 @@ interface RestoreCliOptions {
   keepAdded?: boolean;
   removeAdded?: boolean;
   unverified?: boolean;
+  /** T136: restore a push's backups on its environment (backups-remote.ts). */
+  remote?: boolean;
+  confirm?: string;
 }
 
 /** `navette backups restore <slug> <backup...>` (contract backups-restore). */
@@ -327,10 +331,12 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
   backups
     .command('restore <slug> <backup...>')
     .description(
-      'Restore local backups onto the local site: item ids from `backups list --json` (snapshot:<name>, a files archive), or a sync history id (every local backup of that pull, and the files it added are removed; kept when its files archive is gone, unless --remove-added). A database snapshot alone never removes files. Backs up the current state first',
+      'Restore local backups onto the local site: item ids from `backups list --json` (snapshot:<name>, a files archive), or a sync history id (every local backup of that pull, and the files it added are removed; kept when its files archive is gone, unless --remove-added). A database snapshot alone never removes files. Backs up the current state first. With --remote: a push\'s backups (its history id, or its remote-db / remote-files items) put back on the environment it went to, the files it added removed',
     )
     .option('--dry-run', 'show what would be overwritten and removed, change nothing')
     .option('-y, --yes', 'do not ask before restoring')
+    .option('--remote', "put a push's backups of the remote back on its environment (the remote is backed up first)")
+    .option('--confirm <phrase>', 'with --remote: confirmation phrase for a protected environment (install name / site slug)')
     .option('--json', 'print JSON (the plan with --dry-run, else { plan, result })')
     .option('--keep-added', 'leave the files the pull added in place')
     .option(
@@ -342,6 +348,11 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
       "allow backups this site's sync history does not name (they may belong to another site that used the same name, or be incomplete)",
     )
     .action(async (slug: string, refs: string[], opts: RestoreCliOptions, cmd: Command) => {
+      if (opts.remote) {
+        if (opts.keepAdded || opts.removeAdded) throw new Error('--keep-added and --remove-added are for local restores (a remote restore always removes the files the push added)');
+        return runRemoteRestore(slug, refs, opts, cmd, io, backupsCliDeps.prompt);
+      }
+      if (opts.confirm !== undefined) throw new Error('--confirm is for --remote (a local restore asks with --yes)');
       if (opts.keepAdded && opts.removeAdded) throw new Error('--keep-added and --remove-added cannot be used together');
       const registry = registryFrom(cmd, io);
       const site = await registry.requireSite(slug);

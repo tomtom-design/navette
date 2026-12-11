@@ -269,6 +269,8 @@ navette backups list --all                                       # backups and t
 navette db snapshots atelier-nord                                # every local DB snapshot, read from disk (the site may be stopped)
 navette backups restore atelier-nord <sync-id> --dry-run         # undo a pull locally: its DB snapshot + files archive, files it added removed
 navette backups restore atelier-nord <sync-id> --yes             # backs up the current state first (prints how to undo the restore)
+navette backups restore atelier-nord <push-id> --remote --dry-run # undo a push on its environment: pre-push dump + files back, files it added removed
+navette backups restore atelier-nord <push-id> --remote --confirm ateliernord  # protected: typed confirmation; the remote is backed up first
 navette db restore atelier-nord <snapshot>                       # any named snapshot, after a pre-restore snapshot
 navette backups prune atelier-nord --keep 5 --older-than 30 --dry-run   # what retention would delete (verified backups only, newest of each kind kept)
 navette backups prune --all --keep 3 --yes                       # every site, removed sites' leftover folders too

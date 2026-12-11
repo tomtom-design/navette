@@ -1044,8 +1044,8 @@ describe('WP Engine API steps and the verify step', () => {
     const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
     const backup = entry?.backups.find((b) => b.kind === 'remote-db')?.path;
     expect(backup).toMatch(/pre-push\.sql\.gz$/);
-    expect(err).toMatchObject({ code: 'SYNC_STEP_TIMEOUT', details: { step: 'db-import', importStarted: true, backup } });
-    expect(err.message).toBe(`${timedOut}. Its database from before the push is backed up in ${backup}`);
+    expect(err).toMatchObject({ code: 'SYNC_STEP_TIMEOUT', details: { step: 'db-import', importStarted: true, backup, remoteRestore: { historyEntryId: entry?.id } } });
+    expect(err.message).toBe(`${timedOut}. Its database from before the push is backed up in ${backup}. To put it back: navette backups restore ${site.slug} ${entry?.id} --remote`);
     expect(entry).toMatchObject({ status: 'failed', error: { code: 'SYNC_STEP_TIMEOUT', message: err.message } });
   });
 
@@ -1064,8 +1064,8 @@ describe('WP Engine API steps and the verify step', () => {
     const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
     const backup = entry?.backups.find((b) => b.kind === 'remote-db')?.path;
     expect(backup).toMatch(/pre-push\.sql\.gz$/);
-    expect(err).toMatchObject({ code: 'DB_IMPORT_FAILED', details: { importStarted: true, backup } });
-    expect(err.message).toBe(`${dropped}. Its database from before the push is backed up in ${backup}`);
+    expect(err).toMatchObject({ code: 'DB_IMPORT_FAILED', details: { importStarted: true, backup, remoteRestore: { historyEntryId: entry?.id } } });
+    expect(err.message).toBe(`${dropped}. Its database from before the push is backed up in ${backup}. To put it back: navette backups restore ${site.slug} ${entry?.id} --remote`);
     expect(entry).toMatchObject({ status: 'failed', error: { code: 'DB_IMPORT_FAILED', message: err.message } });
   });
 

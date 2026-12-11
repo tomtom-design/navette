@@ -6,6 +6,8 @@ export * from './engine.js';
 export * from './history.js';
 export * from './ignore.js';
 export * from './prune.js';
+export * from './endpoint.js';
+export * from './remote-restore.js';
 export * from './removed-log.js';
 export * from './restore.js';
 export * from './search-replace.js';

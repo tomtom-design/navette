@@ -260,6 +260,21 @@ export const SkippedFileChangeSchema = z.object({
 });
 
 /**
+ * Where a push (or a remote restore) wrote, as the environment's saved host said then (contract
+ * backups-remote-restore, T136): a remote restore refuses an environment whose host is no longer this one.
+ * `host` is lowercased and `root` has no trailing slash (see environmentEndpoint); `port` is absent for the
+ * protocol's default port unless the environment named one.
+ */
+export const HistoryEndpointSchema = z.object({
+  type: z.enum(['wpengine', 'ssh', 'sftp', 'ftp']),
+  host: z.string(),
+  port: z.number().int().optional(),
+  user: z.string().optional(),
+  root: z.string(),
+});
+export type HistoryEndpoint = z.infer<typeof HistoryEndpointSchema>;
+
+/**
  * One line of `<dataDir>/history/<siteId>.jsonl`: a sync, or a git deploy (`kind: 'deploy'` + `deploy`).
  * Migration-safe: entries written before `kind` existed have none and are syncs (see historyEntryKind).
  */
@@ -286,7 +301,9 @@ export const SyncHistoryEntrySchema = z.object({
        * Contract backups-restore (T133): absolute path of the `<ts>-<env>-pre-pull-added.json.gz` sidecar in
        * the backups folder listing the files this pull added (`[{ path, size, mtimeMs }]`, see added-files.ts);
        * on a restore entry, the files the restore put back that did not exist. Absent on older entries and
-       * when nothing was added.
+       * when nothing was added. T136: a push lists the files it added to the remote the same way
+       * (`<ts>-<env>-pre-push-added.json.gz`, size and mtime of the local files it sent), and a remote
+       * restore the files it put back on the remote (`<ts>-<env>-pre-restore-added.json.gz`).
        */
       addedList: z.string().optional(),
     })
@@ -304,10 +321,17 @@ export const SyncHistoryEntrySchema = z.object({
   error: z.object({ code: z.string().optional(), message: z.string() }).optional(),
   /**
    * Absent = 'sync' (entries written before deploys were recorded). `restore` (T133): a restore of local
-   * backups (direction 'pull', the restored pull's environment, `backups` = the pre-restore backups).
+   * backups (direction 'pull', the restored pull's environment, `backups` = the pre-restore backups). T136:
+   * direction 'push' is a remote restore (a push's backups put back on its environment, `backups` = the
+   * remote's pre-restore backups).
    */
   kind: z.enum(['sync', 'deploy', 'restore']).optional(),
   deploy: DeployHistoryInfoSchema.optional(),
+  /**
+   * T136: the host a push (or a remote restore) wrote to (HistoryEndpointSchema). Absent on pulls, deploys
+   * and entries written before T136.
+   */
+  endpoint: HistoryEndpointSchema.optional(),
 });
 export type SyncHistoryEntry = z.infer<typeof SyncHistoryEntrySchema>;
 

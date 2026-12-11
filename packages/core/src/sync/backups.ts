@@ -148,6 +148,9 @@ const FILE_RULES: readonly { suffix: string; folder: boolean; kind: BackupItemKi
   { suffix: '-pre-restore-files.tar.gz', folder: false, kind: 'local-files' },
   { suffix: '-pre-push.sql.gz', folder: false, kind: 'remote-db', direction: 'push' },
   { suffix: '-pre-push-files', folder: true, kind: 'remote-files', direction: 'push' },
+  // T136: a remote restore's backups of the remote (`<ts>-<env>-pre-restore.sql.gz`, `<ts>-<env>-pre-restore-files/`): no direction
+  { suffix: '-pre-restore.sql.gz', folder: false, kind: 'remote-db' },
+  { suffix: '-pre-restore-files', folder: true, kind: 'remote-files' },
 ];
 
 /** `fileTimestamp` (20261207T125959Z) then the environment's safe name. */

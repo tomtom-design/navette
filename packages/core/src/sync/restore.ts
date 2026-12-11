@@ -215,10 +215,10 @@ async function realFolder(docroot: string, rel: string): Promise<boolean> {
   return true;
 }
 
-/** A history entry a restore can undo locally: a pull, or a restore. */
+/** A history entry a restore can undo locally: a pull, or a local restore (T136: a remote restore is `direction: 'push'`). */
 function undoable(entry: SyncHistoryEntry): boolean {
   const kind = historyEntryKind(entry);
-  return kind === 'restore' || (kind === 'sync' && entry.direction === 'pull');
+  return entry.direction === 'pull' && (kind === 'restore' || kind === 'sync');
 }
 
 /** A history entry whose added files a restore can remove: a pull, or a restore (what it put back). */
