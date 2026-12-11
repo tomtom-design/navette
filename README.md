@@ -268,6 +268,9 @@ navette db snapshots atelier-nord                                # every local D
 navette backups restore atelier-nord <sync-id> --dry-run         # undo a pull locally: its DB snapshot + files archive, files it added removed
 navette backups restore atelier-nord <sync-id> --yes             # backs up the current state first (prints how to undo the restore)
 navette db restore atelier-nord <snapshot>                       # any named snapshot, after a pre-restore snapshot
+navette backups prune atelier-nord --keep 5 --older-than 30 --dry-run   # what retention would delete (verified backups only, newest of each kind kept)
+navette backups prune --all --keep 3 --yes                       # every site, removed sites' leftover folders too
+navette backups delete atelier-nord <backup>                     # one backup (--unverified for a name-only one)
 
 navette deploy detect atelier-nord                   # GitHub Action deploys found in the site's git checkouts
 navette deploy atelier-nord staging --dry-run        # what would be pushed to GitHub

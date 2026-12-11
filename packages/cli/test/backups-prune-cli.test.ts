@@ -1,0 +1,330 @@
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { appendSyncHistory, BackupInventorySchema, backupsDir, fileTimestamp, PrunePlanSchema, PruneResultSchema, SiteRegistry } from '@navette/core';
+import type { RuntimeState, Site, SyncHistoryEntry } from '@navette/core';
+import { runCli } from '../src/program.js';
+import { backupsCliDeps } from '../src/commands/backups.js';
+import type { CliIO } from '../src/io.js';
+import { FakeLocal } from '../../core/test/helpers/fake-sync.js';
+
+// Scratch data dir only (NAVETTE_DATA_DIR = a mkdtemp folder) and a fake local target: the real Navette
+// data folder and real sites are never touched, no DDEV runs.
+let dir: string;
+let dataDir: string;
+let site: Site;
+let local: FakeLocal;
+let state: RuntimeState;
+let prompts: string[];
+let answers: string[];
+let acme: Record<'a' | 'b' | 'c', { file: string; snap: string }>;
+let stray: string;
+let old: Record<'a' | 'b', string>;
+
+function memoryIO(): CliIO & { stdout: () => string; stderr: () => string } {
+  const out: string[] = [];
+  const err: string[] = [];
+  return {
+    out: (t) => out.push(t),
+    err: (t) => err.push(t),
+    env: { NAVETTE_DATA_DIR: dataDir },
+    stdout: () => out.join('\n'),
+    stderr: () => err.join('\n'),
+  };
+}
+
+const exists = (p: string): Promise<boolean> =>
+  lstat(p).then(
+    () => true,
+    () => false,
+  );
+
+async function put(p: string, bytes: number): Promise<string> {
+  await mkdir(path.dirname(p), { recursive: true });
+  await writeFile(p, Buffer.alloc(bytes, 1));
+  return p;
+}
+
+function entry(over: Partial<SyncHistoryEntry> & Pick<SyncHistoryEntry, 'id' | 'startedAt' | 'backups'>): SyncHistoryEntry {
+  return {
+    planId: `plan-${over.id}`,
+    siteId: site.id,
+    siteSlug: site.slug,
+    envId: site.environments[0]!.id,
+    envName: 'staging',
+    direction: 'pull',
+    status: 'succeeded',
+    endedAt: over.startedAt,
+    durationMs: 1000,
+    warnings: [],
+    ...over,
+  };
+}
+
+/** A pull of acme at `at`: files archive + DB snapshot, named by its history entry. */
+async function pull(at: Date, bytes: number): Promise<{ file: string; snap: string }> {
+  const ts = fileTimestamp(at);
+  const file = `${ts}-staging-pre-pull-files.tar.gz`;
+  const p = await put(path.join(backupsDir(dataDir, 'acme'), file), bytes);
+  const snap = `navette-${ts}-pre-pull`;
+  local.snapshots.push({ name: snap, at: at.toISOString(), sizeBytes: bytes * 10 });
+  await appendSyncHistory(
+    dataDir,
+    entry({
+      id: `pull-${ts}`,
+      startedAt: at.toISOString(),
+      backups: [
+        { kind: 'local-db-snapshot', name: snap, description: 'Local database before the pull' },
+        { kind: 'local-files', path: p, description: 'Local files' },
+      ],
+    }),
+  );
+  return { file, snap: `snapshot:${snap}` };
+}
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'navette-prune-cli-'));
+  dataDir = path.join(dir, 'data');
+  const root = path.join(dir, 'acme');
+  const docroot = path.join(root, 'public');
+  await mkdir(docroot, { recursive: true });
+  const registry = new SiteRegistry({ dataDir });
+  site = await registry.addSite({
+    slug: 'acme',
+    name: 'Acme',
+    root,
+    docroot,
+    localUrl: 'https://acme.ddev.site:8443',
+    runtime: { provider: 'ddev', php: '8.3', database: { type: 'mysql', version: '8.0' }, webserver: 'nginx-fpm' },
+    environments: [{ name: 'staging', host: { type: 'wpengine', install: 'acmestg' } }],
+  });
+  local = new FakeLocal(site, docroot);
+  local.snapshots = [{ name: 'before-upgrade', at: '2026-01-01T00:00:00.000Z', sizeBytes: 5 }];
+  acme = {
+    a: await pull(new Date('2020-01-01T00:00:00.000Z'), 100),
+    b: await pull(new Date('2020-02-01T00:00:00.000Z'), 200),
+    c: await pull(new Date(Date.now() - 3_600_000), 300),
+  };
+  stray = '20190101T000000Z-staging-pre-pull-files.tar.gz';
+  await put(path.join(backupsDir(dataDir, 'acme'), stray), 7);
+
+  // "oldsite" was removed from the registry: its history file and backups folder remain
+  const oldDir = backupsDir(dataDir, 'oldsite');
+  old = { a: '20200301T000000Z-staging-pre-pull-files.tar.gz', b: '20200401T000000Z-staging-pre-pull-files.tar.gz' };
+  for (const [i, name] of [old.a, old.b].entries()) {
+    const p = await put(path.join(oldDir, name), 50);
+    await appendSyncHistory(dataDir, {
+      ...entry({ id: `old-pull-${i}`, startedAt: `2020-0${3 + i}-01T00:00:00.000Z`, backups: [{ kind: 'local-files', path: p, description: 'Local files' }] }),
+      siteId: 'site_old',
+      siteSlug: 'oldsite',
+      envId: 'env_old',
+    });
+  }
+
+  state = 'running';
+  prompts = [];
+  answers = [];
+  backupsCliDeps.runtime = () => ({ localTarget: () => local, status: () => Promise.resolve({ state }) });
+  backupsCliDeps.prompt = (q) => {
+    prompts.push(q);
+    return Promise.resolve(answers.shift() ?? '');
+  };
+});
+
+afterEach(async () => {
+  delete backupsCliDeps.runtime;
+  delete backupsCliDeps.prompt;
+  await rm(dir, { recursive: true, force: true });
+});
+
+const inAcme = (name: string): string => path.join(backupsDir(dataDir, 'acme'), name);
+const removeCalls = (): string[] => local.calls.filter((c) => c.startsWith('removeSnapshot:'));
+
+describe('navette backups prune', () => {
+  it('--dry-run lists what would be deleted and the space freed, and deletes nothing', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '1', '--dry-run'], io)).toBe(0);
+    const out = io.stdout();
+    for (const id of [acme.a.file, acme.b.file, acme.a.snap.slice('snapshot:'.length), acme.b.snap.slice('snapshot:'.length)]) expect(out).toContain(id);
+    expect(out).not.toContain(acme.c.file);
+    expect(out).toMatch(/Delete 4 backup\(s\)/);
+    expect(out).toContain('1 name only');
+    expect(out).toContain('Dry run: nothing deleted.');
+    expect(prompts).toEqual([]);
+    expect(await exists(inAcme(acme.a.file))).toBe(true);
+    expect(removeCalls()).toEqual([]);
+  });
+
+  it('--dry-run --json prints the plan (PrunePlanSchema)', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--older-than', '30', '--dry-run', '--json'], io)).toBe(0);
+    const plan = PrunePlanSchema.parse(JSON.parse(io.stdout()));
+    expect(plan.delete.map((i) => i.id).sort()).toEqual([acme.a.file, acme.a.snap, acme.b.file, acme.b.snap].sort());
+    expect(plan.freedBytes).toBe(100 + 200 + 1000 + 2000);
+    expect(plan.rule).toEqual({ olderThanDays: 30 });
+  });
+
+  it('asks first (no: nothing done; yes: deleted)', async () => {
+    answers.push('n');
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '1'], io)).toBe(0);
+    expect(prompts).toEqual([expect.stringMatching(/Delete these 4 backup\(s\) of acme\? \[y\/N\]/)]);
+    expect(io.stdout()).toContain('Nothing done.');
+    expect(await exists(inAcme(acme.a.file))).toBe(true);
+
+    answers.push('y');
+    const yes = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '1'], yes)).toBe(0);
+    expect(yes.stdout()).toMatch(/Deleted 4 backup\(s\), freed /);
+    expect(await exists(inAcme(acme.a.file))).toBe(false);
+    expect(await exists(inAcme(acme.b.file))).toBe(false);
+    expect(await exists(inAcme(acme.c.file))).toBe(true);
+    expect(await exists(inAcme(stray))).toBe(true);
+    expect(removeCalls().sort()).toEqual([acme.a.snap, acme.b.snap].map((s) => `removeSnapshot:${s.slice('snapshot:'.length)}`).sort());
+    expect(local.snapshots.map((s) => s.name)).toContain('before-upgrade');
+  });
+
+  it('refuses without --yes when not interactive, and with --json', async () => {
+    delete backupsCliDeps.prompt;
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '1'], io)).toBe(1);
+    expect(io.stderr()).toMatch(/not interactive: pass --yes/);
+    backupsCliDeps.prompt = () => Promise.resolve('y');
+    const json = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '1', '--json'], json)).toBe(1);
+    expect(json.stderr()).toMatch(/--json: pass --yes/);
+    expect(await exists(inAcme(acme.a.file))).toBe(true);
+  });
+
+  it('--yes --json: one JSON document { plan, result }', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '1', '--yes', '--json'], io)).toBe(0);
+    const out = JSON.parse(io.stdout()) as { plan: unknown; result: unknown };
+    const plan = PrunePlanSchema.parse(out.plan);
+    const result = PruneResultSchema.parse(out.result);
+    expect(result.deleted.sort()).toEqual(plan.delete.map((i) => i.id).sort());
+    expect(result.freedBytes).toBe(plan.freedBytes);
+  });
+
+  it('without --keep or --older-than: the default retention (keep 5, older than 30 days)', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--dry-run'], io)).toBe(0);
+    expect(io.stdout()).toMatch(/newest 5/);
+    expect(io.stdout()).toMatch(/older than 30 days/);
+    expect(io.stdout()).toContain('Nothing to delete.');
+  });
+
+  it('--all: every backups folder, registry site or not', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', '--all', '--keep', '1', '--dry-run', '--json'], io)).toBe(0);
+    const out = JSON.parse(io.stdout()) as { plans: unknown[] };
+    const plans = out.plans.map((p) => PrunePlanSchema.parse(p));
+    expect(plans.map((p) => p.slug)).toEqual(['acme', 'oldsite']);
+    expect(plans[0]!.siteId).toBe(site.id);
+    expect(plans[1]!.siteId).toBeUndefined();
+    expect(plans[1]!.delete.map((i) => i.id)).toEqual([old.a]);
+
+    answers.push('y');
+    const run = memoryIO();
+    expect(await runCli(['backups', 'prune', '--all', '--keep', '1'], run)).toBe(0);
+    expect(prompts).toEqual([expect.stringMatching(/Delete these 5 backup\(s\) across 2 site\(s\)\? \[y\/N\]/)]);
+    expect(await exists(path.join(backupsDir(dataDir, 'oldsite'), old.a))).toBe(false);
+    expect(await exists(path.join(backupsDir(dataDir, 'oldsite'), old.b))).toBe(true);
+    expect(await exists(inAcme(acme.a.file))).toBe(false);
+  });
+
+  it('a removed site by slug', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', 'oldsite', '--keep', '1', '--yes', '--json'], io)).toBe(0);
+    const out = JSON.parse(io.stdout()) as { plan: unknown; result: unknown };
+    expect(PruneResultSchema.parse(out.result).deleted).toEqual([old.a]);
+    expect(await exists(path.join(backupsDir(dataDir, 'oldsite'), old.a))).toBe(false);
+  });
+
+  it('rejects bad arguments', async () => {
+    for (const args of [
+      ['backups', 'prune', 'acme', '--all', '--keep', '1'],
+      ['backups', 'prune', '--keep', '1'],
+      ['backups', 'prune', 'acme', '--keep', '0'],
+      ['backups', 'prune', 'acme', '--keep', 'two'],
+      ['backups', 'prune', 'acme', '--older-than', 'soon'],
+      ['backups', 'prune', 'nosuch', '--keep', '1', '--yes'],
+    ]) {
+      const io = memoryIO();
+      expect(await runCli(args, io)).toBe(1);
+    }
+    expect(await exists(inAcme(acme.a.file))).toBe(true);
+  });
+});
+
+describe('navette backups delete', () => {
+  it('deletes one backup (--yes --json), and the list then reports it removed', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'delete', 'acme', acme.c.file, '--yes', '--json'], io)).toBe(0);
+    expect(PruneResultSchema.parse(JSON.parse(io.stdout()))).toEqual({ deleted: [acme.c.file], freedBytes: 300, failed: [] });
+    expect(await exists(inAcme(acme.c.file))).toBe(false);
+
+    const list = memoryIO();
+    expect(await runCli(['backups', 'list', 'acme', '--json'], list)).toBe(0);
+    const inv = BackupInventorySchema.parse(JSON.parse(list.stdout()));
+    expect(inv.items.find((i) => i.id === acme.c.file)).toMatchObject({ state: 'missing', removedAt: expect.any(String) as unknown });
+
+    const table = memoryIO();
+    expect(await runCli(['backups', 'list', 'acme'], table)).toBe(0);
+    expect(table.stdout()).toMatch(/removed/);
+  });
+
+  it('asks first, saying when it is the newest of its kind', async () => {
+    answers.push('n');
+    const io = memoryIO();
+    expect(await runCli(['backups', 'delete', 'acme', acme.c.snap], io)).toBe(0);
+    expect(prompts).toEqual([expect.stringMatching(/Delete .*from acme\? \[y\/N\]/)]);
+    expect(io.stdout()).toMatch(/newest/);
+    expect(io.stdout()).toContain('Nothing done.');
+    expect(removeCalls()).toEqual([]);
+
+    answers.push('y');
+    const yes = memoryIO();
+    expect(await runCli(['backups', 'delete', 'acme', acme.c.snap], yes)).toBe(0);
+    expect(removeCalls()).toEqual([`removeSnapshot:${acme.c.snap.slice('snapshot:'.length)}`]);
+    expect(yes.stdout()).toMatch(/Deleted /);
+  });
+
+  it('a name-only backup needs --unverified', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'delete', 'acme', stray, '--yes'], io)).toBe(1);
+    expect(io.stderr()).toContain(`${stray} is not named in this site's sync history`);
+    expect(io.stderr()).toContain('(--unverified)');
+    expect(await exists(inAcme(stray))).toBe(true);
+    const ok = memoryIO();
+    expect(await runCli(['backups', 'delete', 'acme', stray, '--unverified', '--yes'], ok)).toBe(0);
+    expect(await exists(inAcme(stray))).toBe(false);
+  });
+
+  it('never deletes a snapshot the user made, nor an unknown backup', async () => {
+    for (const id of ['snapshot:before-upgrade', 'nope.tar.gz']) {
+      const io = memoryIO();
+      expect(await runCli(['backups', 'delete', 'acme', id, '--yes', '--unverified'], io)).toBe(1);
+    }
+    expect(removeCalls()).toEqual([]);
+    expect(local.snapshots.map((s) => s.name)).toContain('before-upgrade');
+  });
+
+  it('works on a removed site by slug (list and delete); an unknown slug is an error', async () => {
+    const list = memoryIO();
+    expect(await runCli(['backups', 'list', 'oldsite', '--json'], list)).toBe(0);
+    const inv = BackupInventorySchema.parse(JSON.parse(list.stdout()));
+    expect(inv.items.map((i) => [i.id, i.verified])).toEqual([
+      [old.b, true],
+      [old.a, true],
+    ]);
+    const io = memoryIO();
+    expect(await runCli(['backups', 'delete', 'oldsite', old.b, '--yes'], io)).toBe(0);
+    expect(await exists(path.join(backupsDir(dataDir, 'oldsite'), old.b))).toBe(false);
+
+    const none = memoryIO();
+    expect(await runCli(['backups', 'delete', 'nosuch', 'x.tar.gz', '--yes'], none)).toBe(1);
+    expect(await runCli(['backups', 'list', 'nosuch'], memoryIO())).toBe(1);
+  });
+});

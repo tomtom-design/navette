@@ -1,4 +1,4 @@
-import { appendFile, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { appendFile, mkdir, open, readdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { NavetteError } from '../errors.js';
 import { isEnvironmentProtected } from '../types/index.js';
@@ -69,6 +69,33 @@ export async function readSyncHistoryFile(file: string): Promise<SyncHistoryEntr
   return out;
 }
 
+/**
+ * Contract backups-prune (T134): the entries of every history file that carry `slug` (`siteSlug`), newest
+ * first (by startedAt): the history of a site no longer in the registry, by its slug. A history file that
+ * can't be read is counted in `unreadable` (its entries are left out); corrupt lines are skipped.
+ */
+export async function readSyncHistoryBySlug(dataDir: string, slug: string): Promise<{ entries: SyncHistoryEntry[]; unreadable: number }> {
+  const dir = path.join(dataDir, 'history');
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (err) {
+    return { entries: [], unreadable: isNotFound(err) ? 0 : 1 };
+  }
+  const entries: SyncHistoryEntry[] = [];
+  let unreadable = 0;
+  for (const n of names.sort()) {
+    if (!n.endsWith('.jsonl')) continue;
+    try {
+      for (const e of await readSyncHistoryFile(path.join(dir, n))) if (e.siteSlug === slug) entries.push(e);
+    } catch {
+      unreadable++;
+    }
+  }
+  const t = (iso: string): number => Date.parse(iso) || 0;
+  return { entries: entries.sort((a, b) => t(b.startedAt) - t(a.startedAt)), unreadable };
+}
+
 // ---------------------------------------------------------------------------
 // Per-site lock (cross-process: desktop app + CLI). In-process, JobManager's exclusiveKey does the same.
 // ---------------------------------------------------------------------------
@@ -79,7 +106,7 @@ export function siteJobKey(siteId: string): string {
 }
 
 /** Operations that take the per-site lock (named in SYNC_SITE_BUSY). */
-export type SiteLockOp = 'sync' | 'adopt' | 'runtime' | 'create' | 'restore';
+export type SiteLockOp = 'sync' | 'adopt' | 'runtime' | 'create' | 'restore' | 'prune';
 
 /** Written into the lock file: what holds the site (`op`, `jobId`, …). */
 export interface SiteLockInfo {

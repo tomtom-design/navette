@@ -177,7 +177,7 @@ export class DdevLocalTarget implements LocalTarget {
   }
 
   private async importInto(db: string, srcFile: string, ctx: JobContext): Promise<void> {
-    // import-db drops and recreates the database first, and understands .sql / .sql.gz.
+    // import-db with --no-drop: the tables in the file are replaced, other tables stay; it reads .sql / .sql.gz.
     await this.cli.ddev(['import-db', '--database', db, '--file', path.resolve(srcFile), '--no-drop', '--no-progress'], {
       cwd: this.site.root,
       log: ctx,

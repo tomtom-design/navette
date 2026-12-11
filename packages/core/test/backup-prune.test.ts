@@ -1,0 +1,570 @@
+import { appendFile, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  acquireSiteLock,
+  appendSyncHistory,
+  autoPruneRule,
+  BACKUP_PRUNE_JOB_KIND,
+  BackupRetentionSettingsSchema,
+  backupsDir,
+  backupsJobKey,
+  DEFAULT_BACKUP_RETENTION,
+  deleteBackup,
+  enqueueBackupPrune,
+  executeBackupPrune,
+  fileTimestamp,
+  JobManager,
+  listBackupFolders,
+  listSiteBackups,
+  planBackupPrune,
+  PrunePlanSchema,
+  PruneResultSchema,
+  readSyncHistory,
+  REMOVED_LOG_NAME,
+  SiteRegistry,
+  SiteSchema,
+} from '../src/index.js';
+import type { JobContext, PruneDeps, RuntimeProvider, Site, SyncHistoryEntry } from '../src/index.js';
+import { createTestContext } from './helpers/fake-context.js';
+import { FakeLocal } from './helpers/fake-sync.js';
+import { lockHolder } from './helpers/site-lock.js';
+
+// Every test runs on a scratch data dir (mkdtemp) with a fake local target: nothing here reads the real
+// Navette data folder, starts a site or runs DDEV.
+let dir: string;
+let dataDir: string;
+let site: Site;
+let bdir: string;
+let local: FakeLocal;
+let runtime: Pick<RuntimeProvider, 'localTarget'>;
+let deps: PruneDeps;
+
+const NOW = new Date('2026-12-11T12:00:00.000Z');
+const DAY = 86_400_000;
+const now = (): Date => NOW;
+const ago = (days: number): Date => new Date(NOW.getTime() - days * DAY);
+
+const STG = { id: 'env-stg', name: 'staging', host: { type: 'wpengine' as const, install: 'acmestg' } };
+const PROD = { id: 'env-prod', name: 'production', host: { type: 'wpengine' as const, install: 'acmeprod' } };
+type Env = typeof STG;
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'navette-prune-'));
+  dataDir = path.join(dir, 'data');
+  const docroot = path.join(dir, 'public');
+  await mkdir(docroot, { recursive: true });
+  site = SiteSchema.parse({
+    id: 'site-acme',
+    slug: 'acme',
+    name: 'Acme',
+    root: dir,
+    docroot,
+    localUrl: 'https://acme.ddev.site:8443',
+    runtime: { provider: 'ddev', php: '8.3', database: { type: 'mysql', version: '8.0' }, webserver: 'nginx-fpm' },
+    environments: [PROD, STG],
+  });
+  bdir = backupsDir(dataDir, site.slug);
+  local = new FakeLocal(site, docroot);
+  // a snapshot the user made: never listed, never touched
+  local.snapshots = [{ name: 'before-upgrade', at: ago(3).toISOString(), sizeBytes: 7 }];
+  runtime = { localTarget: () => local };
+  deps = { dataDir, site, runtime, now };
+});
+
+afterEach(async () => {
+  await rm(dir, { recursive: true, force: true });
+});
+
+function entry(over: Partial<SyncHistoryEntry> & Pick<SyncHistoryEntry, 'id' | 'startedAt' | 'backups'>): SyncHistoryEntry {
+  return {
+    planId: `plan-${over.id}`,
+    siteId: site.id,
+    siteSlug: site.slug,
+    envId: STG.id,
+    envName: STG.name,
+    direction: 'pull',
+    status: 'succeeded',
+    endedAt: over.startedAt,
+    durationMs: 1000,
+    warnings: [],
+    ...over,
+  };
+}
+
+async function put(name: string, bytes: number, folder = bdir): Promise<string> {
+  const p = path.join(folder, name);
+  await mkdir(path.dirname(p), { recursive: true });
+  await writeFile(p, Buffer.alloc(bytes, 1));
+  return p;
+}
+
+const exists = (p: string): Promise<boolean> =>
+  lstat(p).then(
+    () => true,
+    () => false,
+  );
+
+/** A pull from `env` `days` ago: its files archive (100 + days bytes) and DB snapshot (1000 + days), named by its history entry. */
+async function pull(days: number, env: Env = STG): Promise<{ file: string; snap: string }> {
+  const d = ago(days);
+  const ts = fileTimestamp(d);
+  const file = `${ts}-${env.name}-pre-pull-files.tar.gz`;
+  const p = await put(file, 100 + days);
+  const snap = `navette-${ts}-pre-pull`;
+  local.snapshots.push({ name: snap, at: d.toISOString(), sizeBytes: 1000 + days });
+  await appendSyncHistory(
+    dataDir,
+    entry({
+      id: `pull-${env.name}-${days}`,
+      startedAt: d.toISOString(),
+      envId: env.id,
+      envName: env.name,
+      backups: [
+        { kind: 'local-db-snapshot', name: snap, description: 'Local database before the pull' },
+        { kind: 'local-files', path: p, description: 'Local files the pull overwrites' },
+      ],
+    }),
+  );
+  return { file, snap: `snapshot:${snap}` };
+}
+
+/** A push to `env` `days` ago: its remote DB dump (10 + days bytes). */
+async function push(days: number, env: Env = PROD): Promise<string> {
+  const d = ago(days);
+  const file = `${fileTimestamp(d)}-${env.name}-pre-push.sql.gz`;
+  const p = await put(file, 10 + days);
+  await appendSyncHistory(
+    dataDir,
+    entry({
+      id: `push-${env.name}-${days}`,
+      direction: 'push',
+      startedAt: d.toISOString(),
+      envId: env.id,
+      envName: env.name,
+      backups: [{ kind: 'remote-db', path: p, description: 'Remote database before the push' }],
+    }),
+  );
+  return file;
+}
+
+interface Fixture {
+  p50: { file: string; snap: string };
+  p40: { file: string; snap: string };
+  p20: { file: string; snap: string };
+  p10: { file: string; snap: string };
+  p1: { file: string; snap: string };
+  push45: string;
+  push2: string;
+  stray: string;
+  strayStapshot: string;
+  gone: string;
+}
+
+/**
+ * Staging pulls 50, 40, 10 and 1 days ago, one production pull 20 days ago, production pushes 45 and 2
+ * days ago (12 verified, present items); a leftover archive and a `navette db snapshot` snapshot no history
+ * names (name-only); an archive the history names that is gone (missing); the user's own snapshot.
+ */
+async function standard(): Promise<Fixture> {
+  const p50 = await pull(50);
+  const push45 = await push(45);
+  const p40 = await pull(40);
+  const p20 = await pull(20, PROD);
+  const p10 = await pull(10);
+  const push2 = await push(2);
+  const p1 = await pull(1);
+  const stray = `${fileTimestamp(ago(60))}-staging-pre-pull-files.tar.gz`;
+  await put(stray, 5);
+  const snapName = `navette-${fileTimestamp(ago(30))}`;
+  local.snapshots.push({ name: snapName, at: ago(30).toISOString(), sizeBytes: 3 });
+  const gone = `${fileTimestamp(ago(70))}-staging-pre-pull-files.tar.gz`;
+  await appendSyncHistory(
+    dataDir,
+    entry({ id: 'pull-gone', startedAt: ago(70).toISOString(), backups: [{ kind: 'local-files', path: path.join(bdir, gone), description: 'Local files' }] }),
+  );
+  return { p50, p40, p20, p10, p1, push45, push2, stray, strayStapshot: `snapshot:${snapName}`, gone };
+}
+
+const ids = (items: readonly { id: string }[]): string[] => items.map((i) => i.id).sort();
+const removeCalls = (): string[] => local.calls.filter((c) => c.startsWith('removeSnapshot:'));
+
+async function removedLog(folder = bdir): Promise<Array<{ id: string; removedAt: string; bytes: number }>> {
+  const text = await readFile(path.join(folder, REMOVED_LOG_NAME), 'utf8').catch(() => '');
+  return text
+    .split('\n')
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l) as { id: string; removedAt: string; bytes: number });
+}
+
+describe('retention settings', () => {
+  it('defaults to keep 5, older than 30 days, and automatic pruning off', () => {
+    expect(DEFAULT_BACKUP_RETENTION).toEqual({ enabled: false, keep: 5, olderThanDays: 30 });
+    expect(BackupRetentionSettingsSchema.parse(DEFAULT_BACKUP_RETENTION)).toEqual(DEFAULT_BACKUP_RETENTION);
+    expect(Object.isFrozen(DEFAULT_BACKUP_RETENTION)).toBe(true);
+    expect(autoPruneRule(DEFAULT_BACKUP_RETENTION)).toBeUndefined();
+    expect(autoPruneRule()).toBeUndefined();
+    expect(autoPruneRule({ enabled: true, keep: 3, olderThanDays: 14 })).toEqual({ keep: 3, olderThanDays: 14 });
+  });
+
+  it('rejects a keep below 1 and negative days', () => {
+    expect(BackupRetentionSettingsSchema.safeParse({ enabled: true, keep: 0, olderThanDays: 30 }).success).toBe(false);
+    expect(BackupRetentionSettingsSchema.safeParse({ enabled: true, keep: 2, olderThanDays: -1 }).success).toBe(false);
+    expect(BackupRetentionSettingsSchema.safeParse({ keep: 2, olderThanDays: 3 }).success).toBe(false);
+  });
+});
+
+describe('planBackupPrune', () => {
+  it('keep N: the newest N per kind and environment stay; name-only, missing and user snapshots are never candidates; nothing is deleted', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    expect(ids(plan.delete)).toEqual(ids([f.p10, f.p40, f.p50].flatMap((p) => [{ id: p.file }, { id: p.snap }]).concat([{ id: f.push45 }])));
+    expect(plan.freedBytes).toBe(110 + 140 + 150 + 1010 + 1040 + 1050 + 55);
+    expect(plan.keepCount).toBe(5);
+    expect(plan.skipped).toEqual({ nameOnly: 2, missing: 1, unknown: 0 });
+    expect(plan).toMatchObject({ slug: 'acme', siteId: site.id, rule: { keep: 1 } });
+    expect(plan.id).toMatch(/^prune_/);
+    expect(PrunePlanSchema.parse(JSON.parse(JSON.stringify(plan)))).toEqual(plan);
+    // a plan only
+    expect(await exists(path.join(bdir, f.p50.file))).toBe(true);
+    expect(removeCalls()).toEqual([]);
+  });
+
+  it('older than D days; the newest of each kind per environment is kept even when older', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, site, { olderThanDays: 15 }, { runtime, now });
+    expect(ids(plan.delete)).toEqual([f.p40.file, f.p40.snap, f.p50.file, f.p50.snap, f.push45].sort());
+    // production's only pull (20 days ago) is the newest of its kind there: kept
+    expect(plan.delete.some((i) => i.id === f.p20.file || i.id === f.p20.snap)).toBe(false);
+    expect(plan.freedBytes).toBe(140 + 150 + 1040 + 1050 + 55);
+    expect(plan.keepCount).toBe(7);
+  });
+
+  it('both: an item is deleted only when both select it', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 3, olderThanDays: 5 }, { runtime, now });
+    // keep 3 selects p50 only on staging; older than 5 days selects p10, p40, p50
+    expect(ids(plan.delete)).toEqual([f.p50.file, f.p50.snap].sort());
+  });
+
+  it('nothing to delete: an empty plan', async () => {
+    await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 10 }, { runtime, now });
+    expect(plan.delete).toEqual([]);
+    expect(plan.freedBytes).toBe(0);
+    expect(plan.keepCount).toBe(12);
+  });
+
+  it('snapshots the runtime cannot list are unknown: skipped, never pruned', async () => {
+    const f = await standard();
+    const failing: Pick<RuntimeProvider, 'localTarget'> = {
+      localTarget: () => ({ ...local, listSnapshots: () => Promise.reject(new Error('site folder gone')) }) as unknown as FakeLocal,
+    };
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime: failing, now });
+    expect(plan.skipped).toEqual({ nameOnly: 1, missing: 1, unknown: 5 });
+    expect(ids(plan.delete)).toEqual([f.p10.file, f.p40.file, f.p50.file, f.push45].sort());
+    expect(plan.warnings.join('\n')).toMatch(/could not be listed/);
+  });
+
+  it('refuses a rule with nothing to select, a keep below 1, negative days, and all with another field', async () => {
+    await standard();
+    for (const rule of [{}, { keep: 0 }, { olderThanDays: -1 }, { all: true as const, keep: 1 }]) {
+      await expect(planBackupPrune(dataDir, site, rule, { runtime, now })).rejects.toMatchObject({ code: 'SYNC_BAD_REQUEST' });
+    }
+  });
+});
+
+describe('executeBackupPrune', () => {
+  it('deletes the plan under the cross-process site lock, logs each removal, and the inventory reports them removed', async () => {
+    const f = await standard();
+    const historyBefore = await readSyncHistory(dataDir, site.id);
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    let lockOp: unknown;
+    const remove = local.removeSnapshot.bind(local);
+    local.removeSnapshot = async (name: string, ctx?: JobContext) => {
+      lockOp = (await lockHolder(dataDir, site.id))?.op;
+      return remove(name, ctx);
+    };
+    const result = await executeBackupPrune(plan, deps, createTestContext());
+    expect(PruneResultSchema.parse(JSON.parse(JSON.stringify(result)))).toEqual(result);
+    expect(result.deleted.sort()).toEqual(ids(plan.delete));
+    expect(result.freedBytes).toBe(plan.freedBytes);
+    expect(result.failed).toEqual([]);
+    expect(lockOp).toBe('prune');
+    expect(await lockHolder(dataDir, site.id)).toBeUndefined();
+
+    // files and Navette snapshots of the plan only
+    for (const p of [f.p10, f.p40, f.p50]) expect(await exists(path.join(bdir, p.file))).toBe(false);
+    expect(await exists(path.join(bdir, f.push45))).toBe(false);
+    for (const keep of [f.p1.file, f.p20.file, f.push2, f.stray]) expect(await exists(path.join(bdir, keep))).toBe(true);
+    expect(removeCalls().sort()).toEqual([f.p10.snap, f.p40.snap, f.p50.snap].map((s) => `removeSnapshot:${s.slice('snapshot:'.length)}`).sort());
+    expect(local.snapshots.map((s) => s.name)).toContain('before-upgrade');
+    expect(local.snapshots.map((s) => s.name)).toContain(f.strayStapshot.slice('snapshot:'.length));
+
+    // the removal log: one line per deletion
+    const log = await removedLog();
+    expect(log.map((r) => r.id).sort()).toEqual(ids(plan.delete));
+    expect(log.find((r) => r.id === f.p50.file)).toEqual({ id: f.p50.file, removedAt: NOW.toISOString(), bytes: 150 });
+
+    // history keeps its record; the inventory reads those items as removed, not merely missing
+    expect(await readSyncHistory(dataDir, site.id)).toEqual(historyBefore);
+    const inv = await listSiteBackups(dataDir, site, { runtime });
+    const byId = new Map(inv.items.map((i) => [i.id, i]));
+    for (const id of ids(plan.delete)) {
+      expect(byId.get(id)).toMatchObject({ state: 'missing', removedAt: NOW.toISOString(), verified: true });
+      expect(byId.get(id)!.historyEntryId).toBeDefined();
+    }
+    expect(byId.get(f.gone)).toMatchObject({ state: 'missing' });
+    expect(byId.get(f.gone)!.removedAt).toBeUndefined();
+    expect(byId.get(f.p1.file)!.removedAt).toBeUndefined();
+  });
+
+  it('re-checks each item: a changed size or a file gone since the plan is skipped with a warning', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    await appendFile(path.join(bdir, f.p40.file), 'more');
+    await rm(path.join(bdir, f.p50.file));
+    const ctx = createTestContext();
+    const result = await executeBackupPrune(plan, deps, ctx);
+    expect(result.deleted).not.toContain(f.p40.file);
+    expect(result.deleted).not.toContain(f.p50.file);
+    expect(result.deleted).toContain(f.p10.file);
+    expect(await exists(path.join(bdir, f.p40.file))).toBe(true);
+    expect(ctx.lines.filter((l) => l.startsWith('[warn]')).join('\n')).toContain(f.p40.file);
+    expect(ctx.lines.filter((l) => l.startsWith('[warn]')).join('\n')).toContain(f.p50.file);
+    // removed by hand, not by Navette: missing, not removed
+    expect((await removedLog()).map((r) => r.id)).not.toContain(f.p50.file);
+  });
+
+  it('keeps an item that became the newest of its kind since the plan', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    await rm(path.join(bdir, f.p1.file));
+    const ctx = createTestContext();
+    const result = await executeBackupPrune(plan, deps, ctx);
+    expect(result.deleted).not.toContain(f.p10.file);
+    expect(result.deleted).toEqual(expect.arrayContaining([f.p40.file, f.p50.file]));
+    expect(await exists(path.join(bdir, f.p10.file))).toBe(true);
+    expect(ctx.lines.join('\n')).toMatch(/newest/);
+  });
+
+  it('never deletes outside the backups folder, even from a tampered plan', async () => {
+    const f = await standard();
+    const outside = await put('20261101T000000Z-staging-pre-pull-files.tar.gz', 150, path.join(dir, 'elsewhere'));
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    const tampered = {
+      ...plan,
+      delete: plan.delete.map((i) => (i.id === f.p50.file ? { ...i, path: outside } : i)).concat([{ ...plan.delete[0]!, id: '../elsewhere/x.tar.gz', path: outside }]),
+    };
+    const result = await executeBackupPrune(tampered, deps, createTestContext());
+    expect(await exists(outside)).toBe(true);
+    expect(result.deleted).not.toContain(f.p50.file);
+    expect(result.deleted).not.toContain('../elsewhere/x.tar.gz');
+    expect(await exists(path.join(bdir, f.p50.file))).toBe(true);
+  });
+
+  it('without a runtime, the snapshots of the plan fail (not deleted) and the files are deleted', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    const result = await executeBackupPrune(plan, { dataDir, site, now }, createTestContext());
+    expect(result.deleted.sort()).toEqual([f.p10.file, f.p40.file, f.p50.file, f.push45].sort());
+    expect(result.failed.map((x) => x.id).sort()).toEqual([f.p10.snap, f.p40.snap, f.p50.snap].sort());
+    expect(result.failed[0]!.message).toMatch(/snapshot/i);
+    expect(removeCalls()).toEqual([]);
+  });
+
+  it('a snapshot still listed after its removal is reported failed', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    local.removeSnapshot = () => Promise.resolve(); // removes nothing
+    const result = await executeBackupPrune(plan, deps, createTestContext());
+    expect(result.failed.map((x) => x.id).sort()).toEqual([f.p10.snap, f.p40.snap, f.p50.snap].sort());
+    expect(result.deleted).toContain(f.p10.file);
+    expect((await removedLog()).map((r) => r.id)).not.toContain(f.p10.snap);
+  });
+
+  it('refuses a plan for another site, and runs nothing while another operation holds the site', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    await expect(executeBackupPrune({ ...plan, siteId: 'site-other' }, deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_BAD_REQUEST' });
+    const held = await acquireSiteLock(dataDir, site.id, { op: 'sync' });
+    await expect(executeBackupPrune(plan, deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_SITE_BUSY' });
+    await held.release();
+    expect(await exists(path.join(bdir, f.p50.file))).toBe(true);
+  });
+
+  it('runs as a backup.prune job under the site job key: never beside a sync', async () => {
+    await standard();
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    expect(BACKUP_PRUNE_JOB_KIND).toBe('backup.prune');
+    expect(backupsJobKey(site)).toBe(`site:${site.id}`);
+    expect(backupsJobKey({ slug: 'gone' })).toBe('backups:gone');
+    const jobs = new JobManager();
+    let releaseSync!: () => void;
+    const order: string[] = [];
+    const blocking = jobs.enqueue(
+      'sync',
+      async () => {
+        order.push('sync start');
+        await new Promise<void>((r) => (releaseSync = r));
+        order.push('sync end');
+      },
+      { exclusiveKey: `site:${site.id}` },
+    );
+    const job = enqueueBackupPrune(jobs, plan, deps);
+    expect(job.kind).toBe(BACKUP_PRUNE_JOB_KIND);
+    job.subscribe((e) => {
+      if (e.type === 'status' && e.status === 'running') order.push('prune start');
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(order).toEqual(['sync start']);
+    releaseSync();
+    await blocking.done;
+    const snap = await job.done;
+    expect(snap.status).toBe('succeeded');
+    expect(order).toEqual(['sync start', 'sync end', 'prune start']);
+  });
+});
+
+describe('deleteBackup', () => {
+  it('deletes one backup on request, even the newest of its kind, and logs it', async () => {
+    const f = await standard();
+    const result = await deleteBackup(dataDir, site, f.p1.file, { runtime, now }, createTestContext());
+    expect(result).toEqual({ deleted: [f.p1.file], freedBytes: 101, failed: [] });
+    expect(await exists(path.join(bdir, f.p1.file))).toBe(false);
+    expect(await removedLog()).toEqual([{ id: f.p1.file, removedAt: NOW.toISOString(), bytes: 101 }]);
+    const snap = await deleteBackup(dataDir, site, f.p1.snap, { runtime, now }, createTestContext());
+    expect(snap.deleted).toEqual([f.p1.snap]);
+    expect(removeCalls()).toEqual([`removeSnapshot:${f.p1.snap.slice('snapshot:'.length)}`]);
+  });
+
+  it('a name-only backup needs allowUnverified (the restore wording)', async () => {
+    const f = await standard();
+    await expect(deleteBackup(dataDir, site, f.stray, { runtime, now }, createTestContext())).rejects.toMatchObject({
+      code: 'BACKUP_UNVERIFIED',
+      message: expect.stringContaining(
+        `${f.stray} is not named in this site's sync history: it may belong to another site that used the same name, or be incomplete`,
+      ) as unknown,
+    });
+    expect(await exists(path.join(bdir, f.stray))).toBe(true);
+    const result = await deleteBackup(dataDir, site, f.stray, { runtime, now, allowUnverified: true }, createTestContext());
+    expect(result.deleted).toEqual([f.stray]);
+    expect(await exists(path.join(bdir, f.stray))).toBe(false);
+  });
+
+  it('refuses what is missing, unknown ids and snapshots the user made (never touched)', async () => {
+    const f = await standard();
+    for (const id of [f.gone, 'nope.tar.gz', 'snapshot:before-upgrade', '../data/registry.json']) {
+      await expect(deleteBackup(dataDir, site, id, { runtime, now, allowUnverified: true }, createTestContext())).rejects.toMatchObject({
+        code: 'BACKUP_MISSING',
+      });
+    }
+    expect(removeCalls()).toEqual([]);
+    expect(local.snapshots.map((s) => s.name)).toContain('before-upgrade');
+  });
+
+  it('takes the site lock (op prune)', async () => {
+    const f = await standard();
+    const held = await acquireSiteLock(dataDir, site.id, { op: 'restore' });
+    await expect(deleteBackup(dataDir, site, f.p50.file, { runtime, now }, createTestContext())).rejects.toMatchObject({ code: 'SYNC_SITE_BUSY' });
+    await held.release();
+    expect(await exists(path.join(bdir, f.p50.file))).toBe(true);
+  });
+});
+
+describe('PruneRule.all (a site being deleted)', () => {
+  it('selects every present backup, verified and name-only, never the newest guard, never another site id’s files', async () => {
+    const f = await standard();
+    // a removed site that had the same slug: its file is in the same folder, named by its own history
+    const foreign = `${fileTimestamp(ago(80))}-staging-pre-pull-files.tar.gz`;
+    const foreignPath = await put(foreign, 9);
+    await appendSyncHistory(
+      dataDir,
+      entry({ id: 'old-pull', siteId: 'site-old', startedAt: ago(80).toISOString(), backups: [{ kind: 'local-files', path: foreignPath, description: 'x' }] }),
+    );
+    const plan = await planBackupPrune(dataDir, site, { all: true }, { runtime, now });
+    expect(plan.delete).toHaveLength(14);
+    expect(ids(plan.delete)).toEqual(expect.arrayContaining([f.p1.file, f.p1.snap, f.push2, f.stray, f.strayStapshot]));
+    expect(ids(plan.delete)).not.toContain(foreign);
+    expect(plan.skipped).toEqual({ nameOnly: 0, missing: 1, unknown: 0 });
+    expect(plan.keepCount).toBe(0);
+
+    const result = await executeBackupPrune(plan, deps, createTestContext());
+    expect(result.deleted).toHaveLength(14);
+    expect(result.failed).toEqual([]);
+    expect(await exists(foreignPath)).toBe(true);
+    expect(local.snapshots.map((s) => s.name)).toEqual(['before-upgrade']);
+  });
+});
+
+describe('a removed site, by slug', () => {
+  beforeEach(() => {
+    // site-acme was removed from the registry: only its history file and backups folder remain
+    site = { ...site, id: 'site-old' };
+  });
+
+  it('lists its backups, verified by the history entries that carry its slug; no snapshots', async () => {
+    const f = await standard();
+    // another site's history (another slug) changes nothing
+    await appendSyncHistory(dataDir, { ...entry({ id: 'beta-pull', startedAt: ago(1).toISOString(), backups: [] }), siteId: 'site-beta', siteSlug: 'beta' });
+    const inv = await listSiteBackups(dataDir, { slug: 'acme' });
+    expect(inv.siteId).toBe('site-old');
+    expect(inv.snapshots).toBe('not-listed');
+    expect(inv.items.find((i) => i.id === f.p50.file)).toMatchObject({ verified: true, historyEntryId: 'pull-staging-50', envId: STG.id });
+    expect(inv.items.find((i) => i.id === f.stray)).toMatchObject({ verified: false });
+    expect(inv.items.find((i) => i.id === f.gone)).toMatchObject({ state: 'missing', verified: true });
+    expect(inv.items.some((i) => i.kind === 'local-db-snapshot')).toBe(false);
+  });
+
+  it('prunes by slug under the backups:<slug> key, files only', async () => {
+    const f = await standard();
+    const plan = await planBackupPrune(dataDir, { slug: 'acme' }, { keep: 1 }, { now });
+    expect(plan.siteId).toBeUndefined();
+    expect(plan.slug).toBe('acme');
+    expect(ids(plan.delete)).toEqual([f.p10.file, f.p40.file, f.p50.file, f.push45].sort());
+    const jobs = new JobManager();
+    const job = enqueueBackupPrune(jobs, plan, { dataDir, now });
+    const snap = await job.done;
+    expect(snap.status).toBe('succeeded');
+    expect((job.result as { deleted: string[] }).deleted.sort()).toEqual(ids(plan.delete));
+    expect(await exists(path.join(bdir, f.p50.file))).toBe(false);
+    const inv = await listSiteBackups(dataDir, { slug: 'acme' });
+    expect(inv.items.find((i) => i.id === f.p50.file)).toMatchObject({ state: 'missing', removedAt: NOW.toISOString() });
+  });
+
+  it('refuses to run a removed site’s plan with a registry site', async () => {
+    await standard();
+    const plan = await planBackupPrune(dataDir, { slug: 'acme' }, { keep: 1 }, { now });
+    await expect(executeBackupPrune(plan, deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_BAD_REQUEST' });
+  });
+});
+
+describe('listBackupFolders', () => {
+  it('covers every folder under backups/, registry site or not, files only, classified as the inventory does', async () => {
+    const registry = new SiteRegistry({ dataDir });
+    const acme = await registry.addSite({
+      slug: 'acme',
+      name: 'Acme',
+      root: dir,
+      docroot: site.docroot,
+      localUrl: 'https://acme.ddev.site:8443',
+      runtime: { provider: 'ddev', php: '8.3', database: { type: 'mysql', version: '8.0' }, webserver: 'nginx-fpm' },
+      environments: [],
+    });
+    await standard();
+    const goneDir = backupsDir(dataDir, 'gone');
+    await put('20261101T000000Z-staging-pre-push.sql.gz', 40, goneDir);
+    await put('notes.txt', 1000, goneDir);
+    await put(REMOVED_LOG_NAME, 1000, goneDir);
+    await put('stray-at-root.txt', 1, path.join(dataDir, 'backups'));
+    expect(await listBackupFolders(dataDir)).toEqual([
+      { slug: 'acme', siteId: acme.id, count: 8, totalBytes: 150 + 140 + 120 + 110 + 101 + 55 + 12 + 5 },
+      { slug: 'gone', count: 1, totalBytes: 40 },
+    ]);
+  });
+
+  it('is empty without a backups folder', async () => {
+    expect(await listBackupFolders(dataDir)).toEqual([]);
+  });
+});

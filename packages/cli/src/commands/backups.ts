@@ -17,6 +17,19 @@ import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { JobFailedError, runJob } from '../job-runner.js';
 import { ttyPrompt } from './sync.js';
+import { stat } from 'node:fs/promises';
+import path from 'node:path';
+import {
+  BACKUP_PRUNE_JOB_KIND,
+  backupsDir,
+  DEFAULT_BACKUP_RETENTION,
+  deleteBackup,
+  executeBackupPrune,
+  findDeletableBackup,
+  listBackupFolders,
+  planBackupPrune,
+} from '@navette/core';
+import type { BackupTarget, PrunePlan, PruneResult, PruneRule } from '@navette/core';
 
 /** Overridable dependencies (tests inject a runtime with a fake local target, and a prompt). */
 export const backupsCliDeps: {
@@ -38,6 +51,7 @@ export function whenLabel(iso: string): string {
 
 function sizeLabel(i: BackupItem): string {
   // unknown: a snapshot the history names while the snapshots could not be listed (the site folder is gone)
+  if (i.state === 'missing' && i.removedAt !== undefined) return 'removed'; // T134: deleted by Navette
   if (i.state === 'missing' || i.state === 'unknown') return i.state;
   return i.sizeBytes !== undefined ? formatBytes(i.sizeBytes) : '?';
 }
@@ -56,7 +70,9 @@ const NAME_ONLY_LEGEND = 'name only: no sync history entry names it; restore and
 
 /** Unknown items (not listable now) are neither. */
 const present = (inv: BackupInventory): number => inv.items.filter((i) => i.state === 'present').length;
-const missing = (inv: BackupInventory): number => inv.items.filter((i) => i.state === 'missing').length;
+const missing = (inv: BackupInventory): number => inv.items.filter((i) => i.state === 'missing' && i.removedAt === undefined).length;
+/** T134: named in the sync history, deleted by Navette (prune or delete). */
+const removedCount = (inv: BackupInventory): number => inv.items.filter((i) => i.state === 'missing' && i.removedAt !== undefined).length;
 
 export function registerBackupsCommands(program: Command, io: CliIO): void {
   const backups = program.command('backups').description("Local backups of pushes and pulls (Navette's backups folder) and Navette's database snapshots");
@@ -99,7 +115,7 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
         return;
       }
 
-      const site = await registry.requireSite(slug!);
+      const site = await backupsTarget(registry, slug!); // T134: a removed site's backups too, by slug
       const inv = await listSiteBackups(registry.dataDir, site, { runtime });
       if (opts.json) {
         io.out(JSON.stringify(inv, null, 2));
@@ -113,10 +129,14 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
       io.out(table(['WHEN', 'KIND', 'ENV', 'SIZE', 'VERIFIED', 'PATH'], inv.items.map(itemRow)));
       if (inv.items.some((i) => !i.verified)) io.out(NAME_ONLY_LEGEND);
       const gone = missing(inv);
-      io.out(`\nTotal: ${formatBytes(inv.totalBytes)} in ${present(inv)} backup(s)${gone ? `, ${gone} missing (named in the sync history, no longer on disk)` : ''}`);
+      const removed = removedCount(inv);
+      io.out(
+        `\nTotal: ${formatBytes(inv.totalBytes)} in ${present(inv)} backup(s)${gone ? `, ${gone} missing (named in the sync history, no longer on disk)` : ''}${removed ? `, ${removed} removed by Navette` : ''}`,
+      );
     });
 
   registerRestoreCommand(backups, io);
+  registerPruneCommands(backups, io);
 }
 
 const PRINT_LIMIT = 40;
@@ -321,5 +341,231 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
       }
       if (opts.json) io.out(JSON.stringify({ plan, result }, null, 2));
       else io.out(formatRestoreResult(result, site.slug, await restoreUndoable(registry.dataDir, site.id, result)));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// T134: prune and delete (contract backups-prune)
+// ---------------------------------------------------------------------------
+
+/**
+ * A registry site (by slug or id), else a removed site whose backups folder is still there (by slug);
+ * else the registry's usual "no such site" error.
+ */
+export async function backupsTarget(registry: SiteRegistry, slug: string): Promise<BackupTarget> {
+  const site = await registry.getSite(slug);
+  if (site) return site;
+  const folder = backupsDir(registry.dataDir, slug);
+  const isFolder = await stat(folder).then(
+    (s) => s.isDirectory(),
+    () => false,
+  );
+  if (isFolder && path.basename(folder) === slug) return { slug };
+  return registry.requireSite(slug);
+}
+
+/** The rule in words. */
+export function describePruneRule(rule: PruneRule): string {
+  if (rule.all) return 'every backup';
+  const parts: string[] = [];
+  if (rule.keep !== undefined) parts.push(`keep the newest ${rule.keep} of each kind per environment`);
+  if (rule.olderThanDays !== undefined) parts.push(`${rule.keep !== undefined ? 'delete only' : 'delete'} what is older than ${rule.olderThanDays} days`);
+  return `${parts.join(', ')} (the newest of each kind per environment is always kept)`;
+}
+
+const ITEM_HEADERS = ['WHEN', 'KIND', 'ENV', 'SIZE', 'VERIFIED', 'PATH'];
+
+/** Human-readable prune preview. */
+export function formatPrunePlan(plan: PrunePlan): string {
+  const lines = [`Prune ${plan.slug}: ${describePruneRule(plan.rule)}`];
+  if (plan.delete.length === 0) lines.push('Nothing to delete.');
+  else {
+    lines.push(`Delete ${plan.delete.length} backup(s), freeing ${formatBytes(plan.freedBytes)}:`);
+    lines.push(table(ITEM_HEADERS, plan.delete.map(itemRow)));
+  }
+  const never = [
+    plan.skipped.nameOnly ? `${plan.skipped.nameOnly} name only` : '',
+    plan.skipped.missing ? `${plan.skipped.missing} missing` : '',
+    plan.skipped.unknown ? `${plan.skipped.unknown} unknown (snapshots that could not be listed)` : '',
+  ].filter(Boolean);
+  lines.push(`Keep ${plan.keepCount} backup(s).${never.length ? ` Never pruned: ${never.join(', ')}.` : ''}`);
+  for (const w of plan.warnings) lines.push(`  ! ${w}`);
+  return lines.join('\n');
+}
+
+function pruneRuleFrom(opts: { keep?: string; olderThan?: string }): PruneRule {
+  const rule: PruneRule = {};
+  if (opts.keep !== undefined) {
+    if (!/^\d+$/.test(opts.keep.trim()) || Number(opts.keep) < 1) throw new Error(`--keep must be a whole number of 1 or more (got "${opts.keep}")`);
+    rule.keep = Number(opts.keep);
+  }
+  if (opts.olderThan !== undefined) {
+    const m = /^(\d+(?:\.\d+)?)d?$/.exec(opts.olderThan.trim());
+    if (!m) throw new Error(`--older-than must be a number of days (got "${opts.olderThan}")`);
+    rule.olderThanDays = Number(m[1]);
+  }
+  // Neither: the default retention (automatic pruning stays off; this is an explicit run).
+  return rule.keep === undefined && rule.olderThanDays === undefined
+    ? { keep: DEFAULT_BACKUP_RETENTION.keep, olderThanDays: DEFAULT_BACKUP_RETENTION.olderThanDays }
+    : rule;
+}
+
+/** Every registry site and every removed site with a backups folder, by slug. */
+async function allBackupTargets(registry: SiteRegistry): Promise<BackupTarget[]> {
+  const sites = await registry.listSites();
+  const known = new Set(sites.map((s) => path.basename(backupsDir(registry.dataDir, s.slug))));
+  const removed = (await listBackupFolders(registry.dataDir)).filter((f) => f.siteId === undefined && !known.has(f.slug)).map((f) => ({ slug: f.slug }));
+  return [...sites, ...removed].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+}
+
+const EMPTY_RESULT: PruneResult = { deleted: [], freedBytes: 0, failed: [] };
+
+interface PruneCliOptions {
+  all?: boolean;
+  keep?: string;
+  olderThan?: string;
+  dryRun?: boolean;
+  yes?: boolean;
+  json?: boolean;
+}
+
+interface DeleteCliOptions {
+  unverified?: boolean;
+  yes?: boolean;
+  json?: boolean;
+}
+
+/** `navette backups prune` and `navette backups delete` (contract backups-prune). */
+function registerPruneCommands(backups: Command, io: CliIO): void {
+  backups
+    .command('prune [slug]')
+    .description(
+      'Delete old backups by rule: keep the newest N of each kind per environment (--keep) and/or delete those older than D days (--older-than); neither: the default retention (keep 5, older than 30 days). The newest of each kind per environment is always kept, and only backups named in the sync history are pruned. Works on removed sites by slug',
+    )
+    .option('--all', 'every site, and every removed site that still has a backups folder')
+    .option('--keep <n>', 'keep the newest N backups of each kind per environment')
+    .option('--older-than <days>', 'delete only backups older than this many days')
+    .option('--dry-run', 'show what would be deleted and the space freed, delete nothing')
+    .option('-y, --yes', 'do not ask before deleting')
+    .option('--json', 'print JSON (the plan with --dry-run, else { plan, result }; with --all: { plans } or { sites: [{ plan, result }] })')
+    .action(async (slug: string | undefined, opts: PruneCliOptions, cmd: Command) => {
+      if (opts.all && slug) throw new Error('give either a site slug or --all, not both');
+      if (!opts.all && !slug) throw new Error('give a site slug, or --all for every site');
+      const rule = pruneRuleFrom(opts);
+      const registry = registryFrom(cmd, io);
+      const runtime = restoreRuntime(registry);
+      const verbose = verboseFrom(cmd);
+      const prompt = backupsCliDeps.prompt ?? (process.stdin.isTTY && process.stderr.isTTY ? ttyPrompt : undefined);
+      const targets = opts.all ? await allBackupTargets(registry) : [await backupsTarget(registry, slug!)];
+      const runs: Array<{ target: BackupTarget; plan: PrunePlan }> = [];
+      for (const target of targets) runs.push({ target, plan: await planBackupPrune(registry.dataDir, target, rule, { runtime }) });
+      const total = runs.reduce((n, r) => n + r.plan.delete.length, 0);
+
+      if (opts.dryRun) {
+        if (opts.json) io.out(JSON.stringify(opts.all ? { plans: runs.map((r) => r.plan) } : runs[0]!.plan, null, 2));
+        else io.out(`${runs.map((r) => formatPrunePlan(r.plan)).join('\n\n')}\n\nDry run: nothing deleted.`);
+        return;
+      }
+      const output = (results: readonly PruneResult[]): void => {
+        if (!opts.json) return;
+        const sites = runs.map((r, i) => ({ plan: r.plan, result: results[i] ?? EMPTY_RESULT }));
+        io.out(JSON.stringify(opts.all ? { sites } : sites[0], null, 2));
+      };
+      if (!opts.json) io.out(runs.map((r) => formatPrunePlan(r.plan)).join('\n\n'));
+      if (total === 0) {
+        output([]);
+        return;
+      }
+      if (!opts.yes) {
+        if (opts.json) throw new Error('--json: pass --yes to delete (or --dry-run to preview)');
+        if (!prompt) throw new Error('not interactive: pass --yes to delete');
+        const sitesWithWork = runs.filter((r) => r.plan.delete.length > 0).length;
+        const question = opts.all
+          ? `\nDelete these ${total} backup(s) across ${sitesWithWork} site(s)? [y/N] `
+          : `\nDelete these ${total} backup(s) of ${runs[0]!.plan.slug}? [y/N] `;
+        const ok = (await prompt(question)).trim().toLowerCase();
+        if (ok !== 'y' && ok !== 'yes') {
+          io.out('Nothing done.');
+          return;
+        }
+      }
+      const results: PruneResult[] = [];
+      for (const { target, plan } of runs) {
+        if (plan.delete.length === 0) {
+          results.push(EMPTY_RESULT);
+          continue;
+        }
+        const deps = { dataDir: registry.dataDir, ...('id' in target ? { site: target } : {}), runtime };
+        const result = await runJob(io, BACKUP_PRUNE_JOB_KIND, `Prune backups of ${plan.slug}`, (ctx) => executeBackupPrune(plan, deps, ctx), verbose);
+        results.push(result);
+        if (!opts.json) {
+          io.out(`\n${plan.slug}: Deleted ${result.deleted.length} backup(s), freed ${formatBytes(result.freedBytes)}`);
+          for (const f of result.failed) io.err(`! could not delete ${f.id}: ${f.message}`);
+        }
+      }
+      output(results);
+      const failed = results.reduce((n, r) => n + r.failed.length, 0);
+      if (failed > 0) throw new Error(`${failed} backup(s) could not be deleted`);
+    });
+
+  backups
+    .command('delete <slug> <backup>')
+    .description(
+      "Delete one backup: an item id from `backups list --json` (a file in the backups folder, or snapshot:<name> for one of Navette's snapshots), even the newest of its kind. Snapshots the user made are never deleted",
+    )
+    .option(
+      '--unverified',
+      "allow a backup this site's sync history does not name (it may belong to another site that used the same name, or be incomplete)",
+    )
+    .option('-y, --yes', 'do not ask before deleting')
+    .option('--json', 'print JSON (the result)')
+    .action(async (slug: string, id: string, opts: DeleteCliOptions, cmd: Command) => {
+      const registry = registryFrom(cmd, io);
+      const target = await backupsTarget(registry, slug);
+      const runtime = restoreRuntime(registry);
+      const verbose = verboseFrom(cmd);
+      const prompt = backupsCliDeps.prompt ?? (process.stdin.isTTY && process.stderr.isTTY ? ttyPrompt : undefined);
+      const allowUnverified = opts.unverified === true;
+      /** The way past the refusal, on the command line. */
+      const withHint = (err: unknown): never => {
+        if ((err as { code?: unknown }).code === 'BACKUP_UNVERIFIED' && err instanceof Error) throw new Error(`${err.message} (--unverified)`);
+        throw err;
+      };
+
+      const inv = await listSiteBackups(registry.dataDir, target, { runtime });
+      let item: BackupItem;
+      try {
+        item = findDeletableBackup(inv, id, { slug: target.slug, allowUnverified });
+      } catch (err) {
+        return withHint(err);
+      }
+      if (!opts.json) {
+        io.out(`Delete from ${target.slug}:`);
+        io.out(table(ITEM_HEADERS, [itemRow(item)]));
+        const env = (i: BackupItem): string | undefined => i.envId ?? i.envName;
+        const newest = inv.items.find((i) => i.state === 'present' && i.kind === item.kind && env(i) === env(item));
+        if (newest?.id === item.id) io.out(`This is the newest ${item.kind} backup${item.envName ? ` of ${item.envName}` : ''}.`);
+        if (!item.verified) io.out(NAME_ONLY_LEGEND);
+      }
+      if (!opts.yes) {
+        if (opts.json) throw new Error('--json: pass --yes to delete');
+        if (!prompt) throw new Error('not interactive: pass --yes to delete');
+        const ok = (await prompt(`\nDelete ${id} from ${target.slug}? [y/N] `)).trim().toLowerCase();
+        if (ok !== 'y' && ok !== 'yes') {
+          io.out('Nothing done.');
+          return;
+        }
+      }
+      const result = await runJob(
+        io,
+        BACKUP_PRUNE_JOB_KIND,
+        `Delete backup ${id} of ${target.slug}`,
+        (ctx) => deleteBackup(registry.dataDir, target, id, { runtime, allowUnverified }, ctx),
+        verbose,
+      ).catch(withHint);
+      if (opts.json) io.out(JSON.stringify(result, null, 2));
+      else if (result.deleted.length > 0) io.out(`Deleted ${id}, freed ${formatBytes(result.freedBytes)}`);
+      const failure = result.failed[0];
+      if (failure) throw new Error(`could not delete ${failure.id}: ${failure.message}`);
     });
 }
