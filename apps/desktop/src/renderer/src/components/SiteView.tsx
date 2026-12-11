@@ -40,6 +40,7 @@ import {
 } from '../lib/actions';
 import { hostOf, relativeTime, shortDate, tildify } from '../lib/format';
 import { activeJobForSite, isFavorite, setState, toast, useStore } from '../lib/store';
+import { DatabaseCard } from './Database';
 import { EnvironmentCard } from './EnvironmentCard';
 import { RecentSyncs } from './RecentSyncs';
 import { SiteAvatar } from './SiteIcon';
@@ -222,6 +223,8 @@ export function SiteView({ site }: { site: Site }) {
         <QuickAction icon={Code2} label="Editor" hint="⇧⌘E" onClick={() => void openShell({ kind: 'editor', siteId: site.id })} />
       </div>
       <ThemeCard site={site} running={running} />
+      {/* T147: Export Database…, Import Database…, Take Snapshot (as in the Site menu). */}
+      <DatabaseCard site={site} />
 
       {/* Environments */}
       <div className="mt-8">

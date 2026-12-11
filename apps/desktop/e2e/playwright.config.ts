@@ -27,6 +27,7 @@ export default defineConfig({
     // release-notes.spec.ts: its own app (scripted "updated from 0.1.4" settings; its last test relaunches it, T88).
     // templates.spec.ts: its own app (it adds a template and creates sites from templates, T76).
     // site-updates.spec.ts: the shared app fixture (the updates report's section, sheet and overview, T78).
+    // database.spec.ts: the shared app fixture (Export / Import Database…, Take Snapshot; scripted panels, T147).
     {
       name: 'smoke',
       testMatch: [
@@ -39,6 +40,7 @@ export default defineConfig({
         'release-notes.spec.ts',
         'templates.spec.ts',
         'site-updates.spec.ts',
+        'database.spec.ts',
         'screenshots.spec.ts',
       ],
     },

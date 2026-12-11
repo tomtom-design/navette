@@ -160,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 220 PNGs = 110 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 224 PNGs = 112 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 
@@ -212,6 +212,10 @@ The demo engines read these from main's `process.env` on each call, so a test fl
   Remove from Navette; unset it and Try Again resumes from the first export, never exporting again). The record of
   the stopped delete is kept in memory (the demo reset clears it); the real engines keep it in
   `<dataDir>/delete-progress/<siteId>.json`.
+- `NAVETTE_DEMO_DB` (T147): `import-fails` (Import Database… stops on an SQL error once part of the file is in; the
+  snapshot taken first is restored: DB_IMPORT_RESTORED, Activity's `[data-job-problem="DB_IMPORT_RESTORED"]`) or
+  `restore-fails` (restoring fails too: DB_RESTORE_FAILED, naming the snapshot and `ddev snapshot restore`). The demo
+  export writes no file, and it never runs DDEV.
 - `NAVETTE_DEMO_SFTP`, `NAVETTE_DEMO_OP`, `NAVETTE_DEMO_SSH_IDENTITY`, `NAVETTE_DEMO_DEPLOY`, `NAVETTE_DEMO_ADMIN_LOGIN`:
   see `src/main/service/demo/*.ts`.
 
@@ -232,5 +236,8 @@ in Activity as cancelled while main keeps the job.
 - **The renderer CSP forbids eval.** In Playwright code, pass functions to `page.evaluate` and `waitForFunction`, never strings.
 - **Dev-only surface.** `window.__navetteDebug` is installed only when `AppInfo.isDev` (`!app.isPackaged`). The CDP switch is gated in `src/main/debug.ts` (unit test: `test/debug.test.ts`; packaged check: `e2e/packaged.spec.ts`).
 - **Nothing to see on screen**, by design: no window, no Dock or menu-bar icon. Use `snapshot`, `state` and `screenshot`. Always `drive quit` (a background app has no icon to quit from).
-- Native file dialogs never open in background mode: **Choose…** buttons behave as if you cancelled.
+- Native file dialogs never open in background mode: **Choose…** buttons behave as if you cancelled. Export Database… and
+  Import Database… (T147) answer from main's script instead, cancelled when it is empty: push an absolute path with
+  `navette.app.evaluate((_e, file) => { globalThis.__navetteFilePanels.answers.push(file); }, file)` (a scratch file;
+  `asked` lists the panels shown). Screenshot scenes set theirs in `SCENE_PANELS`, `src/main/screenshots.ts`.
 - The repo path contains a space: quote it. Local is still in use, so never touch Local or its sites (ports 80, 443 and 10000+).

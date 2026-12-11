@@ -421,6 +421,24 @@ export interface UpdatesBackend {
   reset?(): void;
 }
 
+/**
+ * The local database of a site set up in Navette (T147: Export Database…, Import Database…, Take Snapshot). Real: core's
+ * LocalTarget of the DDEV runtime (dbExport, dbImport, snapshot, restoreSnapshot), the CLI's `navette db` calls. Demo:
+ * simulated jobs with progress; never reads or writes a file, nor runs DDEV. The site must run (the service starts it).
+ */
+export interface DatabaseBackend {
+  /** Demo: nothing is real (results say so). */
+  readonly simulated?: true;
+  /** The database to `file` (.sql, or .sql.gz with `gzip`): core writes a partial file, then renames it. */
+  export(site: Site, file: string, ctx: JobContext, opts: { gzip: boolean }): Promise<void>;
+  /** Replace the database with a .sql / .sql.gz file. */
+  import(site: Site, file: string, ctx: JobContext): Promise<void>;
+  /** A restorable snapshot (`ddev snapshot --name`); resolves with its name. */
+  snapshot(site: Site, name: string, ctx: JobContext): Promise<string>;
+  /** Back to a snapshot (`ddev snapshot restore`). */
+  restore(site: Site, name: string, ctx: JobContext): Promise<void>;
+}
+
 export interface Backends {
   kind: BackendKind;
   runtime: RuntimeBackend;
@@ -448,4 +466,6 @@ export interface Backends {
   templates?: TemplateBackend;
   /** Absent (tests): Check for Updates reports UPDATES_UNAVAILABLE and no report is cached; nothing is called. */
   updates?: UpdatesBackend;
+  /** Absent (tests): Export / Import Database… and Take Snapshot report DATABASE_UNAVAILABLE; nothing is called. */
+  database?: DatabaseBackend;
 }

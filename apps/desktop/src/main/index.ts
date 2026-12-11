@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { atomicWriteFile, defaultDataDir, defaultLocalDataDir, defaultLocalLogsDir, exec } from '@navette/core';
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell } from 'electron';
-import type { MessageBoxOptions, NativeImage, OpenDialogOptions } from 'electron';
+import type { MessageBoxOptions, NativeImage, OpenDialogOptions, SaveDialogOptions } from 'electron';
 import { EVENT_CHANNEL } from '../shared/ipc.js';
 import type { MenuCommand, RendererEvent, Settings } from '../shared/types.js';
 import { Broadcaster } from './broadcast.js';
@@ -19,6 +19,8 @@ import { buildAppMenu, contextMenuTemplate } from './menu.js';
 import { electronNotificationPort } from './notification-electron.js';
 import { FocusTracker, JobNotifier, notificationPort, NOTIFICATIONS_GLOBAL } from './notifier.js';
 import { backgroundQuitAnswer, guardedUpdater, QUIT_DIALOG_GLOBAL, QuitGuard, siteLabels } from './quit-guard.js';
+import { backgroundPanelAnswer, FILE_PANELS_GLOBAL } from './file-panels.js';
+import type { FilePanelRequest, FilePanelScript } from './file-panels.js';
 import type { QuitDialogScript, QuitPrompt } from './quit-guard.js';
 import { updateMenuKey } from './update-menu.js';
 import type { UpdateMenu } from './update-menu.js';
@@ -135,8 +137,13 @@ let quitGuard: QuitGuard | undefined;
 /** Background launches: the quit dialog's scripted stub (globalThis.__navetteQuitDialog, e2e). */
 const quitScript: QuitDialogScript = { answers: [], asked: [] };
 if (background) (globalThis as Record<string, unknown>)[QUIT_DIALOG_GLOBAL] = quitScript;
+/** Background launches: the database panels' scripted answers (globalThis.__navetteFilePanels, e2e and screenshot mode; T147). */
+const panelScript: FilePanelScript = { answers: [], asked: [] };
+if (background) (globalThis as Record<string, unknown>)[FILE_PANELS_GLOBAL] = panelScript;
 /** Screenshot mode: back to the demo launch states before each theme pass. */
 let resetDemo: (() => Promise<void>) | undefined;
+/** Screenshot mode: the fixture's stand-in home (the files the database panels answer with, T147). */
+let shotHome: string | undefined;
 
 /**
  * Installed browsers (T64). Screenshot mode and background launches get a fixture list with generic icons (no
@@ -298,7 +305,16 @@ async function captureAndQuit(win: BrowserWindow, dir: string): Promise<void> {
   try {
     // Let the renderer load sites and statuses first.
     await new Promise((r) => setTimeout(r, 1500));
-    const run = await runScreenshots(win, dir, log, { beforePass: resetDemo, removeSite: (slug) => service?.registry.removeSite(slug) ?? Promise.resolve() });
+    const run = await runScreenshots(win, dir, log, {
+      beforePass: resetDemo,
+      removeSite: (slug) => service?.registry.removeSite(slug) ?? Promise.resolve(),
+      // T147: Import Database…'s scenes choose the fixture's dump; every other scene's panel is cancelled.
+      scriptPanels: (files) => {
+        panelScript.answers.length = 0;
+        const home = shotHome;
+        if (home) panelScript.answers.push(...files.map((f) => path.join(home, f)));
+      },
+    });
     log(`done: ${run.files.length} PNG(s) in ${dir}`);
     // The line e2e/screenshots.spec.ts checks; a scene that did not report ready fails the run.
     log(screenshotSummary(run));
@@ -348,6 +364,7 @@ async function main(): Promise<void> {
   const backend = screenshotDir ? { kind: 'demo' as const } : backendFromEnv();
   if (backend.warning) console.warn(`[navette] ${backend.warning}`);
   const fixture = screenshotDir ? await stageScreenshotFixture({ dataDir, localDirSet: !!process.env.NAVETTE_LOCAL_DIR?.trim() }) : undefined;
+  shotHome = fixture?.home;
   // The runtime lists sites lazily through the service's registry (called after init).
   const created = createBackends(backend.kind, {
     listSites: () => svc.registry.listSites(),
@@ -496,6 +513,27 @@ async function main(): Promise<void> {
         ...(defaultPath ? { defaultPath } : {}),
       };
       const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+      const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+      return res.canceled ? undefined : res.filePaths[0];
+    },
+    // T147: Export Database…'s save panel, Import Database…'s open panel; the service checks the name and the file again.
+    chooseDatabaseFile: async (request: FilePanelRequest) => {
+      if (background) return backgroundPanelAnswer(panelScript, request, (line) => console.warn(`[navette] ${line}`));
+      const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+      const filters = [{ name: 'SQL Dump', extensions: ['sql', 'gz'] }];
+      const common = {
+        title: request.title,
+        ...(request.message ? { message: request.message } : {}),
+        ...(request.buttonLabel ? { buttonLabel: request.buttonLabel } : {}),
+        ...(request.defaultPath ? { defaultPath: request.defaultPath } : {}),
+        filters,
+      };
+      if (request.kind === 'save') {
+        const options: SaveDialogOptions = { ...common, properties: ['createDirectory'] };
+        const res = win ? await dialog.showSaveDialog(win, options) : await dialog.showSaveDialog(options);
+        return res.canceled || !res.filePath ? undefined : res.filePath;
+      }
+      const options: OpenDialogOptions = { ...common, properties: ['openFile'] };
       const res = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
       return res.canceled ? undefined : res.filePaths[0];
     },

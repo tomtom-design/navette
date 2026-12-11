@@ -8,6 +8,7 @@ import { OP_ACCOUNT_REQUIRED, opAccountsOf } from '../../../shared/op-ref';
 import { hostKeyDetailsOf } from '../../../shared/sftp';
 import { isListedInActivity } from '../../../shared/site-jobs';
 import { runtimeProblem } from '../../../shared/runtime-problem';
+import { databaseProblem } from '../../../shared/database';
 import { isNothingToDo, isPlanOutOfDate, isSyncResult, syncDirectionOf, syncProblem } from '../../../shared/sync-view';
 import { syncSkippedGroups } from '../../../shared/sync-safety';
 import { jobBackups } from '../../../shared/sync-backups';
@@ -321,7 +322,8 @@ function JobDetail({ job }: { job: JobSnapshot }) {
   const problem =
     job.status === 'failed'
       ? (syncProblem(job.error?.code, env?.host.type, { direction: syncDirectionOf(job.kind), envName: env?.name, details: job.error?.details, message: job.error?.message }) ??
-        runtimeProblem(job.error?.code))
+        runtimeProblem(job.error?.code) ??
+        databaseProblem(job.error?.code, job.error?.details))
       : undefined;
   const nothingToDo = isNothingToDo(job);
   /** A sync refused as out of date (SYNC_PLAN_STALE, T109): its direction, for "Preview Again". */

@@ -23,6 +23,7 @@ import type {
 import type { AdoptPlan, SetupOptions, SetupStateMap } from './adopt.js';
 import type { BrowserChoices, SiteBrowserSetting } from './browsers.js';
 import type { CodeDeployDetection, DeployMode, DeployPlanView, DeployRunOptions, SiteDeployRuns } from './deploy.js';
+import type { DatabaseImportChoice } from './database.js';
 import type { DeleteSiteOptions, DeleteSitePlanView } from './delete-site.js';
 import type { HostToolsView } from './host-tools.js';
 import type { IgnoreAddOptions, IgnoreAddResult, IgnoreListView, IgnoreRemoveResult } from './ignore-list.js';
@@ -460,6 +461,10 @@ export type MenuCommand =
   | 'site.editor'
   /** Site › Toggle Favorite (⌘D): the selected site. */
   | 'site.favorite'
+  /** Site › Export Database…, Import Database…, Take Snapshot (T147): the selected site. */
+  | 'site.db-export'
+  | 'site.db-import'
+  | 'site.db-snapshot'
   /** A site's context menu › Log In As… (T74): the event's `siteId`; its administrators, one to open WP Admin as. */
   | 'site.login-as'
   | 'activity.toggle'
@@ -691,6 +696,21 @@ export interface NavetteService {
     applyChange(siteId: string, planId: string): Promise<JobSnapshot>;
     /** After a failed change: config back to the plan's `from`, restore the pre-change snapshot (kept in main). */
     revertChange(siteId: string, planId: string): Promise<JobSnapshot>;
+  };
+  /**
+   * T147: the local database of a site set up in Navette (the Site menu's Export Database…, Import Database…, Take
+   * Snapshot). Main shows the panels and keeps every path: no method takes one. Each action is a job under the site's
+   * key (kinds `db.export`, `db.import`, `db.snapshot`, the CLI's), starting the site first when it isn't running.
+   */
+  database: {
+    /** Save panel in main, then the export job (.sql, or gzipped .sql.gz); null when the panel was cancelled. */
+    export(siteId: string): Promise<JobSnapshot | null>;
+    /** Open panel in main: the chosen file's name and size, kept in main under `id` until confirmed; null when cancelled. */
+    chooseImport(siteId: string): Promise<DatabaseImportChoice | null>;
+    /** The confirmed import of a chosen file (single use): a snapshot first, restored when the import fails. */
+    import(siteId: string, choiceId: string): Promise<JobSnapshot>;
+    /** A snapshot named like the CLI's (`navette-<UTC yyyymmddhhmmss>`). */
+    snapshot(siteId: string): Promise<JobSnapshot>;
   };
   sync: {
     plan(request: SyncRequest, opts?: SyncPlanOptions): Promise<SyncPlan>;

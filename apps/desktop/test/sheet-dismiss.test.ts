@@ -11,8 +11,11 @@ import { OUTSIDE_CLICK_CLOSES, syncSheetClose } from '../src/renderer/src/lib/sh
 import type { SyncSheetCloseInput } from '../src/renderer/src/lib/sheet-dismiss.js';
 import type { Sheet } from '../src/renderer/src/lib/store.js';
 
-/** Sheets that hold work (a plan, a running job) or typed input: Templates is a tab of Settings. */
-const WORK: Array<Sheet['kind']> = ['sync', 'new-site', 'delete', 'import', 'setup', 'deploy', 'env', 'settings', 'runtime'];
+/**
+ * Sheets that hold work (a plan, a running job) or typed input: Templates is a tab of Settings. T147: Import Database…'s
+ * confirmation is answered by its buttons (or Escape: Cancel), never by a stray click.
+ */
+const WORK: Array<Sheet['kind']> = ['sync', 'new-site', 'delete', 'import', 'setup', 'deploy', 'env', 'settings', 'runtime', 'db-import'];
 /** Read-only: notes, a log, About, the updates report, the Log In As list (a click opens WP Admin, nothing typed). */
 const READ_ONLY: Array<Sheet['kind']> = ['release-notes', 'whats-new', 'update-notes', 'job-log', 'about', 'login-as', 'site-updates', 'updates-overview'];
 

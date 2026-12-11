@@ -317,6 +317,11 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   'runtime.planChange': z.tuple([IdSchema, RuntimeChangeInputSchema]),
   'runtime.applyChange': z.tuple([IdSchema, IdSchema]),
   'runtime.revertChange': z.tuple([IdSchema, IdSchema]),
+  // T147: main shows the panels and keeps the paths; the renderer sends the site, and the import choice main kept.
+  'database.export': id,
+  'database.chooseImport': id,
+  'database.import': z.tuple([IdSchema, IdSchema]),
+  'database.snapshot': id,
   // T125: the sheet's own id for this preview (stopped with sync.cancelPlan); never a job id.
   'sync.plan': z.tuple([SyncRequestSchema, z.object({ previewId: IdSchema.optional() }).strict().optional()]),
   'sync.execute': z.tuple([IdSchema, z.object({ confirmation: z.string().max(200).optional() }).strict().optional()]),

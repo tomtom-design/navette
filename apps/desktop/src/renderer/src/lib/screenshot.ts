@@ -19,6 +19,7 @@ import type { UpdateState, UpdateStatus } from '../../../shared/updates';
 import { compareVersions, normalizeReleaseNotes } from '../../../shared/release-notes';
 import {
   clearWpeSuggestions,
+  importDatabase,
   loadBridgeLeftovers,
   loadDeployRuns,
   loadHints,
@@ -1383,6 +1384,31 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
         !!document.querySelector('[role="dialog"] input[aria-label="Confirmation phrase"]'),
       10_000,
     );
+  },
+  async 'db-import-confirm'() {
+    reset();
+    // T147: Import Database… on the showcase site; main's open panel answers with the fixture's dump (SCENE_PANELS).
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    await importDatabase(site.id);
+    return waitFor(() => !!document.querySelector('[data-db-import-alert] [role="alertdialog"] [data-alert-default]'));
+  },
+  async 'db-import-restored'() {
+    reset();
+    // Main sets NAVETTE_DEMO_DB=import-fails: the import stops on an SQL error, the snapshot taken first is restored.
+    const site = shotSite('showcase');
+    if (!site) return false;
+    await show(site);
+    if (!(await ensureRunning(site))) return false;
+    const choice = await api.database.chooseImport(site.id);
+    if (!choice) return false;
+    const job = await api.database.import(site.id, choice.id);
+    setState({ activity: { open: true, jobId: job.id }, toasts: [] });
+    if ((await waitForJob(job.id)).status !== 'failed') return false;
+    await clearJobToast();
+    return waitFor(() => !!document.querySelector('[data-job-problem="DB_IMPORT_RESTORED"]'));
   },
 };
 

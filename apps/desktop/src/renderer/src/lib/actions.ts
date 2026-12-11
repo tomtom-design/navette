@@ -1,3 +1,4 @@
+import { databaseBlocker, databaseJobSummary, DB_JOB_PREFIX } from '../../../shared/database';
 import { deployModeOf, deployNoun } from '../../../shared/deploy';
 import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
@@ -304,6 +305,12 @@ function onJobFinished(jobId: string): void {
     toast({ kind: 'success', title: job.title });
     return;
   }
+  // T147: where the export went, the snapshot an import took first, the snapshot's name.
+  const dbSummary = job.status === 'succeeded' ? databaseJobSummary(job) : undefined;
+  if (dbSummary) {
+    toast({ kind: 'success', title: job.title, message: dbSummary }, 8000);
+    return;
+  }
   if (job.kind === 'site.adopt' && job.status === 'succeeded') {
     const url = (job.result as { url?: unknown } | undefined)?.url;
     toast({ kind: 'success', title: job.title, ...(typeof url === 'string' ? { message: `Running at ${url.replace(/^https?:\/\//, '')}` } : {}) });
@@ -607,6 +614,73 @@ export function openLoginAs(siteId: string): void {
   setState({ sheet: { kind: 'login-as', siteId }, quickOpen: false });
 }
 
+// ---------------------------------------------------------------------------
+// Database (T147): main shows the panels and keeps the paths; the renderer names the site
+// ---------------------------------------------------------------------------
+
+/** Why the site's database actions are unavailable now (a tooltip on the site page, a toast from the menu). */
+export function databaseBlockerOf(s: ReturnType<typeof getState>, siteId: string): string | undefined {
+  return databaseBlocker(s.setup[siteId], activeJobForSite(s, siteId));
+}
+
+/** From the menu: say why it can't run (the site page's buttons are disabled instead). */
+function databaseRefused(siteId: string, title: string): boolean {
+  const s = getState();
+  const why = databaseBlockerOf(s, siteId);
+  if (!why) return false;
+  toast({ kind: 'info', title, message: why });
+  return true;
+}
+
+/** Export Database…: main's save panel, then the job (Activity; the site starts first when stopped). Cancel: nothing. */
+export async function exportDatabase(siteId: string): Promise<void> {
+  if (getState().sheet || databaseRefused(siteId, 'Can’t export the database now')) return;
+  try {
+    await api.database.export(siteId);
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not export the database', message: errorMessage(err) });
+  }
+}
+
+/** Import Database…: main's open panel, then the confirmation naming the site (Cancel is the default). */
+export async function importDatabase(siteId: string): Promise<void> {
+  if (getState().sheet || databaseRefused(siteId, 'Can’t import a database now')) return;
+  try {
+    const choice = await api.database.chooseImport(siteId);
+    // A sheet opened meanwhile (the panel is modal to the window, the menu bar's item is not): it stays.
+    if (!choice || getState().sheet) return;
+    setState({ sheet: { kind: 'db-import', siteId, choice }, quickOpen: false });
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not import a database', message: errorMessage(err) });
+  }
+}
+
+/** The confirmation's Import: a snapshot first, then the import, restored when it fails (the job's toast says so). */
+export async function confirmDatabaseImport(siteId: string, choiceId: string): Promise<void> {
+  const sheet = getState().sheet;
+  if (sheet?.kind === 'db-import' && sheet.siteId === siteId) setState({ sheet: undefined });
+  try {
+    await api.database.import(siteId, choiceId);
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not import the database', message: errorMessage(err) });
+  }
+}
+
+/** Take Snapshot: a restorable snapshot in the site's .ddev/db_snapshots (the site starts first when stopped). */
+export async function takeSnapshot(siteId: string): Promise<void> {
+  if (getState().sheet || databaseRefused(siteId, 'Can’t take a snapshot now')) return;
+  try {
+    await api.database.snapshot(siteId);
+  } catch (err) {
+    toast({ kind: 'error', title: 'Could not take a snapshot', message: errorMessage(err) });
+  }
+}
+
+/** The site's running or queued database job (the site page's card shows its progress). */
+export function activeDatabaseJob(s: ReturnType<typeof getState>, siteId: string) {
+  return activeJobForSite(s, siteId, DB_JOB_PREFIX);
+}
+
 /** Delete Site… / Remove from Navette… (T72; main picks which): its sheet, unless another sheet is open. */
 export function openDeleteSite(siteId: string): void {
   if (getState().sheet) return;
@@ -789,6 +863,15 @@ export function runCommand(command: MenuCommand, target: { siteId?: string; logJ
       return;
     case 'site.favorite':
       void toggleFavorite(siteId);
+      return;
+    case 'site.db-export':
+      void exportDatabase(siteId);
+      return;
+    case 'site.db-import':
+      void importDatabase(siteId);
+      return;
+    case 'site.db-snapshot':
+      void takeSnapshot(siteId);
       return;
   }
 }

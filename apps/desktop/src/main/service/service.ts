@@ -129,6 +129,8 @@ import type { NewSiteTemplateChoice, NewSiteTemplateOutcome, TemplateJobMeta } f
 import { SITE_UPDATES_JOB_KIND } from '../../shared/site-updates.js';
 import type { UpdatesReport } from '../../shared/site-updates.js';
 import { hasPriorUse, WhatsNew } from './whats-new.js';
+import { createDatabaseActions } from './database.js';
+import type { FilePanelRequest } from '../file-panels.js';
 
 export interface CreateServiceOptions {
   dataDir: string;
@@ -147,6 +149,11 @@ export interface CreateServiceOptions {
   chooseFolder?: (opts: { title: string; defaultPath?: string }) => Promise<string | undefined>;
   /** Native file picker (Settings > Connections: Navette's SSH public key). Undefined when cancelled. */
   chooseFile?: ChooseFile;
+  /**
+   * T147: Export Database…'s save panel and Import Database…'s open panel (main: on the window; a background launch
+   * answers from its script, else cancelled). Resolves with the chosen path, or undefined when cancelled.
+   */
+  chooseDatabaseFile?: (request: FilePanelRequest) => Promise<string | undefined>;
   /**
    * Native context menu at the pointer (main: Menu.popup; a background launch shows none). The service
    * builds the items from a fixed list; a click runs in main.
@@ -808,6 +815,22 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     if (fresh) setStatus(siteId, await runtime.status(await shown(fresh)).catch(() => ({ state: 'unknown' as const })));
   };
 
+  /** Start (or restart) a site inside a job: Start / Stop's, and the database actions' start first (T147). */
+  const bootSite = async (site: Site, ctx: JobContext, action: 'start' | 'restart' = 'start'): Promise<RuntimeSiteStatus> => {
+    // This start makes what WordPress said before stale (T80); the running state it reports is not another start.
+    wpInfo.markStart(site.id);
+    startingSites.add(site.id);
+    try {
+      const status = action === 'start' ? await runtime.start(site, ctx) : await runtime.restart(site, ctx);
+      setStatus(site.id, status);
+      // T117: started again, the site has a DDEV project again: an earlier delete's record no longer holds.
+      await deleteProgress.clear(site.id).catch(() => undefined);
+      return status;
+    } finally {
+      startingSites.delete(site.id);
+    }
+  };
+
   const runtimeJob = async (siteId: string, action: 'start' | 'stop' | 'restart'): Promise<JobSnapshot> => {
     const raw = await requireSite(siteId);
     if (action !== 'stop') await requireSetUp(raw);
@@ -830,18 +853,8 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
           if (status !== pushed) setStatus(site.id, status);
           return { state: status.state };
         }
-        // This start makes what WordPress said before stale (T80); the running state it reports is not another start.
-        wpInfo.markStart(site.id);
-        startingSites.add(site.id);
-        try {
-          const status = action === 'start' ? await runtime.start(site, ctx) : await runtime.restart(site, ctx);
-          setStatus(site.id, status);
-          // T117: started again, the site has a DDEV project again: an earlier delete's record no longer holds.
-          await deleteProgress.clear(site.id).catch(() => undefined);
-          return { state: status.state, url: status.url };
-        } finally {
-          startingSites.delete(site.id);
-        }
+        const status = await bootSite(site, ctx, action);
+        return { state: status.state, url: status.url };
       },
     );
     // A failed start leaves the runtime in an unknown state: refresh it.
@@ -1206,9 +1219,35 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     onChange: applySettings,
   });
 
+  /** T147: Export Database…, Import Database…, Take Snapshot. */
+  const database = createDatabaseActions({
+    hub,
+    backend: opts.backends.database,
+    choose: opts.chooseDatabaseFile,
+    requireSite,
+    requireSetUp,
+    shown,
+    status: (site) => runtime.status(site),
+    start: (site, ctx) => bootSite(site, ctx),
+    afterStart: (siteId, started) => {
+      void (async () => {
+        const site = await registry.getSite(siteId);
+        if (!site) return;
+        // A failed start leaves the runtime in an unknown state; a start that worked may show a new Site Icon (T58).
+        if (!started) setStatus(siteId, await runtime.status(await shown(site)).catch(() => ({ state: 'unknown' as const })));
+        else await refreshSiteIcon(siteId, { live: true });
+      })().catch(() => undefined);
+    },
+    afterImport: (siteId) => void refreshThemeAfterDbImport(siteId).catch(() => undefined),
+    home,
+    now,
+    ttlMs: planTtl,
+  });
+
   const service: NavetteServiceHost = {
     registry,
     hub,
+    database,
     updater,
     runtimeStates: {
       refresh: () => {

@@ -2,6 +2,7 @@ import { AlertCircle, CheckCircle2, Download, Info, Layers, PanelLeft, Plus, X }
 import { useEffect, useRef, useState } from 'react';
 import { AboutSheet } from './components/AboutSheet';
 import { ActivityDrawer } from './components/ActivityDrawer';
+import { DatabaseImportAlert } from './components/Database';
 import { DeleteSiteSheet } from './components/DeleteSiteSheet';
 import { DeploySheet } from './components/DeploySheet';
 import { EnvironmentSheet } from './components/EnvironmentSheet';
@@ -136,6 +137,7 @@ export function App() {
       {sheet?.kind === 'update-notes' && <UpdateNotesSheet back={sheet.back} />}
       {sheet?.kind === 'site-updates' && <SiteUpdatesSheet key={sheet.siteId} siteId={sheet.siteId} {...(sheet.back ? { back: sheet.back } : {})} />}
       {sheet?.kind === 'updates-overview' && <UpdatesOverviewSheet />}
+      {sheet?.kind === 'db-import' && <DatabaseImportAlert key={sheet.choice.id} siteId={sheet.siteId} choice={sheet.choice} />}
       {/* Over the sheet above, which stays mounted with its edits (T112: a Test Connection's log over the environment sheet). */}
       {sheet && overSheet?.kind === 'job-log' && <LogViewerSheet key={`over:${overSheet.jobId}`} jobId={overSheet.jobId} onClose={closeOverSheet} />}
       {quickOpen && !sheet && <QuickOpen />}

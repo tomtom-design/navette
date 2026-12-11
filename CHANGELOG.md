@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - The backups a pull or push makes before writing anything are now easy to find. When a pull or push ends, Activity lists them: a snapshot of the local database, an archive of the local files it overwrote, the server's database, a folder of the server's files it overwrote, and the WP Engine backup point. In Recent Syncs, Show Backups next to a pull or push lists them again. Reveal in Finder shows a file or folder in Navette's backups folder, a snapshot shows its name, and a WP Engine backup point its ID. A backup that was moved or deleted since says Missing.
+- Export Database…, Import Database… and Take Snapshot in the Site menu and on the site page's Database card. Export saves the site's local database to a `.sql` file, or a compressed `.sql.gz`, wherever you choose in the save panel. Import asks you to confirm, naming the site and the file, then takes a snapshot of the database before replacing it; if the import fails, Navette restores that snapshot and says so, so the database is as it was. Take Snapshot saves one you can restore with `ddev snapshot restore`. A stopped site starts first. Each runs in Activity, never at the same time as a pull, push, start or stop of the same site, with the same steps as `navette db export|import|snapshot` on the command line.
 
 ## [0.1.8] - 2026-12-11
 

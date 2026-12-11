@@ -29,7 +29,10 @@ export interface JobMeta {
     | 'delete'
     | 'remove'
     | 'template'
-    | 'updates';
+    | 'updates'
+    | 'db-export'
+    | 'db-import'
+    | 'db-snapshot';
   [key: string]: unknown;
 }
 

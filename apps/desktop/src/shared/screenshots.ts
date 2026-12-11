@@ -197,6 +197,10 @@ export const SCREENSHOT_SCENES = [
   // production database (Reveal in Finder), the remote files' folder deleted since (Missing) and the WP Engine backup
   // point's id with its description.
   'recent-syncs-backups',
+  // Import Database… (T147) on the showcase site: the confirmation naming the site and the file (Cancel the default);
+  // then the import failing (NAVETTE_DEMO_DB=import-fails), Activity saying the snapshot taken first was restored.
+  'db-import-confirm',
+  'db-import-restored',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];
@@ -253,6 +257,9 @@ export function shotPathAliases(dataDir: string): Array<{ prefix: string; label:
     { prefix: root, label: '~/Library/Application Support/Navette' },
   ];
 }
+
+/** T147: the dump Import Database…'s scenes choose (main's panel script answers with it), under the stand-in home. */
+export const SHOT_DB_DUMP = 'Downloads/club-sportif-laval-2026-12-01.sql.gz';
 
 /** Quick Open query of the quick-open scene (matches two synthetic sites). */
 export const SHOT_QUICK_QUERY = 'sport';

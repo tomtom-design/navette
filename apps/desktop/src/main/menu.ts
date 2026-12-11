@@ -56,6 +56,11 @@ export function buildAppMenu(send: (command: MenuCommand) => void, opts: { isDev
         cmd('Pull…', 'site.pull', 'CmdOrCtrl+Shift+P'),
         cmd('Push…', 'site.push', 'CmdOrCtrl+Shift+U'),
         { type: 'separator' },
+        // T147: the local database (a save / open panel follows the first two; the renderer checks the site first).
+        { id: 'site-db-export', ...cmd('Export Database…', 'site.db-export') },
+        { id: 'site-db-import', ...cmd('Import Database…', 'site.db-import') },
+        { id: 'site-db-snapshot', ...cmd('Take Snapshot', 'site.db-snapshot') },
+        { type: 'separator' },
         cmd('Open in Browser', 'site.open', 'CmdOrCtrl+O'),
         cmd('Open WP Admin', 'site.admin', 'CmdOrCtrl+Shift+A'),
         cmd('Show in Finder', 'site.reveal', 'CmdOrCtrl+Shift+F'),

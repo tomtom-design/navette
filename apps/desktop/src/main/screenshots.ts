@@ -13,7 +13,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { nativeTheme } from 'electron';
 import type { BrowserWindow } from 'electron';
-import { SCREENSHOT_SCENES, SHOT_NEW_SITES } from '../shared/screenshots.js';
+import { SCREENSHOT_SCENES, SHOT_DB_DUMP, SHOT_NEW_SITES } from '../shared/screenshots.js';
 import type { ScreenshotScene } from '../shared/screenshots.js';
 
 /** `NAVETTE_SCREENSHOT_ONLY=runtime-,site` stages only the scenes whose name starts with one of these (iteration). */
@@ -79,6 +79,17 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'sync-name-collision-actions': { NAVETTE_DEMO_SYNC: 'name-collision' },
   'sync-keep-newest': { NAVETTE_DEMO_SYNC: 'name-collision' },
   'sync-ignore-list': { NAVETTE_DEMO_SYNC: 'name-collision' },
+  // T147: Demo database (service/demo/database.ts): the import fails, the snapshot taken first is restored.
+  'db-import-restored': { NAVETTE_DEMO_DB: 'import-fails' },
+};
+
+/**
+ * Files the database panels answer with while a scene is staged (T147; a background launch never shows a panel):
+ * paths under the fixture's stand-in home, which stageScreenshotFixture writes. Other scenes: every panel cancelled.
+ */
+const SCENE_PANELS: Partial<Record<ScreenshotScene, string[]>> = {
+  'db-import-confirm': [SHOT_DB_DUMP],
+  'db-import-restored': [SHOT_DB_DUMP],
 };
 
 /**
@@ -131,6 +142,8 @@ export async function runScreenshots(
     beforePass?: (() => void | Promise<void>) | undefined;
     /** Removes a site by slug (SCENE_CLEANUP); best-effort, called once a scene's PNG is saved. */
     removeSite?: ((slug: string) => Promise<unknown>) | undefined;
+    /** The database panels' answers for the next scene (SCENE_PANELS, home-relative; empty: cancelled). */
+    scriptPanels?: ((homeRelative: string[]) => void) | undefined;
   } = {},
 ): Promise<ScreenshotRun> {
   await mkdir(dir, { recursive: true });
@@ -144,6 +157,7 @@ export async function runScreenshots(
     for (const [i, scene] of selectedScenes()) {
       total++;
       const restoreEnv = withSceneEnv(SCENE_ENV[scene]);
+      opts.scriptPanels?.(SCENE_PANELS[scene] ?? []);
       // Bounded: a renderer reload (e.g. Vite re-optimizing deps on a first dev run) must not hang the run.
       const ok: unknown = await Promise.race([
         win.webContents.executeJavaScript(`window.__navetteScreenshot ? window.__navetteScreenshot(${JSON.stringify(scene)}) : false`, true),

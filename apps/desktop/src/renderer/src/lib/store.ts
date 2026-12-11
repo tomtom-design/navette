@@ -13,6 +13,7 @@ import type {
   SyncDirection,
   SyncHistoryItem,
 } from '../../../shared/types';
+import type { DatabaseImportChoice } from '../../../shared/database';
 import type { SetupStateMap } from '../../../shared/adopt';
 import type { JobLogHeader } from '../../../shared/job-logs';
 import type { SiteDeployRuns } from '../../../shared/deploy';
@@ -57,7 +58,9 @@ export type Sheet =
   /** A site's core, plugin and theme updates per location (T78); `back`: the All Sites overview it was opened from. */
   | { kind: 'site-updates'; siteId: string; back?: Extract<Sheet, { kind: 'updates-overview' }> }
   /** All Sites › Site Updates (T78): sites with updates in their cached reports. */
-  | { kind: 'updates-overview' };
+  | { kind: 'updates-overview' }
+  /** Import Database… (T147): the file main kept (name and size only), before the import replaces the site's database. */
+  | { kind: 'db-import'; siteId: string; choice: DatabaseImportChoice };
 
 /**
  * A sheet over the open one (T112), which stays mounted underneath, its unsaved edits untouched: a Test Connection's

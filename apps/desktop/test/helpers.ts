@@ -15,9 +15,11 @@ import { DemoSftp } from '../src/main/service/demo/sftp.js';
 import { DemoSync } from '../src/main/service/demo/sync.js';
 import { DemoWpe } from '../src/main/service/demo/wpe.js';
 import { DemoAdminLogin } from '../src/main/service/demo/admin-login.js';
+import { DemoDatabase } from '../src/main/service/demo/database.js';
 import { DemoUpdates } from '../src/main/service/demo/updates.js';
 import type {
   AdminLoginBackend,
+  DatabaseBackend,
   DeleteSiteBackend,
   DeployBackend,
   FtpBackend,
@@ -31,6 +33,7 @@ import type {
 import type { MenuCommand } from '../src/shared/types.js';
 import { createNavetteService } from '../src/main/service/service.js';
 import type { ContextMenuItem, NavetteServiceHost } from '../src/main/service/service.js';
+import type { FilePanelRequest } from '../src/main/file-panels.js';
 import type { ShellAdapter } from '../src/main/service/shell.js';
 import type { BrowserCatalog } from '../src/main/service/browsers.js';
 import type { HostTools } from '../src/main/service/host-tools.js';
@@ -235,6 +238,12 @@ export async function createTestService(
     templates?: TemplateBackend | null;
     /** Updates report (T78): its backend (default: the demo one, which never runs WP-CLI nor connects); `null`: none. */
     updates?: ((deps: { runtime: DemoRuntime; setup: DemoSetup }) => UpdatesBackend) | null;
+    /** Database export, import and snapshot (T147): its backend (default: the demo one, which never touches a file or DDEV); `null`: none. */
+    database?: ((deps: { runtime: DemoRuntime }) => DatabaseBackend) | null;
+    /** Process env the demo database backend reads (NAVETTE_DEMO_DB); default empty. */
+    databaseEnv?: NodeJS.ProcessEnv;
+    /** Export / Import Database… panels (T147, main: the save and open panels); resolves undefined when cancelled. */
+    chooseDatabaseFile?: (request: FilePanelRequest) => Promise<string | undefined>;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -288,6 +297,7 @@ export async function createTestService(
         : {
             updates: opts.updates ? opts.updates({ runtime, setup }) : new DemoUpdates({ runtime, setupState: (site) => setup.state(site), speed, now: () => clock.now }),
           }),
+      ...(opts.database === null ? {} : { database: opts.database ? opts.database({ runtime }) : new DemoDatabase({ runtime, speed, env: opts.databaseEnv ?? {} }) }),
     },
     shell,
     local: { dataDir: fx.localDir, logsDir: false },
@@ -295,6 +305,7 @@ export async function createTestService(
     now: () => clock.now,
     home: path.join(fx.base, 'home'),
     ...(opts.chooseFolder ? { chooseFolder: opts.chooseFolder } : {}),
+    ...(opts.chooseDatabaseFile ? { chooseDatabaseFile: opts.chooseDatabaseFile } : {}),
     ...(opts.popupMenu ? { popupMenu: opts.popupMenu } : {}),
     ...(opts.siteIconImage ? { siteIconImage: opts.siteIconImage } : {}),
     ...(opts.siteIconFs ? { siteIconFs: opts.siteIconFs } : {}),

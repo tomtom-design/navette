@@ -16,6 +16,7 @@ import { DemoSshIdentity } from './demo/ssh-identity.js';
 import { DemoSync } from './demo/sync.js';
 import { DemoTemplates } from './demo/templates.js';
 import { DemoUpdates } from './demo/updates.js';
+import { DemoDatabase } from './demo/database.js';
 import { DemoWpe } from './demo/wpe.js';
 import { CoreSetupBackend } from './real/adopt.js';
 import { CoreAdminLoginBackend } from './real/admin-login.js';
@@ -29,6 +30,7 @@ import { CoreSshIdentity } from './real/ssh-identity.js';
 import { CoreSyncBackend } from './real/sync.js';
 import { CoreTemplateBackend } from './real/templates.js';
 import { CoreUpdatesBackend } from './real/updates.js';
+import { CoreDatabaseBackend } from './real/database.js';
 import { createRealWpeBackend } from './real/wpe.js';
 import { ftpTlsPinsFile } from './ftp.js';
 import { sftpKnownHostsFile } from './sftp.js';
@@ -127,6 +129,8 @@ export function createBackends(
           ftpTlsPinsFile: ftpTlsPinsFile(deps.dataDir),
           migrateFromHome: transportData.migrateFromHome,
         }),
+        // Database export, import and snapshot (T147): the CLI's LocalTarget calls, only when the user asks.
+        database: new CoreDatabaseBackend(runtime),
       },
     };
   }
@@ -181,6 +185,8 @@ export function createBackends(
       adminLogin: new DemoAdminLogin({ runtime, setupState: (site) => setup.state(site), ...speed }),
       templates,
       updates,
+      // Simulated export, import and snapshot (NAVETTE_DEMO_DB=import-fails | restore-fails); never a file nor DDEV.
+      database: new DemoDatabase({ runtime, ...speed }),
     },
     resetDemo: () => {
       runtime.reset();

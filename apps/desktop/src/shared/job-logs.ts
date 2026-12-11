@@ -32,6 +32,10 @@ export const LOGGED_JOB_KINDS: Readonly<Record<string, { word: string; label: st
   // T112: an SFTP Test Connection (core's steps since T114: public URL, the password's source, connect, host key, login,
   // WordPress markers, and the error). Same word as FTP's: both count in the one JOB_LOG_KEEP_TESTS cap.
   'sftp.test': { word: 'test', label: 'Test Connection' },
+  // T147: the database actions (the CLI's kinds), so a failed import and its restore can be read afterwards.
+  'db.export': { word: 'dbexport', label: 'Export Database' },
+  'db.import': { word: 'dbimport', label: 'Import Database' },
+  'db.snapshot': { word: 'snapshot', label: 'Take Snapshot' },
 };
 
 /** Logged kinds that run often in the background (previews, connection tests): capped apart in the rotation, listed only when they failed. */
