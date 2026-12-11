@@ -2115,7 +2115,7 @@ test('WP Admin logs in directly: a one-time login URL (token masked), /wp-admin/
   }
 });
 
-test('backups: a finished push lists them in Activity and Recent Syncs, Reveal in Finder by id and index (recorded, never done), one deleted since is Missing (demo, T141)', async ({ page, navette }) => {
+test('backups: a finished push lists them in Activity and Recent Syncs, Reveal in Finder by id and index (recorded, never done), one deleted since is Missing, Show Backups keeps focus (demo, T141, T168)', async ({ page, navette }) => {
   test.setTimeout(60_000);
   await openSite(page);
   await ensureRuntime(page, 'running');
@@ -2156,14 +2156,17 @@ test('backups: a finished push lists them in Activity and Recent Syncs, Reveal i
   await expect(activity).toBeHidden();
 
   // Recent Syncs: the row stays one line until Show Backups; then the same backups, Reveal for each file or folder.
+  // T168: from the keyboard, the toggle keeps focus as its list opens (and closes, below).
   const recent = main(page).locator('[data-recent-syncs]');
   const toggle = recent.locator(`[data-backups-toggle="${latest!.id}"]`);
   await expect(toggle).toHaveAccessibleName('Show Backups');
   await expect(toggle).toHaveAttribute('aria-expanded', 'false');
   const list = recent.locator(`[data-backup-list="${latest!.id}"]`);
   await expect(list).toHaveCount(0);
-  await toggle.click();
+  await toggle.focus();
+  await page.keyboard.press('Space');
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(toggle).toBeFocused();
   const recentDb = list.locator('[data-backup="remote-db"]');
   await expect(recentDb).toHaveAttribute('data-backup-state', 'present');
 
@@ -2175,8 +2178,10 @@ test('backups: a finished push lists them in Activity and Recent Syncs, Reveal i
   await expect(recentDb.getByText('Missing', { exact: true })).toBeVisible();
   await expect(recentDb.getByRole('button', { name: 'Reveal in Finder' })).toHaveCount(0);
   expect((await reveals()).slice(before)).toHaveLength(1);
-  await toggle.click();
+  await toggle.focus();
+  await page.keyboard.press('Space');
   await expect(list).toHaveCount(0);
+  await expect(toggle).toBeFocused();
 });
 
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {

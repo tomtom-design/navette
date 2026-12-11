@@ -6,7 +6,7 @@
  */
 import { mkdir, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { backupsDir } from '@navette/core';
+import { backupsDir, defaultDataDir } from '@navette/core';
 import type { Site, SyncHistoryEntry } from '@navette/core';
 import { afterEach, describe, expect, it } from 'vitest';
 import { dispatch } from '../src/main/ipc.js';
@@ -119,6 +119,42 @@ describe('history rows carry their backups (T141)', () => {
     ]);
     const [row] = await t.service.sync.history('site_acme');
     expect(row!.backups!.map((b) => b.state)).toEqual(['elsewhere', 'elsewhere']);
+  });
+
+  it('T168: a backup outside main’s bounds stays in its place as text only, and every row still comes back', async () => {
+    const t = await setup();
+    const db = path.join(t.dir, '20261207T115900Z-production-pre-push.sql.gz');
+    const files = path.join(t.dir, '20261207T115900Z-production-pre-push-files');
+    await writeFile(db, 'x');
+    await mkdir(files);
+    t.setHistory([
+      entry('sync_newer', [{ kind: 'remote-db', path: db, description: 'production database before the push' }], { endedAt: '2026-12-08T09:00:00.000Z' }),
+      // A hand-edited history or a future core kind: core accepts it, main's bounds do not.
+      entry('sync_odd', [
+        { kind: 'remote-db', path: db, description: 'production database before the push' },
+        { kind: 'remote-files', path: '', name: '', description: 'd'.repeat(2500) },
+        { kind: 'k'.repeat(65), name: '48213977', description: 'a kind from a later version' },
+        { kind: 'remote-files', path: files, description: '3 remote file(s) that the push overwrites or deletes' },
+      ]),
+      entry('sync_older', [{ kind: 'wpe-backup-point', name: '48213977', description: 'WP Engine backup point' }], { endedAt: '2026-12-01T09:00:00.000Z' }),
+    ]);
+
+    const rows = await t.service.sync.history('site_acme');
+    expect(rows.map((r) => r.id)).toEqual(['sync_newer', 'sync_odd', 'sync_older']);
+    expect(rows[0]!.backups).toEqual([{ kind: 'remote-db', path: db, description: 'production database before the push', state: 'present' }]);
+    expect(rows[2]!.backups).toEqual([{ kind: 'wpe-backup-point', name: '48213977', description: 'WP Engine backup point' }]);
+    // Same length and order as core's array: Reveal names a backup by its index there.
+    expect(rows[1]!.backups).toEqual([
+      { kind: 'remote-db', path: db, description: 'production database before the push', state: 'present' },
+      { kind: 'remote-files', description: 'd'.repeat(2000) },
+      { kind: 'unknown', description: 'a kind from a later version' },
+      { kind: 'remote-files', path: files, description: '3 remote file(s) that the push overwrites or deletes', state: 'present' },
+    ]);
+    expect(await dispatch(t.service, 'sync.history', ['site_acme'])).toMatchObject({ ok: true });
+    await t.service.sync.revealBackup('site_acme', 'sync_odd', 3);
+    expect(t.reveals()).toEqual([['reveal', await realpath(files)]]);
+    // The neutralised one is still refused by main, from core's entry.
+    await expect(t.service.sync.revealBackup('site_acme', 'sync_odd', 1)).rejects.toMatchObject({ code: 'BACKUP_OUTSIDE_BACKUPS' });
   });
 });
 
@@ -254,14 +290,27 @@ describe('demo backend: backups of every kind, one missing (T141)', () => {
     expect(await demo.history(site(fx), 50)).toEqual(history);
   });
 
-  it('never writes into the real data dir (its history still lists the backups, which show as missing)', async () => {
-    const fx = await createFixture();
-    cleanup.push(() => rm(fx.base, { recursive: true, force: true }));
-    const home = path.join(fx.base, 'home');
-    const real = path.join(home, 'Library', 'Application Support', 'Navette');
+  it('T168: on the real data dir, no invented past syncs, a run’s backups keep the demo’s short paths (never Missing), nothing written', async () => {
+    const homeFx = await createFixture();
+    cleanup.push(() => rm(homeFx.base, { recursive: true, force: true }));
+    const home = path.join(homeFx.base, 'home');
+    const real = defaultDataDir({}, home);
     const demo = new DemoSync({ speed: 0, dataDir: real, home, env: {} });
-    const history = await demo.history(site(fx), 50);
-    expect(history.flatMap((h) => h.backups).length).toBeGreaterThan(0);
+    const t = await createTestService({ sites: (fx) => [siteInput(fx, 'acme', [PROD, STG])], running: ['site_acme'], sync: () => demo });
+    cleanup.push(() => rm(t.fx.base, { recursive: true, force: true }));
+    expect(await demo.history(site(t.fx), 50)).toEqual([]);
+    expect(await t.service.sync.history('site_acme')).toEqual([]);
+
+    const plan = await t.service.sync.plan({ siteId: 'site_acme', envId: 'env_stg', direction: 'push', files: { paths: ['wp-content'] }, db: { mode: 'full' } });
+    const job = await t.service.sync.execute(plan.id);
+    expect((await t.service.hub.manager.get(job.id)!.done).status).toBe('succeeded');
+    const [entry, ...older] = await demo.history(site(t.fx), 50);
+    expect(older).toEqual([]);
+    expect(entry!.backups.length).toBeGreaterThan(0);
+    expect(entry!.backups.filter((b) => b.path !== undefined && path.isAbsolute(b.path))).toEqual([]);
+    const rows = await t.service.sync.history('site_acme');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.backups!.some((b) => b.state === 'missing' || b.state === 'present')).toBe(false);
     await expect(readdir(real)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 

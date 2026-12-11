@@ -5,10 +5,11 @@ import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { isUpdatesReport, SITE_UPDATES_JOB_KIND } from '../../../shared/site-updates';
 import { sameValue } from '../../../shared/same-value';
+import { backupsKept, jobBackups, SHOW_BACKUPS_LABEL } from '../../../shared/sync-backups';
 import { isNothingToDo, isSyncResult, nothingToSyncText, syncDirectionOf } from '../../../shared/sync-view';
 import { whatsNewVersions } from '../../../shared/release-notes';
 import { TEMPLATE_JOB_KIND } from '../../../shared/templates';
-import type { AppInfo, MenuCommand, ShellTarget, Site, SiteLinkTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
+import type { AppInfo, JobSnapshot, MenuCommand, ShellTarget, Site, SiteLinkTarget, SyncDirection, ThemeOpenTarget } from '../../../shared/types';
 import { describeSuggestedInstalls } from '../../../shared/wpe-suggest';
 import type { WpeEnvironmentSuggestion, WpeSuggestionChoice } from '../../../shared/wpe-suggest';
 import { api, ApiError, errorMessage, onEvent } from './api';
@@ -262,7 +263,8 @@ function connectsToServer(kind: string): boolean {
   return kind.startsWith('sync.') || kind.startsWith('sftp.') || kind.startsWith('ftp.');
 }
 
-function onJobFinished(jobId: string): void {
+/** A pushed job update: once the job has ended, its toast and what it changed (exported for test/sync-backups-toast.test.tsx). */
+export function onJobFinished(jobId: string): void {
   const job = getState().jobs[jobId];
   if (!job || job.status === 'queued' || job.status === 'running') return;
   const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
@@ -322,7 +324,17 @@ function onJobFinished(jobId: string): void {
     toast({ kind: 'info', title: job.title, message: `${nothingToSyncText(syncDirectionOf(job.kind), envName)}.` });
   } else if (job.status === 'failed') {
     // Docker down (T79): what to do rather than DDEV's words.
-    toast({ kind: 'error', title: `${job.title} failed`, message: runtimeProblemHint(job.error?.code) ?? job.error?.message ?? 'See Activity for details.' }, 8000);
+    const failure: ToastInput = { kind: 'error', title: `${job.title} failed`, message: runtimeProblemHint(job.error?.code) ?? job.error?.message ?? 'See Activity for details.' };
+    // T168: a failed pull or push keeps the backups it made (its history row's).
+    if (syncDirectionOf(job.kind)) void keptBackups(job, siteId).then((kept) => toast(withKeptBackups(failure, kept, job.id), 8000));
+    else toast(failure, 8000);
+  } else if (job.status === 'cancelled') {
+    // T168: a pull or push cancelled while Activity is closed says what it backed up before it stopped (nothing: no toast).
+    if (syncDirectionOf(job.kind) && !s.activity.open) {
+      void keptBackups(job, siteId).then((kept) => {
+        if (kept) toast(withKeptBackups({ kind: 'info', title: `${job.title} cancelled` }, kept, job.id), 8000);
+      });
+    }
   } else if (job.status === 'succeeded' && job.kind.startsWith('sync.')) {
     const summary = jobSummary(getState(), job);
     // A push to an environment whose code GitHub deploys left that code out: offer its deploy.
@@ -330,8 +342,36 @@ function onJobFinished(jobId: string): void {
     const cd = env?.codeDeploy;
     const deployOffer =
       siteId && env && cd ? { action: { label: `Deploy ${deployNoun(cd.paths)} Too`, run: () => openDeploy(siteId, env.id) } } : {};
-    toast({ kind: 'success', title: job.title, ...(summary ? { message: summary } : {}), ...deployOffer }, cd ? 15_000 : undefined);
+    // T168: its result lists its backups (the store's history has no row for it yet).
+    const kept = jobBackups(job, siteId ? s.history[siteId] : undefined)?.items.length ?? 0;
+    toast(withKeptBackups({ kind: 'success', title: job.title, ...(summary ? { message: summary } : {}), ...deployOffer }, kept, job.id), cd ? 15_000 : kept ? 8000 : undefined);
   }
+}
+
+type ToastInput = Parameters<typeof toast>[0];
+
+/**
+ * T168: how many backups a finished pull or push kept: its result's, else its history row's (a failed or cancelled one
+ * has no result), read again when the store has no row for it yet (main announces the row once the job has ended).
+ */
+async function keptBackups(job: JobSnapshot, siteId: string | undefined): Promise<number> {
+  const count = () => jobBackups(job, siteId ? getState().history[siteId] : undefined)?.items.length ?? 0;
+  if (!siteId || count() > 0) return count();
+  await loadHistory(siteId);
+  return count();
+}
+
+/**
+ * T168: a finished pull or push's toast says how many backups it kept ("2 backups kept") and offers Show Backups
+ * (Activity on the job, which lists them), unless another offer (Deploy Theme Too) has its one button.
+ */
+function withKeptBackups(t: ToastInput, kept: number, jobId: string): ToastInput {
+  if (kept === 0) return t;
+  return {
+    ...t,
+    message: t.message ? `${t.message} · ${backupsKept(kept)}` : backupsKept(kept),
+    ...(t.action ? {} : { action: { label: SHOW_BACKUPS_LABEL, run: () => openActivity(jobId) } }),
+  };
 }
 
 // ---------------------------------------------------------------------------

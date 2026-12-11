@@ -2022,8 +2022,11 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       history: async (siteId) => {
         const site = await requireSite(siteId);
         const fromLocal = await local.history(site).catch(() => []);
+        // T168: an entry whose backups cannot be listed keeps its row (without them), never failing the whole history.
         const fromNavette = await Promise.all(
-          (await navetteHistory(site)).map(async (h) => historyItem(h, historyEntryKind(h) === 'sync' ? await backupItems(opts.dataDir, h.backups) : undefined)),
+          (await navetteHistory(site)).map(async (h) =>
+            historyItem(h, historyEntryKind(h) === 'sync' ? await backupItems(opts.dataDir, h.backups).catch(() => undefined) : undefined),
+          ),
         );
         return [...fromNavette, ...fromLocal].sort((a, b) => b.at.localeCompare(a.at)).slice(0, HISTORY_LIMIT);
       },

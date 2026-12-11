@@ -20,11 +20,14 @@ export const BACKUP_OUTSIDE_BACKUPS = 'BACKUP_OUTSIDE_BACKUPS';
 /** Upper bound of a backup index over IPC (core makes at most a handful per sync). */
 export const BACKUP_INDEX_MAX = 63;
 
+/** Longest backup description that crosses the bridge (a longer one is cut, T168). */
+const DESCRIPTION_MAX = 2000;
+
 /** What crosses the bridge for one backup (strict: core's fields and main's state, nothing else). */
 export const SyncBackupItemSchema = z
   .object({
     kind: z.string().min(1).max(64),
-    description: z.string().max(2000),
+    description: z.string().max(DESCRIPTION_MAX),
     path: z.string().min(1).max(4096).optional(),
     name: z.string().min(1).max(512).optional(),
     state: z.enum(['present', 'missing', 'elsewhere']).optional(),
@@ -63,6 +66,16 @@ export async function locateBackup(dataDir: string, recorded: string): Promise<B
   return rootReal !== undefined && strictlyInside(real, rootReal) ? { state: 'present', real } : { state: 'elsewhere' };
 }
 
+/**
+ * T168: a backup outside the bounds above (a hand-edited history, a kind or description from a later core) keeps its
+ * place, since Reveal names backups by their index in core's array, as text only: its kind when valid (else `unknown`),
+ * its description cut to the bound, no path or name. One odd backup never fails its site's whole history.
+ */
+function neutralised(b: SyncHistoryEntry['backups'][number]): SyncBackupItem {
+  const kind = SyncBackupItemSchema.shape.kind.safeParse(b.kind).success ? b.kind : 'unknown';
+  return { kind, description: String(b.description).slice(0, DESCRIPTION_MAX) };
+}
+
 /** An entry's backups for its history row, in core's order, each file or folder checked (absent when there are none). */
 export async function backupItems(dataDir: string, backups: SyncHistoryEntry['backups']): Promise<SyncBackupItem[] | undefined> {
   if (backups.length === 0) return undefined;
@@ -74,7 +87,8 @@ export async function backupItems(dataDir: string, backups: SyncHistoryEntry['ba
         ...(b.path !== undefined ? { path: b.path, state: (await locateBackup(dataDir, b.path)).state } : {}),
         ...(b.name !== undefined ? { name: b.name } : {}),
       };
-      return SyncBackupItemSchema.parse(item);
+      const parsed = SyncBackupItemSchema.safeParse(item);
+      return parsed.success ? parsed.data : neutralised(b);
     }),
   );
 }

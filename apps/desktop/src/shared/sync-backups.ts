@@ -69,6 +69,14 @@ export function backupsCount(n: number): string {
   return `${n.toLocaleString('en-US')} ${n === 1 ? 'backup' : 'backups'}`;
 }
 
+/** T168: the button of a finished pull or push's toast that opens Activity on it (its backups listed). */
+export const SHOW_BACKUPS_LABEL = 'Show Backups';
+
+/** T168: what a finished pull or push's toast says of its backups: "1 backup kept", "3 backups kept". */
+export function backupsKept(n: number): string {
+  return `${backupsCount(n)} kept`;
+}
+
 /**
  * The backups a finished pull or push made, for Activity: its history row's (found by job id, with each file's state;
  * a failed sync keeps those it made), else its result's (just made: not checked yet, Reveal offered and checked by

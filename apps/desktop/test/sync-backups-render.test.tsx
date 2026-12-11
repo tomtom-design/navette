@@ -73,4 +73,32 @@ describe('T141: backups of a sync, rendered', () => {
     expect(html).not.toContain('data-backup-index');
     expect(html).not.toContain('Reveal in Finder');
   });
+
+  it('T168: every sync row has one structure, lines under it or not, so Show Backups keeps keyboard focus as its list opens and closes', () => {
+    const site = { id: 'site_acme', slug: 'acme', name: 'Acme', environments: [{ id: 'env_prod', name: 'production', host: { type: 'wpengine', install: 'acmeprod' } }] } as unknown as Site;
+    const base: SyncHistoryItem = {
+      id: 'sync_ftp',
+      siteId: 'site_acme',
+      envId: 'env_prod',
+      envName: 'production',
+      direction: 'push',
+      at: '2026-12-07T12:00:00.000Z',
+      status: 'succeeded',
+      source: 'navette',
+      scope: { files: true, db: false },
+      backups: ITEMS.slice(1, 2),
+    };
+    // A row with a line under its head (plain FTP), then an ordinary one: its head alone until Show Backups is pressed.
+    const withLine: SyncHistoryItem = { ...base, securityWarnings: [{ code: 'PLAIN_FTP', message: 'Plain FTP: not encrypted' }] };
+    const ordinary: SyncHistoryItem = { ...base, id: 'sync_plain', at: '2026-12-01T12:00:00.000Z' };
+    setState({ history: { site_acme: [withLine, ordinary] } });
+    const html = renderToStaticMarkup(<RecentSyncs site={site} />);
+    expect(html).toContain('data-recent-plain-ftp');
+    // What comes right before each row's head: the same row element (opening tag) for both, never the previous row's end.
+    const heads = [...html.matchAll(/<div[^>]*data-recent-row="sync"/g)].map((m) => html.slice(0, m.index));
+    expect(heads).toHaveLength(2);
+    const parents = heads.map((before) => /<div[^>]*>$/.exec(before)?.[0]);
+    expect(parents[0]).toBeDefined();
+    expect(parents[1]).toBe(parents[0]);
+  });
 });

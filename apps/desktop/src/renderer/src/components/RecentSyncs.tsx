@@ -80,9 +80,8 @@ function SyncRow({ item: h, siteId }: { item: SyncHistoryItem; siteId: string })
   const plain = hasPlainFtpWarning(h);
   const backups = h.backups ?? [];
   const showBackups = backupsOpen && backups.length > 0;
-  const lines = !!h.skipped?.length || plain || showBackups;
   const head = (
-    <div className={cx('flex h-[36px] items-center gap-2.5 px-3', !lines && 'border-b border-sep last:border-b-0')} data-recent-row="sync">
+    <div className="flex h-[36px] items-center gap-2.5 px-3" data-recent-row="sync">
       <span className={cx('flex size-6 shrink-0 items-center justify-center rounded-[6px]', h.direction === 'pull' ? 'bg-accent-soft text-accent' : 'bg-orange-soft text-orange')}>
         {h.direction === 'pull' ? <ArrowDownToLine className="size-3.5" strokeWidth={2.2} /> : <ArrowUpFromLine className="size-3.5" strokeWidth={2.2} />}
       </span>
@@ -111,9 +110,9 @@ function SyncRow({ item: h, siteId }: { item: SyncHistoryItem; siteId: string })
       <When at={h.at} />
     </div>
   );
-  if (!lines) return head;
   // Changes the sync skipped because they were not what the preview showed (T81): one expandable line per reason; then
-  // the backups, once shown (T141).
+  // the backups, once shown (T141). T168: always this one wrapper, lines or not, so opening or closing the backups only
+  // adds or removes a sibling of the head: Show Backups keeps keyboard focus (and hover, and VoiceOver's place).
   return (
     <div className="border-b border-sep last:border-b-0">
       {head}

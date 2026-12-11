@@ -182,9 +182,9 @@ export interface DemoSyncOptions {
   env?: NodeJS.ProcessEnv;
   /**
    * T141: Navette's data dir. Given, each site's history starts with two past syncs whose backups cover every kind
-   * (one deleted since), and a run's file backups get core's paths in `<dataDir>/backups/<site>`; their stand-in files
-   * (a line of text, never a copy of anything) are written only when it is not the user's real data dir. Omitted
-   * (tests): no past syncs, and a run's backups keep the demo's short paths.
+   * (one deleted since), and a run's file backups get core's paths in `<dataDir>/backups/<site>`, with stand-in files
+   * (a line of text, never a copy of anything). Omitted (tests), or the user's real data dir (T168: never written,
+   * and no invented syncs among the user's own): no past syncs, and a run's backups keep the demo's short paths.
    */
   dataDir?: string;
 }
@@ -198,8 +198,9 @@ export interface DemoSyncOptions {
  * successful run stores its (fictional) remote home as the URL of an environment without one, in the
  * registry the service hands in, so the card can show "Read from the server". Never in the user's
  * real data dir (a demo launch on it must not put a fictional URL on a real environment).
- * T141: with a data dir, each site's history starts with past syncs (demoPastSyncs) and a run's file backups are
- * stand-in files in `<dataDir>/backups/<site>` (never in the real data dir), so Reveal in Finder has something to show.
+ * T141: with a scratch data dir, each site's history starts with past syncs (demoPastSyncs) and a run's file backups
+ * are stand-in files in `<dataDir>/backups/<site>`, so Reveal in Finder has something to show. T168: on the real data
+ * dir, neither (as without a data dir).
  */
 export class DemoSync implements SyncBackend {
   private readonly speed: number;
@@ -218,7 +219,7 @@ export class DemoSync implements SyncBackend {
   private readonly cleanedBridges = new Set<string>();
   /** T123: each site's `.navette-ignore` lines, in memory (never a file), until reset. */
   private readonly ignored = new Map<string, string[]>();
-  /** T141: Navette's data dir (backups' paths), and whether stand-in backup files may be written there. */
+  /** T141: Navette's data dir (backups' paths; undefined on the real one, T168), and whether stand-ins may be written there. */
   private readonly dataDir: string | undefined;
   private readonly writesBackups: boolean;
   /** T141: each site's past syncs, seeded once on first use. */
@@ -233,9 +234,10 @@ export class DemoSync implements SyncBackend {
     this.ftpPreflight = opts.ftpPreflight;
     this.realDataDir = defaultDataDir({}, opts.home);
     this.env = opts.env ?? process.env;
-    this.dataDir = opts.dataDir;
-    // Same check as storeEnvUrl's: nothing is ever written into the user's real data dir.
+    // Same check as storeEnvUrl's: nothing is ever written into the user's real data dir. T168: on it, the demo keeps no
+    // data dir at all, as before T141 (no invented past syncs among the user's own, short demo paths, nothing Missing).
     this.writesBackups = opts.dataDir !== undefined && !isPathInside(opts.dataDir, this.realDataDir);
+    this.dataDir = this.writesBackups ? opts.dataDir : undefined;
   }
 
   async tables(input: { site: Site; env: Environment; direction: SyncDirection; sshIdentity?: SshIdentitySettings }): Promise<DbTableInfo[]> {
