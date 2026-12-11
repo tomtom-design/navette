@@ -257,6 +257,8 @@ navette updates atelier-nord                    # core/plugin/theme updates, loc
 navette templates add starter.json              # a site template: theme boilerplate repo, replacements, commands
 navette new "Atelier Sud" --admin-user admin --admin-email admin@example.com --template starter
 
+navette env test atelier-nord staging                            # connection test (SSH, WP Engine, SFTP, FTP): read-only, exit 1 on a problem
+navette env test atelier-nord production --json                  # host key, root, WordPress, WP-CLI (SSH / WP Engine) as JSON
 navette pull atelier-nord staging --db --dry-run                 # plan only
 navette pull atelier-nord staging --files wp-content/uploads     # only these paths
 navette push atelier-nord staging --files --db
@@ -330,6 +332,8 @@ Commands:
   backups                        Local backups of pushes and pulls (Navette's
                                  backups folder) and Navette's database
                                  snapshots
+  env                            A site's environments (remote hosts): env test
+                                 <slug> <env> tests the connection (read-only)
   ssh                            Navette's SSH identity (WP Engine hosts use
                                  Navette's own key)
   wpe                            WP Engine API (credentials from

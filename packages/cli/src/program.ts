@@ -1,6 +1,7 @@
 import { Command } from 'commander';
 import { registerBackupsCommands } from './commands/backups.js';
 import { registerDeployCommands } from './commands/deploy.js';
+import { registerEnvCommands } from './commands/env.js';
 import { registerFtpCommands } from './commands/ftp.js';
 import { registerIgnoreCommand } from './commands/ignore.js';
 import { registerImportCommands } from './commands/import-local.js';
@@ -37,6 +38,7 @@ export function buildProgram(io: CliIO = processIO): Command {
   registerSyncCommands(program, io);
   registerBackupsCommands(program, io);
   registerIgnoreCommand(program, io);
+  registerEnvCommands(program, io);
   registerSshCommands(program, io);
   registerFtpCommands(program, io);
   registerWpeCommands(program, io);

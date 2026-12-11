@@ -12,4 +12,4 @@ export type { HomeMigrationResult, TransportDataFileName } from './data-dir.js';
 export { pendingBridgeLeftovers } from './bridge-leftovers.js';
 export { isStepTimeout, StepTimer, SYNC_STEP_TIMEOUTS_MS, syncStepTimeoutError } from './step-timeout.js';
 export type { SyncStepName, SyncStepTimeoutDetails } from './step-timeout.js';
-export type { ConnectionTestSecret } from './connection-test.js';
+export type { ConnectionTestSecret, RootInspection } from './connection-test.js';

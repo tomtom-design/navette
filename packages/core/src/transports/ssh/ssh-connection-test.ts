@@ -1,0 +1,413 @@
+/*
+ * Read-only SSH connection test of `ssh` and `wpengine` environments (T135, contract #ssh-test-job), in the
+ * shape of the SFTP and FTP tests (sftp/sftp-connection-test.ts, ftp/ftp-connection-test.ts).
+ *
+ * It runs ONE ssh with exactly the options push/pull use (buildSshArgs: Navette's identity and its ssh
+ * config in `navette` mode, the host's identity file and options otherwise, StrictHostKeyChecking
+ * accept-new into the same known_hosts), plus `-v` so that ssh says what it did with the host key, and
+ * without a control master (a fresh connection: a master left by a sync would skip the host key check and
+ * the login). The remote command only looks: shell builtins (`echo`, `test`, `cd`) check the root and the
+ * WordPress markers, then `wp eval-file - --skip-wordpress` reads a one-line PHP payload from stdin that
+ * prints WP-CLI's version (the way push/pull run PHP: `eval-file -`, see remoteCommand). Nothing is
+ * written on the remote. Locally, accept-new may add the host key to the known_hosts file (as push/pull
+ * would), and `navette` mode writes Navette's ssh config (as push/pull do).
+ *
+ * ssh's debug output is parsed (host key fingerprint, known / added, failures), never logged as is. The
+ * test handles no secret value: the key stays in the agent or the key file, nothing is typed or resolved.
+ */
+import { realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { NavetteError } from '../../errors.js';
+import { CancelledError } from '../../jobs/index.js';
+import type { Job, JobContext, JobManager } from '../../jobs/index.js';
+import type { SshHost, WpEngineHost } from '../../types/index.js';
+import { exec, ExecError } from '../../util/exec.js';
+import type { ExecResult } from '../../util/exec.js';
+import { isPathInside, tildify } from '../../util/paths.js';
+import { inspectWordPressRoot } from '../shared/connection-test.js';
+import type { RootInspection, RootMarker, RootStat } from '../shared/connection-test.js';
+import { remoteJoin } from '../shared/remote-checks.js';
+import { errMessage } from '../shared/tree.js';
+import { buildSshArgs, remoteCommand, resolveSshEndpoint, sshDestination, sshIdentityMode, WPE_GATEWAY_DOMAIN } from './connection.js';
+import type { SshEndpoint } from './connection.js';
+import { NAVETTE_SSH_KEY_ITEM, prepareNavetteSshIdentity } from './identity.js';
+import type { SshIdentitySettings } from './identity.js';
+
+/** Job kind of enqueueSshConnectionTest. */
+export const SSH_TEST_JOB_KIND = 'ssh.test';
+
+/** Default budget of the whole test (connection, login and the remote checks), in ms. */
+export const SSH_CONNECTION_TEST_TIMEOUT_MS = 20_000;
+
+/** An `ssh` or `wpengine` host, as saved or as edited in a form. */
+export type SshTestHost = SshHost | WpEngineHost;
+
+export interface SshConnectionTestOptions {
+  signal?: AbortSignal;
+  /** Budget of the whole test, in ms (default SSH_CONNECTION_TEST_TIMEOUT_MS). */
+  timeoutMs?: number;
+  /** Navette's identity settings (`navette` mode), as given to SshTransport (SshTransportOptions.identity). */
+  identity?: SshIdentitySettings;
+  /** ssh binary (default /usr/bin/ssh, as SshTransport). */
+  sshPath?: string;
+  /** ssh-keygen binary, for the saved fingerprint of a changed host key (default /usr/bin/ssh-keygen). */
+  sshKeygenPath?: string;
+  /** Home of `~/.navette` (tests), as SshTransportOptions.home. */
+  home?: string;
+}
+
+export interface SshConnectionTest {
+  /** `added`: the key was not in the known_hosts file and the test saved it (accept-new); `known`: it matched. */
+  hostKey: { status: 'known' | 'added'; fingerprint?: string };
+  /** As for SFTP/FTP: a missing root or a folder that is not WordPress is a result, not an error. */
+  root: RootInspection;
+  /** `problem`: a plain sentence when WP-CLI is missing, too old or failing. */
+  wpCli: { ok: boolean; version?: string; problem?: string };
+}
+
+/** `details` of SSH_HOSTKEY_CHANGED: SHA256 fingerprints, both best-effort. */
+export interface SshHostKeyChangedDetails {
+  /** The key the server sent, as ssh reports it. */
+  got?: string;
+  /** The key saved in the known_hosts file (left out when that file is in ~/.ssh: Navette never reads it). */
+  expected?: string;
+}
+
+const MARK = 'NAVETTE_TEST:';
+const MARK_WPCLI = 'NAVETTE_WPCLI:';
+
+/** PHP read by `wp eval-file - --skip-wordpress`: prints WP-CLI's version (WordPress is not loaded). */
+export const SSH_CONNECTION_TEST_PHP = `<?php echo "\\n${MARK_WPCLI}" . WP_CLI_VERSION . "\\n";\n`;
+
+interface MarkerCheck {
+  name: RootMarker;
+  path: string;
+  dir: boolean;
+}
+
+/** The WordPress markers of `root`, as inspectWordPressRoot looks for them (no parent above `/`). */
+function rootMarkers(root: string): MarkerCheck[] {
+  return [
+    { name: 'wp-config.php', path: remoteJoin(root, 'wp-config.php'), dir: false },
+    ...(root === '/' ? [] : [{ name: '../wp-config.php' as const, path: remoteJoin(path.posix.dirname(root), 'wp-config.php'), dir: false }]),
+    { name: 'wp-includes', path: remoteJoin(root, 'wp-includes'), dir: true },
+    { name: 'wp-content', path: remoteJoin(root, 'wp-content'), dir: true },
+  ];
+}
+
+/**
+ * The remote command of the test: plain words only (see remoteCommand), shell builtins that only look, then
+ * WP-CLI reading SSH_CONNECTION_TEST_PHP from stdin without loading WordPress. Each check that holds prints
+ * a `NAVETTE_TEST:<name>` line; WP-CLI prints `NAVETTE_WPCLI:<version>`. WP-CLI runs in the root (from
+ * $HOME when the root is missing), as push/pull run it.
+ */
+export function sshConnectionTestCommand(ep: SshEndpoint): string {
+  const words: string[] = ['echo', `${MARK}shell`];
+  const check = (flag: '-e' | '-d' | '-f', p: string, name: string): void => {
+    words.push(';', 'test', flag, p, '&&', 'echo', `${MARK}${name}`);
+  };
+  check('-e', ep.root, 'exists');
+  check('-d', ep.root, 'dir');
+  for (const m of rootMarkers(ep.root)) check(m.dir ? '-d' : '-f', m.path, m.name);
+  words.push(';', 'cd', ep.root, ';', ep.wpCliPath, 'eval-file', '-', '--skip-wordpress');
+  return remoteCommand(words);
+}
+
+/** user, host and port of a host as the test connects to it (also without a WP Engine install name). */
+export function sshConnectionTestTarget(host: SshTestHost): { user: string; host: string; port: number } {
+  if (host.type === 'ssh') return { user: host.user, host: host.host, port: host.port ?? 22 };
+  const install = host.install ?? '';
+  return {
+    user: host.gateway?.user ?? (install || '(no install)'),
+    host: host.gateway?.host ?? (install ? `${install}.${WPE_GATEWAY_DOMAIN}` : WPE_GATEWAY_DOMAIN),
+    port: host.gateway?.port ?? 22,
+  };
+}
+
+/** The endpoint push/pull would use for this host (an unsaved form value works too). */
+function testEndpoint(host: SshTestHost): SshEndpoint {
+  if (host.type === 'wpengine' && !host.install) {
+    throw new NavetteError('SYNC_NEEDS_INSTALL', 'This WP Engine environment has no install name yet: set it before testing the connection');
+  }
+  return resolveSshEndpoint({ id: 'connection-test', name: 'connection test', host });
+}
+
+/** Lines of ssh's stderr without its debug lines (ssh's own messages and the remote command's stderr). */
+function plainLines(stderr: string): string[] {
+  return stderr
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l !== '' && !/^debug\d: /.test(l));
+}
+
+/** ssh's informational lines (LogLevel >= VERBOSE), not errors. */
+const SSH_INFO_RE = /^(?:Authenticated to |Transferred: |Bytes per second: |Warning: Permanently added |Failed to add the host to the list of known hosts )/;
+
+interface HostKeyReport {
+  fingerprint?: string;
+  added: boolean;
+  changed: boolean;
+  /** The known_hosts file a new key could not be saved to. */
+  saveFailed?: string;
+  strictUnknown: boolean;
+}
+
+function hostKeyReport(stderr: string): HostKeyReport {
+  const fingerprint =
+    /^debug1: Server host key: \S+ (\S+)\s*$/m.exec(stderr)?.[1] ?? /key sent by the remote host is\s*\r?\n\s*(\S+?)\.?\s*$/m.exec(stderr)?.[1];
+  const saveFailed = /^Failed to add the host to the list of known hosts \((.*)\)\.?\s*$/m.exec(stderr)?.[1];
+  return {
+    ...(fingerprint ? { fingerprint } : {}),
+    // Not "Permanently added the ... host key for IP address": that is the host's IP, the host itself was known.
+    added: /^Warning: Permanently added '/m.test(stderr),
+    changed: /REMOTE HOST IDENTIFICATION HAS CHANGED|REVOKED HOST KEY|^Host key for \S+ has changed/m.test(stderr),
+    ...(saveFailed !== undefined ? { saveFailed } : {}),
+    strictUnknown: /host key is known for .* you have requested strict checking|^Host key verification failed/m.test(stderr),
+  };
+}
+
+/** Whether `file` is outside `~/.ssh` (also through a symlink): the only files whose keys the test may read. */
+async function readableKnownHosts(file: string, homes: readonly string[]): Promise<boolean> {
+  let real: string;
+  try {
+    real = await realpath(file);
+  } catch {
+    return false;
+  }
+  for (const home of homes) {
+    const sshDir = path.join(home, '.ssh');
+    let realSshDir = sshDir;
+    try {
+      realSshDir = await realpath(sshDir);
+    } catch {
+      // no ~/.ssh
+    }
+    if (isPathInside(file, sshDir) || isPathInside(real, sshDir) || isPathInside(real, realSshDir)) return false;
+  }
+  return true;
+}
+
+/**
+ * The fingerprint saved for the host in the known_hosts file ssh named ("Offending <type> key in
+ * <file>:<line>"), through `ssh-keygen -l -F` (best-effort: undefined on any doubt, and never for a file
+ * in ~/.ssh, which Navette passes to ssh as a path and never reads).
+ */
+async function savedFingerprint(stderr: string, opts: SshConnectionTestOptions, signal: AbortSignal): Promise<string | undefined> {
+  const offending = /^Offending (\S+) key in (.+):(\d+)\s*$/m.exec(stderr);
+  const hostName = /^Host key for (\S+) has changed/m.exec(stderr)?.[1];
+  if (!offending || !hostName) return undefined;
+  const [, type, file, line] = offending as unknown as [string, string, string, string];
+  const homes = [...new Set([homedir(), ...(opts.home !== undefined ? [opts.home] : [])])];
+  if (!(await readableKnownHosts(file, homes))) return undefined;
+  let stdout: string;
+  try {
+    ({ stdout } = await exec(opts.sshKeygenPath ?? '/usr/bin/ssh-keygen', ['-l', '-F', hostName, '-f', file], { timeoutMs: 5_000, logCommand: false, signal }));
+  } catch {
+    return undefined;
+  }
+  // `# Host <name> found: line <n> <type>` then `<name> <TYPE> SHA256:…`.
+  const entries: Array<{ line: string | undefined; type: string; fingerprint: string }> = [];
+  let foundLine: string | undefined;
+  for (const l of stdout.split(/\r?\n/)) {
+    const found = /^# Host .* found: line (\d+)/.exec(l);
+    if (found) {
+      foundLine = found[1];
+      continue;
+    }
+    const m = /^\S+\s+(\S+)\s+(SHA256:\S+)/.exec(l);
+    if (m) entries.push({ line: foundLine, type: m[1]!, fingerprint: m[2]! });
+  }
+  return (entries.find((e) => e.line === line) ?? entries.find((e) => e.type.toUpperCase() === type.toUpperCase()))?.fingerprint;
+}
+
+interface TestTarget {
+  ep: SshEndpoint;
+  /** `user@host:port`. */
+  endpoint: string;
+  navette: boolean;
+}
+
+/** The plain reason of a connection that did not reach the remote command (ssh's own words, no debug lines). */
+function connectionFailure(stderr: string, t: TestTarget, hk: HostKeyReport): NavetteError {
+  const lines = plainLines(stderr).filter((l) => !SSH_INFO_RE.test(l) && !l.startsWith('@'));
+  const text = lines.join('\n');
+  const said = lines
+    .slice(-3)
+    .map((l) => l.replace(/^ssh: /, ''))
+    .join(' ');
+  const got = hk.fingerprint ? { got: hk.fingerprint } : {};
+  if (hk.strictUnknown) {
+    return new NavetteError(
+      'SSH_HOSTKEY_UNKNOWN',
+      `The host key of ${t.endpoint}${hk.fingerprint ? ` (${hk.fingerprint})` : ''} is not known, and this host's ssh options refuse new keys (StrictHostKeyChecking): it was not saved`,
+      { details: got },
+    );
+  }
+  if (/Permission denied \(|Too many authentication failures|Authentication failed|agent refused operation/i.test(text)) {
+    const id = t.ep.ssh.identityFile;
+    const hint = t.navette
+      ? ` (Navette uses its own key, 1Password item "${NAVETTE_SSH_KEY_ITEM}": check that its public key is added to this host and that 1Password approved the request)`
+      : id
+        ? ` (${id}): add its public key to this host`
+        : ' offered by your ssh config and agent: add your public key to this host';
+    return new NavetteError('SSH_AUTH_FAILED', `${t.endpoint} refused the SSH key${hint}`);
+  }
+  if (/timed out/i.test(text)) {
+    return new NavetteError('SSH_TIMEOUT', `Cannot connect to ${t.endpoint}: ${said}`);
+  }
+  return new NavetteError('SSH_CONNECT_FAILED', `Cannot connect to ${t.endpoint}: ${said || 'ssh failed without saying why'}`);
+}
+
+/** Why WP-CLI did not print its version (the remote command's stderr, without ssh's lines and `cd`'s). */
+function wpCliProblem(stderr: string, t: TestTarget): string {
+  const lines = plainLines(stderr).filter((l) => !SSH_INFO_RE.test(l) && !/\bcd: /.test(l));
+  const wp = `WP-CLI (${t.ep.wpCliPath})`;
+  if (lines.some((l) => /'-' does not exist/.test(l))) {
+    return `${wp} on ${t.endpoint} is too old to read PHP from stdin (wp eval-file -), which push and pull need: update WP-CLI`;
+  }
+  if (lines.some((l) => l.includes(t.ep.wpCliPath) && /not found|No such file or directory/i.test(l))) {
+    return t.ep.hostType === 'ssh'
+      ? `${wp} was not found on ${t.endpoint}: install WP-CLI there, or set the WP-CLI path of this environment`
+      : `${wp} was not found on ${t.endpoint}`;
+  }
+  if (lines.some((l) => l.includes(t.ep.wpCliPath) && /Permission denied/i.test(l))) return `${wp} cannot be run on ${t.endpoint} (permission denied)`;
+  const last = lines.at(-1);
+  return last ? `${wp} did not run on ${t.endpoint}: ${last}` : `${wp} did not answer on ${t.endpoint}`;
+}
+
+/**
+ * Run `fn` within the test's budget: its signal aborts with SSH_TIMEOUT once `timeoutMs` has passed, or with
+ * a CancelledError when the caller's signal aborts.
+ */
+async function withSshBudget<T>(signal: AbortSignal | undefined, timeoutMs: number, t: TestTarget, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const cancelled = (): CancelledError => new CancelledError(`Connection test of ${t.endpoint} cancelled`);
+  if (signal?.aborted) throw cancelled();
+  const ac = new AbortController();
+  const onAbort = (): void => ac.abort(cancelled());
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => {
+    const approval = t.navette ? " (or 1Password is still waiting for you to approve the use of Navette's key)" : '';
+    ac.abort(new NavetteError('SSH_TIMEOUT', `Cannot connect to ${t.endpoint}: no answer within ${Math.round(timeoutMs / 100) / 10} s${approval}`));
+  }, timeoutMs);
+  try {
+    return await fn(ac.signal);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+/**
+ * Test an `ssh` or `wpengine` environment without changing anything on the remote: connect as push/pull
+ * do, check the host key, log in, look at the root (exists, WordPress markers) and run WP-CLI.
+ *
+ * Before connecting: SYNC_NEEDS_INSTALL (WP Engine without install name), SSH_UNSAFE_REMOTE_PATH /
+ * SSH_UNSAFE_REMOTE_ARG (as push/pull), and in `navette` mode SSH_IDENTITY_MISSING / SSH_AGENT_UNAVAILABLE
+ * (preflight, then Navette's ssh config is written).
+ *
+ * Errors: SSH_AUTH_FAILED (key refused), SSH_HOSTKEY_CHANGED (details SshHostKeyChangedDetails),
+ * SSH_HOSTKEY_UNKNOWN (a new key that could not be saved: known_hosts not writable, or the host's options
+ * refuse new keys; details `{ got? }`), SSH_CONNECT_FAILED (DNS, refused, unreachable...), SSH_TIMEOUT (no
+ * answer within the budget, or ssh's own connect timeout), CANCELLED. A missing root, a folder that is not
+ * WordPress and a missing or failing WP-CLI are results.
+ *
+ * `ctx` (a job: see enqueueSshConnectionTest): one info line per step (identity, connect, host key, login,
+ * root, WordPress, WP-CLI) and the error; its signal cancels the test too.
+ */
+export async function testSshConnection(host: SshTestHost, opts: SshConnectionTestOptions = {}, ctx?: JobContext): Promise<SshConnectionTest> {
+  const log = (message: string): void => ctx?.info(message);
+  const signal = ctx ? (opts.signal ? AbortSignal.any([opts.signal, ctx.signal]) : ctx.signal) : opts.signal;
+  try {
+    const ep = testEndpoint(host);
+    const t: TestTarget = { ep, endpoint: `${ep.user}@${ep.host}:${ep.port ?? 22}`, navette: sshIdentityMode(ep) === 'navette' };
+    const home = opts.home ?? homedir();
+    if (t.navette) {
+      const id = await prepareNavetteSshIdentity(opts.identity, opts.home !== undefined ? { home: opts.home } : {});
+      log(`SSH identity: Navette's key ${tildify(id.publicKeyPath, home)} (ssh -F ${tildify(id.configPath, home)})`);
+    } else {
+      log(`SSH identity: ${ep.ssh.identityFile ? `key file ${ep.ssh.identityFile}` : 'your ssh config and agent'}`);
+    }
+    const args = ['-v', ...buildSshArgs(ep, opts.home !== undefined ? { home: opts.home } : {}), '-T', sshDestination(ep), sshConnectionTestCommand(ep)];
+
+    const timeoutMs = opts.timeoutMs ?? SSH_CONNECTION_TEST_TIMEOUT_MS;
+    return await withSshBudget(signal, timeoutMs, t, async (budget) => {
+      log(`Connecting to ${t.endpoint}`);
+      let res: ExecResult;
+      try {
+        res = await exec(opts.sshPath ?? '/usr/bin/ssh', args, { input: SSH_CONNECTION_TEST_PHP, signal: budget, killProcessGroup: true, logCommand: false });
+      } catch (err) {
+        if (budget.aborted) throw budget.reason;
+        if (!(err instanceof ExecError) || err.code !== 'EXEC_NONZERO' || !err.result) throw err;
+        res = err.result; // WP-CLI missing (127), or ssh failing (255): read below
+      }
+      const hk = hostKeyReport(res.stderr);
+      if (hk.changed) {
+        const expected = await savedFingerprint(res.stderr, opts, budget);
+        const file = /^Offending \S+ key in (.+):\d+\s*$/m.exec(res.stderr)?.[1];
+        const details: SshHostKeyChangedDetails = { ...(hk.fingerprint ? { got: hk.fingerprint } : {}), ...(expected ? { expected } : {}) };
+        throw new NavetteError(
+          'SSH_HOSTKEY_CHANGED',
+          `The host key of ${t.endpoint} has changed since it was saved${file ? ` in ${file}` : ''}: the server may have moved, or someone may be ` +
+            `intercepting the connection. Check the new fingerprint${hk.fingerprint ? ` ${hk.fingerprint}` : ''} with the hosting provider before replacing the saved key`,
+          { details: { ...details } },
+        );
+      }
+      if (hk.saveFailed !== undefined) {
+        throw new NavetteError(
+          'SSH_HOSTKEY_UNKNOWN',
+          `The host key of ${t.endpoint}${hk.fingerprint ? ` (${hk.fingerprint})` : ''} is new and could not be saved to ${hk.saveFailed}: ` +
+            'check that this file can be written, then test again',
+          { details: hk.fingerprint ? { got: hk.fingerprint } : {} },
+        );
+      }
+      const out = new Set<string>();
+      let version: string | undefined;
+      for (const raw of res.stdout.split(/\r?\n/)) {
+        const l = raw.trim();
+        if (l.startsWith(MARK)) out.add(l.slice(MARK.length));
+        else if (l.startsWith(MARK_WPCLI)) version = l.slice(MARK_WPCLI.length).trim() || undefined;
+      }
+      if (!out.has('shell')) throw connectionFailure(res.stderr, t, hk);
+
+      const fp = hk.fingerprint ? ` ${hk.fingerprint}` : '';
+      log(`Host key${fp}: ${hk.added ? 'new, saved in the known hosts file (first use)' : 'matches the saved key'}`);
+      log(`Logged in as ${ep.user}`);
+
+      if (out.has('exists') && out.has('dir')) log(`Root ${ep.root} exists`);
+      const stat = (dir: boolean): RootStat => ({ isDirectory: () => dir, isFile: () => !dir });
+      const markers = new Map(rootMarkers(ep.root).map((m) => [m.path, m]));
+      const root = await inspectWordPressRoot(
+        ep.root,
+        (p) => {
+          if (p === ep.root) return Promise.resolve(out.has('exists') ? stat(out.has('dir')) : undefined);
+          const m = markers.get(p);
+          return Promise.resolve(m && out.has(m.name) ? stat(m.dir) : undefined);
+        },
+        { log },
+      );
+
+      const wpCli: SshConnectionTest['wpCli'] = version ? { ok: true, version } : { ok: false, problem: wpCliProblem(res.stderr, t) };
+      log(wpCli.ok ? `WP-CLI ${wpCli.version} runs and reads PHP from stdin, as push and pull need` : `WP-CLI: ${wpCli.problem}`);
+      return { hostKey: { status: hk.added ? 'added' : 'known', ...(hk.fingerprint ? { fingerprint: hk.fingerprint } : {}) }, root, wpCli };
+    });
+  } catch (err) {
+    const code = (err as { code?: unknown } | undefined)?.code;
+    ctx?.error(`Connection test failed: ${typeof code === 'string' ? `${code}: ` : ''}${errMessage(err)}`);
+    throw err;
+  }
+}
+
+/**
+ * Run testSshConnection as a job (kind `ssh.test`): its log is the test's steps, its result the
+ * SshConnectionTest. The key is per server (`ssh.test:<host>:<port>`), not per site: tests of one server
+ * run one at a time, and never wait for a site's jobs.
+ */
+export function enqueueSshConnectionTest(jobs: JobManager, host: SshTestHost, opts: SshConnectionTestOptions = {}): Job<SshConnectionTest> {
+  const t = sshConnectionTestTarget(host);
+  return jobs.enqueue(SSH_TEST_JOB_KIND, (ctx) => testSshConnection(host, opts, ctx), {
+    title: `Test SSH connection to ${t.user}@${t.host}:${t.port}`,
+    exclusiveKey: `${SSH_TEST_JOB_KIND}:${t.host}:${t.port}`,
+    meta: { hostType: host.type, host: t.host, port: t.port, user: t.user, ...(host.type === 'ssh' ? { root: host.root } : {}) },
+  });
+}
