@@ -52,6 +52,7 @@ import { writeAddedList } from './added-files.js';
 import { planCodeDeployFiles } from './code-deploy.js';
 import { buildFilterRules, normalizeSelectedPaths, readIgnoreFiles } from './ignore.js';
 import { buildSearchReplacePairs } from './search-replace.js';
+import { removeFailedSnapshot, snapshotNamesBefore } from './snapshot-cleanup.js';
 import { diffLocalTables, dropTablesSql, listLocalTables, tableList } from './tables.js';
 import { PLAN_MAX_ENTRIES, SYNC_PLAN_VERSION } from './types.js';
 import { createWpeBackupPoint, planWpeApi, purgeWpeCaches, wpeApiSteps } from './wpe.js';
@@ -406,15 +407,15 @@ export class SyncSession {
         if (direction === 'pull') {
           if (plan.db) {
             const name = `navette-${fileTimestamp(ts)}-pre-pull`;
+            const before = await snapshotNamesBefore(local, ctx);
             let snap: string;
             try {
               snap = await local.snapshot(name, ctx);
             } catch (err) {
-              // A failed or cancelled snapshot may have left a partial one: removed, best effort (T170);
-              // the snapshot's own error is the one reported.
-              await Promise.resolve()
-                .then(() => local.removeSnapshot(name))
-                .catch(() => undefined);
+              // A failed or cancelled snapshot may have left a partial one: removed, best effort (T170),
+              // unless that name was taken before (an earlier good snapshot, T172); the snapshot's own
+              // error is the one reported.
+              await removeFailedSnapshot(local, name, before);
               throw err;
             }
             backups.push({ kind: 'local-db-snapshot', name: snap, description: 'Local database before the pull' });

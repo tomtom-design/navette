@@ -242,8 +242,8 @@ function memberProblem(m: TarMember, links: ReadonlySet<string>): string | undef
 
 /**
  * What makes members unsafe to extract under this root as it is now: a member whose parent folder is a
- * symbolic link on disk (the write would land wherever it points), or a file member where a folder now
- * stands. Read-only (lstat).
+ * symbolic link on disk (the write would land wherever it points), a file member where a folder now
+ * stands, or a folder member where a file now stands (T172). Read-only (lstat).
  */
 export async function targetProblems(root: string, members: readonly TarMember[]): Promise<ArchiveProblem[]> {
   const problems: ArchiveProblem[] = [];
@@ -273,6 +273,11 @@ export async function targetProblems(root: string, members: readonly TarMember[]
     }
     if (!reason && m.type !== 'dir' && parts.join('/') !== '' && (await kindOf(parts.join('/'))) === 'dir') {
       reason = 'a folder stands there now';
+    }
+    // T172: tar would replace the file with the folder (that file is neither previewed nor backed up). A
+    // symbolic link there is left alone: bsdtar keeps it.
+    if (!reason && m.type === 'dir' && parts.join('/') !== '' && (await kindOf(parts.join('/'))) === 'file') {
+      reason = 'a file stands there now, the archive has a folder';
     }
     if (reason) problems.push({ name: m.name, reason });
   }

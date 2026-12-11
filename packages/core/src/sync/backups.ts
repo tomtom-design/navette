@@ -2,7 +2,7 @@
  * Backups inventory (contract backups-inventory, T131): what a site's backups folder and its local
  * database snapshots hold, matched with the sync history entries that wrote them.
  */
-import { lstat, readdir, readFile } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath } from 'node:fs/promises';
 import type { Dirent, Stats } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
@@ -316,6 +316,19 @@ export async function listSiteBackups(dataDir: string, site: Site, opts: ListSit
   const matched = new Set<string>();
   let outside = 0;
   let notRegular = 0;
+  // T172: the history may spell the data folder another way (a symlink, /tmp vs /private/tmp). Its folders
+  // are compared by realpath (else as resolved); the file itself is never resolved, and every check below
+  // (directly in the folder, its type, its name's kind) still decides `verified`.
+  const realFolders = new Map<string, string>();
+  const real = async (p: string): Promise<string> => {
+    let r = realFolders.get(p);
+    if (r === undefined) {
+      r = await realpath(p).catch(() => p);
+      realFolders.set(p, r);
+    }
+    return r;
+  };
+  const realRoot = await real(root);
   for (const entry of history) {
     for (const b of entry.backups) {
       if (!isItemKind(b.kind)) continue;
@@ -333,11 +346,16 @@ export async function listSiteBackups(dataDir: string, site: Site, opts: ListSit
         continue;
       }
       if (!b.path) continue;
-      const abs = path.resolve(b.path);
-      const id = path.relative(root, abs);
+      let abs = path.resolve(b.path);
+      let id = path.relative(root, abs);
       if (id === '' || !isPathInside(abs, root)) {
-        outside++;
-        continue;
+        // Another spelling of this backups folder: the file named there, as this listing spells it.
+        if (path.basename(abs) === '' || (await real(path.dirname(abs))) !== realRoot) {
+          outside++;
+          continue;
+        }
+        id = path.basename(abs);
+        abs = path.join(root, id);
       }
       if (matched.has(id)) continue;
       matched.add(id);

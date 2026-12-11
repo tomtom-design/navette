@@ -5,6 +5,7 @@
  * kind `backup.restore`, under the site's job key and cross-process lock): re-check the plan, back up the
  * current local state, restore the DB, extract the files, remove the files the pull added.
  */
+import { createHash } from 'node:crypto';
 import { lstat, rm, rmdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -22,6 +23,7 @@ import type { TarMember } from './archive.js';
 import { BackupItemSchema, listSiteBackups } from './backups.js';
 import type { BackupItem } from './backups.js';
 import { appendSyncHistory, backupBaseName, backupsDir, fileTimestamp, readSyncHistory, siteJobKey, withSiteLock } from './history.js';
+import { removeFailedSnapshot, snapshotNamesBefore } from './snapshot-cleanup.js';
 import { historyEntryKind } from './types.js';
 import type { SyncBackup, SyncHistoryEntry } from './types.js';
 
@@ -36,8 +38,19 @@ const SNAPSHOT_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 export const RestoreRequestSchema = z.object({
   siteId: z.string().min(1),
-  /** BackupItem ids (listSiteBackups): at most one `local-db-snapshot` and one `local-files`. `snapshot:<name>` may name any snapshot the runtime lists. */
-  items: z.array(z.string().min(1)).min(1),
+  /**
+   * BackupItem ids (listSiteBackups): at most one `local-db-snapshot` and one `local-files`. `snapshot:<name>`
+   * may name any snapshot the runtime lists. May be empty when `historyEntryId` is given (T172).
+   */
+  items: z.array(z.string().min(1)),
+  /**
+   * T172: the sync history entry this restore undoes, a pull or a restore of this site (the CLI sends it for a
+   * history entry id, with that entry's local backups as `items`). Its added files are removed (unless
+   * keepAdded), also when it has no files archive: a pull that only added files, a restore that only put
+   * files back. Without it, added files are removed only for the entry of the chosen files archive: a
+   * database snapshot alone never removes files.
+   */
+  historyEntryId: z.string().min(1).optional(),
   /** Leave the files the pull added in place. */
   keepAdded: z.boolean().optional(),
   /** Allow items the site's sync history does not name (T167: BACKUP_UNVERIFIED otherwise). */
@@ -61,6 +74,8 @@ const AddedListedSchema = z.object({
   /** Exact number of files in `remove`. */
   count: z.number().int().nonnegative(),
   truncated: z.boolean(),
+  /** T172: sha256 of the full `remove` and `changed` lists (beyond the cap): execute re-checks it (SYNC_PLAN_STALE). */
+  digest: z.string().optional(),
 });
 
 export const RestorePlanSchema = z.object({
@@ -69,10 +84,27 @@ export const RestorePlanSchema = z.object({
   createdAt: z.string(),
   items: z.array(BackupItemSchema),
   /** The local DB is replaced by this snapshot. */
-  db: z.object({ snapshot: z.string(), at: z.string() }).optional(),
+  db: z
+    .object({
+      snapshot: z.string(),
+      at: z.string(),
+      /** T172: the snapshot's identity in the runtime's listing (bytes, file time): execute re-checks it (SYNC_PLAN_STALE). */
+      sizeBytes: z.number().int().nonnegative().optional(),
+      modifiedAt: z.string().optional(),
+    })
+    .optional(),
   /** Archive members written over (or back into) the docroot (sorted, capped at RESTORE_LIST_MAX). */
   files: z
-    .object({ archive: z.string(), overwrite: z.array(z.string()), count: z.number().int().nonnegative(), truncated: z.boolean() })
+    .object({
+      archive: z.string(),
+      overwrite: z.array(z.string()),
+      count: z.number().int().nonnegative(),
+      truncated: z.boolean(),
+      /** T172: the archive's identity (bytes, file time) and a sha256 of every member written: execute re-checks them (SYNC_PLAN_STALE). */
+      sizeBytes: z.number().int().nonnegative().optional(),
+      modifiedAt: z.string().optional(),
+      digest: z.string().optional(),
+    })
     .optional(),
   /** Files the pull (or restore) added; `{ unknown: true }`: recorded before T133, they stay in place. */
   added: z.union([AddedListedSchema, z.object({ unknown: z.literal(true) })]).optional(),
@@ -161,11 +193,25 @@ async function realFolder(docroot: string, rel: string): Promise<boolean> {
   return true;
 }
 
+/** A history entry a restore can undo locally: a pull, or a restore. */
+function undoable(entry: SyncHistoryEntry): boolean {
+  const kind = historyEntryKind(entry);
+  return kind === 'restore' || (kind === 'sync' && entry.direction === 'pull');
+}
+
 /** A history entry whose added files a restore can remove: a pull, or a restore (what it put back). */
 function recordsAdds(entry: SyncHistoryEntry): boolean {
-  const kind = historyEntryKind(entry);
-  return entry.files !== undefined && (kind === 'restore' || (kind === 'sync' && entry.direction === 'pull'));
+  return entry.files !== undefined && undoable(entry);
 }
+
+/** sha256 of full lists (T172): the plan shows at most RESTORE_LIST_MAX paths, execute compares all of them. */
+function listDigest(...lists: readonly (readonly string[])[]): string {
+  return createHash('sha256').update(JSON.stringify(lists)).digest('hex');
+}
+
+/** "MySQL 8.0", "MariaDB 10.11". */
+const dbLabel = (type: string | undefined, version: string | undefined): string =>
+  `${type === 'mysql' ? 'MySQL' : type === 'mariadb' ? 'MariaDB' : type === 'postgres' ? 'PostgreSQL' : (type ?? '?')} ${version ?? '?'}`;
 
 interface AddedResolution {
   added?: RestorePlan['added'];
@@ -230,6 +276,9 @@ async function addedFromEntry(
   if (remove.length > 0) {
     warnings.push(keepAdded ? `Keeping the ${remove.length} file(s) ${what} added` : `${remove.length} file(s) ${what} added are REMOVED`);
   }
+  if (!keepAdded && remove.length > RESTORE_LIST_MAX) {
+    warnings.push(`${remove.length - RESTORE_LIST_MAX} of the ${remove.length} file(s) to remove are not listed in this preview (it lists the first ${RESTORE_LIST_MAX})`);
+  }
   if (changed.length > 0) warnings.push(`${changed.length} file(s) ${what} added were changed since: left in place`);
   return {
     added: {
@@ -237,6 +286,10 @@ async function addedFromEntry(
       changed: changed.slice(0, RESTORE_LIST_MAX),
       count: remove.length,
       truncated: remove.length > RESTORE_LIST_MAX || changed.length > RESTORE_LIST_MAX,
+      digest: listDigest(
+        remove.map((a) => a.path),
+        changed,
+      ),
     },
     remove,
     dirs,
@@ -263,8 +316,22 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
   const local = runtime.localTarget(site);
   const now = deps.now?.() ?? new Date();
   const backupDir = backupsDir(dataDir, site.slug);
+  if (request.items.length === 0 && request.historyEntryId === undefined) {
+    throw new NavetteError('SYNC_BAD_REQUEST', 'Name a backup to restore, or the sync history entry to undo');
+  }
   const inventory = await listSiteBackups(dataDir, site, { runtime });
   const history = await readSyncHistory(dataDir, site.id);
+
+  // 0. The history entry the request undoes (T172): a pull or a restore of this site
+  let named: SyncHistoryEntry | undefined;
+  if (request.historyEntryId !== undefined) {
+    const id = request.historyEntryId;
+    named = history.find((h) => h.id === id);
+    if (!named) throw new NavetteError('BACKUP_MISSING', `No sync history entry "${id}" for ${site.slug}`, { details: { historyEntryId: id } });
+    if (!undoable(named)) {
+      throw new NavetteError('SYNC_BAD_REQUEST', `${id} is not a pull or a restore: only those can be undone with local backups`, { details: { historyEntryId: id } });
+    }
+  }
 
   // 1. The items, from the inventory (any snapshot the runtime lists may be named too: `navette db restore`)
   const items: BackupItem[] = [];
@@ -327,6 +394,18 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
   }
   const dbItem = dbItems[0];
   const filesItem = fileItems[0];
+  if (named) {
+    if (filesItem && filesItem.historyEntryId !== named.id) {
+      throw new NavetteError('SYNC_BAD_REQUEST', `${filesItem.id} is not a backup of ${named.id}: restore that entry's own files archive, or the archive alone`, {
+        details: { id: filesItem.id, historyEntryId: named.id },
+      });
+    }
+    if (items.length === 0 && !named.files?.addedList) {
+      throw new NavetteError('BACKUP_MISSING', `${named.id} has no local backup to restore and no list of the files it added: nothing to restore`, {
+        details: { historyEntryId: named.id },
+      });
+    }
+  }
   const warnings: string[] = unverified.map(unverifiedNote);
   const blockers: string[] = [];
   const docroot = local.docroot;
@@ -340,10 +419,29 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
   if (dbItem) {
     const name = dbItem.name ?? '';
     if (!SNAPSHOT_NAME.test(name)) throw new NavetteError('SYNC_BAD_REQUEST', `"${name}" is not a snapshot name Navette can restore`);
-    db = { snapshot: name, at: dbItem.at };
-    const st = await runtime.status(site).catch(() => ({ state: 'unknown' as const }));
+    // T172: what the runtime lists under that name, now: its identity (re-checked at execute) and its database.
+    try {
+      listing ??= await local.listSnapshots(ctx);
+    } catch (err) {
+      throw new NavetteError('BACKUP_MISSING', `Could not list the database snapshots of ${site.slug}: ${firstLine(err)}`, { cause: err, details: { id: dbItem.id } });
+    }
+    const found = listing.filter((s) => s.name === name);
+    if (found.length === 0) throw new NavetteError('BACKUP_MISSING', `${dbItem.id} is no longer listed by the runtime`, { details: { id: dbItem.id } });
+    const sizeBytes = found.every((s) => s.sizeBytes !== undefined) ? found.reduce((n, s) => n + (s.sizeBytes ?? 0), 0) : undefined;
+    const modifiedAt = found.map((s) => s.at ?? '').sort().at(-1) || undefined;
+    db = { snapshot: name, at: dbItem.at, ...(sizeBytes !== undefined ? { sizeBytes } : {}), ...(modifiedAt ? { modifiedAt } : {}) };
+    const st = await runtime.status(site).catch((): { state: 'unknown'; database?: undefined } => ({ state: 'unknown' }));
     if (st.state !== 'running') {
       blockers.push(`Start the site first: restoring the database needs ${site.slug} running (it is ${st.state}; Navette does not start it for a restore)`);
+    }
+    // T172: DDEV restores a snapshot only onto the database it was made for (its file's `<type>_<version>`).
+    const want = st.database ?? site.runtime.database;
+    if (found.some((s) => s.dbType !== undefined && (s.dbType !== want.type || s.dbVersion !== want.version))) {
+      blockers.push(
+        found.length > 1
+          ? `Snapshot ${name} exists for ${found.map((s) => dbLabel(s.dbType, s.dbVersion)).join(' and ')}; ${site.slug} runs ${dbLabel(want.type, want.version)}: DDEV may restore the one made for another database`
+          : `Snapshot ${name} was made for ${dbLabel(found[0]!.dbType, found[0]!.dbVersion)}; ${site.slug} runs ${dbLabel(want.type, want.version)}: DDEV cannot restore it onto another database`,
+      );
     }
     warnings.push(`The local database is REPLACED by snapshot ${name} (${when(dbItem.at)})`);
   }
@@ -355,9 +453,12 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
   if (filesItem) {
     const archive = filesItem.path ?? '';
     let all: TarMember[] = [];
+    let identity: { sizeBytes: number; modifiedAt: string } | undefined;
     if (!isPathInside(archive, backupDir)) blockers.push(`${archive} is not in the backups folder ${backupDir}`);
     else {
       try {
+        const st = await lstat(archive);
+        identity = { sizeBytes: st.size, modifiedAt: st.mtime.toISOString() };
         all = await readTarGzMembers(archive);
       } catch (err) {
         blockers.push(`Could not read ${archive}: ${firstLine(err)}`);
@@ -370,27 +471,49 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
     if (problems.length === 0 && docrootOk) {
       for (const m of members) if (await exists(path.join(docroot, m))) existing.push(m);
     }
-    files = { archive, overwrite: members.slice(0, RESTORE_LIST_MAX), count: members.length, truncated: members.length > RESTORE_LIST_MAX };
+    files = {
+      archive,
+      overwrite: members.slice(0, RESTORE_LIST_MAX),
+      count: members.length,
+      truncated: members.length > RESTORE_LIST_MAX,
+      ...(identity ?? {}),
+      digest: listDigest(members),
+    };
     if (members.length > 0) {
       warnings.push(`${members.length} file(s) of the docroot are OVERWRITTEN with (or put back from) their copy in ${path.basename(archive)}`);
     }
+    if (members.length > RESTORE_LIST_MAX) {
+      warnings.push(`${members.length - RESTORE_LIST_MAX} of the ${members.length} file(s) written are not listed in this preview (it lists the first ${RESTORE_LIST_MAX})`);
+    }
   }
 
-  // 4. Files the pull (or restore) added: for the entry whose files are restored, or whose only local
-  //    backup of files there is none of (a pull that only added files), not for a database-only pick.
+  // 4. Files the pull (or restore) added: only when files are part of the choice (T172): the entry the
+  //    request undoes (historyEntryId), else the entry of the files archive. A snapshot alone never
+  //    removes files (the preview says they stay).
   const entryOf = (i: BackupItem | undefined): SyncHistoryEntry | undefined =>
     i?.historyEntryId ? history.find((h) => h.id === i.historyEntryId) : undefined;
   let source: SyncHistoryEntry | undefined;
-  if (filesItem) source = entryOf(filesItem);
+  if (named) source = named;
+  else if (filesItem) source = entryOf(filesItem);
   else {
     const e = entryOf(dbItem);
-    if (e && !e.backups.some((b) => b.kind === 'local-files')) source = e;
+    if (e && recordsAdds(e) && (e.files?.addedList !== undefined || (e.files?.counts?.add ?? 0) > 0)) {
+      const what = historyEntryKind(e) === 'restore' ? 'restore' : 'pull';
+      warnings.push(`Only the database is restored: the files the ${what} added stay in place (to remove them too, restore the whole ${what}: ${e.id})`);
+    }
   }
   const keepAdded = request.keepAdded === true;
   const addedRes: AddedResolution =
     source && recordsAdds(source) && docrootOk
       ? await addedFromEntry(source, docroot, backupDir, new Set(members), keepAdded, warnings)
       : { remove: [], dirs: [] };
+  if (!db && !files && (keepAdded || (addedRes.remove.length === 0 && addedRes.dirs.length === 0))) {
+    blockers.push(
+      keepAdded
+        ? `Nothing to restore: ${named?.id ?? 'the entry'} has no local backup, and the files it added are kept`
+        : `Nothing to restore: ${named?.id ?? 'the entry'} has no local backup, and none of the files it added is left as it wrote it`,
+    );
+  }
 
   const envItem = [filesItem, dbItem].find((i) => i?.envName !== undefined);
   const plan: RestorePlan = {
@@ -413,7 +536,7 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
     members,
     remove: addedRes.remove,
     dirs: addedRes.dirs,
-    env: envItem ? { id: envItem.envId ?? '', name: envItem.envName! } : { id: '', name: 'local' },
+    env: envItem ? { id: envItem.envId ?? '', name: envItem.envName! } : source ? { id: source.envId, name: source.envName } : { id: '', name: 'local' },
   };
 }
 
@@ -422,8 +545,11 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
  * DB, the archive members written over (or back into) the docroot, the files the pull added (removed
  * unless keepAdded; `changed` ones left in place; `{ unknown: true }` for pulls recorded before T133),
  * what is backed up first, warnings and blockers ("Start the site first" for a DB restore of a stopped
- * site, an archive that is unsafe to extract). Refuses remote kinds (BACKUP_RESTORE_UNSUPPORTED), gone
- * or unknown items (BACKUP_MISSING) and items the history does not name without allowUnverified
+ * site, an archive that is unsafe to extract, a snapshot made for another database, nothing to restore).
+ * The files the pull added are removed only when files are part of the choice: the entry named by
+ * `historyEntryId`, else the entry of the chosen files archive (a snapshot alone never removes files: a
+ * warning says they stay). Refuses remote kinds (BACKUP_RESTORE_UNSUPPORTED), gone or unknown items and
+ * entries (BACKUP_MISSING) and items the history does not name without allowUnverified
  * (BACKUP_UNVERIFIED). Writes nothing.
  */
 export async function planBackupRestore(request: RestoreRequest, deps: RestoreDeps, ctx: JobContext): Promise<RestorePlan> {
@@ -436,32 +562,58 @@ const sameList = (a: readonly string[] | undefined, b: readonly string[] | undef
 function sameAdded(a: RestorePlan['added'], b: RestorePlan['added']): boolean {
   if (!a || !b) return !a && !b;
   if ('unknown' in a || 'unknown' in b) return 'unknown' in a && 'unknown' in b;
-  return a.count === b.count && sameList(a.remove, b.remove) && sameList(a.changed, b.changed);
+  // T172: the digest covers the full lists; one on a single side is a difference too
+  return a.count === b.count && sameList(a.remove, b.remove) && sameList(a.changed, b.changed) && a.digest === b.digest;
 }
 
-/** SYNC_PLAN_STALE unless the fresh plan restores and removes what the preview showed. */
+/**
+ * SYNC_PLAN_STALE unless the fresh plan restores and removes what the preview showed: the same snapshot
+ * (name, bytes, file time), the same archive (path, bytes, file time, every member), the same added
+ * files (every one, beyond the listed ones: T172).
+ */
 function assertSamePlan(given: RestorePlan, fresh: RestorePlan): void {
   const stale = (what: string): NavetteError =>
     new NavetteError('SYNC_PLAN_STALE', `${what} changed since the preview: nothing was changed, preview again`);
-  if (given.db?.snapshot !== fresh.db?.snapshot) throw stale('The database snapshot to restore');
-  if (given.files?.archive !== fresh.files?.archive || given.files?.count !== fresh.files?.count || !sameList(given.files?.overwrite, fresh.files?.overwrite)) {
-    throw stale(`The files of ${fresh.files?.archive ?? given.files?.archive ?? 'the archive'}`);
+  const gd = given.db;
+  const fd = fresh.db;
+  if (gd?.snapshot !== fd?.snapshot || gd?.sizeBytes !== fd?.sizeBytes || gd?.modifiedAt !== fd?.modifiedAt) throw stale('The database snapshot to restore');
+  const gf = given.files;
+  const ff = fresh.files;
+  if (
+    gf?.archive !== ff?.archive ||
+    gf?.count !== ff?.count ||
+    !sameList(gf?.overwrite, ff?.overwrite) ||
+    gf?.sizeBytes !== ff?.sizeBytes ||
+    gf?.modifiedAt !== ff?.modifiedAt ||
+    gf?.digest !== ff?.digest
+  ) {
+    throw stale(`The files of ${ff?.archive ?? gf?.archive ?? 'the archive'}`);
   }
   if (!sameAdded(given.added, fresh.added)) throw stale('The files the pull added');
 }
 
-/** The first second from `start` whose pre-restore names (snapshot, archive, added list) are all free. */
-async function freeStamp(start: Date, local: LocalTarget, backupDir: string, ctx: JobContext): Promise<Date> {
-  const taken = new Set((await local.listSnapshots(ctx).catch(() => [])).map((s) => s.name));
+/**
+ * The first second from `start` whose pre-restore names (snapshot, archive, added list) are all free,
+ * and the snapshot names listed then (undefined: the listing failed; a failed snapshot is then not removed).
+ */
+async function freeStamp(start: Date, local: LocalTarget, backupDir: string, ctx: JobContext): Promise<{ ts: Date; taken: ReadonlySet<string> | undefined }> {
+  const taken = await snapshotNamesBefore(local, ctx);
   let t = Math.floor(start.getTime() / 1000) * 1000;
   for (let i = 0; i < 300; i++, t += 1000) {
     const d = new Date(t);
     const base = path.join(backupDir, backupBaseName(d, 'local', 'pre-restore'));
-    if (taken.has(`navette-${fileTimestamp(d)}-pre-restore`)) continue;
+    if (taken?.has(`navette-${fileTimestamp(d)}-pre-restore`)) continue;
     if ((await exists(`${base}-files.tar.gz`)) || (await exists(`${base}-added.json.gz`))) continue;
-    return d;
+    return { ts: d, taken };
   }
-  return new Date(t);
+  return { ts: new Date(t), taken };
+}
+
+/** Those of `rels` that are there now (lstat). */
+async function present(docroot: string, rels: readonly string[]): Promise<string[]> {
+  const out: string[] = [];
+  for (const r of rels) if (await exists(path.join(docroot, r))) out.push(r);
+  return out;
 }
 
 /** Members that are not on disk yet, and the folders the extraction creates for them. */
@@ -488,32 +640,45 @@ async function notYetThere(docroot: string, members: readonly string[]): Promise
   return { files, dirs: [...dirs] };
 }
 
-/** Remove the added files that are still as written (re-checked one by one), then their folders once empty. */
-async function removeAdded(docroot: string, files: readonly AddedFile[], dirs: readonly string[], ctx: JobContext): Promise<{ files: number; dirs: number; changed: number }> {
-  let removed = 0;
-  let changed = 0;
+/**
+ * Remove the added files that are still as written (re-checked one by one), then their folders once
+ * empty. Counts into `done` as it goes, so a failure midway still tells what was removed.
+ */
+async function removeAdded(
+  docroot: string,
+  files: readonly AddedFile[],
+  dirs: readonly string[],
+  ctx: JobContext,
+  done: { files: number; dirs: number; changed: number },
+): Promise<void> {
   for (const a of files) {
     ctx.throwIfCancelled();
     const s = await addedState(docroot, a);
-    if (s === 'changed') changed++;
+    if (s === 'changed') done.changed++;
     if (s !== 'same') continue;
     await unlink(path.join(docroot, memberPath(a.path)));
-    removed++;
+    done.files++;
   }
-  let dirsRemoved = 0;
   const deepestFirst = [...new Set(dirs)].sort((a, b) => b.split('/').length - a.split('/').length || (a < b ? 1 : a > b ? -1 : 0));
   for (const d of deepestFirst) {
     if (!(await realFolder(docroot, d))) continue;
     try {
       await rmdir(path.join(docroot, d));
-      dirsRemoved++;
+      done.dirs++;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'ENOTEMPTY' && code !== 'EEXIST' && code !== 'ENOENT') throw err;
     }
   }
-  return { files: removed, dirs: dirsRemoved, changed };
 }
+
+/** The applying steps of a restore: the one running when it failed may have written part of its work (T172). */
+type RestoreStep = 'db' | 'files' | 'removed';
+const STEP_TEXT: Record<RestoreStep, string> = {
+  db: 'while restoring the database',
+  files: 'while restoring files',
+  removed: 'while removing the files the pull added',
+};
 
 function describeRestored(r: RestoreResult['restored']): string {
   return [
@@ -530,30 +695,66 @@ export function describeBackup(b: Pick<SyncBackup, 'kind' | 'name' | 'path'>): s
   return b.kind === 'local-db-snapshot' ? `snapshot ${b.name ?? '?'}` : (b.path ?? b.name ?? '?');
 }
 
-/** BACKUP_RESTORE_FAILED naming the pre-restore backups, with what was applied before the failure. */
-function restoreFailed(err: unknown, pre: readonly SyncBackup[], restored: RestoreResult['restored']): NavetteError {
+/** "The restore is PARTLY applied (...)" when anything may be written (a step done, or one stopped midway); else ''. */
+function partlyApplied(restored: RestoreResult['restored'], interrupted: RestoreStep | undefined): string {
+  if (interrupted === undefined && describeRestored(restored) === '') return '';
+  const how =
+    interrupted === 'db'
+      ? ' (the database may be partly restored)'
+      : interrupted === 'files'
+        ? ' (some files may be written)'
+        : interrupted === 'removed'
+          ? ` (${restored.removed ?? 0} added file(s) removed)`
+          : '';
+  return `The restore is PARTLY applied${how}`;
+}
+
+/**
+ * BACKUP_RESTORE_FAILED naming the pre-restore backups, with what was applied before the failure
+ * (`details.restored`), the step that stopped midway (`details.interrupted`, T172: what it wrote may be
+ * there), the restore's history entry (`details.historyId`: restoring it goes back) and the list of the
+ * files it put back (`details.addedList`).
+ */
+function restoreFailed(
+  err: unknown,
+  pre: readonly SyncBackup[],
+  restored: RestoreResult['restored'],
+  extra: { interrupted: RestoreStep | undefined; historyId: string; addedList: string | undefined },
+): NavetteError {
   const cause = firstLine(err) || 'unknown error';
   const applied = describeRestored(restored);
+  const where = [extra.interrupted ? STEP_TEXT[extra.interrupted] : '', applied ? `after restoring ${applied}` : ''].filter(Boolean).join(', ');
+  const partly = partlyApplied(restored, extra.interrupted);
   const backedUp = pre.length
     ? `The local state from before the restore is backed up in ${pre.map(describeBackup).join(' and ')}`
     : 'Nothing had to be backed up first';
   const code = (err as { code?: unknown }).code;
-  return new NavetteError('BACKUP_RESTORE_FAILED', `Restore failed${applied ? ` after restoring ${applied}` : ''}: ${cause}. ${backedUp}`, {
+  return new NavetteError('BACKUP_RESTORE_FAILED', `Restore failed${where ? ` ${where}` : ''}: ${cause.replace(/\.$/, '')}. ${partly ? `${partly}. ` : ''}${backedUp}`, {
     cause: err,
-    details: { preRestoreBackups: pre.map((b) => ({ ...b })), restored: { ...restored }, ...(typeof code === 'string' ? { causeCode: code } : {}) },
+    details: {
+      preRestoreBackups: pre.map((b) => ({ ...b })),
+      restored: { ...restored },
+      historyId: extra.historyId,
+      ...(extra.interrupted ? { interrupted: extra.interrupted } : {}),
+      ...(extra.addedList ? { addedList: extra.addedList } : {}),
+      ...(typeof code === 'string' ? { causeCode: code } : {}),
+    },
   });
 }
 
 /**
  * Run a restore plan (job kind `backup.restore`; see enqueueBackupRestore) under the site's
  * cross-process lock (op `restore`: SYNC_SITE_BUSY while a sync or another operation holds it).
- * Order: re-check the plan (SYNC_PLAN_STALE / SYNC_BLOCKED, nothing written, no history); back up the
+ * Order: re-check the plan (SYNC_PLAN_STALE when the snapshot, the archive or any listed path changed,
+ * also past the shown 500; SYNC_BLOCKED; nothing written, no history); back up the
  * current local state (snapshot `navette-<ts>-pre-restore`, archive `<ts>-local-pre-restore-files.tar.gz`
  * of every file it overwrites or removes); restore the DB; extract the archive (every member checked
  * first); remove the files the pull added (unless keepAdded). Appends a history entry (`kind: 'restore'`,
  * `backups` = the pre-restore backups; `files.addedList` lists the files it put back that did not exist,
- * so restoring its pre-restore backups removes them again). A failure from the backup on is
- * BACKUP_RESTORE_FAILED naming the pre-restore backups (`details.preRestoreBackups`, `details.restored`).
+ * so restoring its history entry id removes them again, even when nothing was backed up). A failure
+ * from the backup on is BACKUP_RESTORE_FAILED naming the pre-restore backups (`details.preRestoreBackups`,
+ * `details.restored`, `details.historyId`); a step that stopped midway is `details.interrupted` and the
+ * restore is reported and recorded as PARTLY applied, with the list of the files it put back so far.
  */
 export async function executeBackupRestore(input: RestorePlan, deps: RestoreDeps, ctx: JobContext): Promise<RestoreResult> {
   const plan = RestorePlanSchema.parse(input);
@@ -583,21 +784,22 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
   const warnings: string[] = [...plan.warnings];
   const counts = { add: 0, update: 0, delete: 0, dirsAdded: 0, dirsDeleted: 0 };
   let addedList: string | undefined;
+  /** The applying step running now: when it fails, what it wrote may be partly there (T172). */
+  let interrupted: RestoreStep | undefined;
   let failure: unknown;
   try {
     // 1. Back up the current local state ------------------------------------------------------
     const stamp = await ctx.step('Back up the current local state', async () => {
-      const ts = await freeStamp(now(), local, backupDir, ctx);
+      const { ts, taken } = await freeStamp(now(), local, backupDir, ctx);
       if (fresh.plan.db) {
         const name = `navette-${fileTimestamp(ts)}-pre-restore`;
         let made: string;
         try {
           made = await local.snapshot(name, ctx);
         } catch (err) {
-          // Like the pull's pre-pull snapshot (T170): a partial one is removed, best effort; its own error is reported.
-          await Promise.resolve()
-            .then(() => local.removeSnapshot(name))
-            .catch(() => undefined);
+          // Like the pull's pre-pull snapshot (T170): a partial one is removed, best effort, never one that
+          // had that name before (T172); its own error is reported.
+          await removeFailedSnapshot(local, name, taken);
           throw err;
         }
         pre.push({ kind: 'local-db-snapshot', name: made, description: 'Local database before the restore' });
@@ -624,7 +826,9 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
     // 2. Database ---------------------------------------------------------------------------------
     const snapshot = fresh.plan.db?.snapshot;
     if (snapshot !== undefined) {
+      interrupted = 'db';
       await ctx.step('Restore the database', () => local.restoreSnapshot(snapshot, ctx));
+      interrupted = undefined;
       restored.db = snapshot;
     }
 
@@ -632,32 +836,56 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
     const archive = fresh.plan.files?.archive;
     if (archive !== undefined) {
       const created = await notYetThere(docroot, fresh.members);
-      await ctx.step('Restore files', () => extractTarGz(archive, docroot, ctx));
-      restored.files = fresh.members.length;
-      counts.add = created.files.length;
-      counts.update = fresh.members.length - created.files.length;
-      counts.dirsAdded = created.dirs.length;
-      if (created.files.length + created.dirs.length > 0) {
+      /** Lists what the extraction created that is there now: undoing the restore removes it (also after a failure midway). */
+      const recordCreated = async (): Promise<void> => {
+        const files = await present(docroot, created.files);
+        const dirs = await present(docroot, created.dirs);
+        counts.add = files.length;
+        counts.dirsAdded = dirs.length;
+        if (files.length + dirs.length === 0) return;
         const file = path.join(backupDir, `${backupBaseName(stamp, 'local', 'pre-restore')}-added.json.gz`);
         try {
-          if ((await writeAddedList(file, docroot, [...created.dirs.map((d) => `${d}/`), ...created.files])) > 0) addedList = file;
+          if ((await writeAddedList(file, docroot, [...dirs.map((d) => `${d}/`), ...files])) > 0) addedList = file;
         } catch (err) {
+          // counts.add stays > 0: undoing it says the files it put back stay in place
           warnings.push(`Could not list the files the restore put back (${firstLine(err)}): undoing it leaves them in place`);
         }
+      };
+      interrupted = 'files';
+      try {
+        await ctx.step('Restore files', () => extractTarGz(archive, docroot, ctx));
+      } catch (err) {
+        // An unsafe archive is refused before anything is written; any other failure may be midway.
+        if ((err as { code?: unknown }).code === 'BACKUP_ARCHIVE_UNSAFE') interrupted = undefined;
+        else await recordCreated();
+        throw err;
       }
+      interrupted = undefined;
+      restored.files = fresh.members.length;
+      counts.update = fresh.members.length - created.files.length;
+      await recordCreated();
     }
 
     // 4. Files the pull added -----------------------------------------------------------------------
     if (!keepAdded && (fresh.remove.length > 0 || fresh.dirs.length > 0)) {
-      const r = await ctx.step('Remove files the pull added', () => removeAdded(docroot, fresh.remove, fresh.dirs, ctx));
-      if (fresh.remove.length > 0) restored.removed = r.files;
-      counts.delete = r.files;
-      counts.dirsDeleted = r.dirs;
-      if (r.changed > 0) warnings.push(`${r.changed} file(s) the pull added changed during the restore: left in place`);
+      const done = { files: 0, dirs: 0, changed: 0 };
+      interrupted = 'removed';
+      try {
+        await ctx.step('Remove files the pull added', () => removeAdded(docroot, fresh.remove, fresh.dirs, ctx, done));
+        interrupted = undefined;
+      } finally {
+        if (interrupted !== undefined && done.files + done.dirs === 0) interrupted = undefined; // stopped before removing anything
+        if (fresh.remove.length > 0 && (interrupted === undefined || done.files > 0)) restored.removed = done.files;
+        counts.delete = done.files;
+        counts.dirsDeleted = done.dirs;
+      }
+      if (done.changed > 0) warnings.push(`${done.changed} file(s) the pull added changed during the restore: left in place`);
     }
     ctx.info(`Restored ${describeRestored(restored) || 'nothing'}`);
   } catch (err) {
-    failure = restoreFailed(err, pre, restored);
+    const partly = partlyApplied(restored, interrupted);
+    if (partly) warnings.push(`The restore stopped${interrupted ? ` ${STEP_TEXT[interrupted]}` : ''}: ${partly}`);
+    failure = restoreFailed(err, pre, restored, { interrupted, historyId, addedList });
     throw failure;
   } finally {
     await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
@@ -679,7 +907,7 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
       warnings,
       kind: 'restore',
     };
-    if (fresh.plan.files || restored.removed !== undefined) {
+    if (fresh.plan.files || restored.removed !== undefined || counts.delete > 0 || counts.dirsDeleted > 0) {
       entry.files = { paths: [], delete: counts.delete > 0, counts, ...(addedList ? { addedList } : {}) };
     }
     if (failure !== undefined) {

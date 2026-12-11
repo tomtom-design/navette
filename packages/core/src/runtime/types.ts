@@ -68,6 +68,12 @@ export const DbSnapshotInfoSchema = z.object({
   /** ISO time the snapshot was written, when the runtime knows it. */
   at: z.string().optional(),
   sizeBytes: z.number().int().nonnegative().optional(),
+  /**
+   * The database server the snapshot was made for (T172), when the runtime knows it: DDEV's file suffix
+   * `<type>_<version>` (`mysql`, `8.0`). DDEV restores a snapshot only onto that type and version.
+   */
+  dbType: z.string().optional(),
+  dbVersion: z.string().optional(),
 });
 export type DbSnapshotInfo = z.infer<typeof DbSnapshotInfoSchema>;
 

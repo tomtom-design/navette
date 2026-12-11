@@ -1135,6 +1135,22 @@ describe('a failed or cancelled backup step leaves nothing behind (T167)', () =>
     },
   );
 
+  it('pull: a failed pre-pull snapshot never removes an earlier snapshot of the same name (T172)', async () => {
+    const at = new Date('2026-12-07T12:59:59.000Z');
+    const name = 'navette-20261207T125959Z-pre-pull';
+    local.snapshots = [{ name, at: '2026-12-07T12:59:59.000Z', sizeBytes: 10 }];
+    local.snapshot = () => Promise.reject(new Error('a snapshot with that name exists'));
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg', { now: () => at }), createTestContext());
+    await expect(executeSync(plan, createTestContext(), deps('env-stg', { now: () => at }))).rejects.toThrow('a snapshot with that name exists');
+    expect(local.calls).not.toContain(`removeSnapshot:${name}`);
+    expect(local.snapshots.map((s) => s.name)).toEqual([name]);
+
+    // the listing fails before the attempt: nothing is removed either (fail closed)
+    local.listSnapshots = () => Promise.reject(new Error('cannot list'));
+    await expect(executeSync(plan, createTestContext(), deps('env-stg', { now: () => at }))).rejects.toThrow('a snapshot with that name exists');
+    expect(local.calls).not.toContain(`removeSnapshot:${name}`);
+  });
+
   it('pull: a removal that fails after a failed snapshot does not hide the snapshot error', async () => {
     local.snapshot = () => Promise.reject(new Error('ddev snapshot failed: disk full'));
     local.removeSnapshot = () => Promise.reject(new Error('EACCES: permission denied'));

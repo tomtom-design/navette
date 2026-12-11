@@ -226,7 +226,7 @@ require_once ABSPATH . 'wp-settings.php';
     expect(plan.db?.snapshot).toMatch(/^navette-\d{8}T\d{6}Z-pre-pull$/);
     expect(plan.files?.overwrite).toEqual([`${THEME}/local-only.txt`, `${THEME}/style.css`]);
     // index.php is gone already: nothing to remove
-    expect(plan.added).toEqual({ remove: [`${THEME}/functions.php`, `${THEME}/parts/header.html`], changed: [], count: 2, truncated: false });
+    expect(plan.added).toMatchObject({ remove: [`${THEME}/functions.php`, `${THEME}/parts/header.html`], changed: [], count: 2, truncated: false });
     expect(plan.preRestore).toEqual({ db: true, files: true });
 
     const result = await executeBackupRestore(plan, restoreDeps(), ctx);

@@ -16,12 +16,12 @@ import {
   runtimeChoices,
   RUNTIME_JOB_KIND,
 } from '@navette/core';
-import type { AdoptPlan, LocalDbSource, RuntimeChange, RuntimeChangePlan, RuntimeSiteStatus, Site } from '@navette/core';
+import type { AdoptPlan, LocalDbSource, RestoreResult, RuntimeChange, RuntimeChangePlan, RuntimeSiteStatus, Site } from '@navette/core';
 import { registryFrom, verboseFrom } from '../context.js';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { runJob } from '../job-runner.js';
-import { restoreRuntime, whenLabel } from './backups.js';
+import { formatRestorePlan, goBackHint, restoreRuntime, whenLabel } from './backups.js';
 
 /** Overridable dependency (tests inject a mocked DDEV runtime instead of the real DDEV/Docker). */
 export const runtimeCliDeps: { runtime?: () => DdevRuntime } = {};
@@ -151,25 +151,34 @@ export function registerRuntimeCommands(program: Command, io: CliIO): void {
     .description(
       "Replace the local database with a snapshot (any name `db snapshots` lists, Navette's or not), after a pre-restore snapshot of the current one",
     )
-    .option('--json', 'print the result as JSON')
-    .action(async (slug: string, snapshot: string, opts: { json?: boolean }, cmd: Command) => {
+    .option('--dry-run', 'show the plan (what is replaced, what is backed up first), change nothing')
+    .option('--json', 'print the result as JSON (the plan with --dry-run)')
+    .action(async (slug: string, snapshot: string, opts: { dryRun?: boolean; json?: boolean }, cmd: Command) => {
       const { registry, site, verbose } = setup(cmd, io);
       const s = await site(slug);
       const name = snapshot.startsWith('snapshot:') ? snapshot.slice('snapshot:'.length) : snapshot;
-      const deps = { dataDir: registry.dataDir, site: s, runtime: restoreRuntime(registry) };
-      const r = await runJob(
-        io,
-        BACKUP_RESTORE_JOB_KIND,
-        `restore ${slug} ${name}`,
-        async (ctx) => {
-          // Any named snapshot, also one the sync history does not name (`navette db snapshot`, DDEV's own).
-          // The database only: files a pull added stay (keepAdded), even when the snapshot is that pull's.
-          const plan = await planBackupRestore({ siteId: s.id, items: [`snapshot:${name}`], allowUnverified: true, keepAdded: true }, deps, ctx);
-          if (plan.blockers.length) throw new Error(`restore blocked: ${plan.blockers.join('; ')}`);
-          return await executeBackupRestore(plan, deps, ctx);
-        },
-        verbose,
-      );
+      const runtime = restoreRuntime(registry);
+      const deps = { dataDir: registry.dataDir, site: s, runtime };
+      // Any named snapshot, also one the sync history does not name (`navette db snapshot`, DDEV's own).
+      // The database only: a snapshot alone never removes files (T172), keepAdded says so as well.
+      const request = { siteId: s.id, items: [`snapshot:${name}`], allowUnverified: true, keepAdded: true };
+      const plan = await runJob(io, `${BACKUP_RESTORE_JOB_KIND}.plan`, `Plan restore ${slug} ${name}`, (ctx) => planBackupRestore(request, deps, ctx), verbose);
+      if (opts.dryRun) {
+        if (opts.json) io.out(JSON.stringify(plan, null, 2));
+        else io.out(`${formatRestorePlan(plan, s.slug, runtime.localTarget(s).docroot)}\n\nDry run: nothing changed.`);
+        return;
+      }
+      // T172: what the restore does and why the snapshot may not be trusted, before it runs (no confirmation, like `db import`)
+      for (const w of plan.warnings) io.err(`! ${w}`);
+      if (plan.blockers.length) throw new Error(`restore blocked: ${plan.blockers.join('; ')}`);
+      let r: RestoreResult;
+      try {
+        r = await runJob(io, BACKUP_RESTORE_JOB_KIND, `restore ${slug} ${name}`, (ctx) => executeBackupRestore(plan, deps, ctx), verbose);
+      } catch (err) {
+        const hint = goBackHint(err, s.slug);
+        if (hint) io.err(hint);
+        throw err;
+      }
       if (opts.json) {
         io.out(JSON.stringify(r, null, 2));
         return;

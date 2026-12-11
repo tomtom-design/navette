@@ -146,7 +146,7 @@ const exists = (rel: string): Promise<boolean> =>
   );
 const localItems = (e: SyncHistoryEntry): string[] =>
   e.backups.map((b) => (b.kind === 'local-db-snapshot' ? `snapshot:${b.name!}` : path.relative(bdir, b.path!)));
-const req = (items: string[], extra: { keepAdded?: boolean; allowUnverified?: boolean } = {}) => ({ siteId: site.id, items, ...extra });
+const req = (items: string[], extra: { keepAdded?: boolean; allowUnverified?: boolean; historyEntryId?: string } = {}) => ({ siteId: site.id, items, ...extra });
 
 describe('pulls record the files they added (sidecar)', () => {
   it('writes <ts>-<env>-pre-pull-added.json.gz with path, size and mtime of each added file and folder; history points to it', async () => {
@@ -209,14 +209,14 @@ describe('planBackupRestore', () => {
     const plan = await planBackupRestore(req(localItems(entry)), deps, createTestContext());
     expect(plan.siteId).toBe(site.id);
     expect(plan.items.map((i) => i.kind).sort()).toEqual(['local-db-snapshot', 'local-files']);
-    expect(plan.db).toEqual({ snapshot: entry.backups.find((b) => b.kind === 'local-db-snapshot')!.name, at: entry.startedAt });
-    expect(plan.files).toEqual({
+    expect(plan.db).toMatchObject({ snapshot: entry.backups.find((b) => b.kind === 'local-db-snapshot')!.name, at: entry.startedAt });
+    expect(plan.files).toMatchObject({
       archive: entry.backups.find((b) => b.kind === 'local-files')!.path,
       overwrite: [`${THEME}/old.php`, `${THEME}/style.css`],
       count: 2,
       truncated: false,
     });
-    expect(plan.added).toEqual({ remove: [`${THEME}/lib/helper.php`, `${THEME}/new.php`], changed: [], count: 2, truncated: false });
+    expect(plan.added).toMatchObject({ remove: [`${THEME}/lib/helper.php`, `${THEME}/new.php`], changed: [], count: 2, truncated: false });
     expect(plan.preRestore).toEqual({ db: true, files: true });
     expect(plan.blockers).toEqual([]);
     expect(plan.warnings.join('\n')).toMatch(/REPLACED/);
@@ -301,7 +301,7 @@ describe('planBackupRestore', () => {
     local.snapshots = [{ name: 'before-upgrade', at: '2026-12-02T10:00:00.000Z' }];
     await expect(planBackupRestore(req(['snapshot:before-upgrade']), deps, createTestContext())).rejects.toMatchObject({ code: 'BACKUP_UNVERIFIED' });
     const db = await planBackupRestore(req(['snapshot:before-upgrade'], { allowUnverified: true }), deps, createTestContext());
-    expect(db.db).toEqual({ snapshot: 'before-upgrade', at: '2026-12-02T10:00:00.000Z' });
+    expect(db.db).toMatchObject({ snapshot: 'before-upgrade', at: '2026-12-02T10:00:00.000Z' });
     expect(db.preRestore).toEqual({ db: true, files: false });
   });
 
@@ -327,7 +327,7 @@ describe('planBackupRestore', () => {
     await appendSyncHistory(dataDir, { ...entry, id: 'sync_new' });
     await writeFile(path.join(docroot, THEME, 'new.php'), 'edited locally since the pull');
     const plan = await planBackupRestore(req(localItems(entry)), deps, createTestContext());
-    expect(plan.added).toEqual({ remove: [`${THEME}/lib/helper.php`], changed: [`${THEME}/new.php`], count: 1, truncated: false });
+    expect(plan.added).toMatchObject({ remove: [`${THEME}/lib/helper.php`], changed: [`${THEME}/new.php`], count: 1, truncated: false });
     expect(plan.warnings.join('\n')).toMatch(/changed since/);
   });
 
@@ -408,7 +408,7 @@ describe('executeBackupRestore', () => {
     const [restoreEntry] = await readSyncHistory(dataDir, site.id);
     const undoItems = localItems(restoreEntry!);
     const undo = await planBackupRestore(req(undoItems), deps, createTestContext());
-    expect(undo.added).toEqual({ remove: [`${THEME}/old.php`], changed: [], count: 1, truncated: false });
+    expect(undo.added).toMatchObject({ remove: [`${THEME}/old.php`], changed: [], count: 1, truncated: false });
     await executeBackupRestore(undo, deps, createTestContext());
     expect(local.calls.at(-1)).toBe(`restore:${result.preRestoreBackups[0]!.name!}`);
     expect(await read(`${THEME}/style.css`)).toBe(`remote ${THEME}/style.css`);
@@ -441,13 +441,24 @@ describe('executeBackupRestore', () => {
     expect(await read(`${THEME}/new.php`)).toBe(`remote ${THEME}/new.php`);
   });
 
-  it('the snapshot of a pull that only added files also removes what it added', async () => {
+  it('T172: only the snapshot of a pull that only added files: the database only, the added files stay (the preview says so); the history entry id removes them', async () => {
     const entry = await pull([{ path: `${THEME}/new.php`, action: 'add', kind: 'file', bytes: 20 }]);
     expect(entry.backups.map((b) => b.kind)).toEqual(['local-db-snapshot']);
     const plan = await planBackupRestore(req(localItems(entry)), deps, createTestContext());
-    expect(plan.added).toMatchObject({ remove: [`${THEME}/new.php`], count: 1 });
+    expect(plan.added).toBeUndefined();
+    expect(plan.preRestore).toEqual({ db: true, files: false });
+    expect(plan.warnings).toContainEqual(expect.stringMatching(/Only the database is restored: the files the pull added stay in place/));
     const result = await executeBackupRestore(plan, deps, createTestContext());
-    expect(result.restored).toEqual({ db: entry.backups[0]!.name, removed: 1 });
+    expect(result.restored).toEqual({ db: entry.backups[0]!.name });
+    expect(result.preRestoreBackups.map((b) => b.kind)).toEqual(['local-db-snapshot']);
+    expect(await read(`${THEME}/new.php`)).toBe(`remote ${THEME}/new.php`);
+
+    // the whole pull (its history entry id): the database, and the files it added are removed
+    const whole = await planBackupRestore(req(localItems(entry), { historyEntryId: entry.id }), deps, createTestContext());
+    expect(whole.added).toMatchObject({ remove: [`${THEME}/new.php`], count: 1 });
+    expect(whole.preRestore).toEqual({ db: true, files: true });
+    const r2 = await executeBackupRestore(whole, deps, createTestContext());
+    expect(r2.restored).toEqual({ db: entry.backups[0]!.name, removed: 1 });
     expect(await exists(`${THEME}/new.php`)).toBe(false);
   });
 
@@ -557,6 +568,260 @@ describe('executeBackupRestore', () => {
     const snap = await job.done;
     expect(snap.status).toBe('succeeded');
     expect(order).toEqual(['sync start', 'sync end', 'restore start']);
+  });
+});
+
+describe('T172: restoring by history entry id, partial restores, plan identity', () => {
+  const ADDS: FileChange[] = [
+    { path: `${THEME}/new.php`, action: 'add', kind: 'file', bytes: 20 },
+    { path: `${THEME}/lib/`, action: 'add', kind: 'dir', bytes: 0 },
+    { path: `${THEME}/lib/helper.php`, action: 'add', kind: 'file', bytes: 20 },
+  ];
+
+  it('a pull that only added files (no backup item) is restored by its history entry id: previewed, archived first, removed', async () => {
+    const entry = await pull(ADDS, false);
+    expect(entry.backups).toEqual([]);
+    expect(entry.files?.addedList).toBeDefined();
+    const plan = await planBackupRestore(req([], { historyEntryId: entry.id }), deps, createTestContext());
+    expect(plan.items).toEqual([]);
+    expect(plan.blockers).toEqual([]);
+    expect(plan.request?.historyEntryId).toBe(entry.id);
+    expect(plan.added).toMatchObject({ remove: [`${THEME}/lib/helper.php`, `${THEME}/new.php`], changed: [], count: 2, truncated: false });
+    expect(plan.preRestore).toEqual({ db: false, files: true });
+    expect(plan.warnings.join('\n')).toMatch(/2 file\(s\) the pull added are REMOVED/);
+    expect(RestorePlanSchema.parse(JSON.parse(JSON.stringify(plan)))).toEqual(plan);
+
+    const result = await executeBackupRestore(plan, deps, createTestContext());
+    expect(result.restored).toEqual({ removed: 2 });
+    expect(await exists(`${THEME}/new.php`)).toBe(false);
+    expect((await readdir(path.join(docroot, THEME))).sort()).toEqual(['old.php', 'style.css']);
+    // the files were archived before they were removed
+    expect(result.preRestoreBackups.map((b) => b.kind)).toEqual(['local-files']);
+    const members = (await readTarGzMembers(result.preRestoreBackups[0]!.path!)).map((m) => m.name).filter((m) => !path.basename(m).startsWith('._'));
+    expect(members.sort()).toEqual([`${THEME}/lib/helper.php`, `${THEME}/new.php`]);
+    const [h] = await readSyncHistory(dataDir, site.id);
+    expect(h).toMatchObject({ id: result.historyId, kind: 'restore', direction: 'pull', envId: STG.id, envName: 'staging', status: 'succeeded' });
+  });
+
+  it('refuses an empty request, an unknown entry, an entry that is not a pull or a restore, and an entry with nothing to restore', async () => {
+    await expect(planBackupRestore(req([]), deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_BAD_REQUEST' });
+    await expect(planBackupRestore(req([], { historyEntryId: 'sync_nope' }), deps, createTestContext())).rejects.toMatchObject({ code: 'BACKUP_MISSING' });
+    const hand = (over: Partial<SyncHistoryEntry> & Pick<SyncHistoryEntry, 'id'>): SyncHistoryEntry => ({
+      planId: `plan-${over.id}`,
+      siteId: site.id,
+      siteSlug: site.slug,
+      envId: STG.id,
+      envName: STG.name,
+      direction: 'pull',
+      status: 'succeeded',
+      startedAt: '2026-12-01T00:00:00.000Z',
+      endedAt: '2026-12-01T00:00:01.000Z',
+      durationMs: 1000,
+      backups: [],
+      warnings: [],
+      ...over,
+    });
+    const list = path.join(bdir, '20261201T000000Z-staging-pre-pull-added.json.gz');
+    await writeAddedList(list, docroot, [`${THEME}/style.css`]);
+    await appendSyncHistory(dataDir, hand({ id: 'sync_push', direction: 'push', files: { paths: [], delete: false, addedList: list } }));
+    await expect(planBackupRestore(req([], { historyEntryId: 'sync_push' }), deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_BAD_REQUEST' });
+    // a pull that backed up nothing local and listed no added file
+    await appendSyncHistory(dataDir, hand({ id: 'sync_db', db: { mode: 'full', tables: 2 } }));
+    await expect(planBackupRestore(req([], { historyEntryId: 'sync_db' }), deps, createTestContext())).rejects.toMatchObject({ code: 'BACKUP_MISSING' });
+    // a files archive of another pull than the entry named
+    const other = await pull();
+    const archiveId = localItems(other).find((i) => !i.startsWith('snapshot:'))!;
+    const adds = await pull([{ path: `${THEME}/more.php`, action: 'add', kind: 'file', bytes: 20 }], false);
+    await expect(planBackupRestore(req([archiveId], { historyEntryId: adds.id }), deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_BAD_REQUEST' });
+  });
+
+  it('a files-only restore that overwrote nothing can be undone by its history entry id (what it put back is removed)', async () => {
+    const entry = await pull([{ path: `${THEME}/old.php`, action: 'delete', kind: 'file', bytes: 0 }], false);
+    const result = await executeBackupRestore(await planBackupRestore(req(localItems(entry)), deps, createTestContext()), deps, createTestContext());
+    expect(result.preRestoreBackups).toEqual([]);
+    expect(await read(`${THEME}/old.php`)).toBe('local old');
+    const [restoreEntry] = await readSyncHistory(dataDir, site.id);
+    expect(restoreEntry!.files?.addedList).toBeDefined();
+
+    const undo = await planBackupRestore(req([], { historyEntryId: restoreEntry!.id }), deps, createTestContext());
+    expect(undo.added).toMatchObject({ remove: [`${THEME}/old.php`], count: 1 });
+    expect(undo.warnings.join('\n')).toMatch(/file\(s\) the restore added are REMOVED/);
+    await executeBackupRestore(undo, deps, createTestContext());
+    expect(await exists(`${THEME}/old.php`)).toBe(false);
+    expect(await read(`${THEME}/style.css`)).toBe('local style');
+  });
+
+  it('a tar extraction that fails midway is reported and recorded as PARTLY applied; undoing it removes what it put back', async () => {
+    await mkdir(path.join(docroot, THEME, 'sub'));
+    await writeFile(path.join(docroot, THEME, 'sub', 'gone.txt'), 'local gone');
+    const entry = await pull(
+      [
+        { path: `${THEME}/old.php`, action: 'delete', kind: 'file', bytes: 0 },
+        { path: `${THEME}/sub/gone.txt`, action: 'delete', kind: 'file', bytes: 0 },
+      ],
+      false,
+    );
+    const plan = await planBackupRestore(req(localItems(entry)), deps, createTestContext());
+    expect(plan.files?.count).toBe(2);
+    // the sub folder turns read-only after the preview: tar writes old.php, not sub/gone.txt
+    await chmod(path.join(docroot, THEME, 'sub'), 0o555);
+    let err: unknown;
+    try {
+      err = await executeBackupRestore(plan, deps, createTestContext()).catch((e: unknown) => e);
+    } finally {
+      await chmod(path.join(docroot, THEME, 'sub'), 0o755);
+    }
+    expect(err).toMatchObject({ code: 'BACKUP_RESTORE_FAILED' });
+    const e = err as Error & { details: { restored: object; interrupted?: string; historyId?: string; preRestoreBackups: unknown[] } };
+    expect(e.message).toMatch(/while restoring files/);
+    expect(e.message).toMatch(/PARTLY applied/);
+    expect(e.details.interrupted).toBe('files');
+    expect(e.details.preRestoreBackups).toEqual([]);
+    expect(await read(`${THEME}/old.php`)).toBe('local old');
+
+    const [failed] = await readSyncHistory(dataDir, site.id);
+    expect(failed).toMatchObject({ id: e.details.historyId, kind: 'restore', status: 'failed' });
+    expect(failed!.warnings.join('\n')).toMatch(/PARTLY applied/);
+    expect((await readAddedList(failed!.files!.addedList!)).map((a) => a.path)).toEqual([`${THEME}/old.php`]);
+
+    const undo = await planBackupRestore(req([], { historyEntryId: failed!.id }), deps, createTestContext());
+    expect(undo.added).toMatchObject({ remove: [`${THEME}/old.php`], count: 1 });
+    await executeBackupRestore(undo, deps, createTestContext());
+    expect(await exists(`${THEME}/old.php`)).toBe(false);
+  });
+
+  it('a database restore cancelled midway is reported as PARTLY applied, recorded as a cancelled restore', async () => {
+    const entry = await pull();
+    const plan = await planBackupRestore(req(localItems(entry).filter((i) => i.startsWith('snapshot:'))), deps, createTestContext());
+    const ctx = createTestContext();
+    local.restoreSnapshot = () => {
+      ctx.abort();
+      return Promise.reject(new Error('aborted'));
+    };
+    const err = (await executeBackupRestore(plan, deps, ctx).catch((e: unknown) => e)) as Error & {
+      code: string;
+      details: { interrupted?: string; historyId?: string; preRestoreBackups: { name?: string }[]; restored: object };
+    };
+    expect(err.code).toBe('BACKUP_RESTORE_FAILED');
+    expect(err.message).toMatch(/while restoring the database/);
+    expect(err.message).toMatch(/PARTLY applied/);
+    expect(err.details.interrupted).toBe('db');
+    expect(err.details.restored).toEqual({});
+    expect(err.details.preRestoreBackups[0]!.name).toMatch(/-pre-restore$/);
+    const [h] = await readSyncHistory(dataDir, site.id);
+    expect(h).toMatchObject({ id: err.details.historyId, kind: 'restore', status: 'cancelled' });
+  });
+
+  it('every restore history entry has kind restore: succeeded, failed, cancelled, by history entry id', async () => {
+    const entry = await pull();
+    const snapOnly = localItems(entry).filter((i) => i.startsWith('snapshot:'));
+    await executeBackupRestore(await planBackupRestore(req(snapOnly), deps, createTestContext()), deps, createTestContext());
+    const restore = local.restoreSnapshot.bind(local);
+    local.restoreSnapshot = () => Promise.reject(new Error('ddev failed'));
+    await executeBackupRestore(await planBackupRestore(req(snapOnly), deps, createTestContext()), deps, createTestContext()).catch(() => undefined);
+    const ctx = createTestContext();
+    local.restoreSnapshot = () => {
+      ctx.abort();
+      return Promise.reject(new Error('aborted'));
+    };
+    await executeBackupRestore(await planBackupRestore(req(snapOnly), deps, createTestContext()), deps, ctx).catch(() => undefined);
+    local.restoreSnapshot = restore;
+    await executeBackupRestore(await planBackupRestore(req(localItems(entry), { historyEntryId: entry.id }), deps, createTestContext()), deps, createTestContext());
+    const restores = (await readSyncHistory(dataDir, site.id)).filter((h) => h.id !== entry.id);
+    expect(restores.map((h) => [h.kind, h.status])).toEqual([
+      ['restore', 'succeeded'],
+      ['restore', 'cancelled'],
+      ['restore', 'failed'],
+      ['restore', 'succeeded'],
+    ]);
+  });
+
+  it('a folder member of the archive over a file of the docroot is blocked (nothing written)', async () => {
+    const entry = await pull();
+    const archive = entry.backups.find((b) => b.kind === 'local-files')!.path!;
+    await writeFile(path.join(docroot, THEME, 'conf'), 'a file of the user');
+    await writeFile(archive, tarGz([{ name: `${THEME}/style.css`, data: 'x' }, { name: `${THEME}/conf/`, type: '5' }]));
+    const plan = await planBackupRestore(req(localItems(entry).filter((i) => !i.startsWith('snapshot:'))), deps, createTestContext());
+    expect(plan.blockers).toEqual([expect.stringMatching(/conf\/ \(a file stands there now, the archive has a folder\)/)]);
+    await expect(executeBackupRestore(plan, deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
+    expect(await read(`${THEME}/conf`)).toBe('a file of the user');
+  });
+
+  it('a snapshot made for another database type or version is a blocker, before any pre-restore snapshot', async () => {
+    const entry = await pull();
+    const name = entry.backups.find((b) => b.kind === 'local-db-snapshot')!.name!;
+    local.snapshots = [{ name, at: '2026-12-07T12:00:00.000Z', sizeBytes: 10, dbType: 'mariadb', dbVersion: '10.11' }];
+    const plan = await planBackupRestore(req([`snapshot:${name}`]), deps, createTestContext());
+    expect(plan.blockers).toEqual([expect.stringMatching(new RegExp(`Snapshot ${name} was made for MariaDB 10\\.11; acme runs MySQL 8\\.0`))]);
+    await expect(executeBackupRestore(plan, deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_BLOCKED' });
+    expect(local.calls.some((c) => c.includes('pre-restore'))).toBe(false);
+    // the same name for two databases: DDEV may pick either
+    local.snapshots = [
+      { name, at: '2026-12-07T12:00:00.000Z', sizeBytes: 10, dbType: 'mysql', dbVersion: '8.0' },
+      { name, at: '2026-12-07T11:00:00.000Z', sizeBytes: 10, dbType: 'mariadb', dbVersion: '10.11' },
+    ];
+    expect((await planBackupRestore(req([`snapshot:${name}`]), deps, createTestContext())).blockers).toEqual([expect.stringMatching(/MariaDB 10\.11/)]);
+    // made for this database: fine
+    local.snapshots = [{ name, at: '2026-12-07T12:00:00.000Z', sizeBytes: 10, dbType: 'mysql', dbVersion: '8.0' }];
+    expect((await planBackupRestore(req([`snapshot:${name}`]), deps, createTestContext())).blockers).toEqual([]);
+  });
+
+  it('a snapshot or an archive replaced under the same name after the preview: SYNC_PLAN_STALE, nothing written', async () => {
+    const entry = await pull();
+    const name = entry.backups.find((b) => b.kind === 'local-db-snapshot')!.name!;
+    const snapPlan = await planBackupRestore(req([`snapshot:${name}`]), deps, createTestContext());
+    expect(snapPlan.db).toMatchObject({ snapshot: name, sizeBytes: expect.any(Number), modifiedAt: expect.any(String) });
+    local.snapshots = local.snapshots.map((s) => (s.name === name ? { ...s, at: '2030-01-01T00:00:00.000Z' } : s));
+    await expect(executeBackupRestore(snapPlan, deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_PLAN_STALE' });
+    expect(local.calls.some((c) => c.includes('pre-restore'))).toBe(false);
+
+    const archive = entry.backups.find((b) => b.kind === 'local-files')!.path!;
+    const filesPlan = await planBackupRestore(req(localItems(entry).filter((i) => !i.startsWith('snapshot:'))), deps, createTestContext());
+    expect(filesPlan.files).toMatchObject({ sizeBytes: expect.any(Number), modifiedAt: expect.any(String), digest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    // same member names, other content
+    await writeFile(archive, tarGz([{ name: `${THEME}/old.php`, data: 'another old, much longer than the first one' }, { name: `${THEME}/style.css`, data: 'another style' }]));
+    await expect(executeBackupRestore(filesPlan, deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_PLAN_STALE' });
+    expect(await read(`${THEME}/style.css`)).toBe(`remote ${THEME}/style.css`);
+  });
+
+  it('more than 500 files to remove: the plan says how many are not listed, and a swap past the cap is SYNC_PLAN_STALE', async () => {
+    const at = new Date('2026-12-01T00:00:00.000Z');
+    const paths = Array.from({ length: 503 }, (_, i) => `wp-content/uploads/f${String(i).padStart(4, '0')}.jpg`);
+    await mkdir(path.join(docroot, 'wp-content/uploads'), { recursive: true });
+    for (const p of paths) {
+      await writeFile(path.join(docroot, p), `img ${p}`);
+      await utimes(path.join(docroot, p), at, at);
+    }
+    const list = path.join(bdir, '20261201T000000Z-staging-pre-pull-added.json.gz');
+    await writeAddedList(list, docroot, paths);
+    await appendSyncHistory(dataDir, {
+      id: 'sync_uploads',
+      planId: 'plan-uploads',
+      siteId: site.id,
+      siteSlug: site.slug,
+      envId: STG.id,
+      envName: STG.name,
+      direction: 'pull',
+      status: 'succeeded',
+      startedAt: '2026-12-01T00:00:00.000Z',
+      endedAt: '2026-12-01T00:00:10.000Z',
+      durationMs: 10000,
+      files: { paths: ['wp-content/uploads'], delete: false, counts: { add: 503, update: 0, delete: 0, dirsAdded: 0, dirsDeleted: 0 }, addedList: list },
+      backups: [],
+      warnings: [],
+    });
+    // the last one is gone at preview time
+    const last = path.join(docroot, paths[502]!);
+    await rm(last);
+    const plan = await planBackupRestore(req([], { historyEntryId: 'sync_uploads' }), deps, createTestContext());
+    expect(plan.added).toMatchObject({ count: 502, truncated: true, digest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(plan.warnings).toContainEqual('2 of the 502 file(s) to remove are not listed in this preview (it lists the first 500)');
+    // past the cap: the gone one comes back as it was, another one goes: same count, same listed paths, another set
+    await writeFile(last, `img ${paths[502]!}`);
+    await utimes(last, at, at);
+    await rm(path.join(docroot, paths[501]!));
+    await expect(executeBackupRestore(plan, deps, createTestContext())).rejects.toMatchObject({ code: 'SYNC_PLAN_STALE' });
+    expect(await exists(paths[0]!)).toBe(true);
   });
 });
 

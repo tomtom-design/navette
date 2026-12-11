@@ -33,7 +33,8 @@ export function parseDdevSnapshotFileName(fileName: string): DdevSnapshotFile | 
  * The snapshots in a DDEV project's `db_snapshots` folder, newest first: snapshot files (see
  * parseDdevSnapshotFileName) and old-style snapshot folders (DDEV before v1.19 wrote one folder per
  * snapshot, named after it). `at` is the file's modification time, `sizeBytes` its size (a folder's
- * recursive sum). An absent folder is an empty list; other files are ignored. Reads the host only.
+ * recursive sum), `dbType` / `dbVersion` the database of a snapshot file's suffix (none for a folder).
+ * An absent folder is an empty list; other files are ignored. Reads the host only.
  */
 export async function listDdevSnapshots(dir: string): Promise<DbSnapshotInfo[]> {
   let entries;
@@ -48,12 +49,16 @@ export async function listDdevSnapshots(dir: string): Promise<DbSnapshotInfo[]> 
     if (e.name.startsWith('.')) continue;
     const full = path.join(dir, e.name);
     let name: string | undefined;
-    if (e.isFile()) name = parseDdevSnapshotFileName(e.name)?.name;
-    else if (e.isDirectory()) name = e.name;
+    let db: { dbType: string; dbVersion: string } | undefined;
+    if (e.isFile()) {
+      const parsed = parseDdevSnapshotFileName(e.name);
+      name = parsed?.name;
+      if (parsed) db = { dbType: parsed.dbType, dbVersion: parsed.dbVersion };
+    } else if (e.isDirectory()) name = e.name;
     if (name === undefined) continue;
     try {
       const st = await stat(full);
-      out.push({ name, at: st.mtime.toISOString(), sizeBytes: e.isDirectory() ? await treeBytes(full) : st.size });
+      out.push({ name, at: st.mtime.toISOString(), sizeBytes: e.isDirectory() ? await treeBytes(full) : st.size, ...(db ?? {}) });
     } catch (err) {
       if (!isNotFound(err)) throw err; // removed while listing
     }

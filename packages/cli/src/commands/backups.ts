@@ -1,18 +1,17 @@
-import path from 'node:path';
 import type { Command } from 'commander';
 import {
   BACKUP_RESTORE_JOB_KIND,
-  backupsDir,
   DdevRuntime,
   describeBackup,
   executeBackupRestore,
   formatBytes,
+  historyEntryKind,
   isVerifiedBackup,
   listSiteBackups,
   planBackupRestore,
   readSyncHistory,
 } from '@navette/core';
-import type { BackupInventory, BackupItem, RestorePlan, RestoreResult, RestoreRuntime, SiteRegistry, SyncBackup } from '@navette/core';
+import type { BackupInventory, BackupItem, RestorePlan, RestoreResult, RestoreRuntime, SiteRegistry, SyncBackup, SyncHistoryEntry } from '@navette/core';
 import { registryFrom, verboseFrom } from '../context.js';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
@@ -122,24 +121,47 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
 
 const PRINT_LIMIT = 40;
 
-/** Item ids: as given, or a sync history entry id = every local backup of that pull (or restore). */
-function restoreItems(refs: readonly string[], inv: BackupInventory, historyIds: ReadonlySet<string>): string[] {
+/** A history entry a restore undoes: a pull, or a restore. */
+const undoable = (e: SyncHistoryEntry): boolean => historyEntryKind(e) === 'restore' || (historyEntryKind(e) === 'sync' && e.direction === 'pull');
+
+/**
+ * Item ids: as given, or a sync history entry id = every local backup of that pull (or restore), and the
+ * entry itself (`historyEntryId`, T172): the files it added are removed too, also when it has no files
+ * archive (a pull that only added files, a restore that only put files back).
+ */
+function restoreRefs(refs: readonly string[], inv: BackupInventory, history: readonly SyncHistoryEntry[]): { items: string[]; historyEntryId?: string } {
   const out: string[] = [];
+  let historyEntryId: string | undefined;
   for (const ref of refs) {
-    if (inv.items.some((i) => i.id === ref) || !historyIds.has(ref)) {
+    const entry = history.find((h) => h.id === ref);
+    if (inv.items.some((i) => i.id === ref) || !entry) {
       out.push(ref);
       continue;
     }
     const local = inv.items.filter((i) => i.historyEntryId === ref && (i.kind === 'local-db-snapshot' || i.kind === 'local-files'));
-    if (local.length === 0) throw new Error(`sync history entry ${ref} has no local backup to restore (a database snapshot or a files archive)`);
+    const adds = undoable(entry) && entry.files?.addedList !== undefined;
+    if (local.length === 0 && !adds) {
+      throw new Error(`sync history entry ${ref} has no local backup to restore (a database snapshot or a files archive) and no list of the files it added`);
+    }
+    if (undoable(entry)) {
+      if (historyEntryId !== undefined && historyEntryId !== ref) throw new Error('give one sync history entry at a time');
+      historyEntryId = ref;
+    }
     out.push(...local.map((i) => i.id));
   }
-  return [...new Set(out)];
+  return { items: [...new Set(out)], ...(historyEntryId !== undefined ? { historyEntryId } : {}) };
 }
 
+/** `paths`: the plan's list (capped at RESTORE_LIST_MAX); `total`: how many there are. */
 function listLines(paths: readonly string[], symbol: string, total: number): string[] {
   const lines = paths.slice(0, PRINT_LIMIT).map((p) => `  ${symbol} ${p}`);
-  if (total > lines.length) lines.push(`  ... and ${total - lines.length} more (use --json for the list)`);
+  if (total > lines.length) {
+    lines.push(
+      total > paths.length
+        ? `  ... and ${total - lines.length} more (--json lists the first ${paths.length})`
+        : `  ... and ${total - lines.length} more (use --json for the list)`,
+    );
+  }
   return lines;
 }
 
@@ -182,12 +204,11 @@ export function formatRestorePlan(plan: RestorePlan, slug: string, docroot: stri
   return lines.join('\n');
 }
 
-/** Inventory ids of pre-restore backups: what to pass to `navette backups restore` to go back. */
-function itemIds(backups: readonly Pick<SyncBackup, 'kind' | 'name' | 'path'>[], dir: string): string[] {
-  return backups.map((b) => (b.kind === 'local-db-snapshot' ? `snapshot:${b.name ?? ''}` : path.relative(dir, b.path ?? '')));
-}
-
-function formatRestoreResult(result: RestoreResult, slug: string): string {
+/**
+ * `undoable`: the restore's history entry holds something to go back with (pre-restore backups, or the
+ * list of the files it put back), so `navette backups restore <slug> <historyId>` undoes it.
+ */
+function formatRestoreResult(result: RestoreResult, slug: string, undoable: boolean): string {
   const r = result.restored;
   const done = [
     r.db !== undefined ? `database from snapshot ${r.db}` : '',
@@ -195,11 +216,31 @@ function formatRestoreResult(result: RestoreResult, slug: string): string {
     r.removed !== undefined ? `${r.removed} added file(s) removed` : '',
   ].filter(Boolean);
   const lines = ['', `Restored: ${done.join(', ') || 'nothing'}`];
-  if (result.preRestoreBackups.length > 0) {
-    lines.push(`Before the restore: ${result.preRestoreBackups.map(describeBackup).join(', ')}`);
-    lines.push(`To undo: navette backups restore ${slug} ${result.historyId}`);
-  }
+  if (result.preRestoreBackups.length > 0) lines.push(`Before the restore: ${result.preRestoreBackups.map(describeBackup).join(', ')}`);
+  if (undoable) lines.push(`To undo: navette backups restore ${slug} ${result.historyId}`);
   return lines.join('\n');
+}
+
+/**
+ * After a failed restore (BACKUP_RESTORE_FAILED): the way back when anything may be applied (a step
+ * done, or one stopped midway, T172) and its history entry holds something to go back with.
+ */
+export function goBackHint(err: unknown, slug: string): string | undefined {
+  const d = err instanceof JobFailedError ? err.details : undefined;
+  if (!d) return undefined;
+  const pre = Array.isArray(d.preRestoreBackups) ? (d.preRestoreBackups as SyncBackup[]) : [];
+  const restored = d.restored;
+  const applied = (typeof restored === 'object' && restored !== null && Object.keys(restored).length > 0) || typeof d.interrupted === 'string';
+  const undoable = pre.length > 0 || typeof d.addedList === 'string';
+  if (!applied || !undoable || typeof d.historyId !== 'string') return undefined;
+  return `To go back: navette backups restore ${slug} ${d.historyId}`;
+}
+
+/** Whether the restore's history entry holds something to undo it with. */
+async function restoreUndoable(dataDir: string, siteId: string, result: RestoreResult): Promise<boolean> {
+  if (result.preRestoreBackups.length > 0) return true;
+  const entry = (await readSyncHistory(dataDir, siteId).catch(() => [])).find((h) => h.id === result.historyId);
+  return entry?.files?.addedList !== undefined;
 }
 
 interface RestoreCliOptions {
@@ -215,7 +256,7 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
   backups
     .command('restore <slug> <backup...>')
     .description(
-      'Restore local backups onto the local site: item ids from `backups list --json` (snapshot:<name>, a files archive), or a sync history id (every local backup of that pull). Backs up the current state first',
+      'Restore local backups onto the local site: item ids from `backups list --json` (snapshot:<name>, a files archive), or a sync history id (every local backup of that pull, and the files it added are removed). A database snapshot alone never removes files. Backs up the current state first',
     )
     .option('--dry-run', 'show what would be overwritten and removed, change nothing')
     .option('-y, --yes', 'do not ask before restoring')
@@ -234,10 +275,10 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
       const deps = { dataDir: registry.dataDir, site, runtime };
 
       const inv = await listSiteBackups(registry.dataDir, site, { runtime });
-      const historyIds = new Set((await readSyncHistory(registry.dataDir, site.id)).map((h) => h.id));
+      const history = await readSyncHistory(registry.dataDir, site.id);
       const request = {
         siteId: site.id,
-        items: restoreItems(refs, inv, historyIds),
+        ...restoreRefs(refs, inv, history),
         ...(opts.keepAdded ? { keepAdded: true } : {}),
         ...(opts.unverified ? { allowUnverified: true } : {}),
       };
@@ -274,14 +315,11 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
       try {
         result = await runJob(io, BACKUP_RESTORE_JOB_KIND, `Restore ${site.slug}`, (ctx) => executeBackupRestore(plan, deps, ctx), verbose);
       } catch (err) {
-        const d = err instanceof JobFailedError ? err.details : undefined;
-        const pre = Array.isArray(d?.preRestoreBackups) ? (d.preRestoreBackups as SyncBackup[]) : [];
-        const restored = d?.restored;
-        const applied = typeof restored === 'object' && restored !== null && Object.keys(restored).length > 0;
-        if (applied && pre.length > 0) io.err(`To go back: navette backups restore ${site.slug} ${itemIds(pre, backupsDir(registry.dataDir, site.slug)).join(' ')}`);
+        const hint = goBackHint(err, site.slug);
+        if (hint) io.err(hint);
         throw err;
       }
       if (opts.json) io.out(JSON.stringify({ plan, result }, null, 2));
-      else io.out(formatRestoreResult(result, site.slug));
+      else io.out(formatRestoreResult(result, site.slug, await restoreUndoable(registry.dataDir, site.id, result)));
     });
 }

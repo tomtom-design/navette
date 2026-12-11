@@ -689,3 +689,51 @@ describe('listSiteBackups: verified means the history path holds what the histor
     expect(inv.totalBytes).toBe(10);
   });
 });
+
+describe("listSiteBackups: this site's history written through another spelling of the data folder (T172)", () => {
+  const TAR = '20261207T125959Z-staging-pre-pull-files.tar.gz';
+
+  it('a history path through a symlink to the data folder still verifies the backup (and the other way round)', async () => {
+    await file(TAR, 10);
+    const linked = path.join(dir, 'data-link');
+    await symlink(dataDir, linked);
+    await appendSyncHistory(
+      dataDir,
+      entry({ id: 'sync_pull1', startedAt: '2026-12-07T12:59:58.000Z', backups: [{ kind: 'local-files', path: path.join(backupsDir(linked, site.slug), TAR), description: 'files' }] }),
+    );
+    for (const through of [dataDir, linked]) {
+      const inv = await listSiteBackups(through, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+      expect(inv.items).toEqual([
+        expect.objectContaining({ id: TAR, path: path.join(backupsDir(through, site.slug), TAR), sizeBytes: 10, state: 'present', verified: true, historyEntryId: 'sync_pull1' }),
+      ]);
+      expect(inv.warnings).toBeUndefined();
+    }
+  });
+
+  it('does not loosen verified: another folder named like a backups folder stays outside; a missing file through the link is missing', async () => {
+    await file(TAR, 10);
+    const other = path.join(dir, 'other', 'backups', site.slug);
+    await mkdir(other, { recursive: true });
+    await writeFile(path.join(other, TAR), Buffer.alloc(10, 1));
+    const linked = path.join(dir, 'data-link');
+    await symlink(dataDir, linked);
+    const gone = '20261206T000000Z-staging-pre-pull-files.tar.gz';
+    await appendSyncHistory(
+      dataDir,
+      entry({
+        id: 'sync_pull1',
+        startedAt: '2026-12-07T12:59:58.000Z',
+        backups: [
+          { kind: 'local-files', path: path.join(other, TAR), description: 'files' },
+          { kind: 'local-files', path: path.join(backupsDir(linked, site.slug), gone), description: 'files' },
+        ],
+      }),
+    );
+    const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+    expect(inv.items.map((i) => [i.id, i.state, i.verified])).toEqual([
+      [TAR, 'present', false],
+      [gone, 'missing', true],
+    ]);
+    expect(inv.warnings).toEqual([`1 backup(s) named in the sync history are outside ${path.resolve(bdir)}: not listed`]);
+  });
+});

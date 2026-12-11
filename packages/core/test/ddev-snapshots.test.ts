@@ -75,8 +75,9 @@ describe('listDdevSnapshots / DdevLocalTarget.listSnapshots', () => {
 
     const list = await listDdevSnapshots(snapDir);
     expect(list).toEqual([
-      { name: 'navette-20261211T120000Z-pre-pull', at: '2026-12-11T12:00:05.000Z', sizeBytes: 100 },
-      { name: 'acme_20261211110419', at: '2026-12-11T11:04:20.000Z', sizeBytes: 50 },
+      // T172: the database a snapshot file was made for (DDEV's `<type>_<version>` suffix); none for an old-style folder
+      { name: 'navette-20261211T120000Z-pre-pull', at: '2026-12-11T12:00:05.000Z', sizeBytes: 100, dbType: 'mariadb', dbVersion: '11.8' },
+      { name: 'acme_20261211110419', at: '2026-12-11T11:04:20.000Z', sizeBytes: 50, dbType: 'mariadb', dbVersion: '11.8' },
       { name: 'navette-20261001-old', at: '2026-10-01T00:00:00.000Z', sizeBytes: 42 },
     ]);
     for (const s of list) expect(DbSnapshotInfoSchema.parse(s)).toEqual(s);
@@ -92,7 +93,9 @@ describe('listDdevSnapshots / DdevLocalTarget.listSnapshots', () => {
         return Promise.reject(new Error('no process may run'));
       },
     });
-    expect(await runtime.localTarget(site).listSnapshots()).toEqual([{ name: 'navette-20261211T120000Z-pre-pull', at: '2026-12-11T12:00:05.000Z', sizeBytes: 64 }]);
+    expect(await runtime.localTarget(site).listSnapshots()).toEqual([
+      { name: 'navette-20261211T120000Z-pre-pull', at: '2026-12-11T12:00:05.000Z', sizeBytes: 64, dbType: 'mysql', dbVersion: '8.0' },
+    ]);
     expect(ran).toEqual([]);
   });
 

@@ -168,6 +168,29 @@ describe('archiveProblems: every member checked before anything is written', () 
     expect(problems[0]!.reason).toMatch(/symbolic link/);
     expect(problems[1]!.reason).toMatch(/folder/);
   });
+
+  it('T172 targetProblems: a folder member where a file now stands (extracting it would replace the file); a link there is left alone', async () => {
+    await writeFile(path.join(root, 'now-a-file'), 'the user file');
+    await mkdir(path.join(root, 'real-dir'));
+    await symlink('real-dir', path.join(root, 'dir-link'));
+    const members = await readTarGzMembers(
+      await archive(
+        'y.tar.gz',
+        tarGz([
+          { name: 'now-a-file/', type: '5' },
+          { name: 'real-dir/', type: '5' },
+          { name: 'dir-link/', type: '5' },
+          { name: 'brand-new/', type: '5' },
+        ]),
+      ),
+    );
+    const problems = await targetProblems(root, members);
+    expect(problems).toEqual([{ name: 'now-a-file/', reason: 'a file stands there now, the archive has a folder' }]);
+    await expect(extractTarGz(await archive('y2.tar.gz', tarGz([{ name: 'now-a-file/', type: '5' }])), root, createTestContext())).rejects.toMatchObject({
+      code: 'BACKUP_ARCHIVE_UNSAFE',
+    });
+    expect(await readFile(path.join(root, 'now-a-file'), 'utf8')).toBe('the user file');
+  });
 });
 
 describe('extractTarGz', () => {
