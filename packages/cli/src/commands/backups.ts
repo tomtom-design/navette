@@ -1,9 +1,36 @@
+import path from 'node:path';
 import type { Command } from 'commander';
-import { DdevRuntime, formatBytes, listSiteBackups } from '@navette/core';
-import type { BackupInventory, BackupItem } from '@navette/core';
-import { registryFrom } from '../context.js';
+import {
+  BACKUP_RESTORE_JOB_KIND,
+  backupsDir,
+  DdevRuntime,
+  describeBackup,
+  executeBackupRestore,
+  formatBytes,
+  isVerifiedBackup,
+  listSiteBackups,
+  planBackupRestore,
+  readSyncHistory,
+} from '@navette/core';
+import type { BackupInventory, BackupItem, RestorePlan, RestoreResult, RestoreRuntime, SiteRegistry, SyncBackup } from '@navette/core';
+import { registryFrom, verboseFrom } from '../context.js';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
+import { JobFailedError, runJob } from '../job-runner.js';
+import { ttyPrompt } from './sync.js';
+
+/** Overridable dependencies (tests inject a runtime with a fake local target, and a prompt). */
+export const backupsCliDeps: {
+  /** The runtime restores go through (default: DDEV). */
+  runtime?: (registry: SiteRegistry) => RestoreRuntime;
+  /** Ask a question on the terminal; undefined when not interactive. */
+  prompt?: (question: string) => Promise<string>;
+} = {};
+
+/** The runtime of `backupsCliDeps`, else DDEV (snapshots are listed from each project's folder: no site is started). */
+export function restoreRuntime(registry: SiteRegistry): RestoreRuntime {
+  return backupsCliDeps.runtime?.(registry) ?? new DdevRuntime({ listSites: () => registry.listSites() });
+}
 
 /** An ISO time as `2026-12-07 12:59:58` (UTC, like `sync history`). */
 export function whenLabel(iso: string): string {
@@ -88,5 +115,173 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
       if (inv.items.some((i) => !i.verified)) io.out(NAME_ONLY_LEGEND);
       const gone = missing(inv);
       io.out(`\nTotal: ${formatBytes(inv.totalBytes)} in ${present(inv)} backup(s)${gone ? `, ${gone} missing (named in the sync history, no longer on disk)` : ''}`);
+    });
+
+  registerRestoreCommand(backups, io);
+}
+
+const PRINT_LIMIT = 40;
+
+/** Item ids: as given, or a sync history entry id = every local backup of that pull (or restore). */
+function restoreItems(refs: readonly string[], inv: BackupInventory, historyIds: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (const ref of refs) {
+    if (inv.items.some((i) => i.id === ref) || !historyIds.has(ref)) {
+      out.push(ref);
+      continue;
+    }
+    const local = inv.items.filter((i) => i.historyEntryId === ref && (i.kind === 'local-db-snapshot' || i.kind === 'local-files'));
+    if (local.length === 0) throw new Error(`sync history entry ${ref} has no local backup to restore (a database snapshot or a files archive)`);
+    out.push(...local.map((i) => i.id));
+  }
+  return [...new Set(out)];
+}
+
+function listLines(paths: readonly string[], symbol: string, total: number): string[] {
+  const lines = paths.slice(0, PRINT_LIMIT).map((p) => `  ${symbol} ${p}`);
+  if (total > lines.length) lines.push(`  ... and ${total - lines.length} more (use --json for the list)`);
+  return lines;
+}
+
+/** Human-readable restore preview. */
+export function formatRestorePlan(plan: RestorePlan, slug: string, docroot: string): string {
+  const lines: string[] = [`Restore onto ${slug} (${docroot})`];
+  if (plan.db) lines.push('', `Database: REPLACED by snapshot ${plan.db.snapshot} (taken ${whenLabel(plan.db.at)} UTC)`);
+  if (plan.files) {
+    const f = plan.files;
+    lines.push('', `Files: ${f.count} written over the docroot (or put back) from ${f.archive}`);
+    lines.push(...listLines(f.overwrite, '~', f.count));
+  }
+  const a = plan.added;
+  if (a && 'unknown' in a) {
+    lines.push('', 'Files the pull added: not recorded (pulled before Navette listed them): they stay in place');
+  } else if (a) {
+    const keep = plan.request?.keepAdded === true;
+    if (a.count > 0) {
+      lines.push('', `Files the pull added: ${a.count} ${keep ? 'KEPT (--keep-added)' : 'REMOVED'}`);
+      lines.push(...listLines(a.remove, keep ? '=' : '-', a.count));
+    }
+    if (a.changed.length > 0) {
+      lines.push('', 'Files the pull added and changed since: left in place');
+      lines.push(...listLines(a.changed, '!', a.changed.length));
+    }
+  }
+  const pre = [
+    plan.preRestore.db ? 'a snapshot of the database' : '',
+    plan.preRestore.files ? 'an archive of the current files it overwrites or removes' : '',
+  ].filter(Boolean);
+  lines.push('', `Before the restore: ${pre.length ? pre.join(', ') : 'nothing to back up (nothing local is overwritten)'}`);
+  if (plan.warnings.length) {
+    lines.push('', 'Warnings:');
+    for (const w of plan.warnings) lines.push(`  ! ${w}`);
+  }
+  if (plan.blockers.length) {
+    lines.push('', 'Blocked:');
+    for (const b of plan.blockers) lines.push(`  x ${b}`);
+  }
+  return lines.join('\n');
+}
+
+/** Inventory ids of pre-restore backups: what to pass to `navette backups restore` to go back. */
+function itemIds(backups: readonly Pick<SyncBackup, 'kind' | 'name' | 'path'>[], dir: string): string[] {
+  return backups.map((b) => (b.kind === 'local-db-snapshot' ? `snapshot:${b.name ?? ''}` : path.relative(dir, b.path ?? '')));
+}
+
+function formatRestoreResult(result: RestoreResult, slug: string): string {
+  const r = result.restored;
+  const done = [
+    r.db !== undefined ? `database from snapshot ${r.db}` : '',
+    r.files !== undefined ? `${r.files} file(s)` : '',
+    r.removed !== undefined ? `${r.removed} added file(s) removed` : '',
+  ].filter(Boolean);
+  const lines = ['', `Restored: ${done.join(', ') || 'nothing'}`];
+  if (result.preRestoreBackups.length > 0) {
+    lines.push(`Before the restore: ${result.preRestoreBackups.map(describeBackup).join(', ')}`);
+    lines.push(`To undo: navette backups restore ${slug} ${result.historyId}`);
+  }
+  return lines.join('\n');
+}
+
+interface RestoreCliOptions {
+  dryRun?: boolean;
+  yes?: boolean;
+  json?: boolean;
+  keepAdded?: boolean;
+  unverified?: boolean;
+}
+
+/** `navette backups restore <slug> <backup...>` (contract backups-restore). */
+function registerRestoreCommand(backups: Command, io: CliIO): void {
+  backups
+    .command('restore <slug> <backup...>')
+    .description(
+      'Restore local backups onto the local site: item ids from `backups list --json` (snapshot:<name>, a files archive), or a sync history id (every local backup of that pull). Backs up the current state first',
+    )
+    .option('--dry-run', 'show what would be overwritten and removed, change nothing')
+    .option('-y, --yes', 'do not ask before restoring')
+    .option('--json', 'print JSON (the plan with --dry-run, else { plan, result })')
+    .option('--keep-added', 'leave the files the pull added in place')
+    .option(
+      '--unverified',
+      "allow backups this site's sync history does not name (they may belong to another site that used the same name, or be incomplete)",
+    )
+    .action(async (slug: string, refs: string[], opts: RestoreCliOptions, cmd: Command) => {
+      const registry = registryFrom(cmd, io);
+      const site = await registry.requireSite(slug);
+      const runtime = restoreRuntime(registry);
+      const verbose = verboseFrom(cmd);
+      const prompt = backupsCliDeps.prompt ?? (process.stdin.isTTY && process.stderr.isTTY ? ttyPrompt : undefined);
+      const deps = { dataDir: registry.dataDir, site, runtime };
+
+      const inv = await listSiteBackups(registry.dataDir, site, { runtime });
+      const historyIds = new Set((await readSyncHistory(registry.dataDir, site.id)).map((h) => h.id));
+      const request = {
+        siteId: site.id,
+        items: restoreItems(refs, inv, historyIds),
+        ...(opts.keepAdded ? { keepAdded: true } : {}),
+        ...(opts.unverified ? { allowUnverified: true } : {}),
+      };
+      const plan = await runJob(io, `${BACKUP_RESTORE_JOB_KIND}.plan`, `Plan restore ${site.slug}`, (ctx) => planBackupRestore(request, deps, ctx), verbose).catch(
+        (err: unknown) => {
+          // The way past the refusal, on the command line.
+          if (err instanceof JobFailedError && err.code === 'BACKUP_UNVERIFIED') throw new Error(`${err.message} (--unverified)`);
+          throw err;
+        },
+      );
+      const unverified = plan.items.filter((i) => !isVerifiedBackup(i)).length;
+      const docroot = runtime.localTarget(site).docroot;
+      if (opts.dryRun) {
+        if (opts.json) io.out(JSON.stringify(plan, null, 2));
+        else io.out(`${formatRestorePlan(plan, site.slug, docroot)}\n\nDry run: nothing changed.`);
+        return;
+      }
+      if (!opts.json) io.out(formatRestorePlan(plan, site.slug, docroot));
+      if (plan.blockers.length > 0) throw new Error(`restore blocked: ${plan.blockers.join('; ')}`);
+      if (!opts.yes) {
+        if (opts.json) throw new Error('--json: pass --yes to restore (or --dry-run to preview)');
+        if (!prompt) throw new Error('not interactive: pass --yes to restore');
+        const question =
+          unverified > 0
+            ? `\n${unverified} of these backups ${unverified === 1 ? 'is' : 'are'} not named in ${site.slug}'s sync history: ${unverified === 1 ? 'it' : 'they'} may belong to another site that used the same name, or be incomplete. Restore anyway onto ${site.slug}? [y/N] `
+            : `\nRestore these backups onto ${site.slug}? [y/N] `;
+        const ok = (await prompt(question)).trim().toLowerCase();
+        if (ok !== 'y' && ok !== 'yes') {
+          io.out('Nothing done.');
+          return;
+        }
+      }
+      let result: RestoreResult;
+      try {
+        result = await runJob(io, BACKUP_RESTORE_JOB_KIND, `Restore ${site.slug}`, (ctx) => executeBackupRestore(plan, deps, ctx), verbose);
+      } catch (err) {
+        const d = err instanceof JobFailedError ? err.details : undefined;
+        const pre = Array.isArray(d?.preRestoreBackups) ? (d.preRestoreBackups as SyncBackup[]) : [];
+        const restored = d?.restored;
+        const applied = typeof restored === 'object' && restored !== null && Object.keys(restored).length > 0;
+        if (applied && pre.length > 0) io.err(`To go back: navette backups restore ${site.slug} ${itemIds(pre, backupsDir(registry.dataDir, site.slug)).join(' ')}`);
+        throw err;
+      }
+      if (opts.json) io.out(JSON.stringify({ plan, result }, null, 2));
+      else io.out(formatRestoreResult(result, site.slug));
     });
 }

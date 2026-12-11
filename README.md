@@ -265,6 +265,9 @@ navette sync history atelier-nord --limit 5                      # with each syn
 navette backups list atelier-nord                                # local backups (pre-pull/pre-push files and dumps, Navette's DB snapshots), sizes, total
 navette backups list --all                                       # backups and total size per site
 navette db snapshots atelier-nord                                # every local DB snapshot, read from disk (the site may be stopped)
+navette backups restore atelier-nord <sync-id> --dry-run         # undo a pull locally: its DB snapshot + files archive, files it added removed
+navette backups restore atelier-nord <sync-id> --yes             # backs up the current state first (prints how to undo the restore)
+navette db restore atelier-nord <snapshot>                       # any named snapshot, after a pre-restore snapshot
 
 navette deploy detect atelier-nord                   # GitHub Action deploys found in the site's git checkouts
 navette deploy atelier-nord staging --dry-run        # what would be pushed to GitHub

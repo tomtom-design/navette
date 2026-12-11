@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
-import { DdevRuntime, formatBytes, Job, NAVETTE_IGNORE_FILE, readSyncHistory, SyncSession } from '@navette/core';
+import { DdevRuntime, formatBytes, historyEntryKind, Job, NAVETTE_IGNORE_FILE, readSyncHistory, SyncSession } from '@navette/core';
 import type {
   Environment,
   JobContext,
@@ -470,5 +470,7 @@ function historyRow(e: SyncHistoryEntry): string[] {
   const c = e.files?.counts;
   const files = c ? `+${c.add} ~${c.update} -${c.delete}` : '-';
   const note = e.error?.message.split('\n')[0] ?? (e.warnings.length ? `${e.warnings.length} warning(s)` : '');
-  return [e.startedAt.replace('T', ' ').slice(0, 19), e.direction, e.envName, scope, e.status, files, `${(e.durationMs / 1000).toFixed(1)}s`, note];
+  // T133: a restore of local backups (recorded as direction 'pull') reads as one.
+  const direction = historyEntryKind(e) === 'restore' ? 'restore' : e.direction;
+  return [e.startedAt.replace('T', ' ').slice(0, 19), direction, e.envName, scope, e.status, files, `${(e.durationMs / 1000).toFixed(1)}s`, note];
 }

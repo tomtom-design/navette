@@ -1,0 +1,266 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { appendSyncHistory, backupsDir, createTarGz, readSyncHistory, RestorePlanSchema, SiteRegistry, writeAddedList } from '@navette/core';
+import type { RuntimeState, Site, SyncHistoryEntry } from '@navette/core';
+import { runCli } from '../src/program.js';
+import { backupsCliDeps } from '../src/commands/backups.js';
+import type { CliIO } from '../src/io.js';
+import { FakeLocal } from '../../core/test/helpers/fake-sync.js';
+import { createTestContext } from '../../core/test/helpers/fake-context.js';
+
+// Scratch data dir and docroot only (mkdtemp): the real Navette data folder and real sites are never touched.
+let dir: string;
+let dataDir: string;
+let site: Site;
+let local: FakeLocal;
+let state: RuntimeState;
+let prompts: string[];
+let answers: string[];
+let archiveId: string;
+
+const THEME = 'wp-content/themes/acme';
+const SNAP = 'navette-20261207T125959Z-pre-pull';
+const PULL_ID = 'sync_pull1';
+
+function memoryIO(): CliIO & { stdout: () => string; stderr: () => string } {
+  const out: string[] = [];
+  const err: string[] = [];
+  return {
+    out: (t) => out.push(t),
+    err: (t) => err.push(t),
+    env: { NAVETTE_DATA_DIR: dataDir },
+    stdout: () => out.join('\n'),
+    stderr: () => err.join('\n'),
+  };
+}
+
+const read = (rel: string): Promise<string | undefined> => readFile(path.join(site.docroot, rel), 'utf8').catch(() => undefined);
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'navette-restore-cli-'));
+  dataDir = path.join(dir, 'data');
+  const root = path.join(dir, 'acme');
+  const docroot = path.join(root, 'app', 'public');
+  await mkdir(path.join(docroot, THEME), { recursive: true });
+  const registry = new SiteRegistry({ dataDir });
+  site = await registry.addSite({
+    slug: 'acme',
+    name: 'Acme',
+    root,
+    docroot,
+    localUrl: 'https://acme.ddev.site:8443',
+    runtime: { provider: 'ddev', php: '8.3', database: { type: 'mysql', version: '8.0' }, webserver: 'nginx-fpm' },
+    environments: [{ name: 'staging', host: { type: 'wpengine', install: 'acmestg' } }],
+  });
+  const env = site.environments[0]!;
+
+  // A pull from staging, by hand: style.css overwritten (backed up first), new.php added (listed in the sidecar).
+  const bdir = backupsDir(dataDir, site.slug);
+  await writeFile(path.join(docroot, THEME, 'style.css'), 'pre-pull style');
+  archiveId = '20261207T125959Z-staging-pre-pull-files.tar.gz';
+  await createTarGz(docroot, [`${THEME}/style.css`], path.join(bdir, archiveId), path.join(dir, 'tmp'), createTestContext());
+  await writeFile(path.join(docroot, THEME, 'style.css'), 'pulled style');
+  await writeFile(path.join(docroot, THEME, 'new.php'), 'pulled new');
+  const addedList = path.join(bdir, '20261207T125958Z-staging-pre-pull-added.json.gz');
+  await writeAddedList(addedList, docroot, [`${THEME}/new.php`]);
+  const entry: SyncHistoryEntry = {
+    id: PULL_ID,
+    planId: 'plan-1',
+    siteId: site.id,
+    siteSlug: site.slug,
+    envId: env.id,
+    envName: env.name,
+    direction: 'pull',
+    status: 'succeeded',
+    startedAt: '2026-12-07T12:59:58.000Z',
+    endedAt: '2026-12-07T13:00:10.000Z',
+    durationMs: 12000,
+    files: { paths: [], delete: false, counts: { add: 1, update: 1, delete: 0, dirsAdded: 0, dirsDeleted: 0 }, addedList },
+    db: { mode: 'full', tables: 2 },
+    backups: [
+      { kind: 'local-db-snapshot', name: SNAP, description: 'Local database before the pull' },
+      { kind: 'local-files', path: path.join(bdir, archiveId), description: '1 local file(s) that the pull overwrites or deletes' },
+    ],
+    warnings: [],
+  };
+  await appendSyncHistory(dataDir, entry);
+
+  local = new FakeLocal(site, docroot);
+  local.snapshots = [
+    { name: SNAP, at: '2026-12-07T12:59:59.000Z', sizeBytes: 100 },
+    { name: 'before-upgrade', at: '2026-12-01T09:00:00.000Z', sizeBytes: 100 },
+  ];
+  state = 'running';
+  prompts = [];
+  answers = [];
+  backupsCliDeps.runtime = () => ({ localTarget: () => local, status: () => Promise.resolve({ state }) });
+  backupsCliDeps.prompt = (q) => {
+    prompts.push(q);
+    return Promise.resolve(answers.shift() ?? '');
+  };
+});
+
+afterEach(async () => {
+  delete backupsCliDeps.runtime;
+  delete backupsCliDeps.prompt;
+  await chmod(path.join(site.docroot, THEME), 0o755).catch(() => undefined);
+  await rm(dir, { recursive: true, force: true });
+});
+
+const restoreCalls = (): string[] => local.calls.filter((c) => c.startsWith('restore:') || c.startsWith('snapshot:'));
+
+describe('navette backups restore', () => {
+  it('--dry-run prints what is overwritten and removed, and changes nothing', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--dry-run'], io)).toBe(0);
+    const out = io.stdout();
+    expect(out).toContain(`Database: REPLACED by snapshot ${SNAP}`);
+    expect(out).toContain(`  ~ ${THEME}/style.css`);
+    expect(out).toContain(`  - ${THEME}/new.php`);
+    expect(out).toContain('Before the restore: a snapshot of the database, an archive of the current files it overwrites or removes');
+    expect(out).toContain('Dry run: nothing changed.');
+    expect(restoreCalls()).toEqual([]);
+    expect(prompts).toEqual([]);
+    expect(await read(`${THEME}/style.css`)).toBe('pulled style');
+  });
+
+  it('--dry-run --json prints the plan as JSON (RestorePlanSchema)', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', `snapshot:${SNAP}`, archiveId, '--dry-run', '--json'], io)).toBe(0);
+    const plan = RestorePlanSchema.parse(JSON.parse(io.stdout()));
+    expect(plan.db?.snapshot).toBe(SNAP);
+    expect(plan.added).toMatchObject({ remove: [`${THEME}/new.php`] });
+  });
+
+  it('a history entry id means every local backup of that pull; asks before restoring (no: nothing done)', async () => {
+    answers.push('n');
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID], io)).toBe(0);
+    expect(prompts).toEqual([expect.stringMatching(/Restore these backups onto acme\? \[y\/N\]/)]);
+    expect(io.stdout()).toContain('Nothing done.');
+    expect(restoreCalls()).toEqual([]);
+  });
+
+  it('yes at the prompt: pre-restore backup, then the restore; prints how to undo it', async () => {
+    answers.push('y');
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID], io)).toBe(0);
+    expect(restoreCalls()).toEqual([expect.stringMatching(/^snapshot:navette-\d{8}T\d{6}Z-pre-restore$/), `restore:${SNAP}`]);
+    expect(await read(`${THEME}/style.css`)).toBe('pre-pull style');
+    expect(await read(`${THEME}/new.php`)).toBeUndefined();
+    const out = io.stdout();
+    expect(out).toMatch(/Restored: database from snapshot navette-20261207T125959Z-pre-pull, 1 file\(s\), 1 added file\(s\) removed/);
+    expect(out).toMatch(/Before the restore: snapshot navette-\d{8}T\d{6}Z-pre-restore/);
+    expect(out).toMatch(/To undo: navette backups restore acme restore_\w+/);
+    const [h] = await readSyncHistory(dataDir, site.id);
+    expect(h).toMatchObject({ kind: 'restore', status: 'succeeded' });
+  });
+
+  it('refuses without --yes when not interactive, and with --json', async () => {
+    delete backupsCliDeps.prompt;
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID], io)).toBe(1);
+    expect(io.stderr()).toMatch(/not interactive: pass --yes/);
+    backupsCliDeps.prompt = () => Promise.resolve('y');
+    const json = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--json'], json)).toBe(1);
+    expect(json.stderr()).toMatch(/--json: pass --yes/);
+    expect(restoreCalls()).toEqual([]);
+  });
+
+  it('--yes --json --keep-added: one JSON document, the added file kept', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes', '--json', '--keep-added'], io)).toBe(0);
+    const out = JSON.parse(io.stdout()) as { plan: unknown; result: { restored: { removed?: number }; preRestoreBackups: unknown[] } };
+    expect(RestorePlanSchema.parse(out.plan).request?.keepAdded).toBe(true);
+    expect(out.result.restored.removed ?? 0).toBe(0);
+    expect(await read(`${THEME}/new.php`)).toBe('pulled new');
+    expect(await read(`${THEME}/style.css`)).toBe('pre-pull style');
+  });
+
+  it('a backup the history does not name needs --unverified', async () => {
+    const stray = '20261201T000000Z-staging-pre-pull-files.tar.gz';
+    await createTarGz(site.docroot, [`${THEME}/style.css`], path.join(backupsDir(dataDir, site.slug), stray), path.join(dir, 'tmp'), createTestContext());
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', stray, '--yes'], io)).toBe(1);
+    expect(io.stderr()).toContain(
+      `${stray} is not named in this site's sync history: it may belong to another site that used the same name, or be incomplete. Restore it only if you know where it came from (--unverified)`,
+    );
+    expect(restoreCalls()).toEqual([]);
+
+    // --unverified: the confirmation says why it is not trusted (no: nothing done)
+    answers.push('n');
+    const asked = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', stray, '--unverified'], asked)).toBe(0);
+    expect(prompts).toEqual([
+      expect.stringContaining(
+        "1 of these backups is not named in acme's sync history: it may belong to another site that used the same name, or be incomplete. Restore anyway onto acme? [y/N]",
+      ),
+    ]);
+    expect(asked.stdout()).toContain('Nothing done.');
+
+    const ok = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', stray, '--yes', '--unverified'], ok)).toBe(0);
+    expect(ok.stdout()).toContain('may belong to another site that used the same name, or be incomplete');
+    expect(await read(`${THEME}/style.css`)).toBe('pulled style');
+  });
+
+  it('an unknown backup or history id is an error naming it', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', 'nope', '--dry-run'], io)).toBe(1);
+    expect(io.stderr()).toMatch(/nope/);
+  });
+
+  it('a database restore of a stopped site is refused with the blocker', async () => {
+    state = 'stopped';
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes'], io)).toBe(1);
+    expect(io.stderr()).toMatch(/Start the site first/);
+    expect(restoreCalls()).toEqual([]);
+  });
+
+  it('a failed restore names the pre-restore backups and how to go back', async () => {
+    // the database is restored, then the theme folder turns read-only: the files cannot be written back
+    const restore = local.restoreSnapshot.bind(local);
+    local.restoreSnapshot = async (name, ctx) => {
+      await restore(name, ctx);
+      await chmod(path.join(site.docroot, THEME), 0o555);
+    };
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes'], io)).toBe(1);
+    const err = io.stderr();
+    expect(err).toMatch(/Restore failed/);
+    expect(err).toMatch(/navette-\d{8}T\d{6}Z-pre-restore/);
+    expect(err).toMatch(/To go back: navette backups restore acme snapshot:navette-\d{8}T\d{6}Z-pre-restore \d{8}T\d{6}Z-local-pre-restore-files\.tar\.gz/);
+  });
+});
+
+describe('navette db restore', () => {
+  it('restores any named snapshot (not only Navette ones) after a pre-restore snapshot', async () => {
+    const io = memoryIO();
+    expect(await runCli(['db', 'restore', 'acme', 'before-upgrade'], io)).toBe(0);
+    expect(restoreCalls()).toEqual([expect.stringMatching(/^snapshot:navette-\d{8}T\d{6}Z-pre-restore$/), 'restore:before-upgrade']);
+    expect(io.stdout()).toMatch(/restored snapshot before-upgrade \(the database before: snapshot navette-\d{8}T\d{6}Z-pre-restore; to undo: navette db restore acme navette-\d{8}T\d{6}Z-pre-restore\)/);
+    // the files are untouched
+    expect(await read(`${THEME}/new.php`)).toBe('pulled new');
+  });
+
+  it('the snapshot of a pull that only added files: the database only, the added files stay', async () => {
+    const [pulled] = await readSyncHistory(dataDir, site.id);
+    await appendSyncHistory(dataDir, { ...pulled!, id: 'sync_adds_only', backups: [pulled!.backups[0]!] });
+    const io = memoryIO();
+    expect(await runCli(['db', 'restore', 'acme', SNAP], io)).toBe(0);
+    expect(restoreCalls()).toEqual([expect.stringMatching(/-pre-restore$/), `restore:${SNAP}`]);
+    expect(await read(`${THEME}/new.php`)).toBe('pulled new');
+    expect(await read(`${THEME}/style.css`)).toBe('pulled style');
+  });
+
+  it('an unknown snapshot is an error', async () => {
+    const io = memoryIO();
+    expect(await runCli(['db', 'restore', 'acme', 'nope'], io)).toBe(1);
+    expect(io.stderr()).toMatch(/nope/);
+    expect(restoreCalls()).toEqual([]);
+  });
+});

@@ -100,8 +100,10 @@ export interface ListSiteBackupsOptions {
 }
 
 /** How the sync engine names what it writes in the backups folder (`backupBaseName` + suffix). */
-const FILE_RULES: readonly { suffix: string; folder: boolean; kind: BackupItemKind; direction: 'pull' | 'push' }[] = [
+const FILE_RULES: readonly { suffix: string; folder: boolean; kind: BackupItemKind; direction?: 'pull' | 'push' }[] = [
   { suffix: '-pre-pull-files.tar.gz', folder: false, kind: 'local-files', direction: 'pull' },
+  // T133: a restore's backup of the local files it overwrites (`<ts>-local-pre-restore-files.tar.gz`): no direction, no environment
+  { suffix: '-pre-restore-files.tar.gz', folder: false, kind: 'local-files' },
   { suffix: '-pre-push.sql.gz', folder: false, kind: 'remote-db', direction: 'push' },
   { suffix: '-pre-push-files', folder: true, kind: 'remote-files', direction: 'push' },
 ];
@@ -121,12 +123,12 @@ function compactUtc(s: string): string | undefined {
   return t.toISOString();
 }
 
-function classify(name: string, folder: boolean): { kind: BackupItemKind; direction: 'pull' | 'push'; at?: string; envName?: string } | undefined {
+function classify(name: string, folder: boolean): { kind: BackupItemKind; direction?: 'pull' | 'push'; at?: string; envName?: string } | undefined {
   const rule = FILE_RULES.find((r) => r.folder === folder && name.endsWith(r.suffix) && name.length > r.suffix.length);
   if (!rule) return undefined;
   const m = STAMPED_PREFIX.exec(name.slice(0, -rule.suffix.length));
   const at = m ? compactUtc(m[1]!) : undefined;
-  return { kind: rule.kind, direction: rule.direction, ...(at ? { at } : {}), ...(m ? { envName: m[2]! } : {}) };
+  return { kind: rule.kind, ...(rule.direction ? { direction: rule.direction } : {}), ...(at ? { at } : {}), ...(m && rule.direction ? { envName: m[2]! } : {}) };
 }
 
 const isItemKind = (k: string): k is BackupItemKind => (BACKUP_ITEM_KINDS as readonly string[]).includes(k);
@@ -137,7 +139,8 @@ interface HistoryRef {
   at: string;
   envName: string;
   envId: string;
-  direction: 'pull' | 'push';
+  /** Absent for a restore entry (T133): its pre-restore backups have no direction. */
+  direction?: 'pull' | 'push';
   historyEntryId: string;
   description: string;
   kind: BackupItemKind;
@@ -320,7 +323,7 @@ export async function listSiteBackups(dataDir: string, site: Site, opts: ListSit
         at: entry.startedAt,
         envName: entry.envName,
         envId: entry.envId,
-        direction: entry.direction,
+        ...(entry.kind === 'restore' ? {} : { direction: entry.direction }),
         historyEntryId: entry.id,
         description: b.description,
         kind: b.kind,

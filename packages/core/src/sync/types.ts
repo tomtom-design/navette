@@ -282,6 +282,13 @@ export const SyncHistoryEntrySchema = z.object({
       delete: z.boolean(),
       counts: z.object({ add: z.number(), update: z.number(), delete: z.number(), dirsAdded: z.number(), dirsDeleted: z.number() }).optional(),
       bytes: z.number().optional(),
+      /**
+       * Contract backups-restore (T133): absolute path of the `<ts>-<env>-pre-pull-added.json.gz` sidecar in
+       * the backups folder listing the files this pull added (`[{ path, size, mtimeMs }]`, see added-files.ts);
+       * on a restore entry, the files the restore put back that did not exist. Absent on older entries and
+       * when nothing was added.
+       */
+      addedList: z.string().optional(),
     })
     .optional(),
   db: z.object({ mode: z.enum(['full', 'tables']), tables: z.number() }).optional(),
@@ -295,13 +302,16 @@ export const SyncHistoryEntrySchema = z.object({
   /** Contract T120: the plan's `securityWarnings` (also on a failed sync's entry); absent on older entries. */
   securityWarnings: z.array(SecurityWarningSchema).optional(),
   error: z.object({ code: z.string().optional(), message: z.string() }).optional(),
-  /** Absent = 'sync' (entries written before deploys were recorded). */
-  kind: z.enum(['sync', 'deploy']).optional(),
+  /**
+   * Absent = 'sync' (entries written before deploys were recorded). `restore` (T133): a restore of local
+   * backups (direction 'pull', the restored pull's environment, `backups` = the pre-restore backups).
+   */
+  kind: z.enum(['sync', 'deploy', 'restore']).optional(),
   deploy: DeployHistoryInfoSchema.optional(),
 });
 export type SyncHistoryEntry = z.infer<typeof SyncHistoryEntrySchema>;
 
-/** 'sync' or 'deploy' (an entry without `kind` is a sync). */
-export function historyEntryKind(entry: Pick<SyncHistoryEntry, 'kind'>): 'sync' | 'deploy' {
+/** 'sync', 'deploy' or 'restore' (an entry without `kind` is a sync). */
+export function historyEntryKind(entry: Pick<SyncHistoryEntry, 'kind'>): 'sync' | 'deploy' | 'restore' {
   return entry.kind ?? 'sync';
 }

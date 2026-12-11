@@ -48,6 +48,7 @@ import {
   siteLockFile,
 } from './history.js';
 import type { SiteLock } from './history.js';
+import { writeAddedList } from './added-files.js';
 import { planCodeDeployFiles } from './code-deploy.js';
 import { buildFilterRules, normalizeSelectedPaths, readIgnoreFiles } from './ignore.js';
 import { buildSearchReplacePairs } from './search-replace.js';
@@ -323,6 +324,8 @@ export class SyncSession {
     let storedEnvUrl: string | undefined;
     /** Contract sync-skipped-structured: every previewed change left out of the apply, engine + transport. */
     let skippedChanges: SkippedFileChange[] = [];
+    /** T133: the sidecar listing the files this pull added (history `files.addedList`). */
+    let addedList: string | undefined;
     let failure: unknown;
 
     const held = opts.siteLock;
@@ -500,6 +503,9 @@ export class SyncSession {
         skippedChanges = mergeSkipped(leftOut, res.skipped ?? []);
         if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, dest, ctx));
         resultFiles = { counts: res.counts, bytes: res.bytes };
+        if (direction === 'pull') {
+          addedList = await recordPullAdds(candidates, allowed, res, path.join(backupDir, `${backupBaseName(started, env.name, 'pre-pull')}-added.json.gz`), local.docroot, ctx, warnings);
+        }
       }
 
       // 4. Database --------------------------------------------------------
@@ -607,6 +613,7 @@ export class SyncSession {
           entry.files.counts = resultFiles.counts;
           entry.files.bytes = resultFiles.bytes;
         }
+        if (addedList) entry.files.addedList = addedList;
       }
       if (plan.db) entry.db = { mode: plan.db.mode, tables: plan.db.tables.filter((t) => t.included).length };
       if (skippedChanges.length > 0) entry.skipped = skippedChanges;
@@ -1115,6 +1122,40 @@ async function removedOnFailure<T>(dest: string, write: () => Promise<T>): Promi
   } catch (err) {
     await rm(dest, { recursive: true, force: true }).catch(() => undefined);
     throw err;
+  }
+}
+
+/**
+ * T133: after a pull's transfer, list the files and folders it added (the previewed adds it was allowed
+ * to make, minus those the transport skipped) with their size and mtime as written locally, in the
+ * sidecar `file` (contract backups-restore). Returns the sidecar's path, undefined when the pull added
+ * nothing. Never fails the pull: a problem is one warning (a restore then leaves the added files in place).
+ */
+async function recordPullAdds(
+  candidates: readonly FileChange[],
+  allowed: Record<FileChange['action'], Set<string>>,
+  res: FileTransferResult,
+  file: string,
+  docroot: string,
+  ctx: JobContext,
+  warnings: string[],
+): Promise<string | undefined> {
+  const skipped = new Set((res.skipped ?? []).filter((s) => s.action === 'add').map((s) => s.path));
+  const adds = candidates
+    .filter((c) => c.action === 'add' && allowed.add.has(c.path) && !skipped.has(c.path))
+    .map((c) => (c.kind === 'dir' && !c.path.endsWith('/') ? `${c.path}/` : c.path));
+  if (adds.length === 0) return undefined;
+  try {
+    const n = await writeAddedList(file, docroot, adds);
+    if (n === 0) {
+      await rm(file, { force: true });
+      return undefined;
+    }
+    ctx.info(`Listed the ${n} file(s) and folder(s) this pull added: ${file}`);
+    return file;
+  } catch (err) {
+    warnings.push(`Could not list the files this pull added (${shortReason(err)}): restoring its backups will leave them in place`);
+    return undefined;
   }
 }
 

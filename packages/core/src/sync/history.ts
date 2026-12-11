@@ -26,7 +26,7 @@ export function fileTimestamp(d: Date): string {
   return d.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 }
 
-export function backupBaseName(d: Date, envName: string, kind: 'pre-push' | 'pre-pull'): string {
+export function backupBaseName(d: Date, envName: string, kind: 'pre-push' | 'pre-pull' | 'pre-restore'): string {
   return `${fileTimestamp(d)}-${safeName(envName)}-${kind}`;
 }
 
@@ -79,7 +79,7 @@ export function siteJobKey(siteId: string): string {
 }
 
 /** Operations that take the per-site lock (named in SYNC_SITE_BUSY). */
-export type SiteLockOp = 'sync' | 'adopt' | 'runtime' | 'create';
+export type SiteLockOp = 'sync' | 'adopt' | 'runtime' | 'create' | 'restore';
 
 /** Written into the lock file: what holds the site (`op`, `jobId`, …). */
 export interface SiteLockInfo {

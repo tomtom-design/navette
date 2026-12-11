@@ -2,11 +2,14 @@ import type { Command } from 'commander';
 import {
   adoptLocalSite,
   applyRuntimeChange,
+  BACKUP_RESTORE_JOB_KIND,
   DdevRuntime,
   DEFAULT_SITES_ROOT,
   describeRuntimeChange,
+  executeBackupRestore,
   formatBytes,
   planAdoptLocalSite,
+  planBackupRestore,
   planRuntimeChange,
   revertRuntimeChange,
   revertSteps,
@@ -18,7 +21,7 @@ import { registryFrom, verboseFrom } from '../context.js';
 import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { runJob } from '../job-runner.js';
-import { whenLabel } from './backups.js';
+import { restoreRuntime, whenLabel } from './backups.js';
 
 /** Overridable dependency (tests inject a mocked DDEV runtime instead of the real DDEV/Docker). */
 export const runtimeCliDeps: { runtime?: () => DdevRuntime } = {};
@@ -143,6 +146,36 @@ export function registerRuntimeCommands(program: Command, io: CliIO): void {
       const snapName = name ?? `navette-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}`;
       const made = await runJob(io, 'db.snapshot', `snapshot ${slug}`, (ctx) => runtime.localTarget(s).snapshot(snapName, ctx), verbose);
       io.out(`snapshot: ${made}`);
+    });
+  db.command('restore <slug> <snapshot>')
+    .description(
+      "Replace the local database with a snapshot (any name `db snapshots` lists, Navette's or not), after a pre-restore snapshot of the current one",
+    )
+    .option('--json', 'print the result as JSON')
+    .action(async (slug: string, snapshot: string, opts: { json?: boolean }, cmd: Command) => {
+      const { registry, site, verbose } = setup(cmd, io);
+      const s = await site(slug);
+      const name = snapshot.startsWith('snapshot:') ? snapshot.slice('snapshot:'.length) : snapshot;
+      const deps = { dataDir: registry.dataDir, site: s, runtime: restoreRuntime(registry) };
+      const r = await runJob(
+        io,
+        BACKUP_RESTORE_JOB_KIND,
+        `restore ${slug} ${name}`,
+        async (ctx) => {
+          // Any named snapshot, also one the sync history does not name (`navette db snapshot`, DDEV's own).
+          // The database only: files a pull added stay (keepAdded), even when the snapshot is that pull's.
+          const plan = await planBackupRestore({ siteId: s.id, items: [`snapshot:${name}`], allowUnverified: true, keepAdded: true }, deps, ctx);
+          if (plan.blockers.length) throw new Error(`restore blocked: ${plan.blockers.join('; ')}`);
+          return await executeBackupRestore(plan, deps, ctx);
+        },
+        verbose,
+      );
+      if (opts.json) {
+        io.out(JSON.stringify(r, null, 2));
+        return;
+      }
+      const before = r.preRestoreBackups.find((b) => b.kind === 'local-db-snapshot')?.name;
+      io.out(`restored snapshot ${name}${before ? ` (the database before: snapshot ${before}; to undo: navette db restore ${slug} ${before})` : ''}`);
     });
   db.command('snapshots <slug>')
     .description("List the local database's snapshots, newest first (all of them, not only Navette's); never starts the site")
