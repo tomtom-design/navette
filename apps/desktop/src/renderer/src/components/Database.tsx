@@ -1,7 +1,9 @@
 /*
  * The site page's Database card and Import Database…'s confirmation (T147). The card mirrors the Site menu's Export
  * Database…, Import Database… and Take Snapshot; main shows the panels and keeps the paths. The confirmation is an
- * alert over the window, like a macOS alert sheet: it names the site and the file, and Cancel is the default.
+ * alert over the window, like a macOS alert sheet: it names the site and the file, and Cancel is the default. T173: it
+ * says what core's import does: `ddev import-db --no-drop` runs the file, so the tables it holds replace the same tables
+ * and the others stay (packages/core/src/runtime/ddev/target.ts importInto).
  */
 import { Camera, Database, FileDown, FileUp } from 'lucide-react';
 import { useEffect } from 'react';
@@ -50,7 +52,7 @@ export function DatabaseCard({ site }: { site: Site }) {
           Export…
         </Button>
       </span>
-      <span title={blocker ?? 'Replace the database with a .sql or .sql.gz file (a snapshot is taken first)'} className="inline-flex">
+      <span title={blocker ?? 'Import a .sql or .sql.gz file: its tables replace the same tables (a snapshot is taken first)'} className="inline-flex">
         <Button icon={FileUp} disabled={!!blocker} onClick={() => void importDatabase(site.id)} data-db-action="import">
           Import…
         </Button>
@@ -64,7 +66,7 @@ export function DatabaseCard({ site }: { site: Site }) {
   );
 }
 
-/** Import Database…'s confirmation: the site and the file named; Import replaces the database (snapshot first). */
+/** Import Database…'s confirmation: the site and the file named; Import replaces the file's tables (snapshot first). */
 export function DatabaseImportAlert({ siteId, choice }: { siteId: string; choice: DatabaseImportChoice }) {
   const site = useStore((s) => s.sites.find((x) => x.id === siteId));
   const running = useStore((s) => s.statuses[siteId]?.state === 'running');
@@ -82,10 +84,11 @@ export function DatabaseImportAlert({ siteId, choice }: { siteId: string; choice
   return (
     <div className="fixed inset-0 z-40" data-db-import-alert>
       <SheetAlert
-        title={`Replace ${name}’s database?`}
+        title={`Import into ${name}’s database?`}
         message={
           <>
-            <span className="font-medium text-fg">{choice.fileName}</span> ({bytes(choice.bytes)}) replaces everything in {name}’s local database.{' '}
+            <span className="font-medium text-fg">{choice.fileName}</span> ({bytes(choice.bytes)}) replaces the tables it contains in {name}’s local
+            database; tables that aren’t in the file are kept.{' '}
             {running ? '' : `${name} starts first. `}Navette takes a snapshot before importing, and restores it if the import fails.
           </>
         }

@@ -431,7 +431,10 @@ export interface DatabaseBackend {
   readonly simulated?: true;
   /** The database to `file` (.sql, or .sql.gz with `gzip`): core writes a partial file, then renames it. */
   export(site: Site, file: string, ctx: JobContext, opts: { gzip: boolean }): Promise<void>;
-  /** Replace the database with a .sql / .sql.gz file. */
+  /**
+   * Import a .sql / .sql.gz file (core: `ddev import-db --no-drop`): the tables it holds replace the same tables, the
+   * others stay. T173: a failure here may come after writing began, so the service restores its snapshot.
+   */
   import(site: Site, file: string, ctx: JobContext): Promise<void>;
   /** A restorable snapshot (`ddev snapshot --name`); resolves with its name. */
   snapshot(site: Site, name: string, ctx: JobContext): Promise<string>;

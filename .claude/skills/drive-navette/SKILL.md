@@ -53,7 +53,7 @@ pnpm --filter desktop drive click button "Push" --nth 0 --snap
 pnpm --filter desktop drive quit              # stops the app, deletes the session folder (--keep keeps it)
 ```
 
-Seeded data: **Atelier Nord** (registry, running, set up, WP Engine production `ateliernord` with protection, plus staging `ateliernordstg`). Its active theme has agent teams, so the theme card shows "Teams (resume) in Warp". T141: the demo sync gives every site with an environment two past syncs in Recent Syncs (a pull two days ago, a push six days ago) whose backups cover every kind (snapshot, archive, database, files folder, WP Engine backup point); their stand-in files are written in `<data>/backups/<slug>/` (scratch data only), except the push's files folder, which shows as Missing. T168: on the default data dir the demo invents no past syncs and a run's backups keep short demo paths (nothing Missing, no Reveal). Reveal in Finder is recorded (`__navetteEffects`), never done. A finished pull or push toasts "N backups kept" with Show Backups (Activity on the job) unless Deploy … Too has the button; a cancelled one toasts only when it kept some and the drawer is closed. The synthetic Local install offers **Harbor Bakery** (WP Engine install `harborbakery` resolved from Local's logs) and **Studio Lumen** in the import wizard.
+Seeded data: **Atelier Nord** (registry, running, set up, WP Engine production `ateliernord` with protection, plus staging `ateliernordstg`). Its active theme has agent teams, so the theme card shows "Teams (resume) in Warp". T141: the demo sync gives every site with an environment two past syncs in Recent Syncs (a pull two days ago, a push six days ago) whose backups cover every kind (snapshot, archive, database, files folder, WP Engine backup point); their stand-in files are written in `<data>/backups/<slug>/` (scratch data only), except the push's files folder, which shows as Missing. T173: plus, a day ago, a restore of the pull's local backups (core's `kind: 'restore'`): its row reads "Restored local backup", then "Taken before a pull from Staging · Database + Files" (`[data-recent-row="restore"]`), and the staging card (`[data-env-card="<env id>"] [data-env-last]`) still says when it was pulled. T168: on the default data dir the demo invents no past syncs and a run's backups keep short demo paths (nothing Missing, no Reveal). Reveal in Finder is recorded (`__navetteEffects`), never done. A finished pull or push toasts "N backups kept" with Show Backups (Activity on the job) unless Deploy … Too has the button; a cancelled one toasts only when it kept some and the drawer is closed. The synthetic Local install offers **Harbor Bakery** (WP Engine install `harborbakery` resolved from Local's logs) and **Studio Lumen** in the import wizard.
 
 | Command | What it does | Example |
 |---|---|---|
@@ -215,7 +215,11 @@ The demo engines read these from main's `process.env` on each call, so a test fl
 - `NAVETTE_DEMO_DB` (T147): `import-fails` (Import Database… stops on an SQL error once part of the file is in; the
   snapshot taken first is restored: DB_IMPORT_RESTORED, Activity's `[data-job-problem="DB_IMPORT_RESTORED"]`) or
   `restore-fails` (restoring fails too: DB_RESTORE_FAILED, naming the snapshot and `ddev snapshot restore`). The demo
-  export writes no file, and it never runs DDEV.
+  export writes no file, and it never runs DDEV. T173: with either backend, main checks the chosen file first (step
+  "Check <file>", before the start and the snapshot): a file gone since, or a `.sql.gz` that isn't gzip, fails there
+  with DB_FILE_INVALID ("… so nothing was imported: <site>’s database was not touched", Activity's
+  `[data-job-problem="DB_FILE_INVALID"]`), no snapshot, nothing restored. Give the panel script a real gzip file for a
+  `.sql.gz` import that should go on. A choice id is spent on the first `database.import` call.
 - `NAVETTE_DEMO_HEALTH` (T148): a comma list of what this Mac lacks, read on each health check (`ddev-missing`,
   `docker-missing`, `docker-stopped`, `mkcert-missing`, `ca-untrusted`, checks that didn't finish `docker-check-timeout`
   and `mkcert-check-failed`, and `homebrew-missing` for the brew commands; unset: all green), each problem with engine's

@@ -18,6 +18,11 @@ export const DB_IMPORT_RESTORED = 'DB_IMPORT_RESTORED';
 export const DB_RESTORE_FAILED = 'DB_RESTORE_FAILED';
 /** No snapshot could be taken before an import: nothing was imported. */
 export const DB_SNAPSHOT_FAILED = 'DB_SNAPSHOT_FAILED';
+/**
+ * A file main refuses: a name that is not .sql / .sql.gz, or (T173) an import's file that failed the check before the
+ * snapshot (gone, not a file, unreadable, not gzip): nothing was imported, the database was not touched.
+ */
+export const DB_FILE_INVALID = 'DB_FILE_INVALID';
 
 /** Import Database…'s file, as main kept it: the renderer gets its name and size, never its path. */
 export interface DatabaseImportChoice {
@@ -97,6 +102,11 @@ export function databaseProblem(code: string | undefined, details?: Record<strin
       };
     case DB_SNAPSHOT_FAILED:
       return { title: 'No snapshot: nothing was imported', fix: 'The database is as it was. Make sure the site runs, then try again.' };
+    case DB_FILE_INVALID:
+      return {
+        title: 'Import stopped: the database was not touched',
+        fix: 'Navette checks the file before it takes a snapshot and imports it, so nothing changed. Choose a .sql file, or a .sql.gz compressed with gzip, and import it again.',
+      };
     default:
       return undefined;
   }

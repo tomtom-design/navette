@@ -22,6 +22,7 @@ import type { LucideIcon } from 'lucide-react';
 import { useEffect, useMemo } from 'react';
 import { adoptedFrom, DEFAULT_SITES_ROOT } from '../../../shared/adopt';
 import type { SiteSetupState } from '../../../shared/adopt';
+import { lastSyncByEnv } from '../../../shared/recent-syncs';
 import { RUNTIME_EDIT_TITLES, runtimeEditBlocker } from '../../../shared/runtime-edit';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
 import type { JobSnapshot, RuntimeSiteStatus, Site } from '../../../shared/types';
@@ -140,16 +141,8 @@ export function SiteView({ site }: { site: Site }) {
   const running = status?.state === 'running';
   const url = status?.url ?? site.localUrl;
 
-  const lastByEnv = useMemo(() => {
-    const out: Record<string, NonNullable<typeof history>[number]> = {};
-    for (const h of history ?? []) {
-      // The cards say when an environment was last pulled or pushed: a git deploy is neither.
-      if (h.kind === 'deploy') continue;
-      const key = h.envId ?? h.envName;
-      if (!out[key]) out[key] = h;
-    }
-    return out;
-  }, [history]);
+  // The cards say when an environment was last pulled or pushed: a git deploy or a restore of local backups is neither.
+  const lastByEnv = useMemo(() => lastSyncByEnv(history), [history]);
 
   const envs = useMemo(() => {
     const order = ['production', 'staging', 'development'];

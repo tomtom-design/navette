@@ -90,6 +90,7 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
         'flex min-h-[150px] flex-col rounded-[10px] border bg-card shadow-[var(--card-shadow)]',
         needsInstall ? 'border-orange-dot/45' : 'border-card-border',
       )}
+      data-env-card={env.id}
     >
       <div className="flex items-center gap-2 px-3.5 pt-3">
         <Badge tone={tone} className="uppercase tracking-[0.04em]">
@@ -163,7 +164,8 @@ export function EnvironmentCard({ site, env, last, hints }: { site: Site; env: E
         <InstallField site={site} env={env} hints={hints} />
       ) : (
         <div className="mt-auto flex items-center gap-1.5 border-t border-sep px-3.5 py-2">
-          <span className="min-w-0 flex-1 truncate text-[12px] text-fg-2" title={last ? new Date(last.at).toLocaleString() : undefined}>
+          {/* `last`: the newest pull or push only (lastSyncByEnv): never a git deploy or a restore of local backups (T173). */}
+          <span className="min-w-0 flex-1 truncate text-[12px] text-fg-2" title={last ? new Date(last.at).toLocaleString() : undefined} data-env-last>
             {last ? `${last.direction === 'pull' ? 'Pulled' : 'Pushed'} ${relativeTime(last.at)}${last.status === 'failed' ? ' (failed)' : ''}` : 'Never synced'}
           </span>
           <Button size="sm" icon={ArrowDownToLine} disabled={!!syncJob} onClick={() => openSync(site.id, 'pull', env.id)}>

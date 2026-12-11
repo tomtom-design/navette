@@ -357,8 +357,13 @@ export interface SyncHistoryItem {
   /** T141: a Navette pull or push's backups, in core's order (failed ones keep those they made). Absent: none. */
   backups?: SyncBackupItem[];
   jobId?: string;
-  /** `deploy`: a Navette git deploy (its `direction` stays 'push'); absent: a pull or push. */
-  kind?: 'deploy';
+  /**
+   * `deploy`: a Navette git deploy (its `direction` stays 'push'). `restore` (T173): direction 'pull', a restore of
+   * local backups (engine T133: `navette backups restore`, `navette db restore`; the restored pull's environment,
+   * `local` when there is none); direction 'push', a push's pre-push backups put back on its environment (engine T136).
+   * Never a pull or push. Absent: a pull or push.
+   */
+  kind?: 'deploy' | 'restore';
   deploy?: {
     mode: DeployMode;
     repo: string;

@@ -2,7 +2,8 @@
  * Export Database…, Import Database… and Take Snapshot (T147) over the built app (demo engines, scratch data,
  * background launch). A background launch never shows a panel: main answers from its script
  * (globalThis.__navetteFilePanels, src/main/file-panels.ts), cancelled when it is empty, and records what it was
- * asked. The files are in the scratch folder; the demo database never reads or writes them, nor runs DDEV.
+ * asked. The files are in the scratch folder; the demo database never imports or writes them, nor runs DDEV (T173:
+ * main checks an import's file before the snapshot, with either backend).
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -113,7 +114,7 @@ test('database: Import Database… confirms naming the site (Cancel by default),
   await mkdir(path.dirname(dump), { recursive: true });
   await writeFile(dump, '-- e2e stand-in: the demo never reads it\n');
   const importButton = main(page).getByRole('button', { name: 'Import…', exact: true });
-  const alert = page.getByRole('alertdialog', { name: `Replace ${SITE}’s database?` });
+  const alert = page.getByRole('alertdialog', { name: `Import into ${SITE}’s database?` });
   const jobsBefore = (await dbJobs(page)).length;
 
   // The site page's Import…: main's open panel, then the alert; Cancel has the focus, Escape cancels.
@@ -121,7 +122,8 @@ test('database: Import Database… confirms naming the site (Cancel by default),
   await importButton.click();
   await expect(alert).toBeVisible();
   await expect(alert).toContainText('atelier-nord-backup.sql');
-  await expect(alert).toContainText(`replaces everything in ${SITE}’s local database`);
+  // T173: what core's import does (`ddev import-db --no-drop`): the file's tables replace the same tables, others stay.
+  await expect(alert).toContainText(`replaces the tables it contains in ${SITE}’s local database; tables that aren’t in the file are kept.`);
   await expect(alert).toContainText('takes a snapshot before importing, and restores it if the import fails');
   await expect(alert.getByRole('button', { name: 'Cancel' })).toBeFocused();
   await page.keyboard.press('Escape');
@@ -161,9 +163,50 @@ test('database: Import Database… confirms naming the site (Cancel by default),
     const problem = activity.locator('[data-job-problem="DB_IMPORT_RESTORED"]');
     await expect(problem).toContainText('Import failed: the database was restored');
     await expect(activity.getByText(/^\d+\s*Restore the snapshot$/)).toBeVisible();
+    await activity.getByRole('button', { name: 'Close (⌘J)' }).click();
+    await expect(activity).toBeHidden();
+
+    // T173: a .sql.gz that isn't gzip stops at the check, before any snapshot: nothing to restore, nothing touched.
+    const broken = path.join(navette.scratch.root, 'dumps', 'atelier-nord-broken.sql.gz');
+    await writeFile(broken, '-- e2e: plain SQL, although the name says gzip\n');
+    await scriptPanels(navette, [broken]);
+    await importButton.click();
+    await alert.getByRole('button', { name: 'Import', exact: true }).click();
+    await expect
+      .poll(async () => (await dbJobs(page)).filter((j) => j.kind === 'db.import').map((j) => j.status), { timeout: 20_000 })
+      .toEqual(['succeeded', 'failed', 'failed']);
+    const untouched = (await dbJobs(page)).filter((j) => j.kind === 'db.import')[2]!;
+    expect(untouched.error).toMatchObject({
+      code: 'DB_FILE_INVALID',
+      message: `atelier-nord-broken.sql.gz is not a gzip file, so nothing was imported: ${SITE}’s database was not touched.`,
+    });
+    await sidebar(page).getByRole('button', { name: 'Activity (⌘J)' }).click();
+    await activity.getByRole('button', { name: new RegExp(`^Import atelier-nord-broken\\.sql\\.gz into ${SITE}`) }).first().click();
+    await expect(activity.locator('[data-job-problem="DB_FILE_INVALID"]')).toContainText('Import stopped: the database was not touched');
+    await expect(activity.getByText(/^\d+\s*Check atelier-nord-broken\.sql\.gz$/)).toBeVisible();
+    await expect(activity.getByText(/^\d+\s*(Take a snapshot|Restore the snapshot)$/)).toHaveCount(0);
   } finally {
     await demoDb(navette, undefined);
   }
+});
+
+test('database: a restore of local backups reads “Restored local backup” in Recent Syncs; the staging card still says when it was pulled (T173)', async ({ page }) => {
+  // The demo's past history on scratch data: a pull from staging two days ago, then a restore of its backups a day ago.
+  const recent = main(page).locator('[data-recent-syncs]');
+  const restore = recent.locator('[data-recent-row="restore"]');
+  await expect(restore).toHaveCount(1);
+  await expect(restore).toContainText('Restored local backup');
+  await expect(restore).toContainText('Taken before a pull from Staging · Database + Files');
+  await expect(recent).not.toContainText('Pulled from Local');
+  const pulled = recent.locator('[data-recent-row="sync"]').filter({ hasText: 'Pulled from Staging' });
+  await expect(pulled).toHaveCount(1);
+  const site = (await debugState<{ sites: Array<{ name: string; environments: Array<{ id: string; name: string }> }> }>(page))!.sites.find((s) => s.name === SITE)!;
+  const staging = site.environments.find((e) => e.name === 'staging')!;
+  const card = main(page).locator(`[data-env-card="${staging.id}"] [data-env-last]`);
+  // The pull's time, not the restore's.
+  const pullWhen = (await pulled.locator('span[title]').last().textContent())!.trim();
+  await expect(card).toHaveText(`Pulled ${pullWhen}`);
+  expect((await restore.locator('span[title]').last().textContent())!.trim()).not.toBe(pullWhen);
 });
 
 test('database: Take Snapshot from the site page names it like the CLI; the buttons wait for the site’s other job (T147)', async ({ page }) => {

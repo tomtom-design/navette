@@ -1245,6 +1245,9 @@ const HOUR_MS = 3_600_000;
  * environment (the remote database and a folder of the remote files it overwrote, then a WP Engine backup point on
  * WP Engine). `standIns`: the files to write in `dir` (the push's folder of remote files is not among them: it was
  * deleted since, so it shows as missing). Fictional; none for a site with no environment that can sync.
+ * T173: and, a day ago, a restore of that pull's local backups, as core's T133 records it (`kind: 'restore'`,
+ * direction 'pull', the pull's environment, its own pre-restore snapshot and archive): Recent Syncs shows it as
+ * "Restored local backup" while the environment's card still says when it was last pulled.
  */
 export function demoPastSyncs(site: Site, dir: string, now: number): { entries: SyncHistoryEntry[]; standIns: Array<{ path: string; folder: boolean }> } {
   const envs = site.environments.filter((e) => e.host.type !== 'wpengine' || !!e.host.install);
@@ -1299,9 +1302,23 @@ export function demoPastSyncs(site: Site, dir: string, now: number): { entries: 
         : []),
     ],
   });
+  const restoreEnd = now - 26 * HOUR_MS;
+  const restoredAt = new Date(restoreEnd - 40_000);
+  const restoreArchive = path.join(dir, `${backupBaseName(restoredAt, 'local', 'pre-restore')}-files.tar.gz`);
+  const restore: SyncHistoryEntry = {
+    ...entry(pullEnv, 'pull', restoreEnd, 38_000, {
+      files: { paths: [], delete: false, counts: { add: 0, update: pullTouched, delete: 0, dirsAdded: 0, dirsDeleted: 0 } },
+      backups: [
+        { kind: 'local-db-snapshot', name: `navette-${fileTimestamp(restoredAt)}-pre-restore`, description: 'Local database before the restore' },
+        { kind: 'local-files', path: restoreArchive, description: `${pullTouched} local file(s) that the restore overwrites or removes` },
+      ],
+    }),
+    kind: 'restore',
+  };
   return {
-    entries: [pull, push],
+    entries: [restore, pull, push],
     standIns: [
+      { path: restoreArchive, folder: false },
       { path: archive, folder: false },
       { path: dbFile, folder: false },
     ],

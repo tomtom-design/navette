@@ -2,7 +2,8 @@
  * Recent Syncs of a site: its pulls and pushes (Navette's and Local's), Navette's git deploys (history
  * entries of kind `deploy`) and the deploy workflow's GitHub Actions runs made outside Navette
  * (deploy.runs), merged newest first. A run Navette started is in both lists: the history entry wins
- * (same run id). Pure: shared by the renderer and the tests.
+ * (same run id). T173: a restore (history kind `restore`: local backups, or a push's backups on the remote) is a row of
+ * its own, never a pull or push, and the environment cards' last pull or push (lastSyncByEnv) ignores it. Pure: shared by the renderer and the tests.
  */
 import type { DeployRun, SiteDeployRuns } from './deploy.js';
 import type { SyncHistoryItem } from './types.js';
@@ -14,6 +15,8 @@ export type RecentSyncRow =
   | { kind: 'sync'; key: string; at: string; item: SyncHistoryItem }
   /** A Navette deploy (history entry of kind `deploy`). */
   | { kind: 'deploy'; key: string; at: string; item: DeployHistoryItem }
+  /** T173: a restore (history entry of kind `restore`; direction pull: local backups, push: on the remote). */
+  | { kind: 'restore'; key: string; at: string; item: SyncHistoryItem }
   /** A run of the deploy workflow started outside Navette (a git push from a terminal, GitHub's Run workflow…). */
   | { kind: 'run'; key: string; at: string; envId: string; envName: string; run: DeployRun };
 
@@ -44,6 +47,8 @@ export function recentSyncs(history: readonly SyncHistoryItem[] | undefined, run
     if (isDeployItem(item)) {
       if (item.deploy.runId !== undefined) seen.add(item.deploy.runId);
       rows.push({ kind: 'deploy', key: `h:${item.id}`, at: item.at, item });
+    } else if (item.kind === 'restore') {
+      rows.push({ kind: 'restore', key: `h:${item.id}`, at: item.at, item });
     } else {
       rows.push({ kind: 'sync', key: `h:${item.id}`, at: item.at, item });
     }
@@ -61,6 +66,21 @@ export function recentSyncs(history: readonly SyncHistoryItem[] | undefined, run
   // Newest first; ties keep their order (history before runs).
   const sorted = rows.map((row, i) => ({ row, i, t: time(row.at) })).sort((a, b) => b.t - a.t || a.i - b.i);
   return { rows: sorted.slice(0, limit).map((x) => x.row), ...(runsUnavailable ? { runsUnavailable } : {}) };
+}
+
+/**
+ * The environment cards' "Pulled …" / "Pushed …": each environment's newest pull or push (by envId, else name), from a
+ * history newest first. Only rows without a kind: a git deploy is neither, and a restore (T173) put back the state from
+ * before a pull (local backups) or a push (on the remote, engine T136), so it never counts as one.
+ */
+export function lastSyncByEnv(history: readonly SyncHistoryItem[] | undefined): Record<string, SyncHistoryItem> {
+  const out: Record<string, SyncHistoryItem> = {};
+  for (const h of history ?? []) {
+    if (h.kind !== undefined) continue;
+    const key = h.envId ?? h.envName;
+    out[key] ??= h;
+  }
+  return out;
 }
 
 export type OutcomeTone = 'red' | 'neutral' | 'accent';

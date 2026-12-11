@@ -13,6 +13,7 @@
  */
 import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { defaultDataDir, isPathInside, SiteRegistry } from '@navette/core';
 import type { EnvironmentInput, Runtime, SiteInput } from '@navette/core';
 import { SHOT_DB_DUMP, SHOT_HOME_DIR, SHOT_NEW_SITES, SHOT_SITES } from '../shared/screenshots.js';
@@ -250,7 +251,8 @@ export async function stageScreenshotFixture(opts: { dataDir: string; localDirSe
   // T147: the dump Import Database…'s scenes choose (the demo never reads it; main checks it is a file).
   const dump = path.join(shotHome, SHOT_DB_DUMP);
   await mkdir(path.dirname(dump), { recursive: true });
-  await writeFile(dump, '-- Navette screenshot fixture: a stand-in for a database export (never read).\n');
+  // T173: gzip, as its .sql.gz name says (main checks it before the snapshot); the demo never imports it.
+  await writeFile(dump, gzipSync('-- Navette screenshot fixture: a stand-in for a database export (never imported).\n'));
 
   if (!opts.localDirSet) {
     fixture.localDir = path.join(shotHome, 'Library', 'Application Support', 'Local');

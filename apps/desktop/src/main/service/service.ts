@@ -287,10 +287,13 @@ interface SheetPreview {
 
 /**
  * Core history entry → a row of the site's history (a git deploy keeps what its row shows, not its URL). T141: a pull
- * or push's `backups`, each file or folder checked by main (backups.ts), in core's order.
+ * or push's `backups`, each file or folder checked by main (backups.ts), in core's order. T173: a restore (core's kind
+ * `restore`) keeps its kind, its direction (`pull`: local backups, T133; `push`: on the remote, T136) and what it
+ * restored (`db` like a push's, or a local pre-restore snapshot); its own backups are not offered as a sync's.
  */
 function historyItem(h: SyncHistoryEntry, backups?: SyncBackupItem[]): SyncHistoryItem {
-  const d = historyEntryKind(h) === 'deploy' ? h.deploy : undefined;
+  const kind = historyEntryKind(h);
+  const d = kind === 'deploy' ? h.deploy : undefined;
   return {
     id: h.id,
     siteId: h.siteId,
@@ -312,7 +315,9 @@ function historyItem(h: SyncHistoryEntry, backups?: SyncBackupItem[]): SyncHisto
             ...(d.conclusion !== undefined ? { conclusion: d.conclusion } : {}),
           },
         }
-      : { scope: { files: !!h.files, db: !!h.db }, ...skippedOf(h), ...securityWarningsOfEntry(h), ...(backups?.length ? { backups } : {}) }),
+      : kind === 'restore'
+        ? { kind: 'restore' as const, scope: { files: !!h.files, db: !!h.db || (h.direction === 'pull' && h.backups.some((b) => b.kind === 'local-db-snapshot')) } }
+        : { scope: { files: !!h.files, db: !!h.db }, ...skippedOf(h), ...securityWarningsOfEntry(h), ...(backups?.length ? { backups } : {}) }),
     ...(h.jobId ? { jobId: h.jobId } : {}),
   };
 }

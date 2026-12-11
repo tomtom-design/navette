@@ -2,10 +2,13 @@
  * T147: Export Database…, Import Database… and Take Snapshot from the desktop app. Main shows the panels and owns the
  * paths (the renderer sends site ids and the import choice main kept); each action is a job under the site's key, with
  * core's LocalTarget calls (the CLI's `navette db export|import|snapshot`); an import snapshots first and restores the
- * snapshot when it fails; a stopped site starts first.
+ * snapshot when it fails; a stopped site starts first. T173: the choice is spent before the first await; main checks the
+ * file before the snapshot (gone, not gzip: nothing is touched, nothing restored); the snapshot is restored only for a
+ * failure once the import step started.
  */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { NavetteError } from '@navette/core';
 import type { JobContext, JobEvent, LocalTarget, Site, SiteInput } from '@navette/core';
 import { describe, expect, it, vi } from 'vitest';
@@ -98,7 +101,8 @@ async function setup(opts: { database?: DatabaseBackend; running?: boolean; data
   });
   const dump = path.join(t.fx.base, 'Downloads', 'acme-backup.sql.gz');
   await mkdir(path.dirname(dump), { recursive: true });
-  await writeFile(dump, 'not really gzip: the demo and the fakes never read it');
+  // T173: a real gzip file (main checks it before the snapshot); the demo and the fakes never import it.
+  await writeFile(dump, gzipSync('-- acme: a stand-in for a database export\n'));
   return { ...t, panels, answers, dump };
 }
 
@@ -135,6 +139,9 @@ describe('shared database helpers', () => {
     expect(databaseProblem('DB_IMPORT_RESTORED')?.fix).toMatch(/snapshot/);
     expect(databaseProblem('DB_RESTORE_FAILED', { snapshot: 'navette-20261207090503-pre-import' })?.fix).toContain('ddev snapshot restore navette-20261207090503-pre-import');
     expect(databaseProblem('DB_SNAPSHOT_FAILED')?.title).toMatch(/nothing was imported/);
+    // T173: the file failed main's check before the snapshot.
+    expect(databaseProblem('DB_FILE_INVALID')).toMatchObject({ title: 'Import stopped: the database was not touched' });
+    expect(databaseProblem('DB_FILE_INVALID')?.fix).toMatch(/nothing changed/i);
     expect(databaseProblem('SYNC_PLAN_STALE')).toBeUndefined();
   });
 
@@ -298,7 +305,7 @@ describe('Import Database…', () => {
     const t = await setup({ database: db.backend, running: true });
     t.answers.push(t.dump);
     const choice = await t.service.database.chooseImport('site_acme');
-    expect(choice).toEqual({ id: expect.stringMatching(/^dbimport_/) as unknown, siteId: 'site_acme', fileName: 'acme-backup.sql.gz', bytes: 53 });
+    expect(choice).toEqual({ id: expect.stringMatching(/^dbimport_/) as unknown, siteId: 'site_acme', fileName: 'acme-backup.sql.gz', bytes: (await stat(t.dump)).size });
     expect(JSON.stringify(choice)).not.toContain(t.fx.base);
     // Another site's confirmation, or an unknown id, is refused.
     await expect(t.service.database.import('site_beta', choice!.id)).rejects.toMatchObject({ code: 'DB_IMPORT_EXPIRED' });
@@ -314,8 +321,61 @@ describe('Import Database…', () => {
       ['import', t.dump],
     ]);
     expect(snap.result).toEqual({ fileName: 'acme-backup.sql.gz', snapshot: db.calls[0]![1] });
-    expect(stepTitles(t.service.hub.events(job.id))).toEqual(['Take a snapshot', 'Import acme-backup.sql.gz']);
+    expect(stepTitles(t.service.hub.events(job.id))).toEqual(['Check acme-backup.sql.gz', 'Take a snapshot', 'Import acme-backup.sql.gz']);
     await expect(t.service.database.import('site_acme', choice!.id)).rejects.toMatchObject({ code: 'DB_IMPORT_EXPIRED' });
+  });
+
+  it('T173: the choice is spent before the first await: two confirmations sent back to back give one job, the second is refused', async () => {
+    const db = recordingDatabase();
+    const t = await setup({ database: db.backend, running: true });
+    t.answers.push(t.dump);
+    const choice = await t.service.database.chooseImport('site_acme');
+    // A double-fired confirm, or a misbehaving renderer: both calls are in flight before either resolves.
+    const [first, second] = await Promise.allSettled([t.service.database.import('site_acme', choice!.id), t.service.database.import('site_acme', choice!.id)]);
+    expect(first.status).toBe('fulfilled');
+    expect(second).toMatchObject({ status: 'rejected', reason: { code: 'DB_IMPORT_EXPIRED' } });
+    const imports = t.service.hub.list().filter((j) => j.kind === DB_IMPORT_JOB_KIND);
+    expect(imports).toHaveLength(1);
+    expect((await done(t, imports[0]!.id)).status).toBe('succeeded');
+    expect(db.calls.map((c) => c[0])).toEqual(['snapshot', 'import']);
+    // Through IPC too: the same id again is refused.
+    expect(await dispatch(t.service, 'database.import', ['site_acme', choice!.id])).toMatchObject({ ok: false, error: { code: 'DB_IMPORT_EXPIRED' } });
+  });
+
+  it('T173: a file gone before the job runs stops at the check: no snapshot, nothing restored, the database was not touched', async () => {
+    const db = recordingDatabase();
+    const t = await setup({ database: db.backend, running: true });
+    t.answers.push(t.dump);
+    const choice = await t.service.database.chooseImport('site_acme');
+    await rm(t.dump);
+    const snap = await done(t, (await t.service.database.import('site_acme', choice!.id)).id);
+    expect(snap.status).toBe('failed');
+    expect(snap.error).toMatchObject({ code: 'DB_FILE_INVALID' });
+    expect(snap.error?.message).toBe('acme-backup.sql.gz is no longer there, so nothing was imported: Acme’s database was not touched.');
+    expect(db.calls).toEqual([]);
+    expect(stepTitles(t.service.hub.events(snap.id))).toEqual(['Check acme-backup.sql.gz']);
+  });
+
+  it('T173: a .sql.gz that is not gzip stops at the check, before a stopped site is even started: nothing touched', async () => {
+    const db = recordingDatabase();
+    const t = await setup({ database: db.backend });
+    const broken = path.join(t.fx.base, 'Downloads', 'acme-broken.sql.gz');
+    await writeFile(broken, '-- plain SQL, although the name says gzip\n');
+    t.answers.push(broken);
+    const choice = await t.service.database.chooseImport('site_acme');
+    const snap = await done(t, (await t.service.database.import('site_acme', choice!.id)).id);
+    expect(snap.error).toMatchObject({ code: 'DB_FILE_INVALID' });
+    expect(snap.error?.message).toBe('acme-broken.sql.gz is not a gzip file, so nothing was imported: Acme’s database was not touched.');
+    expect(db.calls).toEqual([]);
+    expect(stepTitles(t.service.hub.events(snap.id))).toEqual(['Check acme-broken.sql.gz']);
+    expect((await t.service.runtime.statusAll()).site_acme?.state).not.toBe('running');
+    // A plain .sql is read as it is (only its being there and readable is checked).
+    const plain = path.join(t.fx.base, 'Downloads', 'acme.sql');
+    await writeFile(plain, '-- plain SQL\n');
+    t.answers.push(plain);
+    const again = await t.service.database.chooseImport('site_acme');
+    expect((await done(t, (await t.service.database.import('site_acme', again!.id)).id)).status).toBe('succeeded');
+    expect(db.calls.map((c) => c[0])).toEqual(['snapshot', 'import']);
   });
 
   it('refuses a file that is missing, a folder, or not a .sql / .sql.gz', async () => {
@@ -345,7 +405,8 @@ describe('Import Database…', () => {
     expect(snap.error?.message).toBe(
       `The import failed: ERROR 1064 (42000) at line 12: You have an error in your SQL syntax. Navette restored the snapshot taken before it (${snapshot}), so Acme’s database is as it was.`,
     );
-    expect(stepTitles(t.service.hub.events(snap.id))).toEqual(['Take a snapshot', 'Import acme-backup.sql.gz', 'Restore the snapshot']);
+    // T173: the failure came from the import step (it may have written): the snapshot is restored.
+    expect(stepTitles(t.service.hub.events(snap.id))).toEqual(['Check acme-backup.sql.gz', 'Take a snapshot', 'Import acme-backup.sql.gz', 'Restore the snapshot']);
   });
 
   it('says how to restore by hand when restoring fails too', async () => {
@@ -423,6 +484,18 @@ describe('demo database backend', () => {
     const again = await bad.service.database.chooseImport('site_acme');
     const failed = await done(bad, (await bad.service.database.import('site_acme', again!.id)).id);
     expect(failed.error).toMatchObject({ code: 'DB_RESTORE_FAILED', details: { restored: false } });
+  });
+
+  it('T173: like the real one, a file that is not gzip stops before the snapshot (nothing touched, nothing restored)', async () => {
+    const t = await setup({ running: true, databaseEnv: { NAVETTE_DEMO_DB: 'import-fails' } });
+    const broken = path.join(t.fx.base, 'Downloads', 'acme-broken.sql.gz');
+    await writeFile(broken, '-- plain SQL, although the name says gzip\n');
+    t.answers.push(broken);
+    const choice = await t.service.database.chooseImport('site_acme');
+    const failed = await done(t, (await t.service.database.import('site_acme', choice!.id)).id);
+    expect(failed.error).toMatchObject({ code: 'DB_FILE_INVALID' });
+    expect(failed.error?.message).toMatch(/so nothing was imported: Acme’s database was not touched\.$/);
+    expect(stepTitles(t.service.hub.events(failed.id))).toEqual(['Check acme-broken.sql.gz']);
   });
 
   it('refuses a stopped site, like DDEV (the service starts it first)', async () => {

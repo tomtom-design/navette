@@ -30,7 +30,7 @@ export const OUTSIDE_CLICK_CLOSES: Readonly<Record<Sheet['kind'], boolean>> = {
   'update-notes': true,
   'site-updates': true,
   'updates-overview': true,
-  // T147: an alert that replaces the site's database; only its buttons (or Escape: Cancel) answer it.
+  // T147: an alert before an import into the site's database; only its buttons (or Escape: Cancel) answer it.
   'db-import': false,
 };
 

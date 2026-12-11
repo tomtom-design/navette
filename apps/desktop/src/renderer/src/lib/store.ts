@@ -59,7 +59,7 @@ export type Sheet =
   | { kind: 'site-updates'; siteId: string; back?: Extract<Sheet, { kind: 'updates-overview' }> }
   /** All Sites › Site Updates (T78): sites with updates in their cached reports. */
   | { kind: 'updates-overview' }
-  /** Import Database… (T147): the file main kept (name and size only), before the import replaces the site's database. */
+  /** Import Database… (T147): the file main kept (name and size only), before the import replaces the tables it holds. */
   | { kind: 'db-import'; siteId: string; choice: DatabaseImportChoice };
 
 /**

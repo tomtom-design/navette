@@ -4,14 +4,17 @@
  * preview). Each action is a job under the site's key (never alongside a sync, start or stop of the site), with the
  * CLI's job kinds and core calls. A site that isn't running starts first, in the same job, through the existing start
  * (its errors keep their codes: runtimeProblem() words them). An import takes a snapshot first and restores it when
- * the import fails.
+ * the import fails. T173: the import's choice id is spent before the first await; the file is checked before the start
+ * and the snapshot (still there, a file, gzip when named .gz), so a bad file touches nothing; the snapshot is restored
+ * only for a failure of the import step itself (core's dbImport, which may have written).
  */
-import { stat } from 'node:fs/promises';
+import { open, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { CancelledError, NavetteError, newId, siteJobKey, uncancellable } from '@navette/core';
 import type { JobContext, JobSnapshot, RuntimeSiteStatus, Site } from '@navette/core';
 import {
   DB_EXPORT_JOB_KIND,
+  DB_FILE_INVALID,
   DB_IMPORT_JOB_KIND,
   DB_IMPORT_RESTORED,
   DB_RESTORE_FAILED,
@@ -58,6 +61,34 @@ type Outcome = 'nothing was exported' | 'nothing was imported' | 'no snapshot wa
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/[.\s]+$/, '');
 const isCancel = (err: unknown, ctx: JobContext): boolean => ctx.signal.aborted || err instanceof CancelledError;
 
+/**
+ * T173: why the file main kept can't be imported now, or undefined: gone, not a file, unreadable, or named .gz without
+ * gzip's first two bytes (RFC 1952). Reads at most those two bytes and writes nothing: the database is not touched.
+ */
+async function dumpProblem(file: string, fileName: string): Promise<string | undefined> {
+  const unreadable = (err: unknown): string => {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? `${fileName} is no longer there` : `Can’t read ${fileName}: ${messageOf(err)}`;
+  };
+  try {
+    if (!(await stat(file)).isFile()) return `${fileName} is not a file`;
+  } catch (err) {
+    return unreadable(err);
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(file, 'r');
+    const head = Buffer.alloc(2);
+    const { bytesRead } = await handle.read(head, 0, 2, 0);
+    if (isGzipDump(fileName) && (bytesRead < 2 || head[0] !== 0x1f || head[1] !== 0x8b)) return `${fileName} is not a gzip file`;
+    return undefined;
+  } catch (err) {
+    return unreadable(err);
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 export function createDatabaseActions(deps: DatabaseActionsDeps) {
   /** Files Import Database… chose, until confirmed (single use) or expired. */
   const imports = new Map<string, { siteId: string; file: string; fileName: string; bytes: number; expiresAt: number }>();
@@ -81,9 +112,9 @@ export function createDatabaseActions(deps: DatabaseActionsDeps) {
 
   /** A chosen path main accepts: absolute, named .sql or .sql.gz. */
   const checkPath = (file: string): string => {
-    if (!path.isAbsolute(file)) throw new NavetteError('DB_FILE_INVALID', 'The panel gave no full path to the file.');
+    if (!path.isAbsolute(file)) throw new NavetteError(DB_FILE_INVALID, 'The panel gave no full path to the file.');
     const problem = dumpFileProblem(path.basename(file));
-    if (problem) throw new NavetteError('DB_FILE_INVALID', `${path.basename(file)}: ${problem}`);
+    if (problem) throw new NavetteError(DB_FILE_INVALID, `${path.basename(file)}: ${problem}`);
     return path.normalize(file);
   };
 
@@ -106,17 +137,19 @@ export function createDatabaseActions(deps: DatabaseActionsDeps) {
     }
   };
 
-  /** Queue a database job under the site's key; after it, the start's follow-ups. */
+  /** Queue a database job under the site's key; after it, the start's follow-ups. `before`: steps ahead of the start. */
   const run = <R>(
     site: Site,
     job: { kind: string; title: string; action: 'db-export' | 'db-import' | 'db-snapshot'; meta?: Record<string, unknown> },
     outcome: Outcome,
     task: (ctx: JobContext) => Promise<R>,
+    before?: (ctx: JobContext) => Promise<void>,
   ): { snapshot: JobSnapshot; done: Promise<JobSnapshot> } => {
     const started: { value?: boolean } = {};
     const handle = deps.hub.run(
       { kind: job.kind, title: job.title, meta: { siteId: site.id, action: job.action, ...job.meta }, exclusiveKey: siteJobKey(site.id) },
       async (ctx) => {
+        await before?.(ctx);
         await ensureRunning(site, ctx, outcome, started);
         return task(ctx);
       },
@@ -165,9 +198,9 @@ export function createDatabaseActions(deps: DatabaseActionsDeps) {
       const file = checkPath(picked);
       const fileName = path.basename(file);
       const info = await stat(file).catch((err: unknown) => {
-        throw new NavetteError('DB_FILE_INVALID', `Can’t read ${fileName}: ${messageOf(err)}`);
+        throw new NavetteError(DB_FILE_INVALID, `Can’t read ${fileName}: ${messageOf(err)}`);
       });
-      if (!info.isFile()) throw new NavetteError('DB_FILE_INVALID', `${fileName} is not a file.`);
+      if (!info.isFile()) throw new NavetteError(DB_FILE_INVALID, `${fileName} is not a file.`);
       for (const [id, entry] of imports) if (entry.expiresAt < deps.now()) imports.delete(id);
       const id = newId('dbimport');
       imports.set(id, { siteId: site.id, file, fileName, bytes: info.size, expiresAt: deps.now() + deps.ttlMs });
@@ -181,9 +214,21 @@ export function createDatabaseActions(deps: DatabaseActionsDeps) {
         if (entry && entry.expiresAt < deps.now()) imports.delete(choiceId);
         throw new NavetteError('DB_IMPORT_EXPIRED', 'Choose the file to import again (Import Database…).');
       }
-      const site = await siteFor(siteId);
+      // T173: spent here, before the first await, so a second call with the same id is refused (one job, never two).
+      // A site that can't be found or isn't set up below costs the choice: the import could not go on anyway.
       imports.delete(choiceId);
+      const site = await siteFor(siteId);
       const { file, fileName } = entry;
+      // T173: before the start and the snapshot. A file that fails it was never read by the import: nothing to restore.
+      const check = (ctx: JobContext) =>
+        ctx.step(
+          `Check ${fileName}`,
+          async () => {
+            const problem = await dumpProblem(file, fileName);
+            if (problem) throw new NavetteError(DB_FILE_INVALID, `${problem}, so nothing was imported: ${site.name}’s database was not touched.`);
+          },
+          { id: 'check' },
+        );
       const handle = run(
         site,
         { kind: DB_IMPORT_JOB_KIND, title: `Import ${fileName} into ${site.name}`, action: 'db-import', meta: { fileName } },
@@ -197,6 +242,7 @@ export function createDatabaseActions(deps: DatabaseActionsDeps) {
             if (isCancel(err, ctx)) throw err;
             throw new NavetteError(DB_SNAPSHOT_FAILED, `Could not take a snapshot of ${site.name}’s database, so nothing was imported: ${messageOf(err)}`, { cause: err });
           }
+          // Only a failure of this step restores the snapshot: core's dbImport may have written by then.
           try {
             await ctx.step(`Import ${fileName}`, () => backend.import(site, file, ctx), { id: 'import' });
           } catch (err) {
@@ -225,6 +271,7 @@ export function createDatabaseActions(deps: DatabaseActionsDeps) {
           const result: DbImportResult = { fileName, snapshot, ...demo() };
           return result;
         },
+        check,
       );
       void handle.done.then((snap) => {
         if (snap.status === 'succeeded' || snap.error?.code === DB_RESTORE_FAILED) deps.afterImport(site.id);
