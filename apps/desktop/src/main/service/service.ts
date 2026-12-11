@@ -41,6 +41,7 @@ import type {
   NewSitePlan,
   RuntimeChangePlan,
   RuntimeEndpoint,
+  RuntimeHealth,
   RuntimeSiteStatus,
   Site,
   SyncHistoryEntry,
@@ -265,6 +266,11 @@ export interface NavetteServiceHost extends NavetteService {
 }
 
 const HISTORY_LIMIT = 50;
+
+/** DDEV missing or Docker not running (T148): `ddev list` can't answer, so a site's last known state can't be trusted. */
+function runtimeDown(health: RuntimeHealth): boolean {
+  return !health.providerInstalled || !health.dockerRunning;
+}
 
 /**
  * A fresh state says nothing `known` does not already say: same state, and every detail it has (URL,
@@ -509,13 +515,22 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const stateAnswer = new SharedFetch<RuntimeStatusMap>({
     clock: runtimeClock,
     fetch: async () => {
-      // T148: without DDEV (or with Docker down) `ddev list` fails: every site's state is unknown, not an error, so the
-      // window still loads and says what's missing. Not `missing`: a list that failed doesn't say the projects are gone.
-      const map = await runtime.statusAll().catch(() => undefined);
+      // T148: without DDEV (or with Docker down) `ddev list` fails. Not an error, so the window still loads and says
+      // what's missing: a site's state is then unknown (not `missing`: a list that failed doesn't say the projects are
+      // gone). Unless health is down, a known state stays as it was: one failed list (a timeout under load) says nothing.
+      const map = await runtime.statusAll().catch((err: unknown) => {
+        console.warn(`[navette] ddev list failed: ${(err instanceof Error ? err.message : String(err)).split('\n')[0]}`);
+        return undefined;
+      });
+      const down = lastHealth !== undefined && runtimeDown(lastHealth);
       const out: RuntimeStatusMap = {};
       for (const site of await registry.listSites()) {
-        const fresh: RuntimeSiteStatus = map ? (map.get(site.id) ?? { state: 'missing' }) : { state: 'unknown' };
         const known = statuses.get(site.id);
+        if (!map) {
+          out[site.id] = known && !down ? known : { state: 'unknown' };
+          continue;
+        }
+        const fresh = map.get(site.id) ?? { state: 'missing' };
         // `ddev list` knows less than `ddev describe` (DB port…): a known state it agrees with stays as it is.
         out[site.id] = known && agreesWith(known, fresh) ? known : fresh;
       }
@@ -542,8 +557,14 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     },
     onFresh: (health) => {
       if (sameValue(lastHealth, health)) return;
+      const wasDown = lastHealth && runtimeDown(lastHealth);
       lastHealth = health;
       events.emit({ type: 'runtime-health', health });
+      // T148: DDEV or Docker came back (or went away): the states again now, so sites leave (or turn) unknown at once.
+      if (wasDown !== undefined && wasDown !== runtimeDown(health)) {
+        stateAnswer.invalidate();
+        void stateAnswer.get().catch(() => undefined);
+      }
     },
   });
   const refreshThrottle = new RefreshThrottle(runtimeClock);

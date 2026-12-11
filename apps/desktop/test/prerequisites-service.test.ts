@@ -50,6 +50,67 @@ describe('T148 review: without DDEV, statusAll fails and the window still loads'
   });
 });
 
+const DOCKER_STOPPED: RuntimeHealth = {
+  ok: false,
+  dockerRunning: false,
+  providerInstalled: true,
+  providerVersion: 'v1.25.6',
+  problems: [{ code: 'DOCKER_NOT_RUNNING', message: 'Docker is not running', fix: 'open -a Docker' }],
+};
+
+describe('T148 review 2: a failed list keeps what main knows, unless DDEV or Docker is down', () => {
+  /** The service with Acme running and its states known (health green), events recorded from there. */
+  async function known() {
+    const t = await createTestService({ sites: (fx) => [siteInput(fx, 'acme'), siteInput(fx, 'beta')], running: ['site_acme'] });
+    expect((await t.service.runtime.health()).ok).toBe(true);
+    const before = await t.service.runtime.statusAll();
+    expect(before.site_acme?.state).toBe('running');
+    expect(before.site_beta?.state).toBe('stopped');
+    const events: ServiceEvent[] = [];
+    t.service.onEvent((e) => events.push(e));
+    const statusEvents = () => events.flatMap((e) => (e.type === 'runtime-statuses' ? [e.statuses] : []));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    return { t, before, statusEvents, warn };
+  }
+
+  it('health green: one list that fails (a timeout under load) changes nothing, and says why in the log', async () => {
+    const { t, before, statusEvents, warn } = await known();
+    vi.spyOn(t.runtime, 'statusAll').mockRejectedValueOnce(new ExecError('EXEC_TIMEOUT', 'Timed out after 60000 ms: ddev list -j'));
+    t.service.runtimeStates.invalidate();
+    expect(await t.service.runtime.statusAll()).toEqual(before);
+    expect(statusEvents()).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('Timed out after 60000 ms: ddev list -j'));
+  });
+
+  it('Docker goes down: main asks the states again, the list fails, they are unknown; back up, asked again at once', async () => {
+    const { t, statusEvents } = await known();
+    const list = vi.spyOn(t.runtime, 'statusAll').mockRejectedValue(new ExecError('EXEC_NONZERO', 'Command failed (exit code 1): ddev list -j'));
+    const health = vi.spyOn(t.runtime, 'health').mockResolvedValue(DOCKER_STOPPED);
+    t.service.runtimeStates.invalidate();
+    // Only health is asked (Check Again, the window back): the states follow by themselves.
+    expect((await t.service.runtime.health()).dockerRunning).toBe(false);
+    await vi.waitFor(() => expect(statusEvents()).toContainEqual({ site_acme: { state: 'unknown' }, site_beta: { state: 'unknown' } }));
+    expect(await t.service.runtime.statusAll()).toEqual({ site_acme: { state: 'unknown' }, site_beta: { state: 'unknown' } });
+
+    // Docker back: health green, and without anyone asking for the list, the sites leave unknown.
+    list.mockRestore();
+    health.mockResolvedValue(GREEN);
+    t.service.runtimeStates.invalidate();
+    expect((await t.service.runtime.health()).ok).toBe(true);
+    await vi.waitFor(() => expect(statusEvents().at(-1)?.site_acme?.state).toBe('running'));
+    expect(statusEvents().at(-1)?.site_beta?.state).toBe('stopped');
+  });
+
+  it('health unchanged or still green: no extra list', async () => {
+    const { t } = await known();
+    const list = vi.spyOn(t.runtime, 'statusAll');
+    t.service.runtimeStates.invalidate();
+    await t.service.runtime.health();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(list).not.toHaveBeenCalled();
+  });
+});
+
 describe('T148 review: Homebrew, when a fix is a brew command', () => {
   it('health says whether it is there only when a fix needs it', async () => {
     const homebrew = vi.fn(() => Promise.resolve(false));

@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Navette now says up front what this Mac is missing, instead of failing at the first site start or pull. When DDEV, Docker Desktop or mkcert isn't installed, Docker isn't running, or local HTTPS isn't trusted yet, a banner above the site says so in plain words, with the Terminal command that fixes it and a Copy button. For Docker Desktop it says to open it, or links to where to get it. On a Mac without Homebrew, which the DDEV and mkcert commands need, it says to get Homebrew from brew.sh first. When a check couldn't finish, it says so, and why when the tool gave a reason. The banner goes away by itself once everything is ready; click Check Again, or come back to Navette after running the fix, to check again. On a first launch with no sites, Before you start lists DDEV, Docker Desktop, local HTTPS and Navette's SSH key (optional, for WP Engine), each with its status, until everything is ready.
 
 ### Fixed
-- Navette opens on a Mac without DDEV, or with Docker stopped, instead of saying it could not load. Sites show an unknown state until DDEV can list them again.
+- Navette opens on a Mac without DDEV, or with Docker stopped, instead of saying it could not load. Sites show an unknown state until DDEV and Docker are back, then their own state right away.
 
 ## [0.1.8] - 2026-12-11
 
