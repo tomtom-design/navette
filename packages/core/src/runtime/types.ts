@@ -21,8 +21,14 @@ export const HEALTH_PROBLEM_CODES = [
   'DOCKER_NOT_RUNNING',
   'MKCERT_NOT_INSTALLED',
   'MKCERT_CA_NOT_TRUSTED',
+  'CHECK_TIMED_OUT',
+  'CHECK_FAILED',
 ] as const;
 export type HealthProblemCode = (typeof HEALTH_PROBLEM_CODES)[number];
+
+/** Tools `checkHealth` probes; identifies which one a `CHECK_TIMED_OUT`/`CHECK_FAILED` problem is about. */
+export const HEALTH_TOOLS = ['ddev', 'docker', 'mkcert'] as const;
+export type HealthTool = (typeof HEALTH_TOOLS)[number];
 
 export interface RuntimeSiteStatus {
   state: RuntimeState;
@@ -44,7 +50,7 @@ export interface RuntimeHealth {
   providerVersion?: string;
   routerPorts?: { http: number; https: number };
   /** Human-readable problems with a suggested fix each. */
-  problems: { message: string; fix?: string; code?: HealthProblemCode }[];
+  problems: { message: string; fix?: string; code?: HealthProblemCode; tool?: HealthTool }[];
 }
 
 export interface DbExportOptions {

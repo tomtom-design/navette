@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { checkHealth, HEALTH_PROBLEM_CODES } from '../src/index.js';
+import { checkHealth, ExecError, HEALTH_PROBLEM_CODES } from '../src/index.js';
 import type { BinaryPaths, ExecFn, ExecOptions, ExecResult, HealthProblemCode } from '../src/index.js';
 
 let base: string;
@@ -41,6 +41,13 @@ async function healthyExec(caroot: string): Promise<ExecFn> {
 
 function codesOf(problems: { code?: HealthProblemCode }[]): (HealthProblemCode | undefined)[] {
   return problems.map((p) => p.code);
+}
+
+/** A Node-style spawn error (`ENOENT`), as opposed to an `ExecError`. */
+function enoentError(message: string): NodeJS.ErrnoException {
+  const err = new Error(message) as NodeJS.ErrnoException;
+  err.code = 'ENOENT';
+  return err;
 }
 
 describe('checkHealth problem codes', () => {
@@ -165,13 +172,248 @@ describe('checkHealth problem codes', () => {
     expect(problem?.fix).toBe(`${BINS.mkcert} -install  (asks for your password once)`);
   });
 
-  it('HEALTH_PROBLEM_CODES lists exactly the 5 contract codes', () => {
+  it('HEALTH_PROBLEM_CODES lists exactly the 7 contract codes', () => {
     expect(HEALTH_PROBLEM_CODES).toEqual([
       'DDEV_NOT_INSTALLED',
       'DOCKER_NOT_INSTALLED',
       'DOCKER_NOT_RUNNING',
       'MKCERT_NOT_INSTALLED',
       'MKCERT_CA_NOT_TRUSTED',
+      'CHECK_TIMED_OUT',
+      'CHECK_FAILED',
     ]);
+  });
+});
+
+describe('checkHealth: a check that times out never says "not installed" (T171)', () => {
+  it('ddev CHECK_TIMED_OUT when `ddev --version` times out twice, no fix, run called twice', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    let calls = 0;
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'ddev') {
+        calls++;
+        throw new ExecError('EXEC_TIMEOUT', 'Timed out after 20000 ms: ddev --version');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    expect(calls).toBe(2);
+    expect(h.providerInstalled).toBe(false);
+    const problem = h.problems.find((p) => p.code === 'CHECK_TIMED_OUT' && p.tool === 'ddev');
+    expect(problem).toBeDefined();
+    expect(problem?.fix).toBeUndefined();
+    expect(problem?.message).toBe('DDEV did not answer in time, so Navette could not check it. Try again in a moment.');
+    expect(codesOf(h.problems)).not.toContain('DDEV_NOT_INSTALLED');
+  });
+
+  it('ddev: timeout then success on retry -> no problem, run called twice', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    let calls = 0;
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'ddev') {
+        calls++;
+        if (calls === 1) throw new ExecError('EXEC_TIMEOUT', 'Timed out after 20000 ms: ddev --version');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    expect(calls).toBe(2);
+    expect(h.providerInstalled).toBe(true);
+    expect(h.problems).toHaveLength(0);
+  });
+
+  it('docker CHECK_TIMED_OUT when `docker info` times out twice, no fix, dockerRunning stays false, run called twice', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    let calls = 0;
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'docker' && args[0] === 'info') {
+        calls++;
+        throw new ExecError('EXEC_TIMEOUT', 'Timed out after 20000 ms: docker info');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const missingAppPath = path.join(base, 'no-such-app', 'Docker.app');
+    const h = await checkHealth(BINS, base, run, { dockerAppPath: missingAppPath });
+    expect(calls).toBe(2);
+    expect(h.dockerRunning).toBe(false);
+    const problem = h.problems.find((p) => p.code === 'CHECK_TIMED_OUT' && p.tool === 'docker');
+    expect(problem).toBeDefined();
+    expect(problem?.fix).toBeUndefined();
+    expect(problem?.message).toBe('Docker did not answer in time, so Navette could not check it. Try again in a moment.');
+    expect(codesOf(h.problems)).not.toContain('DOCKER_NOT_RUNNING');
+    expect(codesOf(h.problems)).not.toContain('DOCKER_NOT_INSTALLED');
+  });
+
+  it('docker: timeout then success on retry -> no problem, run called twice', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    let calls = 0;
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'docker' && args[0] === 'info') {
+        calls++;
+        if (calls === 1) throw new ExecError('EXEC_TIMEOUT', 'Timed out after 20000 ms: docker info');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    expect(calls).toBe(2);
+    expect(h.dockerRunning).toBe(true);
+    expect(h.problems).toHaveLength(0);
+  });
+
+  it('mkcert CHECK_TIMED_OUT when `mkcert -CAROOT` times out twice, no fix, run called twice', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    let calls = 0;
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'mkcert') {
+        calls++;
+        throw new ExecError('EXEC_TIMEOUT', 'Timed out after 15000 ms: mkcert -CAROOT');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    expect(calls).toBe(2);
+    const problem = h.problems.find((p) => p.code === 'CHECK_TIMED_OUT' && p.tool === 'mkcert');
+    expect(problem).toBeDefined();
+    expect(problem?.fix).toBeUndefined();
+    expect(problem?.message).toBe('mkcert did not answer in time, so Navette could not check it. Try again in a moment.');
+    expect(codesOf(h.problems)).not.toContain('MKCERT_NOT_INSTALLED');
+    expect(codesOf(h.problems)).not.toContain('MKCERT_CA_NOT_TRUSTED');
+  });
+
+  it('mkcert: timeout then success on retry -> no problem, run called twice', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    let calls = 0;
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'mkcert') {
+        calls++;
+        if (calls === 1) throw new ExecError('EXEC_TIMEOUT', 'Timed out after 15000 ms: mkcert -CAROOT');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    expect(calls).toBe(2);
+    expect(h.problems).toHaveLength(0);
+  });
+
+  it('ddev DDEV_NOT_INSTALLED when the spawn error has an ENOENT errno code (unchanged)', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'ddev') throw enoentError('spawn ddev ENOENT');
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    expect(codesOf(h.problems)).toEqual(['DDEV_NOT_INSTALLED']);
+  });
+
+  it('mkcert MKCERT_NOT_INSTALLED when the spawn error has an ENOENT errno code (unchanged)', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'mkcert') throw enoentError('spawn mkcert ENOENT');
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    expect(codesOf(h.problems)).toEqual(['MKCERT_NOT_INSTALLED']);
+  });
+
+  it('docker DOCKER_NOT_INSTALLED when the spawn error has an ENOENT errno code and Docker.app is absent (unchanged)', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'docker') throw enoentError('spawn docker ENOENT');
+      return okRun(cmd, args, opts);
+    };
+    const missingAppPath = path.join(base, 'no-such-app', 'Docker.app');
+    const h = await checkHealth(BINS, base, run, { dockerAppPath: missingAppPath });
+    expect(h.dockerRunning).toBe(false);
+    expect(codesOf(h.problems)).toContain('DOCKER_NOT_INSTALLED');
+    expect(codesOf(h.problems)).not.toContain('CHECK_FAILED');
+  });
+
+  it('ddev CHECK_FAILED when `ddev --version` fails with a non-zero exit, no fix', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'ddev') {
+        throw new ExecError('EXEC_NONZERO', 'Command failed (exit code 1): ddev --version\nddev: internal panic\nextra detail line');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    expect(h.providerInstalled).toBe(false);
+    const problem = h.problems.find((p) => p.code === 'CHECK_FAILED' && p.tool === 'ddev');
+    expect(problem).toBeDefined();
+    expect(problem?.fix).toBeUndefined();
+    expect(problem?.message).toBe('Navette could not check DDEV: Command failed (exit code 1): ddev --version');
+    expect(codesOf(h.problems)).not.toContain('DDEV_NOT_INSTALLED');
+  });
+
+  it('mkcert CHECK_FAILED when `mkcert -CAROOT` fails with a non-zero exit, no fix', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'mkcert') {
+        throw new ExecError('EXEC_NONZERO', 'Command failed (exit code 1): mkcert -CAROOT\npermission denied');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    const problem = h.problems.find((p) => p.code === 'CHECK_FAILED' && p.tool === 'mkcert');
+    expect(problem).toBeDefined();
+    expect(problem?.fix).toBeUndefined();
+    expect(problem?.message).toBe('Navette could not check mkcert: Command failed (exit code 1): mkcert -CAROOT');
+    expect(codesOf(h.problems)).not.toContain('MKCERT_NOT_INSTALLED');
+  });
+
+  it('CHECK_FAILED message is trimmed to 200 chars of the first line', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    const longLine = 'x'.repeat(250);
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'ddev') throw new ExecError('EXEC_NONZERO', `${longLine}\nsecond line ignored`);
+      return okRun(cmd, args, opts);
+    };
+    const h = await checkHealth(BINS, base, run);
+    const problem = h.problems.find((p) => p.code === 'CHECK_FAILED' && p.tool === 'ddev');
+    expect(problem?.message).toBe(`Navette could not check DDEV: ${'x'.repeat(200)}`);
+  });
+
+  it('docker DOCKER_NOT_RUNNING (not CHECK_FAILED) when `docker info` fails with a non-zero exit, docker resolves via --version', async () => {
+    const caroot = path.join(base, 'caroot');
+    const okRun = await healthyExec(caroot);
+    const run: ExecFn = async (cmd, args = [], opts) => {
+      if (cmd === 'docker' && args[0] === 'info') {
+        throw new ExecError('EXEC_NONZERO', 'Command failed (exit code 1): docker info\nCannot connect to the Docker daemon');
+      }
+      return okRun(cmd, args, opts);
+    };
+    const missingAppPath = path.join(base, 'no-such-app', 'Docker.app');
+    const h = await checkHealth(BINS, base, run, { dockerAppPath: missingAppPath });
+    expect(h.dockerRunning).toBe(false);
+    expect(codesOf(h.problems)).toContain('DOCKER_NOT_RUNNING');
+    expect(codesOf(h.problems)).not.toContain('DOCKER_NOT_INSTALLED');
+    expect(codesOf(h.problems)).not.toContain('CHECK_FAILED');
+  });
+
+  it('keeps problems in order ddev, docker, mkcert even when the checks settle in a different order', async () => {
+    const fail = (ms: number, message: string): Promise<ExecResult> =>
+      new Promise((_, reject) => setTimeout(() => reject(enoentError(message)), ms));
+    // mkcert settles first, then docker, then ddev: the order of problems must not follow settlement order.
+    const run: ExecFn = (cmd, args = []) => {
+      if (cmd === 'ddev') return fail(30, 'spawn ddev ENOENT');
+      if (cmd === 'docker') return fail(20, 'spawn docker ENOENT');
+      if (cmd === 'mkcert') return fail(5, 'spawn mkcert ENOENT');
+      return Promise.reject(new Error(`unexpected command: ${cmd} ${args.join(' ')}`));
+    };
+    const missingAppPath = path.join(base, 'no-such-app', 'Docker.app');
+    const h = await checkHealth(BINS, base, run, { dockerAppPath: missingAppPath });
+    expect(codesOf(h.problems)).toEqual(['DDEV_NOT_INSTALLED', 'DOCKER_NOT_INSTALLED', 'MKCERT_NOT_INSTALLED']);
   });
 });
