@@ -1,6 +1,6 @@
 {
   "name": "@navette/cli",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "description": "navette: thin CLI over @navette/core.",
   "license": "MIT",

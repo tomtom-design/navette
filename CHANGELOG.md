@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-11
+
 ### Added
 - When a pull finds names on the server that differ only by upper/lower case or accents (CV.pdf and cv.pdf), which this Mac stores as one file, the preview now offers a way through. Keep the Newest of Each previews again with the newest file of each set (same time: the first by name) and lists, set by set, the file kept and the ones left out; the finished pull and Recent Syncs list them too. Skip a Folder… adds the folder you choose to the site's ignore list (`.navette-ignore` in the site folder), so every pull and push of the site leaves it out, and previews again. A folder whose name it can't add is named with the reason, and with the line to add to `.navette-ignore` yourself when one works. Nothing on the server changes either way. The ignore list is under Always excluded in the preview, where you can add and remove paths. On the command line: `navette pull … --collisions keep-newest` and `navette ignore <site> list|add|remove`.
 
@@ -160,7 +162,8 @@ This is Navette's first public release. Safety comes first: every push and pull 
 - Apple silicon (arm64) builds only; no Intel Mac build.
 - SFTP-only environments can be added and edited in the app, but the password still has to be set up outside Navette (in 1Password or the Keychain) — the app's own form can't store it yet.
 
-[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.7...HEAD
+[unreleased]: https://github.com/tomtom-design/navette/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/tomtom-design/navette/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/tomtom-design/navette/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/tomtom-design/navette/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/tomtom-design/navette/compare/v0.1.4...v0.1.5
