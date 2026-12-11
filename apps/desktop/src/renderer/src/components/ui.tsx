@@ -285,15 +285,29 @@ export function Row({ label, children, className }: { label: ReactNode; children
   );
 }
 
-export function EmptyState({ icon: Icon, title, children, actions }: { icon: LucideIcon; title: string; children?: ReactNode; actions?: ReactNode }) {
+export function EmptyState({
+  icon: Icon,
+  title,
+  children,
+  actions,
+  footer,
+}: {
+  icon: LucideIcon;
+  title: string;
+  children?: ReactNode;
+  actions?: ReactNode;
+  /** Below the actions (T148: the first-run checklist); the state then grows past the window and scrolls. */
+  footer?: ReactNode;
+}) {
   return (
-    <div className="flex h-full flex-col items-center justify-center px-10 text-center">
+    <div className={cx('flex flex-col items-center justify-center px-10 text-center', footer ? 'min-h-full py-10' : 'h-full')}>
       <div className="mb-4 flex size-14 items-center justify-center rounded-[16px] bg-fill">
         <Icon className="size-7 text-fg-3" strokeWidth={1.6} />
       </div>
       <div className="text-[15px] font-semibold">{title}</div>
       {children && <div className="mt-1 max-w-[360px] text-[13px] text-fg-2">{children}</div>}
       {actions && <div className="mt-5 flex gap-2">{actions}</div>}
+      {footer && <div className="mt-9 flex w-full justify-center">{footer}</div>}
     </div>
   );
 }

@@ -160,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 224 PNGs = 112 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 238 PNGs = 119 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 
@@ -216,6 +216,14 @@ The demo engines read these from main's `process.env` on each call, so a test fl
   snapshot taken first is restored: DB_IMPORT_RESTORED, Activity's `[data-job-problem="DB_IMPORT_RESTORED"]`) or
   `restore-fails` (restoring fails too: DB_RESTORE_FAILED, naming the snapshot and `ddev snapshot restore`). The demo
   export writes no file, and it never runs DDEV.
+- `NAVETTE_DEMO_HEALTH` (T148): a comma list of what this Mac lacks, read on each health check (`ddev-missing`,
+  `docker-missing`, `docker-stopped`, `mkcert-missing`, `ca-untrusted`; unset: all green), each problem with engine's
+  `code` and core's wording. With sites, the main window shows the banner above the site (`[data-prerequisite-banner]`,
+  region "Prerequisites", one `[data-health-problem="<code>"]` each); with none, the empty state's checklist (region
+  "Before you start", `[data-prerequisite="ddev|docker|https|ssh"][data-status]`, the SSH key from
+  `NAVETTE_DEMO_SSH_IDENTITY`). Main keeps a health answer about 2 s: after flipping it, ask again
+  (`drive ipc runtime.health`, or Check Again) and the change reaches the window as a `runtime-health` event.
+  Never click Copy in a test: it writes the real clipboard.
 - `NAVETTE_DEMO_SFTP`, `NAVETTE_DEMO_OP`, `NAVETTE_DEMO_SSH_IDENTITY`, `NAVETTE_DEMO_DEPLOY`, `NAVETTE_DEMO_ADMIN_LOGIN`:
   see `src/main/service/demo/*.ts`.
 

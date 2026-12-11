@@ -314,6 +314,8 @@ async function captureAndQuit(win: BrowserWindow, dir: string): Promise<void> {
         const home = shotHome;
         if (home) panelScript.answers.push(...files.map((f) => path.join(home, f)));
       },
+      // T148: a scene's NAVETTE_DEMO_HEALTH set or restored: health is asked again, not reused.
+      onSceneEnv: () => service?.runtimeStates.invalidate(),
     });
     log(`done: ${run.files.length} PNG(s) in ${dir}`);
     // The line e2e/screenshots.spec.ts checks; a scene that did not report ready fails the run.

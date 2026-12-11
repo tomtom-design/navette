@@ -283,6 +283,28 @@ const SHOT_RELEASE_BODY = [
   '```',
 ].join('\n');
 
+/**
+ * T148: the empty state of a first launch (no site in the store; the next scene's refreshSites() brings them back),
+ * its checklist showing `until` (main sets the scene's NAVETTE_DEMO_HEALTH / NAVETTE_DEMO_SSH_IDENTITY).
+ */
+async function firstRunScene(until: () => boolean): Promise<boolean> {
+  reset();
+  setState({ sites: [], selectedSiteId: undefined });
+  return waitFor(() => !!document.querySelector('[data-prerequisites]') && until());
+}
+
+const prerequisiteStatus = (id: string) => document.querySelector(`[data-prerequisites] [data-prerequisite="${id}"]`)?.getAttribute('data-status');
+
+/** T148: the main window's banner above a stopped site, showing the problem of `code` (main sets NAVETTE_DEMO_HEALTH). */
+async function prerequisiteBannerScene(code: string): Promise<boolean> {
+  reset();
+  const site = shotSite('stopped');
+  if (!site) return false;
+  await show(site);
+  if (!(await ensureStopped(site))) return false;
+  return waitFor(() => !!document.querySelector(`[data-prerequisite-banner] [data-health-problem="${code}"]`) && document.querySelectorAll('[data-prerequisite-banner] [data-health-problem]').length === 1);
+}
+
 const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
   async site() {
     reset();
@@ -1076,6 +1098,19 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(150);
     return true;
   },
+  async 'first-run-checklist'() {
+    return firstRunScene(
+      () => prerequisiteStatus('docker') === 'problem' && prerequisiteStatus('https') === 'problem' && prerequisiteStatus('ssh') === 'problem' && prerequisiteStatus('ddev') === 'ok',
+    );
+  },
+  async 'first-run-ready'() {
+    return firstRunScene(() => ['ddev', 'docker', 'https', 'ssh'].every((id) => prerequisiteStatus(id) === 'ok'));
+  },
+  'prerequisite-ddev-missing': () => prerequisiteBannerScene('DDEV_NOT_INSTALLED'),
+  'prerequisite-docker-missing': () => prerequisiteBannerScene('DOCKER_NOT_INSTALLED'),
+  'prerequisite-docker-stopped': () => prerequisiteBannerScene('DOCKER_NOT_RUNNING'),
+  'prerequisite-mkcert-missing': () => prerequisiteBannerScene('MKCERT_NOT_INSTALLED'),
+  'prerequisite-ca-untrusted': () => prerequisiteBannerScene('MKCERT_CA_NOT_TRUSTED'),
   async 'sync-listed-empty'() {
     reset();
     // Main sets NAVETTE_DEMO_SYNC=listed-empty: with Delete extraneous files on, the server lists wp-content/uploads/2024 empty.
@@ -1708,6 +1743,8 @@ export function installScreenshotDriver(): void {
     try {
       // Main may have reset the demo engines (new theme pass): start from fresh sites, setup states and statuses.
       await refreshSites();
+      // T148: health as main has it for this scene (it drops its kept answer when a scene's env is set or restored).
+      setState({ health: await api.runtime.health() });
       // Favorites persist in the scratch settings: only their own scene shows some.
       if (scene !== 'sidebar-favorites') await setFavorites([]);
       if (scene !== 'settings-browser') await setSiteBrowser('system');

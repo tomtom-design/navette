@@ -87,7 +87,8 @@ export const LOCAL_FIXTURE_SITES = [
   { id: 'e2eLumen02', name: 'Studio Lumen', slug: 'studio-lumen', wpe: false },
 ] as const;
 
-async function writeLocalFixture(s: Scratch): Promise<void> {
+/** The synthetic Local install alone (no site in the registry: T148's first launch). */
+export async function writeLocalFixture(s: Scratch): Promise<void> {
   await mkdir(s.localDir, { recursive: true });
   await mkdir(s.localLogsDir, { recursive: true });
   const records: Record<string, unknown> = {};

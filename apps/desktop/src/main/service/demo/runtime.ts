@@ -11,6 +11,52 @@ export interface DemoRuntimeOptions {
   initiallyRunning?: string[];
 }
 
+/**
+ * Dev switch for the health check (T148): a comma list of what this Mac lacks, read on each call (screenshot scenes
+ * and e2e set it): `ddev-missing`, `docker-missing`, `docker-stopped`, `mkcert-missing`, `ca-untrusted`. Unset: all green.
+ */
+export const DEMO_HEALTH_ENV = 'NAVETTE_DEMO_HEALTH';
+export const DEMO_HEALTH_FLAGS = ['ddev-missing', 'docker-missing', 'docker-stopped', 'mkcert-missing', 'ca-untrusted'] as const;
+export type DemoHealthFlag = (typeof DEMO_HEALTH_FLAGS)[number];
+
+export function demoHealthFlags(env: NodeJS.ProcessEnv = process.env): DemoHealthFlag[] {
+  const wanted = (env[DEMO_HEALTH_ENV] ?? '').split(',').map((x) => x.trim().toLowerCase());
+  return wanted.filter((x): x is DemoHealthFlag => (DEMO_HEALTH_FLAGS as readonly string[]).includes(x));
+}
+
+/**
+ * The demo's health answer: core's checkHealth problems (runtime/ddev/health.ts: code, message and fix). Like core, a
+ * missing Docker is not also stopped, and the CA is only checked once mkcert is there.
+ */
+export function demoHealth(flags: readonly DemoHealthFlag[]): RuntimeHealth {
+  const on = (f: DemoHealthFlag) => flags.includes(f);
+  const problems: RuntimeHealth['problems'] = [];
+  if (on('ddev-missing')) problems.push({ code: 'DDEV_NOT_INSTALLED', message: 'DDEV is not installed', fix: 'brew install ddev/ddev/ddev' });
+  if (on('docker-missing')) {
+    problems.push({ code: 'DOCKER_NOT_INSTALLED', message: 'Docker is not installed', fix: 'Install Docker Desktop: brew install --cask docker  (then open it once)' });
+  } else if (on('docker-stopped')) {
+    problems.push({ code: 'DOCKER_NOT_RUNNING', message: 'Docker is not running', fix: 'open -a Docker  (then wait for Docker Desktop to be ready)' });
+  }
+  if (on('mkcert-missing')) problems.push({ code: 'MKCERT_NOT_INSTALLED', message: 'mkcert is not installed (needed for trusted local HTTPS)', fix: 'brew install mkcert' });
+  else if (on('ca-untrusted')) {
+    problems.push({
+      code: 'MKCERT_CA_NOT_TRUSTED',
+      message: 'The mkcert local CA is not installed/trusted: browsers will warn on https://*.ddev.site',
+      fix: '/opt/homebrew/bin/mkcert -install  (asks for your password once)',
+    });
+  }
+  const providerInstalled = !on('ddev-missing');
+  const dockerRunning = !on('docker-missing') && !on('docker-stopped');
+  return {
+    ok: problems.length === 0,
+    dockerRunning,
+    providerInstalled,
+    ...(providerInstalled ? { providerVersion: 'v1.25.6 (demo)' } : {}),
+    routerPorts: { http: 8080, https: 8443 },
+    problems,
+  };
+}
+
 /** How long after a start or restart the demo pushes the full status (DDEV: a `ddev describe` in the background). */
 export const DEMO_STATUS_DELAY_MS = 1_000;
 
@@ -36,15 +82,9 @@ export class DemoRuntime implements RuntimeBackend {
     this.speed = opts.speed ?? 1;
   }
 
+  /** All green unless NAVETTE_DEMO_HEALTH (read on each call) names what this Mac lacks. */
   health(): Promise<RuntimeHealth> {
-    return Promise.resolve({
-      ok: true,
-      dockerRunning: true,
-      providerInstalled: true,
-      providerVersion: 'v1.25.6 (demo)',
-      routerPorts: { http: 8080, https: 8443 },
-      problems: [],
-    });
+    return Promise.resolve(demoHealth(demoHealthFlags()));
   }
 
   async status(site: Site): Promise<RuntimeSiteStatus> {

@@ -10,6 +10,7 @@ import { ImportSheet } from './components/ImportSheet';
 import { LoginAsSheet } from './components/LoginAsSheet';
 import { LogViewerSheet } from './components/LogViewerSheet';
 import { NewSiteSheet } from './components/NewSiteSheet';
+import { FirstRunChecklist, MainPrerequisiteBanner } from './components/Prerequisites';
 import { QuickOpen } from './components/QuickOpen';
 import { ReleaseNotesSheet, UpdateNotesSheet, WhatsNewSheet } from './components/ReleaseNotes';
 import { RuntimeSheet } from './components/RuntimeSheet';
@@ -95,6 +96,8 @@ export function App() {
             <EmptyState
               icon={Layers}
               title="Bring your sites over"
+              // T148: what Navette needs on this Mac, each item with its status.
+              footer={<FirstRunChecklist />}
               actions={
                 <>
                   <Button size="lg" variant="primary" icon={Download} onClick={() => setState({ sheet: { kind: 'import' } })}>
@@ -109,12 +112,18 @@ export function App() {
               Navette reads Local’s site list, then copies each site you set up into your Sites folder. Local’s folder stays untouched as a frozen
               backup, so Local keeps working while you switch.
             </EmptyState>
-          ) : site ? (
-            <SiteView site={site} />
           ) : (
-            <EmptyState icon={Layers} title="Select a site">
-              Pick a site in the sidebar or press ⌘K.
-            </EmptyState>
+            <>
+              {/* T148: while the health check reports a problem (DDEV, Docker, mkcert), above the site. */}
+              <MainPrerequisiteBanner className="mx-auto w-full max-w-[980px] px-8 pt-5" />
+              {site ? (
+                <SiteView site={site} />
+              ) : (
+                <EmptyState icon={Layers} title="Select a site">
+                  Pick a site in the sidebar or press ⌘K.
+                </EmptyState>
+              )}
+            </>
           )}
         </div>
         {activityOpen && <ActivityDrawer />}

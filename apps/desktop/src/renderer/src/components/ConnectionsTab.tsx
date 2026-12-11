@@ -10,16 +10,17 @@ import { setState, toast } from '../lib/store';
 import { Badge, Button, cx, Group, Row, Spinner, StatusDot } from './ui';
 import type { Tone } from './ui';
 
-type IdentityState = 'ready' | 'missing' | 'no-agent' | 'problem';
+export type IdentityState = 'ready' | 'missing' | 'no-agent' | 'problem';
 
-function identityState(v: SshIdentityView): IdentityState {
+/** Also the first-run checklist's SSH key item (T148). */
+export function identityState(v: SshIdentityView): IdentityState {
   if (v.problem) return 'problem';
   if (!v.publicKeyFound) return 'missing';
   if (!v.agentSocketFound) return 'no-agent';
   return 'ready';
 }
 
-const BADGES: Record<IdentityState, { tone: Tone; label: string }> = {
+export const BADGES: Record<IdentityState, { tone: Tone; label: string }> = {
   ready: { tone: 'green', label: 'Ready' },
   missing: { tone: 'orange', label: 'Public key missing' },
   'no-agent': { tone: 'orange', label: 'SSH agent unavailable' },

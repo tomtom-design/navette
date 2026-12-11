@@ -28,6 +28,7 @@ export default defineConfig({
     // templates.spec.ts: its own app (it adds a template and creates sites from templates, T76).
     // site-updates.spec.ts: the shared app fixture (the updates report's section, sheet and overview, T78).
     // database.spec.ts: the shared app fixture (Export / Import Database…, Take Snapshot; scripted panels, T147).
+    // prerequisites.spec.ts: its own app, a first launch with no site and demo health problems (T148).
     {
       name: 'smoke',
       testMatch: [
@@ -41,6 +42,7 @@ export default defineConfig({
         'templates.spec.ts',
         'site-updates.spec.ts',
         'database.spec.ts',
+        'prerequisites.spec.ts',
         'screenshots.spec.ts',
       ],
     },

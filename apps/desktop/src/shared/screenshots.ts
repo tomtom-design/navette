@@ -201,6 +201,16 @@ export const SCREENSHOT_SCENES = [
   // then the import failing (NAVETTE_DEMO_DB=import-fails), Activity saying the snapshot taken first was restored.
   'db-import-confirm',
   'db-import-restored',
+  // What Navette needs on this Mac (T148, NAVETTE_DEMO_HEALTH): first launch with no sites, the empty state's checklist
+  // with Docker stopped, local HTTPS not trusted yet and Navette's SSH key missing (each item's status, the fixes), then
+  // all green; then the main window's banner above a stopped site for each health problem on its own.
+  'first-run-checklist',
+  'first-run-ready',
+  'prerequisite-ddev-missing',
+  'prerequisite-docker-missing',
+  'prerequisite-docker-stopped',
+  'prerequisite-mkcert-missing',
+  'prerequisite-ca-untrusted',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

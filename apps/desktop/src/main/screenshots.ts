@@ -81,6 +81,13 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'sync-ignore-list': { NAVETTE_DEMO_SYNC: 'name-collision' },
   // T147: Demo database (service/demo/database.ts): the import fails, the snapshot taken first is restored.
   'db-import-restored': { NAVETTE_DEMO_DB: 'import-fails' },
+  // T148: demo health (service/demo/runtime.ts, read on each check): what this Mac lacks; first run, the SSH key too.
+  'first-run-checklist': { NAVETTE_DEMO_HEALTH: 'docker-stopped,ca-untrusted', NAVETTE_DEMO_SSH_IDENTITY: 'missing' },
+  'prerequisite-ddev-missing': { NAVETTE_DEMO_HEALTH: 'ddev-missing' },
+  'prerequisite-docker-missing': { NAVETTE_DEMO_HEALTH: 'docker-missing' },
+  'prerequisite-docker-stopped': { NAVETTE_DEMO_HEALTH: 'docker-stopped' },
+  'prerequisite-mkcert-missing': { NAVETTE_DEMO_HEALTH: 'mkcert-missing' },
+  'prerequisite-ca-untrusted': { NAVETTE_DEMO_HEALTH: 'ca-untrusted' },
 };
 
 /**
@@ -144,6 +151,11 @@ export async function runScreenshots(
     removeSite?: ((slug: string) => Promise<unknown>) | undefined;
     /** The database panels' answers for the next scene (SCENE_PANELS, home-relative; empty: cancelled). */
     scriptPanels?: ((homeRelative: string[]) => void) | undefined;
+    /**
+     * Called once a scene's env is set, and again once restored (T148: main drops its kept health answer, so the
+     * scene and the next one get one for the env they run under).
+     */
+    onSceneEnv?: (() => void) | undefined;
   } = {},
 ): Promise<ScreenshotRun> {
   await mkdir(dir, { recursive: true });
@@ -156,7 +168,9 @@ export async function runScreenshots(
     await delay(300);
     for (const [i, scene] of selectedScenes()) {
       total++;
-      const restoreEnv = withSceneEnv(SCENE_ENV[scene]);
+      const sceneEnv = SCENE_ENV[scene];
+      const restoreEnv = withSceneEnv(sceneEnv);
+      if (sceneEnv) opts.onSceneEnv?.();
       opts.scriptPanels?.(SCENE_PANELS[scene] ?? []);
       // Bounded: a renderer reload (e.g. Vite re-optimizing deps on a first dev run) must not hang the run.
       const ok: unknown = await Promise.race([
@@ -170,6 +184,7 @@ export async function runScreenshots(
       await delay(250);
       const image = await win.webContents.capturePage();
       restoreEnv();
+      if (sceneEnv) opts.onSceneEnv?.();
       const file = path.join(dir, `${theme}-${String(i + 1).padStart(2, '0')}-${scene}.png`);
       await writeFile(file, image.toPNG());
       files.push(file);
