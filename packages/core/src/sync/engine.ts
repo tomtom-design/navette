@@ -408,26 +408,30 @@ export class SyncSession {
           }
           if (touched.length > 0) {
             const file = path.join(backupDir, `${backupBaseName(ts, env.name, 'pre-pull')}-files.tar.gz`);
-            await tarLocalFiles(local.docroot, touched, file, tmp, ctx);
+            await removedOnFailure(file, () => tarLocalFiles(local.docroot, touched, file, tmp, ctx));
             backups.push({ kind: 'local-files', path: file, description: `${touched.length} local file(s) that the pull overwrites or deletes` });
           }
         } else {
           if (plan.db) {
             const file = path.join(backupDir, `${backupBaseName(ts, env.name, 'pre-push')}.sql.gz`);
             await mkdir(backupDir, { recursive: true, mode: 0o700 });
-            await transport.dbExport(file, ctx);
-            const check = await inspectDumpFile(file);
-            if (!check.complete || !check.hasCreateTable) {
-              throw new NavetteError('SYNC_BACKUP_FAILED', `Remote database backup ${file} is incomplete: push aborted`);
-            }
+            await removedOnFailure(file, async () => {
+              await transport.dbExport(file, ctx);
+              const check = await inspectDumpFile(file);
+              if (!check.complete || !check.hasCreateTable) {
+                throw new NavetteError('SYNC_BACKUP_FAILED', `Remote database backup ${file} is incomplete: push aborted`);
+              }
+            });
             backups.push({ kind: 'remote-db', path: file, description: `${env.name} database before the push` });
           }
           if (touched.length > 0) {
             const dir = path.join(backupDir, `${backupBaseName(ts, env.name, 'pre-push')}-files`);
-            const res = await transport.downloadFiles(
-              touched.map((c) => c.path),
-              dir,
-              ctx,
+            const res = await removedOnFailure(dir, () =>
+              transport.downloadFiles(
+                touched.map((c) => c.path),
+                dir,
+                ctx,
+              ),
             );
             warnings.push(...res.warnings);
             for (const p of res.missing ?? []) notBackedUp.add(p);
@@ -1088,6 +1092,20 @@ export async function defaultHttpStatus(url: string, opts: { signal?: AbortSigna
   const res = await fetch(url, { method: 'GET', redirect: 'manual', signal: opts.signal ?? AbortSignal.timeout(30_000) });
   await res.body?.cancel().catch(() => undefined);
   return res.status;
+}
+
+/**
+ * Runs a backup write to `dest` (file or folder). When it fails or is cancelled, what it left at `dest`
+ * is removed (best effort) before the original error propagates: a half-written archive, an incomplete
+ * dump or a partial download must never sit in the backups folder looking like a backup.
+ */
+async function removedOnFailure<T>(dest: string, write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } catch (err) {
+    await rm(dest, { recursive: true, force: true }).catch(() => undefined);
+    throw err;
+  }
 }
 
 /** tar.gz of local files (relative paths) that a pull will overwrite or delete. */

@@ -15,9 +15,17 @@ function sizeLabel(i: BackupItem): string {
   return i.sizeBytes !== undefined ? formatBytes(i.sizeBytes) : '?';
 }
 
-function itemRow(i: BackupItem): string[] {
-  return [whenLabel(i.at), i.kind, i.envName ?? '-', sizeLabel(i), i.path ?? i.name ?? ''];
+/** The environment's name; one read from the file name (sanitised, never matched to an environment) says so. */
+function envLabel(i: BackupItem): string {
+  if (i.envName === undefined) return '-';
+  return i.envNameSource === 'file-name' ? `${i.envName} (file name)` : i.envName;
 }
+
+function itemRow(i: BackupItem): string[] {
+  return [whenLabel(i.at), i.kind, envLabel(i), sizeLabel(i), i.verified ? 'yes' : 'name only', i.path ?? i.name ?? ''];
+}
+
+const NAME_ONLY_LEGEND = 'name only: no sync history entry names it; restore and cleanup ask before using it';
 
 const present = (inv: BackupInventory): number => inv.items.filter((i) => i.state === 'present').length;
 const missing = (inv: BackupInventory): number => inv.items.length - present(inv);
@@ -74,7 +82,8 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
         io.out(`No backups for ${site.slug}.`);
         return;
       }
-      io.out(table(['WHEN', 'KIND', 'ENV', 'SIZE', 'PATH'], inv.items.map(itemRow)));
+      io.out(table(['WHEN', 'KIND', 'ENV', 'SIZE', 'VERIFIED', 'PATH'], inv.items.map(itemRow)));
+      if (inv.items.some((i) => !i.verified)) io.out(NAME_ONLY_LEGEND);
       const gone = missing(inv);
       io.out(`\nTotal: ${formatBytes(inv.totalBytes)} in ${present(inv)} backup(s)${gone ? `, ${gone} missing (named in the sync history, no longer on disk)` : ''}`);
     });

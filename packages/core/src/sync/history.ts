@@ -42,9 +42,15 @@ export async function appendSyncHistory(dataDir: string, entry: SyncHistoryEntry
 
 /** Most recent first. Corrupt lines are skipped. */
 export async function readSyncHistory(dataDir: string, siteId: string, opts: { limit?: number } = {}): Promise<SyncHistoryEntry[]> {
+  const out = await readSyncHistoryFile(historyFile(dataDir, siteId));
+  return opts.limit !== undefined ? out.slice(0, opts.limit) : out;
+}
+
+/** One history file (`historyFile`), most recent first: corrupt lines are skipped, an absent file is empty. */
+export async function readSyncHistoryFile(file: string): Promise<SyncHistoryEntry[]> {
   let text: string;
   try {
-    text = await readFile(historyFile(dataDir, siteId), 'utf8');
+    text = await readFile(file, 'utf8');
   } catch (err) {
     if (isNotFound(err)) return [];
     throw err;
@@ -60,7 +66,7 @@ export async function readSyncHistory(dataDir: string, siteId: string, opts: { l
     }
   }
   out.reverse();
-  return opts.limit !== undefined ? out.slice(0, opts.limit) : out;
+  return out;
 }
 
 // ---------------------------------------------------------------------------

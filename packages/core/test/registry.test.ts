@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { atomicWriteFile, defaultDataDir, REGISTRY_SCHEMA_VERSION, RegistryError, SiteRegistry } from '../src/index.js';
-import type { SiteInput } from '../src/index.js';
+import type { SiteInput, SitePatch } from '../src/index.js';
 
 let dir: string;
 beforeEach(async () => {
@@ -68,6 +68,16 @@ describe('SiteRegistry', () => {
     const updated = await reg.updateSite('alpha', { name: 'Alpha Renamed' });
     expect(updated.name).toBe('Alpha Renamed');
     expect(updated.id).toBe(a.id);
+
+    // T167: the slug is immutable (it names the backups folder and the DDEV project): not in SitePatch,
+    // refused from untyped callers; the same slug is accepted (no change)
+    // @ts-expect-error slug is not part of SitePatch
+    await expect(reg.updateSite('alpha', { slug: 'alpha-old' })).rejects.toMatchObject({ code: 'REGISTRY_INVALID' });
+    await expect(reg.updateSite(a.id, { name: 'X', slug: undefined } as unknown as SitePatch)).rejects.toMatchObject({ code: 'REGISTRY_INVALID' });
+    expect(await reg.getSite('alpha')).toEqual(updated);
+    expect(await reg.getSite('alpha-old')).toBeUndefined();
+    const same = await reg.updateSite('alpha', { name: 'Alpha', slug: 'alpha' } as unknown as SitePatch);
+    expect(same).toMatchObject({ id: a.id, slug: 'alpha', name: 'Alpha' });
 
     await reg.removeSite(a.id);
     expect(await reg.listSites()).toEqual([]);

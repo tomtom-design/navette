@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -6,8 +6,11 @@ import {
   appendSyncHistory,
   BackupInventorySchema,
   BackupItemSchema,
+  backupBaseName,
   backupsDir,
+  DdevRuntime,
   executeSync,
+  historyFile,
   listSiteBackups,
   planSync,
   SiteSchema,
@@ -116,21 +119,25 @@ describe('listSiteBackups: files in the backups folder', () => {
       kind: 'remote-files',
       at: '2026-12-09T00:00:00.000Z',
       envName: 'staging',
+      envNameSource: 'file-name',
       direction: 'push',
       path: path.join(bdir, '20261209T000000Z-staging-pre-push-files'),
       sizeBytes: 7,
       state: 'present',
+      verified: false,
     });
-    // no history entry: still listed, env from the file name, no historyEntryId
+    // no history entry: still listed, env from the file name, no historyEntryId, name-only (not verified)
     expect(dump).toEqual({
       id: '20261208T100000Z-production-pre-push.sql.gz',
       kind: 'remote-db',
       at: '2026-12-08T10:00:00.000Z',
       envName: 'production',
+      envNameSource: 'file-name',
       direction: 'push',
       path: sql,
       sizeBytes: 20,
       state: 'present',
+      verified: false,
     });
     // matched: time, env and description from the history entry
     expect(pulled).toEqual({
@@ -138,11 +145,13 @@ describe('listSiteBackups: files in the backups folder', () => {
       kind: 'local-files',
       at: '2026-12-07T12:59:58.000Z',
       envName: 'staging',
+      envNameSource: 'history',
       envId: 'env-stg',
       direction: 'pull',
       path: tar,
       sizeBytes: 10,
       state: 'present',
+      verified: true,
       historyEntryId: 'sync_pull1',
       description: '2 local file(s) that the pull overwrites or deletes',
     });
@@ -186,10 +195,12 @@ describe('listSiteBackups: files in the backups folder', () => {
       kind: 'remote-db',
       at: '2026-12-01T08:00:00.000Z',
       envName: 'production',
+      envNameSource: 'history',
       envId: 'env-prod',
       direction: 'push',
       path: gone,
       state: 'missing',
+      verified: true,
       historyEntryId: 'sync_push1',
       description: 'production database before the push',
     });
@@ -239,18 +250,29 @@ describe('listSiteBackups: local database snapshots', () => {
     const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve(listing)) });
     expect(inv.warnings).toBeUndefined();
     expect(inv.items).toEqual([
-      { id: 'snapshot:navette-php-20261211083000-ab12', kind: 'local-db-snapshot', at: '2026-12-11T08:30:02.000Z', name: 'navette-php-20261211083000-ab12', sizeBytes: 300, state: 'present' },
-      { id: 'snapshot:navette-20261210120000', kind: 'local-db-snapshot', at: '2026-12-10T12:00:00.000Z', name: 'navette-20261210120000', sizeBytes: 200, state: 'present' },
+      // no history entry (a runtime change, `navette db snapshot`): name-only
+      {
+        id: 'snapshot:navette-php-20261211083000-ab12',
+        kind: 'local-db-snapshot',
+        at: '2026-12-11T08:30:02.000Z',
+        name: 'navette-php-20261211083000-ab12',
+        sizeBytes: 300,
+        state: 'present',
+        verified: false,
+      },
+      { id: 'snapshot:navette-20261210120000', kind: 'local-db-snapshot', at: '2026-12-10T12:00:00.000Z', name: 'navette-20261210120000', sizeBytes: 200, state: 'present', verified: false },
       {
         id: 'snapshot:navette-20261206T090001Z-pre-pull',
         kind: 'local-db-snapshot',
         at: '2026-12-06T09:00:00.000Z',
         envName: 'staging',
+        envNameSource: 'history',
         envId: 'env-stg',
         direction: 'pull',
         name: 'navette-20261206T090001Z-pre-pull',
         sizeBytes: 1000,
         state: 'present',
+        verified: true,
         historyEntryId: 'sync_pullB',
         description: 'Local database before the pull',
       },
@@ -259,10 +281,12 @@ describe('listSiteBackups: local database snapshots', () => {
         kind: 'local-db-snapshot',
         at: '2026-12-05T09:00:00.000Z',
         envName: 'staging',
+        envNameSource: 'history',
         envId: 'env-stg',
         direction: 'pull',
         name: 'navette-20261205T090001Z-pre-pull',
         state: 'missing',
+        verified: true,
         historyEntryId: 'sync_pullA',
         description: 'Local database before the pull',
       },
@@ -303,6 +327,120 @@ describe('listSiteBackups: local database snapshots', () => {
   });
 });
 
+describe("listSiteBackups: what proves an item is this site's (T167)", () => {
+  it("leaves out files another site id's history names (a removed site that had the same slug): not listed, not counted, one warning", async () => {
+    // site-old (removed from the registry) had slug acme too: its history file is still there
+    const oldDump = await file('20261201T080000Z-production-pre-push.sql.gz', 100);
+    const oldFolder = path.join(bdir, '20261201T080000Z-production-pre-push-files');
+    await file('20261201T080000Z-production-pre-push-files/wp-content/a.txt', 50);
+    await appendSyncHistory(
+      dataDir,
+      entry({
+        id: 'sync_old1',
+        siteId: 'site-old',
+        envId: 'env-old-prod',
+        envName: 'production',
+        direction: 'push',
+        startedAt: '2026-12-01T08:00:00.000Z',
+        backups: [
+          { kind: 'remote-db', path: oldDump, description: 'production database before the push' },
+          { kind: 'remote-files', path: oldFolder, description: '1 remote file(s) that the push overwrites or deletes' },
+        ],
+      }),
+    );
+    // read with the same parsing as readSyncHistory: a corrupt line is skipped, not fatal
+    await appendFile(historyFile(dataDir, 'site-old'), '{not json\n');
+    // a third site's history naming its own folder changes nothing here
+    await appendSyncHistory(
+      dataDir,
+      entry({
+        id: 'sync_beta1',
+        siteId: 'site-beta',
+        siteSlug: 'beta',
+        startedAt: '2026-12-02T08:00:00.000Z',
+        backups: [{ kind: 'remote-db', path: path.join(backupsDir(dataDir, 'beta'), '20261202T080000Z-staging-pre-push.sql.gz'), description: 'db' }],
+      }),
+    );
+    // this site: one backup its history names, one leftover nobody's history names
+    const tar = await file('20261207T125959Z-staging-pre-pull-files.tar.gz', 10);
+    await file('20261209T000000Z-staging-pre-push.sql.gz', 20);
+    await appendSyncHistory(
+      dataDir,
+      entry({ id: 'sync_pull1', startedAt: '2026-12-07T12:59:58.000Z', backups: [{ kind: 'local-files', path: tar, description: 'files' }] }),
+    );
+
+    const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+    expect(inv.items.map((i) => [i.id, i.verified])).toEqual([
+      ['20261209T000000Z-staging-pre-push.sql.gz', false],
+      ['20261207T125959Z-staging-pre-pull-files.tar.gz', true],
+    ]);
+    expect(inv.totalBytes).toBe(30);
+    expect(inv.warnings).toEqual([`2 backup(s) in ${bdir} belong to another site (removed, same slug): not listed`]);
+  });
+
+  it('a file or snapshot no history entry of this site names is name-only (verified false), even next to a cancelled entry of the same time', async () => {
+    // a pull cancelled while tar was writing: the entry names no backup, the leftover archive is not proven
+    await file('20261211T150000Z-staging-pre-pull-files.tar.gz', 10);
+    await appendSyncHistory(dataDir, entry({ id: 'sync_cancelled', status: 'cancelled', startedAt: '2026-12-11T15:00:00.000Z', backups: [] }));
+    const inv = await listSiteBackups(dataDir, site, {
+      runtime: runtimeListing(() => Promise.resolve([{ name: 'navette-20261210120000', sizeBytes: 200 }])),
+    });
+    expect(inv.items).toEqual([
+      expect.objectContaining({ id: '20261211T150000Z-staging-pre-pull-files.tar.gz', state: 'present', verified: false }),
+      expect.objectContaining({ id: 'snapshot:navette-20261210120000', state: 'present', verified: false }),
+    ]);
+    for (const i of inv.items) expect(i).not.toHaveProperty('historyEntryId');
+  });
+
+  it("an unmatched file's environment is the sanitised name from the file name (envNameSource file-name), never resolved to an envId", async () => {
+    // `QA 1` is written QA_1 in file names; an environment named exactly QA_1 is not picked either
+    const qa = SiteSchema.parse({
+      ...site,
+      environments: [
+        { id: 'env-qa', name: 'QA 1', host: { type: 'wpengine', install: 'acmeqa' } },
+        { id: 'env-qa2', name: 'QA_1', host: { type: 'wpengine', install: 'acmeqa2' } },
+      ],
+    });
+    const name = `${backupBaseName(new Date('2026-12-08T10:00:00.000Z'), 'QA 1', 'pre-push')}.sql.gz`;
+    expect(name).toBe('20261208T100000Z-QA_1-pre-push.sql.gz');
+    await file(name, 20);
+    const inv = await listSiteBackups(dataDir, qa, { runtime: runtimeListing(() => Promise.resolve([])) });
+    expect(inv.items).toHaveLength(1);
+    expect(inv.items[0]).toMatchObject({ envName: 'QA_1', envNameSource: 'file-name', verified: false });
+    expect(inv.items[0]).not.toHaveProperty('envId');
+  });
+
+  it('no environment named anywhere: neither envName nor envNameSource', async () => {
+    const inv = await listSiteBackups(dataDir, site, {
+      runtime: runtimeListing(() => Promise.resolve([{ name: 'navette-20261210120000', sizeBytes: 200 }])),
+    });
+    expect(inv.items).toHaveLength(1);
+    expect(inv.items[0]).not.toHaveProperty('envName');
+    expect(inv.items[0]).not.toHaveProperty('envNameSource');
+  });
+
+  it('a site folder that is gone: no snapshot items and one warning; the snapshots the history names are not reported missing', async () => {
+    const away = path.join(dir, 'moved-away');
+    const gone = SiteSchema.parse({ ...site, root: away, docroot: path.join(away, 'public') });
+    await file('20261208T100000Z-production-pre-push.sql.gz', 20);
+    await appendSyncHistory(
+      dataDir,
+      entry({
+        id: 'sync_pullA',
+        startedAt: '2026-12-05T09:00:00.000Z',
+        backups: [{ kind: 'local-db-snapshot', name: 'navette-20261205T090001Z-pre-pull', description: 'Local database before the pull' }],
+      }),
+    );
+    const runtime = new DdevRuntime({
+      binaries: { ddev: '/nonexistent/ddev', docker: '/nonexistent/docker' },
+      exec: () => Promise.reject(new Error('no process may run')),
+    });
+    const inv = await listSiteBackups(dataDir, gone, { runtime });
+    expect(inv.items.map((i) => i.kind)).toEqual(['remote-db']);
+    expect(inv.warnings).toEqual([`Local database snapshots could not be listed: The site folder ${away} was not found`]);
+  });
+});
+
 describe('listSiteBackups: schema and engine round trip', () => {
   it('the result is zod-valid and survives a JSON round trip (IPC)', async () => {
     await file('20261208T100000Z-production-pre-push.sql.gz', 20);
@@ -311,6 +449,10 @@ describe('listSiteBackups: schema and engine round trip', () => {
     for (const item of inv.items) expect(BackupItemSchema.safeParse(item).success).toBe(true);
     expect(BackupInventorySchema.safeParse({ ...inv, items: [{ ...inv.items[0], kind: 'wpe-backup-point' }] }).success).toBe(false);
     expect(BackupInventorySchema.safeParse({ ...inv, items: [{ ...inv.items[0], state: 'gone' }] }).success).toBe(false);
+    // verified is required; envNameSource is history or file-name only
+    const { verified: _verified, ...unverified } = inv.items[0]!;
+    expect(BackupItemSchema.safeParse(unverified).success).toBe(false);
+    expect(BackupItemSchema.safeParse({ ...inv.items[0], envNameSource: 'guess' }).success).toBe(false);
   });
 
   it('lists the backups a real pull and push wrote, each matched to its history entry', async () => {
@@ -340,7 +482,7 @@ describe('listSiteBackups: schema and engine round trip', () => {
     const inv = await listSiteBackups(dataDir, site, { runtime: { localTarget: () => local } });
     const byKind = Object.fromEntries(inv.items.map((i) => [i.kind, i]));
     expect(Object.keys(byKind).sort()).toEqual(['local-db-snapshot', 'local-files', 'remote-db', 'remote-files']);
-    for (const item of inv.items) expect(item.historyEntryId).toMatch(/^sync/);
+    for (const item of inv.items) expect(item).toMatchObject({ historyEntryId: expect.stringMatching(/^sync/), verified: true, envNameSource: 'history' });
     expect(byKind['local-files']).toMatchObject({ state: 'present', envName: 'staging', direction: 'pull' });
     expect(byKind['local-db-snapshot']).toMatchObject({ state: 'present', name: expect.stringMatching(/^navette-\d{8}T\d{6}Z-pre-pull$/) });
     expect(byKind['remote-db']).toMatchObject({ state: 'present', envName: 'production', direction: 'push' });

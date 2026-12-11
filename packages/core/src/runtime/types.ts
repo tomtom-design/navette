@@ -79,6 +79,7 @@ export interface LocalTarget {
   /**
    * Every snapshot of the local DB (not only Navette's), newest first. Read-only: never starts the
    * site nor runs a container (DDEV: reads the project's `.ddev/db_snapshots` folder on the host).
+   * Throws when the site folder itself is gone or unreachable (never an empty list then).
    */
   listSnapshots(ctx?: JobContext): Promise<DbSnapshotInfo[]>;
   /**

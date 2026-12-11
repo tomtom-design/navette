@@ -31,7 +31,8 @@ export type SiteInput = Omit<Site, 'id' | 'createdAt' | 'updatedAt' | 'environme
   environments?: EnvironmentInput[];
 };
 export type EnvironmentInput = Omit<Environment, 'id'> & { id?: string };
-export type SitePatch = Partial<Omit<Site, 'id' | 'environments' | 'createdAt' | 'updatedAt'>>;
+/** The slug is immutable: it names the site's backups folder and its DDEV project (updateSite refuses a new one). */
+export type SitePatch = Partial<Omit<Site, 'id' | 'slug' | 'environments' | 'createdAt' | 'updatedAt'>>;
 export type EnvironmentPatch = Partial<Omit<Environment, 'id'>>;
 
 export interface SiteRegistryOptions {
@@ -142,18 +143,22 @@ export class SiteRegistry {
     });
   }
 
+  /** Throws REGISTRY_INVALID for a patch (from untyped callers) that carries another slug: the slug never changes. */
   async updateSite(idOrSlug: string, patch: SitePatch): Promise<Site> {
     return this.mutate((data) => {
       const idx = indexOfSite(data, idOrSlug);
       const current = data.sites[idx]!;
+      if ('slug' in patch && (patch as { slug?: unknown }).slug !== current.slug) {
+        throw new RegistryError(
+          'REGISTRY_INVALID',
+          `Invalid update for site "${current.slug}": the slug cannot change (it names the backups folder and the DDEV project)`,
+        );
+      }
       const next = validate(
         SiteSchema,
-        { ...current, ...patch, id: current.id, environments: current.environments, updatedAt: this.now().toISOString() },
+        { ...current, ...patch, id: current.id, slug: current.slug, environments: current.environments, updatedAt: this.now().toISOString() },
         `Invalid update for site "${current.slug}"`,
       );
-      if (next.slug !== current.slug && data.sites.some((s) => s.slug === next.slug)) {
-        throw new RegistryError('REGISTRY_CONFLICT', `A site with slug "${next.slug}" already exists`);
-      }
       data.sites[idx] = next;
       return next;
     });

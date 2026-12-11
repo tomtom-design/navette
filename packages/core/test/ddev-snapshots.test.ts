@@ -95,4 +95,22 @@ describe('listDdevSnapshots / DdevLocalTarget.listSnapshots', () => {
     expect(await runtime.localTarget(site).listSnapshots()).toEqual([{ name: 'navette-20261211T120000Z-pre-pull', at: '2026-12-11T12:00:05.000Z', sizeBytes: 64 }]);
     expect(ran).toEqual([]);
   });
+
+  it('T167: a site folder that is gone (or not a folder) is an error, not an empty list; a present folder without snapshots is empty', async () => {
+    const runtime = new DdevRuntime({
+      binaries: { ddev: '/nonexistent/ddev', docker: '/nonexistent/docker' },
+      exec: () => Promise.reject(new Error('no process may run')),
+    });
+    const away = path.join(dir, 'moved-away');
+    await expect(runtime.localTarget({ ...site, root: away, docroot: path.join(away, 'public') }).listSnapshots()).rejects.toThrow(
+      `The site folder ${away} was not found`,
+    );
+    const notDir = path.join(dir, 'a-file');
+    await writeFile(notDir, 'x');
+    await expect(runtime.localTarget({ ...site, root: notDir, docroot: path.join(notDir, 'public') }).listSnapshots()).rejects.toThrow(
+      `The site folder ${notDir} was not found`,
+    );
+    // the root exists, no .ddev/db_snapshots yet
+    expect(await runtime.localTarget(site).listSnapshots()).toEqual([]);
+  });
 });

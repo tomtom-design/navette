@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireSiteLock,
@@ -1008,5 +1009,94 @@ describe('push: collations the remote database server does not know (T89)', () =
     const same = await pushDb(MYSQL8_DUMP, undefined);
     expect(transport.imported).toBe(MYSQL8_DUMP);
     expect(same.translated).toEqual([]);
+  });
+});
+
+describe('a failed or cancelled backup step leaves nothing behind (T167)', () => {
+  const backupDir = (): string => path.join(dir, 'data', 'backups', 'acme');
+  /** What the backups folder holds (nothing when it was never created). */
+  async function leftovers(): Promise<string[]> {
+    try {
+      return (await readdir(backupDir())).sort();
+    } catch {
+      return [];
+    }
+  }
+  const FILES_PUSH = { siteId: 'site-acme', envId: 'env-stg', direction: 'push' as const, files: { paths: [], delete: true } };
+
+  it('pull: tar fails on a file gone since the preview: the partial archive is removed, the error is the backup failure', async () => {
+    const plan = await planSync(
+      { siteId: site.id, envId: 'env-stg', direction: 'pull', files: { paths: [], delete: true } },
+      deps('env-stg'),
+      createTestContext(),
+    );
+    // bsdtar still writes the archive (with old.php) before it exits 1 on the missing file
+    await rm(path.join(docroot, 'wp-content/themes/acme/style.css'));
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toMatchObject({ code: 'SYNC_BACKUP_FAILED' });
+    expect(await leftovers()).toEqual([]);
+    expect(transport.calls.some((c) => c.startsWith('transferFiles'))).toBe(false);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'failed', backups: [] });
+  });
+
+  it('push: an incomplete remote dump is removed before SYNC_BACKUP_FAILED', async () => {
+    transport.dumpOverride = '-- MariaDB dump\nCREATE TABLE `wp_options` (id int);\nINSERT INTO wp_op'; // cut short: no completion line
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toMatchObject({
+      code: 'SYNC_BACKUP_FAILED',
+      message: expect.stringMatching(/is incomplete: push aborted$/),
+    });
+    expect(await leftovers()).toEqual([]);
+    expect(transport.calls).not.toContain('dbImport');
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'failed', backups: [] });
+  });
+
+  it('push: a remote dump that fails half-way is removed, the original error kept', async () => {
+    transport.dbExport = async (dest: string) => {
+      await writeFile(dest, gzipSync('-- MariaDB dump\nCREATE TABLE `wp_options`'));
+      throw new Error('bridge connection reset');
+    };
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'push', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toThrow('bridge connection reset');
+    expect(await leftovers()).toEqual([]);
+  });
+
+  it('push: a files backup download that fails removes the partial folder; the complete dump taken before stays, named in the entry', async () => {
+    transport.downloadFiles = async (_paths: string[], destDir: string) => {
+      await mkdir(path.join(destDir, 'wp-content/themes/acme'), { recursive: true });
+      await writeFile(path.join(destDir, 'wp-content/themes/acme/style.css'), 'partial');
+      throw new Error('connection reset');
+    };
+    const plan = await planSync({ ...FILES_PUSH, db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toThrow('connection reset');
+    const left = await leftovers();
+    expect(left).toEqual([expect.stringMatching(/^\d{8}T\d{6}Z-staging-pre-push\.sql\.gz$/)]);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'failed', backups: [{ kind: 'remote-db', path: path.join(backupDir(), left[0]!) }] });
+    expect(transport.calls.some((c) => c.startsWith('transferFiles'))).toBe(false);
+  });
+
+  it.each(['dbExport', 'downloadFiles'] as const)('push: a cancel during %s leaves no file or folder (status cancelled)', async (where) => {
+    const ctx = createTestContext();
+    if (where === 'dbExport') {
+      transport.dbExport = async (dest: string) => {
+        await writeFile(dest, gzipSync('-- MariaDB dump\nCREATE TABLE'));
+        ctx.abort();
+        throw new Error('aborted');
+      };
+    } else {
+      transport.downloadFiles = async (_paths: string[], destDir: string) => {
+        await mkdir(destDir, { recursive: true });
+        await writeFile(path.join(destDir, 'half.txt'), 'partial');
+        ctx.abort();
+        throw new Error('aborted');
+      };
+    }
+    const plan = await planSync(where === 'dbExport' ? { ...FILES_PUSH, db: { mode: 'full' } } : FILES_PUSH, deps('env-stg'), createTestContext());
+    await expect(executeSync(plan, ctx, deps('env-stg'))).rejects.toThrow('aborted');
+    expect(await leftovers()).toEqual([]);
+    const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+    expect(entry).toMatchObject({ status: 'cancelled', backups: [] });
   });
 });

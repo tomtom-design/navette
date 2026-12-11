@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, rename, rm } from 'node:fs/promises';
+import { mkdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { finished } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
@@ -195,9 +195,20 @@ export class DdevLocalTarget implements LocalTarget {
     await this.cli.ddev(['snapshot', 'restore', name], { cwd: this.site.root, log: ctx, signal: ctx.signal, timeoutMs: 30 * 60_000 });
   }
 
-  /** Reads `<root>/.ddev/db_snapshots` on the host: works on a stopped site, runs no `ddev` / container. */
-  listSnapshots(_ctx?: JobContext): Promise<DbSnapshotInfo[]> {
-    return listDdevSnapshots(path.join(this.site.root, DDEV_SNAPSHOTS_DIR_REL));
+  /**
+   * Reads `<root>/.ddev/db_snapshots` on the host: works on a stopped site, runs no `ddev` / container.
+   * A site folder that is gone or unreachable (moved, unmounted volume) throws SITE_ROOT_MISSING rather
+   * than reading as "no snapshots"; a present folder without `.ddev/db_snapshots` is an empty list.
+   */
+  async listSnapshots(_ctx?: JobContext): Promise<DbSnapshotInfo[]> {
+    const root = this.site.root;
+    const st = await stat(root).catch((err: unknown) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+      throw err;
+    });
+    if (!st?.isDirectory()) throw new NavetteError('SITE_ROOT_MISSING', `The site folder ${root} was not found`);
+    return listDdevSnapshots(path.join(root, DDEV_SNAPSHOTS_DIR_REL));
   }
 
   async searchReplace(pairs: SearchReplacePair[], ctx: JobContext): Promise<void> {

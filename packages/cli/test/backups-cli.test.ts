@@ -110,20 +110,33 @@ afterEach(async () => {
 });
 
 describe('navette backups list', () => {
-  it('prints when, kind, env, size and path (snapshot name), missing ones as missing, then the total', async () => {
+  it('prints when, kind, env, size, verified and path (snapshot name), missing ones as missing, then the total', async () => {
     const io = memoryIO();
     expect(await runCli(['backups', 'list', 'acme'], io)).toBe(0);
     const lines = io.stdout().split('\n');
-    expect(lines[0]).toMatch(/^WHEN\s+KIND\s+ENV\s+SIZE\s+PATH$/);
+    expect(lines[0]).toMatch(/^WHEN\s+KIND\s+ENV\s+SIZE\s+VERIFIED\s+PATH$/);
     const rows = lines.slice(2, 6);
-    expect(rows[0]).toMatch(/^2026-12-08 10:00:00\s+remote-db\s+staging\s+1\.0 KB\s+\S.*20261208T100000Z-staging-pre-push\.sql\.gz$/);
+    // no history entry names it: env from the file name, name only
+    expect(rows[0]).toMatch(
+      /^2026-12-08 10:00:00\s+remote-db\s+staging \(file name\)\s+1\.0 KB\s+name only\s+\S.*20261208T100000Z-staging-pre-push\.sql\.gz$/,
+    );
     // same sync, same time: ordered by id
-    expect(rows[1]).toMatch(/^2026-12-07 12:59:58\s+local-files\s+staging\s+2\.0 KB\s+\S.*20261207T125959Z-staging-pre-pull-files\.tar\.gz$/);
-    expect(rows[2]).toMatch(/^2026-12-07 12:59:58\s+local-db-snapshot\s+staging\s+4\.0 KB\s+navette-20261207T125959Z-pre-pull$/);
-    expect(rows[3]).toMatch(/^2026-12-01 08:00:00\s+remote-db\s+staging\s+missing\s+\S.*20261201T080000Z-staging-pre-push\.sql\.gz$/);
+    expect(rows[1]).toMatch(/^2026-12-07 12:59:58\s+local-files\s+staging\s+2\.0 KB\s+yes\s+\S.*20261207T125959Z-staging-pre-pull-files\.tar\.gz$/);
+    expect(rows[2]).toMatch(/^2026-12-07 12:59:58\s+local-db-snapshot\s+staging\s+4\.0 KB\s+yes\s+navette-20261207T125959Z-pre-pull$/);
+    expect(rows[3]).toMatch(/^2026-12-01 08:00:00\s+remote-db\s+staging\s+missing\s+yes\s+\S.*20261201T080000Z-staging-pre-push\.sql\.gz$/);
+    // the legend right under the table, then the total
+    expect(lines[6]).toBe('name only: no sync history entry names it; restore and cleanup ask before using it');
     expect(io.stdout()).not.toContain('acme_20261211110419'); // DDEV's own snapshot: not Navette's backup
     expect(io.stdout()).not.toContain('bp-777'); // WP Engine backup points are not local backups
     expect(io.stdout()).toMatch(/Total: 7\.0 KB in 3 backup\(s\), 1 missing/);
+  });
+
+  it('no legend when every row is named by a sync history entry', async () => {
+    await rm(path.join(backupsDir(dataDir, 'acme'), '20261208T100000Z-staging-pre-push.sql.gz'));
+    const io = memoryIO();
+    expect(await runCli(['backups', 'list', 'acme'], io)).toBe(0);
+    expect(io.stdout()).not.toContain('name only');
+    expect(io.stdout()).not.toContain('(file name)');
   });
 
   it('--json prints the inventory (zod-valid)', async () => {

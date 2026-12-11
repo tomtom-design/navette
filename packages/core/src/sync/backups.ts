@@ -10,7 +10,7 @@ import type { DbSnapshotInfo, RuntimeProvider } from '../runtime/types.js';
 import type { Site } from '../types/index.js';
 import { isNotFound, treeBytes } from '../util/fs.js';
 import { isPathInside } from '../util/paths.js';
-import { backupsDir, readSyncHistory } from './history.js';
+import { backupsDir, historyFile, readSyncHistory, readSyncHistoryFile } from './history.js';
 
 /** The `SyncBackup` kinds that are inventory items (WP Engine backup points are not: they live on WP Engine). */
 export const BACKUP_ITEM_KINDS = ['local-files', 'local-db-snapshot', 'remote-db', 'remote-files'] as const;
@@ -22,7 +22,18 @@ export const BackupItemSchema = z.object({
   kind: z.enum(BACKUP_ITEM_KINDS),
   /** ISO time: the history entry's startedAt, else parsed from the file or snapshot name (else the listing / file time). */
   at: z.string(),
+  /**
+   * The environment's name, from the source `envNameSource` says. From the file name it is the sanitised
+   * form (characters outside `A-Za-z0-9._-` became `_`): it may equal no current environment name, or
+   * another one's. Only `envId` identifies an environment.
+   */
   envName: z.string().optional(),
+  /**
+   * Present exactly when `envName` is: `history` (the name the sync history entry recorded) or
+   * `file-name` (parsed from the backup's file name, sanitised; never resolved to an `envId`).
+   */
+  envNameSource: z.enum(['history', 'file-name']).optional(),
+  /** From the history entry only: never guessed from a file name (names are not unique, environments are re-created). */
   envId: z.string().optional(),
   direction: z.enum(['pull', 'push']).optional(),
   /** Absolute, file kinds only; always inside backupsDir(dataDir, site.slug). */
@@ -32,6 +43,13 @@ export const BackupItemSchema = z.object({
   /** Bytes on disk (a folder: recursive sum); absent when missing or unknown. */
   sizeBytes: z.number().int().nonnegative().optional(),
   state: z.enum(['present', 'missing']),
+  /**
+   * True when a sync history entry of this site names the item (its path, or its snapshot name);
+   * missing items always are. False ("name only"): only its name says it is a backup of this site: a
+   * leftover of an older run or a hard kill, a lost history line, or a snapshot taken outside a sync
+   * (`navette db snapshot`, a runtime change). Restore and cleanup must ask before using a name-only item.
+   */
+  verified: z.boolean(),
   /** SyncHistoryEntry.id when matched. */
   historyEntryId: z.string().optional(),
   /** From the history entry. */
@@ -103,24 +121,52 @@ interface HistoryRef {
 
 /**
  * An item, its keys always in the same order (the JSON reads the same for every item). With a
- * history entry, its time, environment, direction and description win over the name's.
+ * history entry, its time, environment, direction and description win over the name's, and it is
+ * verified; without one, the environment is the file name's (never resolved to an envId).
  */
-function item(f: Omit<BackupItem, 'envId' | 'historyEntryId' | 'description'>, ref?: HistoryRef): BackupItem {
-  const envName = ref?.envName ?? f.envName;
+function item(f: Omit<BackupItem, 'envId' | 'envNameSource' | 'verified' | 'historyEntryId' | 'description'>, ref?: HistoryRef): BackupItem {
+  const envName = ref ? ref.envName : f.envName;
   const direction = ref?.direction ?? f.direction;
   return {
     id: f.id,
     kind: ref?.kind ?? f.kind,
     at: ref?.at ?? f.at,
-    ...(envName !== undefined ? { envName } : {}),
+    ...(envName !== undefined ? { envName, envNameSource: ref ? ('history' as const) : ('file-name' as const) } : {}),
     ...(ref ? { envId: ref.envId } : {}),
     ...(direction !== undefined ? { direction } : {}),
     ...(f.path !== undefined ? { path: f.path } : {}),
     ...(f.name !== undefined ? { name: f.name } : {}),
     ...(f.sizeBytes !== undefined && f.state === 'present' ? { sizeBytes: f.sizeBytes } : {}),
     state: f.state,
+    verified: ref !== undefined,
     ...(ref ? { historyEntryId: ref.historyEntryId, description: ref.description } : {}),
   };
+}
+
+/**
+ * Absolute backup paths named by the sync history of every other site id: each `<dataDir>/history/*.jsonl`
+ * but this site's, read like readSyncHistory (corrupt lines skipped).
+ */
+async function otherSitesBackupPaths(dataDir: string, siteId: string): Promise<Set<string>> {
+  const own = path.resolve(historyFile(dataDir, siteId));
+  const dir = path.dirname(own);
+  const paths = new Set<string>();
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (err) {
+    if (isNotFound(err)) return paths;
+    throw err;
+  }
+  for (const n of names.sort()) {
+    const file = path.join(dir, n);
+    if (!n.endsWith('.jsonl') || file === own) continue;
+    for (const entry of await readSyncHistoryFile(file)) {
+      if (entry.siteId === siteId) continue;
+      for (const b of entry.backups) if (b.path) paths.add(path.resolve(b.path));
+    }
+  }
+  return paths;
 }
 
 /** Size of a backup the history names but the folder scan did not list: missing when gone, size unknown when unreadable. */
@@ -137,9 +183,11 @@ async function probe(p: string): Promise<{ state: 'present' | 'missing'; sizeByt
  * A site's backups, newest first: the files the sync engine wrote in backupsDir(dataDir, site.slug)
  * (pre-pull files archive, pre-push SQL dump, pre-push files folder) and Navette's own local DB
  * snapshots (`navette-*`), each matched with the sync history entry that names it. A backup the
- * history names whose file or snapshot is gone is `missing`; a file with no history entry is listed
- * without `historyEntryId`. Snapshots are listed only through `opts.runtime` (never starts the site);
- * without one, or when listing fails, there are no snapshot items and one warning. Read-only.
+ * history names whose file or snapshot is gone is `missing`; a file or snapshot with no history entry
+ * is listed name-only (`verified: false`, no `historyEntryId`), unless another site id's history names
+ * that file (a removed site whose slug was reused): then it is left out, with one warning. Snapshots
+ * are listed only through `opts.runtime` (never starts the site); without one, or when listing fails
+ * (e.g. the site folder is gone), there are no snapshot items and one warning. Read-only.
  */
 export async function listSiteBackups(dataDir: string, site: Site, opts: ListSiteBackupsOptions = {}): Promise<BackupInventory> {
   const root = path.resolve(backupsDir(dataDir, site.slug));
@@ -211,6 +259,25 @@ export async function listSiteBackups(dataDir: string, site: Site, opts: ListSit
     }
   }
   if (outside > 0) warnings.push(`${outside} backup(s) named in the sync history are outside ${root}: not listed`);
+
+  // 2b. The folder is keyed by slug, the history by site id: a file this site's history does not name
+  //     but another site id's does belongs to that site (removed, its slug reused). Not this site's.
+  const unmatched = [...items.values()].filter((i) => !i.verified && i.path !== undefined);
+  if (unmatched.length > 0) {
+    let foreign: Set<string> | undefined;
+    try {
+      foreign = await otherSitesBackupPaths(dataDir, site.id);
+    } catch (err) {
+      warnings.push(`Could not read the other sites' sync history: ${errText(err)}`);
+    }
+    let left = 0;
+    for (const i of unmatched) {
+      if (!foreign?.has(i.path!)) continue;
+      items.delete(i.id);
+      left++;
+    }
+    if (left > 0) warnings.push(`${left} backup(s) in ${root} belong to another site (removed, same slug): not listed`);
+  }
 
   // 3. Navette's local database snapshots
   if (!opts.runtime) {
