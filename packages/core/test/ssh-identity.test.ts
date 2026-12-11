@@ -450,7 +450,7 @@ describe('SshTransport in navette mode', () => {
     const calls = await ssh.calls();
     expect(calls).toHaveLength(1);
     expect(calls[0]!.slice(0, 2)).toEqual(['-F', navetteSshConfigPath(home)]);
-    expect(calls[0]!.slice(-3)).toEqual(['-T', 'acmeprod@acmeprod.ssh.wpengine.net', 'echo navette-ok']);
+    expect(calls[0]!.slice(-4)).toEqual(['-T', '--', 'acmeprod@acmeprod.ssh.wpengine.net', 'echo navette-ok']);
     const cfg = await readFile(navetteSshConfigPath(home), 'utf8');
     expect(cfg).toContain(`IdentityAgent "${agentSocket}"`);
     expect(cfg).toContain(`IdentityFile "${pub}"`);
@@ -467,5 +467,33 @@ describe('SshTransport in navette mode', () => {
     expect(calls[0]).not.toContain('-F');
     expect(existsSync(path.join(home, '.navette', 'ssh'))).toBe(false);
     await t.close();
+  });
+
+  it('the destination comes after `--` in every ssh command line (remote commands and -O exit)', async () => {
+    const log = path.join(home, 'ssh dd calls.log');
+    // Logs its argv; a master is "up" once a command ran (its ControlPath file exists), so close() stops it.
+    const bin = await fakeBin(
+      'ssh-dd',
+      [
+        `for a in "$@"; do printf '%s\\n' "$a"; done >> '${log}'`,
+        `printf -- '--END--\\n' >> '${log}'`,
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = -o ]; then case "$a" in ControlPath=*) p="${a#ControlPath=}"; p="${p%\\"}"; p="${p#\\"}"; : > "$p" ;; esac; fi',
+        '  prev="$a"',
+        'done',
+        'echo navette-ok',
+      ].join('\n'),
+    );
+    const t = new SshTransport(sshHost(), { home, sshPath: bin, controlDir: path.join(home, 'cm') });
+    await t.connect(createTestContext());
+    await t.close();
+    const calls = (await readFile(log, 'utf8'))
+      .split('--END--\n')
+      .filter(Boolean)
+      .map((c) => c.split('\n').filter(Boolean));
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.slice(-4)).toEqual(['-T', '--', 'deploy@vps.example.com', 'echo navette-ok']);
+    expect(calls[1]!.slice(-4)).toEqual(['-O', 'exit', '--', 'deploy@vps.example.com']);
   });
 });

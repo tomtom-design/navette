@@ -5,8 +5,10 @@
  * It runs ONE ssh with exactly the options push/pull use (buildSshArgs: Navette's identity and its ssh
  * config in `navette` mode, the host's identity file and options otherwise, StrictHostKeyChecking
  * accept-new into the same known_hosts), plus `-v` so that ssh says what it did with the host key, and
- * without a control master (a fresh connection: a master left by a sync would skip the host key check and
- * the login). The remote command only looks: shell builtins (`echo`, `test`, `cd`) check the root and the
+ * forced to a fresh, non-shared connection (FRESH_CONNECTION_OPTIONS, first on the command line so they win
+ * over the host's options and the user's ~/.ssh/config): attaching to an existing master would skip the
+ * host key check and the login, and a master forked by the test would outlive it (and, under `-v`, keep
+ * ssh's stderr open). The remote command only looks: shell builtins (`echo`, `test`, `cd`) check the root and the
  * WordPress markers, then `wp eval-file - --skip-wordpress` reads a one-line PHP payload from stdin that
  * prints WP-CLI's version (the way push/pull run PHP: `eval-file -`, see remoteCommand). Nothing is
  * written on the remote. Locally, accept-new may add the host key to the known_hosts file (as push/pull
@@ -29,7 +31,7 @@ import { inspectWordPressRoot } from '../shared/connection-test.js';
 import type { RootInspection, RootMarker, RootStat } from '../shared/connection-test.js';
 import { remoteJoin } from '../shared/remote-checks.js';
 import { errMessage } from '../shared/tree.js';
-import { buildSshArgs, remoteCommand, resolveSshEndpoint, sshDestination, sshIdentityMode, WPE_GATEWAY_DOMAIN } from './connection.js';
+import { buildSshArgs, firstKnownHostsFile, remoteCommand, resolveSshEndpoint, sshDestination, sshIdentityMode, WPE_GATEWAY_DOMAIN } from './connection.js';
 import type { SshEndpoint } from './connection.js';
 import { NAVETTE_SSH_KEY_ITEM, prepareNavetteSshIdentity } from './identity.js';
 import type { SshIdentitySettings } from './identity.js';
@@ -39,6 +41,18 @@ export const SSH_TEST_JOB_KIND = 'ssh.test';
 
 /** Default budget of the whole test (connection, login and the remote checks), in ms. */
 export const SSH_CONNECTION_TEST_TIMEOUT_MS = 20_000;
+
+/**
+ * Once the budget is over (or the test is cancelled), how long ssh may take to stop before the test
+ * gives up waiting for it (a process outside its group holding its output open), in ms.
+ */
+const SSH_STOP_GRACE_MS = 2_000;
+
+/**
+ * A fresh, non-shared connection: never attach to an existing master (ControlPath=none), never start one
+ * (ControlMaster=no, ControlPersist=no). First on the command line: the first value ssh sees wins.
+ */
+const FRESH_CONNECTION_OPTIONS: readonly string[] = ['-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no'];
 
 /** An `ssh` or `wpengine` host, as saved or as edited in a form. */
 export type SshTestHost = SshHost | WpEngineHost;
@@ -58,8 +72,13 @@ export interface SshConnectionTestOptions {
 }
 
 export interface SshConnectionTest {
-  /** `added`: the key was not in the known_hosts file and the test saved it (accept-new); `known`: it matched. */
-  hostKey: { status: 'known' | 'added'; fingerprint?: string };
+  /**
+   * `added`: the key was not in the known_hosts file and the test saved it (accept-new); `known`: it matched.
+   * `knownHostsFile`: the file it was saved to (`added`: the one push/pull use, `~/.ssh/known_hosts` in
+   * `navette` identity mode) or found in (`known`); absent when ssh did not say and Navette cannot know (a
+   * `system` identity mode host without a UserKnownHostsFile option: the user's ssh config decides).
+   */
+  hostKey: { status: 'known' | 'added'; fingerprint?: string; knownHostsFile?: string };
   /** As for SFTP/FTP: a missing root or a folder that is not WordPress is a result, not an error. */
   root: RootInspection;
   /** `problem`: a plain sentence when WP-CLI is missing, too old or failing. */
@@ -150,21 +169,61 @@ interface HostKeyReport {
   changed: boolean;
   /** The known_hosts file a new key could not be saved to. */
   saveFailed?: string;
+  /** The known_hosts file the key was found in (`debug1: Found key in <file>:<line>`). */
+  foundIn?: string;
   strictUnknown: boolean;
 }
 
+/**
+ * What ssh -v said about the host key. With a jump host (ProxyJump: an inner `ssh -v -W` whose output goes
+ * to the same stderr), the jump host's key exchange comes first and the target's is the LAST "Server host
+ * key" line; ssh saves (or finds) a key right after printing that line, so "added", "found in" and "could not
+ * be saved" are only read after it.
+ */
 function hostKeyReport(stderr: string): HostKeyReport {
-  const fingerprint =
-    /^debug1: Server host key: \S+ (\S+)\s*$/m.exec(stderr)?.[1] ?? /key sent by the remote host is\s*\r?\n\s*(\S+?)\.?\s*$/m.exec(stderr)?.[1];
-  const saveFailed = /^Failed to add the host to the list of known hosts \((.*)\)\.?\s*$/m.exec(stderr)?.[1];
+  const exchanges = [...stderr.matchAll(/^debug1: Server host key: \S+ (\S+)\s*$/gm)];
+  const last = exchanges.at(-1);
+  const after = last ? stderr.slice(last.index) : stderr;
+  const fingerprint = last?.[1] ?? /key sent by the remote host is\s*\r?\n\s*(\S+?)\.?\s*$/m.exec(stderr)?.[1];
+  const saveFailed = /^Failed to add the host to the list of known hosts \((.*)\)\.?\s*$/m.exec(after)?.[1];
+  const foundIn = /^debug1: Found key in (.+):\d+\s*$/m.exec(after)?.[1];
   return {
     ...(fingerprint ? { fingerprint } : {}),
     // Not "Permanently added the ... host key for IP address": that is the host's IP, the host itself was known.
-    added: /^Warning: Permanently added '/m.test(stderr),
+    added: /^Warning: Permanently added '/m.test(after),
     changed: /REMOTE HOST IDENTIFICATION HAS CHANGED|REVOKED HOST KEY|^Host key for \S+ has changed/m.test(stderr),
     ...(saveFailed !== undefined ? { saveFailed } : {}),
+    ...(foundIn !== undefined ? { foundIn } : {}),
     strictUnknown: /host key is known for .* you have requested strict checking|^Host key verification failed/m.test(stderr),
   };
+}
+
+/** Whether `named` (as ssh writes a host: `name`, `[name]:port`) is the target host of the test. */
+function isTargetHost(named: string, ep: SshEndpoint): boolean {
+  const m = /^\[(.+)\]:(\d+)$/.exec(named);
+  const name = m ? m[1]! : named;
+  return name.toLowerCase() === ep.host.toLowerCase() && (m ? Number(m[2]) === (ep.port ?? 22) : (ep.port ?? 22) === 22);
+}
+
+/**
+ * "The host key of <endpoint>", or of the jump host ssh named when that is not the target (a jump host's
+ * changed or unknown key stops the connection before the target's key is even seen).
+ */
+function hostKeyOwner(stderr: string, t: TestTarget): string {
+  const named = /^Host key for (\S+) has changed/m.exec(stderr)?.[1] ?? /host key is known for (\S+) and you have requested strict checking/m.exec(stderr)?.[1];
+  if (named && !isTargetHost(named, t.ep)) return `${named} (a jump host on the way to ${t.endpoint})`;
+  return t.endpoint;
+}
+
+/**
+ * The known_hosts file ssh saves a new key to for this test: the first file of the host's
+ * UserKnownHostsFile option (on the command line, it wins), else Navette's (its ssh config's, `navette`
+ * identity mode). Undefined in `system` mode without that option: the user's ssh config decides.
+ */
+function newKeyFile(ep: SshEndpoint, home: string, navetteKnownHosts: string | undefined): string | undefined {
+  const opt = Object.entries(ep.ssh.options ?? {}).find(([k]) => k.toLowerCase() === 'userknownhostsfile');
+  if (opt) return firstKnownHostsFile(opt[1], home);
+  return navetteKnownHosts;
 }
 
 /** Whether `file` is outside `~/.ssh` (also through a symlink): the only files whose keys the test may read. */
@@ -240,7 +299,7 @@ function connectionFailure(stderr: string, t: TestTarget, hk: HostKeyReport): Na
   if (hk.strictUnknown) {
     return new NavetteError(
       'SSH_HOSTKEY_UNKNOWN',
-      `The host key of ${t.endpoint}${hk.fingerprint ? ` (${hk.fingerprint})` : ''} is not known, and this host's ssh options refuse new keys (StrictHostKeyChecking): it was not saved`,
+      `The host key of ${hostKeyOwner(stderr, t)}${hk.fingerprint ? ` (${hk.fingerprint})` : ''} is not known, and this host's ssh options refuse new keys (StrictHostKeyChecking): it was not saved`,
       { details: got },
     );
   }
@@ -259,26 +318,45 @@ function connectionFailure(stderr: string, t: TestTarget, hk: HostKeyReport): Na
   return new NavetteError('SSH_CONNECT_FAILED', `Cannot connect to ${t.endpoint}: ${said || 'ssh failed without saying why'}`);
 }
 
-/** Why WP-CLI did not print its version (the remote command's stderr, without ssh's lines and `cd`'s). */
-function wpCliProblem(stderr: string, t: TestTarget): string {
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** A shell's "<x>: not found / Permission denied" line, whatever its subject (another command, a file). */
+const SHELL_SUBJECT_RE = /(?:command not found|: not found|No such file or directory|Permission denied)\s*$/i;
+
+/**
+ * Why WP-CLI did not print its version (the remote command's stderr, without ssh's lines and `cd`'s; the
+ * remote exit code: WP-CLI's, the last command). "Not found" / "permission denied" only when WP-CLI itself
+ * is the subject of the shell's message (bash, dash, zsh wordings), or on exit 127 / 126 when no other
+ * command or file is; anything else (a PHP error naming a wp-content file, `php: command not found` inside
+ * the wp script...) is reported in its own words.
+ */
+function wpCliProblem(stderr: string, exitCode: number | null, t: TestTarget): string {
   const lines = plainLines(stderr).filter((l) => !SSH_INFO_RE.test(l) && !/\bcd: /.test(l));
   const wp = `WP-CLI (${t.ep.wpCliPath})`;
   if (lines.some((l) => /'-' does not exist/.test(l))) {
     return `${wp} on ${t.endpoint} is too old to read PHP from stdin (wp eval-file -), which push and pull need: update WP-CLI`;
   }
-  if (lines.some((l) => l.includes(t.ep.wpCliPath) && /not found|No such file or directory/i.test(l))) {
+  const p = escapeRe(t.ep.wpCliPath);
+  const notFoundRe = new RegExp(`(?:^|[\\s:])${p}: (?:command not found|not found|No such file or directory)\\s*$|command not found: ${p}\\s*$`, 'i');
+  const deniedRe = new RegExp(`(?:^|[\\s:])${p}: Permission denied\\s*$`, 'i');
+  const notFound = lines.some((l) => notFoundRe.test(l));
+  const denied = lines.some((l) => deniedRe.test(l));
+  const otherSubject = !notFound && !denied && lines.some((l) => SHELL_SUBJECT_RE.test(l));
+  if (notFound || (exitCode === 127 && !otherSubject)) {
     return t.ep.hostType === 'ssh'
       ? `${wp} was not found on ${t.endpoint}: install WP-CLI there, or set the WP-CLI path of this environment`
       : `${wp} was not found on ${t.endpoint}`;
   }
-  if (lines.some((l) => l.includes(t.ep.wpCliPath) && /Permission denied/i.test(l))) return `${wp} cannot be run on ${t.endpoint} (permission denied)`;
+  if (denied || (exitCode === 126 && !otherSubject)) return `${wp} cannot be run on ${t.endpoint} (permission denied)`;
   const last = lines.at(-1);
   return last ? `${wp} did not run on ${t.endpoint}: ${last}` : `${wp} did not answer on ${t.endpoint}`;
 }
 
 /**
  * Run `fn` within the test's budget: its signal aborts with SSH_TIMEOUT once `timeoutMs` has passed, or with
- * a CancelledError when the caller's signal aborts.
+ * a CancelledError when the caller's signal aborts. Once aborted, `fn` gets SSH_STOP_GRACE_MS to stop ssh
+ * and settle; then the test fails with that reason anyway (exec waits for ssh's pipes to close, and a
+ * process outside ssh's group, such as a master forked through a ProxyJump's inner ssh, may hold them).
  */
 async function withSshBudget<T>(signal: AbortSignal | undefined, timeoutMs: number, t: TestTarget, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const cancelled = (): CancelledError => new CancelledError(`Connection test of ${t.endpoint} cancelled`);
@@ -290,10 +368,18 @@ async function withSshBudget<T>(signal: AbortSignal | undefined, timeoutMs: numb
     const approval = t.navette ? " (or 1Password is still waiting for you to approve the use of Navette's key)" : '';
     ac.abort(new NavetteError('SSH_TIMEOUT', `Cannot connect to ${t.endpoint}: no answer within ${Math.round(timeoutMs / 100) / 10} s${approval}`));
   }, timeoutMs);
+  let graceTimer: NodeJS.Timeout | undefined;
+  const gaveUp = new Promise<never>((_, reject) => {
+    ac.signal.addEventListener('abort', () => {
+      graceTimer = setTimeout(() => reject(ac.signal.reason as Error), SSH_STOP_GRACE_MS);
+    }, { once: true });
+  });
+  gaveUp.catch(() => undefined);
   try {
-    return await fn(ac.signal);
+    return await Promise.race([fn(ac.signal), gaveUp]);
   } finally {
     clearTimeout(timer);
+    clearTimeout(graceTimer);
     signal?.removeEventListener('abort', onAbort);
   }
 }
@@ -322,13 +408,24 @@ export async function testSshConnection(host: SshTestHost, opts: SshConnectionTe
     const ep = testEndpoint(host);
     const t: TestTarget = { ep, endpoint: `${ep.user}@${ep.host}:${ep.port ?? 22}`, navette: sshIdentityMode(ep) === 'navette' };
     const home = opts.home ?? homedir();
+    let navetteKnownHosts: string | undefined;
     if (t.navette) {
       const id = await prepareNavetteSshIdentity(opts.identity, opts.home !== undefined ? { home: opts.home } : {});
+      navetteKnownHosts = id.knownHostsPath;
       log(`SSH identity: Navette's key ${tildify(id.publicKeyPath, home)} (ssh -F ${tildify(id.configPath, home)})`);
     } else {
       log(`SSH identity: ${ep.ssh.identityFile ? `key file ${ep.ssh.identityFile}` : 'your ssh config and agent'}`);
     }
-    const args = ['-v', ...buildSshArgs(ep, opts.home !== undefined ? { home: opts.home } : {}), '-T', sshDestination(ep), sshConnectionTestCommand(ep)];
+    // A fresh connection first (they win), the transport's options, then the destination after `--`.
+    const args = [
+      '-v',
+      ...FRESH_CONNECTION_OPTIONS,
+      ...buildSshArgs(ep, opts.home !== undefined ? { home: opts.home } : {}),
+      '-T',
+      '--',
+      sshDestination(ep),
+      sshConnectionTestCommand(ep),
+    ];
 
     const timeoutMs = opts.timeoutMs ?? SSH_CONNECTION_TEST_TIMEOUT_MS;
     return await withSshBudget(signal, timeoutMs, t, async (budget) => {
@@ -348,7 +445,7 @@ export async function testSshConnection(host: SshTestHost, opts: SshConnectionTe
         const details: SshHostKeyChangedDetails = { ...(hk.fingerprint ? { got: hk.fingerprint } : {}), ...(expected ? { expected } : {}) };
         throw new NavetteError(
           'SSH_HOSTKEY_CHANGED',
-          `The host key of ${t.endpoint} has changed since it was saved${file ? ` in ${file}` : ''}: the server may have moved, or someone may be ` +
+          `The host key of ${hostKeyOwner(res.stderr, t)} has changed since it was saved${file ? ` in ${file}` : ''}: the server may have moved, or someone may be ` +
             `intercepting the connection. Check the new fingerprint${hk.fingerprint ? ` ${hk.fingerprint}` : ''} with the hosting provider before replacing the saved key`,
           { details: { ...details } },
         );
@@ -371,7 +468,11 @@ export async function testSshConnection(host: SshTestHost, opts: SshConnectionTe
       if (!out.has('shell')) throw connectionFailure(res.stderr, t, hk);
 
       const fp = hk.fingerprint ? ` ${hk.fingerprint}` : '';
-      log(`Host key${fp}: ${hk.added ? 'new, saved in the known hosts file (first use)' : 'matches the saved key'}`);
+      const knownHostsFile = hk.added ? newKeyFile(ep, home, navetteKnownHosts) : hk.foundIn;
+      if (hk.added) log(`Host key${fp}: new, saved in ${knownHostsFile ? tildify(knownHostsFile, home) : 'the known hosts file of your ssh config'} (first use)`);
+      // A fresh connection always exchanges keys; without ssh's word on it, claim nothing more than ssh did.
+      else if (hk.fingerprint) log(`Host key${fp}: matches the saved key`);
+      else log('Host key: accepted by ssh (fingerprint not reported)');
       log(`Logged in as ${ep.user}`);
 
       if (out.has('exists') && out.has('dir')) log(`Root ${ep.root} exists`);
@@ -387,9 +488,14 @@ export async function testSshConnection(host: SshTestHost, opts: SshConnectionTe
         { log },
       );
 
-      const wpCli: SshConnectionTest['wpCli'] = version ? { ok: true, version } : { ok: false, problem: wpCliProblem(res.stderr, t) };
+      const wpCli: SshConnectionTest['wpCli'] = version ? { ok: true, version } : { ok: false, problem: wpCliProblem(res.stderr, res.exitCode, t) };
       log(wpCli.ok ? `WP-CLI ${wpCli.version} runs and reads PHP from stdin, as push and pull need` : `WP-CLI: ${wpCli.problem}`);
-      return { hostKey: { status: hk.added ? 'added' : 'known', ...(hk.fingerprint ? { fingerprint: hk.fingerprint } : {}) }, root, wpCli };
+      const hostKey: SshConnectionTest['hostKey'] = {
+        status: hk.added ? 'added' : 'known',
+        ...(hk.fingerprint ? { fingerprint: hk.fingerprint } : {}),
+        ...(knownHostsFile ? { knownHostsFile } : {}),
+      };
+      return { hostKey, root, wpCli };
     });
   } catch (err) {
     const code = (err as { code?: unknown } | undefined)?.code;

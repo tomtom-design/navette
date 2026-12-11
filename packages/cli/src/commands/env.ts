@@ -6,6 +6,7 @@
  * on the server. Exit code 1 when the test throws, when the root is missing or not WordPress, or (SSH / WP
  * Engine) when WP-CLI does not run.
  */
+import { homedir } from 'node:os';
 import type { Command } from 'commander';
 import {
   FTP_TEST_JOB_KIND,
@@ -18,6 +19,7 @@ import {
   testFtpConnection,
   testSftpConnection,
   testSshConnection,
+  tildify,
   transportDataFile,
 } from '@navette/core';
 import type { ConnectionTestSecret, Environment, FtpConnectionTest, RootInspection, SftpConnectionTest, SshConnectionTest, SshConnectionTestOptions } from '@navette/core';
@@ -77,7 +79,7 @@ async function runEnvTest(slug: string, envName: string, opts: { json?: boolean 
 
   const problems = problemsOf(hostType, result);
   if (opts.json) io.out(JSON.stringify({ ok: problems.length === 0, ...head, problems, result }, null, 2));
-  else io.out(formatEnvTest(hostType, result, problems, `${site.slug}/${env.name}`));
+  else io.out(formatEnvTest(hostType, result, problems, `${site.slug}/${env.name}`, sshCliDeps.home ?? homedir()));
   if (problems.length > 0) throw new Error(`connection test of ${site.slug}/${env.name} failed: ${problems.join('; ')}`);
 }
 
@@ -142,14 +144,17 @@ function secretLine(secret: ConnectionTestSecret): string {
   return `${source}${value}`;
 }
 
-export function formatEnvTest(hostType: HostType, result: AnyTest, problems: string[], label: string): string {
+/** `home`: for `~/` in the known_hosts path (default: the user's home). */
+export function formatEnvTest(hostType: HostType, result: AnyTest, problems: string[], label: string, home: string = homedir()): string {
   const lines: string[] = [];
   const row = (name: string, value: string): void => {
     lines.push(`${`${name}:`.padEnd(11)}${value}`);
   };
   if (isSshTest(hostType, result)) {
     const fp = result.hostKey.fingerprint ?? '(fingerprint not reported)';
-    row('Host key', `${fp} (${result.hostKey.status === 'added' ? 'new: saved in the known hosts file' : 'known'})`);
+    const file = result.hostKey.knownHostsFile ? tildify(result.hostKey.knownHostsFile, home) : undefined;
+    const status = result.hostKey.status === 'added' ? `new: saved in ${file ?? 'the known hosts file'}` : `known${file ? `, in ${file}` : ''}`;
+    row('Host key', `${fp} (${status})`);
   } else if ('hostKey' in result) {
     row('Host key', `${result.hostKey.fingerprint} (${result.hostKey.pinned === 'new' ? 'new: pinned' : 'known'})`);
   } else {

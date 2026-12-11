@@ -1,6 +1,9 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
@@ -20,6 +23,7 @@ import {
 import type { Environment } from '../src/index.js';
 import { createTestContext } from './helpers/fake-context.js';
 
+const run = promisify(execFile);
 const env = (host: Environment['host'], name = 'staging'): Environment => EnvironmentSchema.parse({ id: 'e1', name, host });
 
 /** Pairs of `-o` options as a map (case preserved). */
@@ -74,6 +78,35 @@ describe('resolveSshEndpoint', () => {
     expect(() => env({ type: 'ssh', host: 'h', user: 'u', root: '/x', ssh: { options: { 'Bad Name': 'x' } } })).toThrow();
     expect(() => env({ type: 'ssh', host: 'h', user: 'u', root: '/x', ssh: { options: { ProxyCommand: 'a\nb' } } })).toThrow();
   });
+
+  it('the host schemas refuse a user or host that starts with "-" (ssh would read it as an option)', () => {
+    const bad: Array<Environment['host']> = [
+      { type: 'ssh', host: '-oProxyCommand=x', user: 'u', root: '/x' },
+      { type: 'ssh', host: 'h', user: '-F/x', root: '/x' },
+      { type: 'wpengine', install: 'acmeprod', gateway: { host: '-F/x' } },
+      { type: 'wpengine', install: 'acmeprod', gateway: { host: 'h', user: '-oProxyCommand=x' } },
+    ];
+    for (const host of bad) {
+      const res = EnvironmentSchema.safeParse({ id: 'e1', name: 'staging', host });
+      expect(res.success, JSON.stringify(host)).toBe(false);
+      expect(JSON.stringify(res.error?.issues)).toMatch(/must not start with/);
+    }
+    expect(EnvironmentSchema.safeParse({ id: 'e1', name: 'staging', host: { type: 'ssh', host: 'h-1.example.test', user: 'deploy-x', root: '/x' } }).success).toBe(true);
+  });
+
+  it('resolveSshEndpoint refuses them too (unvalidated host objects, unsaved form values), and whitespace or control characters', () => {
+    const raw = (host: Record<string, unknown>): Environment => ({ id: 'e1', name: 'staging', host }) as unknown as Environment;
+    for (const host of [
+      { type: 'ssh', host: '-oProxyCommand=x', user: 'u', root: '/x' },
+      { type: 'ssh', host: 'h', user: '-F/x', root: '/x' },
+      { type: 'ssh', host: 'h x', user: 'u', root: '/x' },
+      { type: 'ssh', host: 'h', user: 'u\tx', root: '/x' },
+      { type: 'wpengine', install: 'acmeprod', gateway: { host: '-F/x' } },
+      { type: 'wpengine', install: 'acmeprod', gateway: { host: 'h', user: '-l' } },
+    ]) {
+      expect(() => resolveSshEndpoint(raw(host)), JSON.stringify(host)).toThrow(expect.objectContaining({ code: 'SSH_UNSAFE_REMOTE_ARG' }) as Error);
+    }
+  });
 });
 
 describe('buildSshArgs', () => {
@@ -117,6 +150,61 @@ describe('buildSshArgs', () => {
     expect(o.StrictHostKeyChecking).toBeUndefined();
     expect(o).toMatchObject({ IdentityAgent: 'none', IdentitiesOnly: 'yes', UserKnownHostsFile: '/dev/null', ControlPersist: '60' });
     expect(args.slice(-4)).toEqual(['-i', '/Users/me/keys/id ed25519', '-p', '2222']);
+  });
+
+  it('a path option value with spaces is passed as one path (double-quoted, as ControlPath); command options and quoted values as they are', () => {
+    const ep = resolveSshEndpoint(
+      env({
+        type: 'ssh',
+        host: 'h',
+        user: 'u',
+        root: '/x',
+        ssh: {
+          options: {
+            UserKnownHostsFile: '/a b/kh',
+            identityagent: '/s p/agent.sock',
+            GlobalKnownHostsFile: '"/g 1/kh" /g2/kh',
+            ProxyCommand: 'nc -X 5 %h %p',
+            CertificateFile: '/c/cert.pub',
+          },
+        },
+      }),
+    );
+    const o = options(buildSshArgs(ep, { controlPath: '/c m/x' }));
+    expect(o).toMatchObject({
+      UserKnownHostsFile: '"/a b/kh"',
+      identityagent: '"/s p/agent.sock"',
+      GlobalKnownHostsFile: '"/g 1/kh" /g2/kh',
+      ProxyCommand: 'nc -X 5 %h %p',
+      CertificateFile: '/c/cert.pub',
+      ControlPath: '"/c m/x"',
+    });
+  });
+
+  it.skipIf(!existsSync('/usr/bin/ssh'))('with the real ssh (ssh -G, a scratch config only): each path option reads as one path', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'nv ssh G '));
+    try {
+      const cfg = path.join(dir, 'config');
+      await writeFile(cfg, 'Host *\n');
+      // Two spaces: ssh would print the three files of an unquoted value joined by single spaces.
+      const ep = resolveSshEndpoint(
+        env({
+          type: 'ssh',
+          host: '127.0.0.1',
+          user: 'u',
+          root: '/x',
+          ssh: { options: { UserKnownHostsFile: '/a  b/known hosts', IdentityAgent: '/s p/agent.sock', ProxyCommand: 'nc -X 5 %h %p' } },
+        }),
+      );
+      const controlPath = path.join(dir, 'c m');
+      const { stdout } = await run('/usr/bin/ssh', ['-G', '-F', cfg, ...buildSshArgs(ep, { controlPath }), '--', 'u@127.0.0.1']);
+      expect(stdout).toMatch(/^userknownhostsfile \/a {2}b\/known hosts$/m);
+      expect(stdout).toMatch(/^identityagent \/s p\/agent\.sock$/m);
+      expect(stdout).toMatch(/^proxycommand nc -X 5 %h %p$/m);
+      expect(stdout.split('\n')).toContain(`controlpath ${controlPath}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

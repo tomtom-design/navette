@@ -17,6 +17,15 @@ import {
 const SSH_OPTION_NAME_RE = /^[A-Za-z][A-Za-z0-9]*$/;
 
 /**
+ * An ssh user or host name (generic SSH hosts, WP Engine gateway override): never starting with `-`, which
+ * ssh (and rsync's remote spec) would read as an option (`-oProxyCommand=…`, `-F…`).
+ */
+const SshNameSchema = z
+  .string()
+  .min(1)
+  .refine((s) => !s.startsWith('-'), 'must not start with "-" (ssh would read it as an option)');
+
+/**
  * Which ssh identity a host uses:
  * - `navette`: Navette's own key (1Password agent + `~/.navette/ssh/wpengine.pub`) through a
  *   Navette-owned ssh config (`ssh -F ~/.navette/ssh/config`); the user's `~/.ssh/config` is not read.
@@ -38,7 +47,11 @@ export const SshConnectionOptionsSchema = z.object({
   identity: SshIdentityModeSchema.optional(),
   /** Private key path (`~` allowed). Adds `-i <file> -o IdentitiesOnly=yes`. */
   identityFile: z.string().min(1).optional(),
-  /** `-o Name=value` options; they take precedence over Navette's defaults. */
+  /**
+   * `-o Name=value` options; they take precedence over Navette's defaults. The value of a path option
+   * (UserKnownHostsFile, IdentityAgent, ControlPath…) is one path, spaces included; to give several files,
+   * double-quote each (`"/a b/kh" /c/kh`).
+   */
   options: z
     .record(
       z.string().regex(SSH_OPTION_NAME_RE, 'ssh option names are letters/digits only'),
@@ -49,10 +62,10 @@ export const SshConnectionOptionsSchema = z.object({
 
 /** Override of the WP Engine SSH Gateway endpoint (tests point it at the `ssh-wp` container). */
 export const WpEngineGatewaySchema = z.object({
-  host: z.string().min(1),
+  host: SshNameSchema,
   port: z.number().int().min(1).max(65535).optional(),
   /** Default: the install name. */
-  user: z.string().min(1).optional(),
+  user: SshNameSchema.optional(),
 });
 
 export const WpEngineHostSchema = z.object({
@@ -75,9 +88,9 @@ export const WpEngineHostSchema = z.object({
 
 export const SshHostSchema = z.object({
   type: z.literal('ssh'),
-  host: z.string().min(1),
+  host: SshNameSchema,
   port: z.number().int().min(1).max(65535).optional(),
-  user: z.string().min(1),
+  user: SshNameSchema,
   /** WordPress root on the remote (absolute). */
   root: AbsolutePathSchema,
   wpCliPath: z.string().min(1).optional(),

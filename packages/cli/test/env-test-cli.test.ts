@@ -103,6 +103,19 @@ describe('navette env test', () => {
     });
   });
 
+  it('SSH: says which known_hosts file a new key was saved to (or the known key was found in)', async () => {
+    const kh = path.join(dir, 'home', '.ssh', 'known_hosts');
+    fakeSsh({ ...SSH_OK, hostKey: { status: 'added', fingerprint: 'SHA256:new', knownHostsFile: kh } });
+    const io = memoryIO();
+    expect(await runCli(['env', 'test', 'acme', 'dev'], io)).toBe(0);
+    expect(io.stdout()).toMatch(/Host key:\s+SHA256:new \(new: saved in ~\/\.ssh\/known_hosts\)/);
+
+    fakeSsh({ ...SSH_OK, hostKey: { status: 'known', fingerprint: 'SHA256:abc', knownHostsFile: '/scratch/kh' } });
+    const io2 = memoryIO();
+    expect(await runCli(['env', 'test', 'acme', 'dev'], io2)).toBe(0);
+    expect(io2.stdout()).toMatch(/Host key:\s+SHA256:abc \(known, in \/scratch\/kh\)/);
+  });
+
   it('SFTP and FTP: their own tests with the data dir pin files and the environment protection', async () => {
     const sftpResult: SftpConnectionTest = { hostKey: { fingerprint: 'SHA256:sftp', pinned: 'new' }, root: { ...WP_ROOT, path: '/public_html' }, secret: { provider: 'keychain', value: 'ok' } };
     const ftpResult: FtpConnectionTest = {

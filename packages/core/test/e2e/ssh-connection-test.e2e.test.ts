@@ -79,6 +79,7 @@ describe.skipIf(!E2E)('testSshConnection e2e (ssh-wp)', () => {
     const ctx = testCtx();
     const first = await testSshConnection(sshHost(kh), {}, ctx);
     expect(first.hostKey.status).toBe('added');
+    expect(first.hostKey.knownHostsFile).toBe(kh);
     expect(first.hostKey.fingerprint).toMatch(/^SHA256:[A-Za-z0-9+/]{43}$/);
     expect(first.root).toEqual({ path: conn.root, exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] });
     expect(first.wpCli.ok).toBe(true);
@@ -90,7 +91,18 @@ describe.skipIf(!E2E)('testSshConnection e2e (ssh-wp)', () => {
     }
 
     const again = await testSshConnection(sshHost(kh), {});
-    expect(again.hostKey).toEqual({ status: 'known', fingerprint: first.hostKey.fingerprint });
+    expect(again.hostKey).toEqual({ status: 'known', fingerprint: first.hostKey.fingerprint, knownHostsFile: kh });
+  });
+
+  it('a known_hosts path with spaces is one file, where the new key is saved and then found (T176)', async () => {
+    const spaced = path.join(dir, 'with space');
+    await mkdir(spaced);
+    const kh = path.join(spaced, 'known hosts');
+    const first = await testSshConnection(sshHost(kh), {});
+    expect(first.hostKey).toMatchObject({ status: 'added', knownHostsFile: kh });
+    expect(await readFile(kh, 'utf8')).toContain(`[${conn.host}]:${conn.port} `);
+    const again = await testSshConnection(sshHost(kh), {});
+    expect(again.hostKey).toEqual({ status: 'known', fingerprint: first.hostKey.fingerprint, knownHostsFile: kh });
   });
 
   it('a WP Engine environment through the (fake) gateway, as a job', async () => {

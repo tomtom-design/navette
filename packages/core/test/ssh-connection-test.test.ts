@@ -168,13 +168,16 @@ async function readyIdentity(): Promise<{ publicKeyPath: string; agentSocket: st
   return { publicKeyPath, agentSocket };
 }
 
+/** The options that force a fresh connection, ahead of every other option (T176). */
+const FRESH = ['-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no'];
+
 describe('testSshConnection: success', () => {
-  it('runs one read-only ssh with the transport options (-v, no multiplexing) and reports host key, root and WP-CLI', async () => {
+  it('runs one read-only ssh with the transport options (-v, a fresh connection) and reports host key, root and WP-CLI', async () => {
     const ssh = await fakeSsh({ out: WP_ROOT_OUT, err: KNOWN_ERR });
     const ctx = testCtx();
     const res = await testSshConnection(sshHost(), opts(ssh), ctx);
     expect(res).toEqual({
-      hostKey: { status: 'known', fingerprint: KEY_FP },
+      hostKey: { status: 'known', fingerprint: KEY_FP, knownHostsFile: '/kh/known_hosts' },
       root: { path: '/sites/testsite', exists: true, looksLikeWordPress: true, found: ['wp-config.php', 'wp-includes', 'wp-content'] },
       wpCli: { ok: true, version: '3.0.1' },
     });
@@ -183,10 +186,14 @@ describe('testSshConnection: success', () => {
     expect(calls).toHaveLength(1);
     const argv = calls[0]!;
     const ep = resolveSshEndpoint({ id: 'x', name: 'x', host: sshHost() });
-    // Exactly the transport's ssh options (identity, known hosts, defaults), without a control master.
-    expect(argv.slice(0, -3)).toEqual(['-v', ...buildSshArgs(ep, { home })]);
-    expect(argv.join(' ')).not.toContain('ControlMaster');
-    expect(argv.slice(-3, -1)).toEqual(['-T', 'testsite@127.0.0.1']);
+    // A fresh, non-shared connection first (the first value ssh sees wins: over the host's options and
+    // ~/.ssh/config), then exactly the transport's ssh options (identity, known hosts, defaults).
+    expect(argv.slice(0, 1 + FRESH.length)).toEqual(['-v', ...FRESH]);
+    expect(argv.indexOf('-o')).toBe(1);
+    expect(argv.slice(1 + FRESH.length, -4)).toEqual(buildSshArgs(ep, { home }));
+    expect(argv.filter((a) => /^Control/i.test(a))).toEqual(['ControlMaster=no', 'ControlPath=none', 'ControlPersist=no']);
+    // The destination after `--`: never read as an option.
+    expect(argv.slice(-4, -1)).toEqual(['-T', '--', 'testsite@127.0.0.1']);
     expect(argv.at(-1)).toBe(sshConnectionTestCommand(ep));
     expect(await ssh.stdin()).toBe(SSH_CONNECTION_TEST_PHP);
 
@@ -201,12 +208,79 @@ describe('testSshConnection: success', () => {
     expect(ctx.lines.join('\n')).not.toContain('debug1:');
   });
 
-  it('a key accepted on first use (accept-new) is "added"', async () => {
+  it('a key accepted on first use (accept-new) is "added", in the known_hosts file push/pull use', async () => {
     const ssh = await fakeSsh({ out: WP_ROOT_OUT, err: ADDED_ERR });
     const ctx = testCtx();
     const res = await testSshConnection(sshHost(), opts(ssh), ctx);
-    expect(res.hostKey).toEqual({ status: 'added', fingerprint: KEY_FP });
-    expect(ctx.lines.join('\n')).toMatch(/Host key SHA256:\S+: new, saved/);
+    expect(res.hostKey).toEqual({ status: 'added', fingerprint: KEY_FP, knownHostsFile: '/kh/known_hosts' });
+    expect(ctx.lines.join('\n')).toMatch(/Host key SHA256:\S+: new, saved in \/kh\/known_hosts/);
+  });
+
+  it('knownHostsFile: the first file of the host UserKnownHostsFile option (one path with spaces, quoted, ~), absent when ssh config decides', async () => {
+    const ssh = await fakeSsh({ out: WP_ROOT_OUT, err: ADDED_ERR });
+    const withKh = (kh: string): SshHost => sshHost({ ssh: { identityFile: '/keys/id_ed25519', options: { IdentityAgent: 'none', userknownhostsfile: kh } } });
+    expect((await testSshConnection(withKh('/a b/known hosts'), opts(ssh))).hostKey.knownHostsFile).toBe('/a b/known hosts');
+    expect((await testSshConnection(withKh('"/a b/kh" /c/kh2'), opts(ssh))).hostKey.knownHostsFile).toBe('/a b/kh');
+    expect((await testSshConnection(withKh('~/kh'), opts(ssh))).hostKey.knownHostsFile).toBe(path.join(home, 'kh'));
+    expect((await testSshConnection(withKh('none'), opts(ssh))).hostKey).toEqual({ status: 'added', fingerprint: KEY_FP });
+    // System identity mode without that option: the user's ssh config decides where (Navette never reads it).
+    const sys = await testSshConnection(sshHost({ ssh: { identityFile: '/keys/id_ed25519', options: { IdentityAgent: 'none' } } }), opts(ssh));
+    expect(sys.hostKey).toEqual({ status: 'added', fingerprint: KEY_FP });
+  });
+
+  it('a jump host (ProxyJump): the fingerprint and "added" are the target key, not the jump host key', async () => {
+    const BASTION_FP = 'SHA256:BastionBastionBastionBastionBastionBastion0';
+    const twoHops = (target: string[]): string =>
+      [
+        'debug1: Reading configuration data /scratch/config',
+        'debug1: Setting implicit ProxyCommand from ProxyJump: ssh -v -W \'[%h]:%p\' bastion.example.test',
+        `debug1: Server host key: ssh-ed25519 ${BASTION_FP}`,
+        "Warning: Permanently added 'bastion.example.test' (ED25519) to the list of known hosts.",
+        'Authenticated to bastion.example.test ([192.0.2.1]:22) using "publickey".',
+        'debug1: channel_connect_stdio_fwd: 127.0.0.1:2222',
+        `debug1: Server host key: ssh-ed25519 ${KEY_FP}`,
+        ...target,
+      ].join('\n');
+    const known = await fakeSsh({
+      out: WP_ROOT_OUT,
+      err: twoHops([
+        "debug1: Host '[127.0.0.1]:2222' is known and matches the ED25519 host key.",
+        'debug1: Found key in /kh/known_hosts:3',
+        'Authenticated to 127.0.0.1 (via proxy) using "publickey".',
+      ]),
+    });
+    const ctx = testCtx();
+    const res = await testSshConnection(sshHost(), opts(known), ctx);
+    expect(res.hostKey).toEqual({ status: 'known', fingerprint: KEY_FP, knownHostsFile: '/kh/known_hosts' });
+    expect(ctx.lines.join('\n')).toMatch(/Host key SHA256:Nw7d\S+: matches the saved key/);
+
+    const added = await fakeSsh({
+      out: WP_ROOT_OUT,
+      err: twoHops(["Warning: Permanently added '[127.0.0.1]:2222' (ED25519) to the list of known hosts.", 'Authenticated to 127.0.0.1 (via proxy) using "publickey".']),
+    });
+    expect((await testSshConnection(sshHost(), opts(added))).hostKey).toEqual({ status: 'added', fingerprint: KEY_FP, knownHostsFile: '/kh/known_hosts' });
+
+    // Only the jump host key could not be saved: the target is not reported as unknown.
+    const bastionRo = await fakeSsh({
+      out: WP_ROOT_OUT,
+      err: [
+        `debug1: Server host key: ssh-ed25519 ${BASTION_FP}`,
+        'Failed to add the host to the list of known hosts (/ro/known_hosts).',
+        `debug1: Server host key: ssh-ed25519 ${KEY_FP}`,
+        'debug1: Found key in /kh/known_hosts:3',
+      ].join('\n'),
+    });
+    expect((await testSshConnection(sshHost(), opts(bastionRo))).hostKey).toMatchObject({ status: 'known', fingerprint: KEY_FP });
+  });
+
+  it('no "Server host key" line on a successful run: the log does not claim the key matched', async () => {
+    const ssh = await fakeSsh({ out: WP_ROOT_OUT, err: 'Authenticated to 127.0.0.1 ([127.0.0.1]:2222) using "publickey".\n' });
+    const ctx = testCtx();
+    const res = await testSshConnection(sshHost(), opts(ssh), ctx);
+    expect(res.hostKey.fingerprint).toBeUndefined();
+    const log = ctx.lines.join('\n');
+    expect(log).not.toContain('matches the saved key');
+    expect(log).toMatch(/Host key: accepted by ssh \(fingerprint not reported\)/);
   });
 
   it('the remote command is plain words only and only looks (echo, test, cd, wp eval-file - --skip-wordpress)', () => {
@@ -286,16 +360,46 @@ describe('testSshConnection: success', () => {
     expect(r4.wpCli.problem).toMatch(/WP-CLI \(wp\) did not run on testsite@127\.0\.0\.1:2222: PHP Fatal error: {2}Allowed memory size exhausted/);
   });
 
+  it('WP-CLI "not found" / "permission denied" only when WP-CLI is the subject of the message, or on exit 127 / 126', async () => {
+    const problem = async (err: string, code: number, wpCliPath?: string): Promise<string | undefined> => {
+      const ssh = await fakeSsh({ out: WP_ROOT_OUT.split('\n\n')[0], err: `${KNOWN_ERR}\n${err}`, code });
+      return (await testSshConnection(sshHost(wpCliPath ? { wpCliPath } : {}), opts(ssh))).wpCli.problem;
+    };
+    const notFound = /^WP-CLI \(\S+\) was not found on testsite@127\.0\.0\.1:2222/;
+    const denied = /^WP-CLI \(\S+\) cannot be run on testsite@127\.0\.0\.1:2222 \(permission denied\)$/;
+    const didNotRun = (line: string): RegExp => new RegExp(`^WP-CLI \\(\\S+\\) did not run on testsite@127\\.0\\.0\\.1:2222: ${line.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`);
+
+    // Another file or command is the subject: the real error.
+    const warning = 'PHP Warning:  require(/sites/testsite/wp-content/mu-plugins/cli.php): Failed to open stream: No such file or directory';
+    expect(await problem(`${warning}\n`, 255)).toMatch(didNotRun(warning));
+    const php = '/usr/local/bin/wp: line 3: php: command not found';
+    expect(await problem(`${php}\n`, 127)).toMatch(didNotRun(php));
+    const phar = 'bash: line 1: /sites/testsite/wp-cli.phar: Permission denied';
+    expect(await problem(`${phar}\n`, 126)).toMatch(didNotRun(phar));
+    expect(await problem('Error: wp-config.php not found.\n', 1)).toMatch(didNotRun('Error: wp-config.php not found.'));
+
+    // WP-CLI itself, in the words of bash, dash, zsh.
+    expect(await problem('bash: line 1: wp: command not found\n', 127)).toMatch(notFound);
+    expect(await problem('sh: 1: wp: not found\n', 127)).toMatch(notFound);
+    expect(await problem('zsh:1: command not found: wp\n', 127)).toMatch(notFound);
+    expect(await problem('bash: line 1: /opt/wp: Permission denied\n', 126, '/opt/wp')).toMatch(denied);
+    // The shell said nothing: the exit code.
+    expect(await problem('', 127)).toMatch(notFound);
+    expect(await problem('', 126)).toMatch(denied);
+  });
+
   it('a WP Engine host: the gateway endpoint, /sites/<install>, Navette identity first (-F)', async () => {
     const id = await readyIdentity();
     const ssh = await fakeSsh({ out: WP_ROOT_OUT.replaceAll('/sites/testsite', '/sites/acmeprod'), err: ADDED_ERR });
     const ctx = testCtx();
     const res = await testSshConnection(wpeHost(), opts(ssh, { identity: id }), ctx);
     expect(res.root.path).toBe('/sites/acmeprod');
-    expect(res.hostKey.status).toBe('added');
+    // Navette's known_hosts (its ssh config's UserKnownHostsFile): ~/.ssh/known_hosts, as push/pull.
+    expect(res.hostKey).toEqual({ status: 'added', fingerprint: KEY_FP, knownHostsFile: path.join(home, '.ssh', 'known_hosts') });
+    expect(ctx.lines.join('\n')).toContain('new, saved in ~/.ssh/known_hosts');
     const argv = (await ssh.calls())[0]!;
-    expect(argv.slice(0, 3)).toEqual(['-v', '-F', navetteSshConfigPath(home)]);
-    expect(argv.slice(-3, -1)).toEqual(['-T', 'acmeprod@acmeprod.ssh.wpengine.net']);
+    expect(argv.slice(0, 3 + FRESH.length)).toEqual(['-v', ...FRESH, '-F', navetteSshConfigPath(home)]);
+    expect(argv.slice(-4, -1)).toEqual(['-T', '--', 'acmeprod@acmeprod.ssh.wpengine.net']);
     expect(argv.at(-1)).toContain('test -d /sites/acmeprod ');
     expect(ctx.lines.join('\n')).toContain("SSH identity: Navette's key ~/.navette/ssh/wpengine.pub");
     expect(existsSync(navetteSshConfigPath(home))).toBe(true);
@@ -398,6 +502,50 @@ describe('testSshConnection: failures', () => {
     expect(e.details).toEqual({ got: KEY_FP });
   });
 
+  it('a changed jump host key: SSH_HOSTKEY_CHANGED names the jump host, got is its key', async () => {
+    const BASTION_FP = 'SHA256:BastionBastionBastionBastionBastionBastion0';
+    const ssh = await fakeSsh({
+      err: [
+        `debug1: Server host key: ssh-ed25519 ${BASTION_FP}`,
+        '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @',
+        'The fingerprint for the ED25519 key sent by the remote host is',
+        `${BASTION_FP}.`,
+        'Offending ED25519 key in /kh/known_hosts:4',
+        'Host key for bastion.example.test has changed and you have requested strict checking.',
+        'Host key verification failed.',
+        'Connection closed by UNKNOWN port 65535',
+      ].join('\n'),
+      code: 255,
+    });
+    const e = await expectCode(testSshConnection(sshHost(), opts(ssh)), 'SSH_HOSTKEY_CHANGED');
+    expect(e.details).toEqual({ got: BASTION_FP });
+    expect(e.message).toMatch(/^The host key of bastion\.example\.test \(a jump host on the way to testsite@127\.0\.0\.1:2222\) has changed/);
+  });
+
+  it('a background process left holding ssh output open cannot hold the test past its budget', async () => {
+    // Stands in for a control master forked by ssh (its own session, so the group kill misses it) that
+    // keeps the stderr pipe open: ssh's own process exits, the pipes never close.
+    const fdir = await mkdtemp(path.join(dir, 'fake-'));
+    const pidFile = path.join(fdir, 'pid');
+    const bin = path.join(fdir, 'ssh');
+    await writeFile(bin, ['#!/bin/bash', 'cat > /dev/null', 'set -m', 'sleep 30 &', `echo $! > '${pidFile}'`, 'echo NAVETTE_TEST:shell', 'exit 0'].join('\n') + '\n');
+    await chmod(bin, 0o755);
+    const t0 = Date.now();
+    try {
+      await expectCode(testSshConnection(sshHost(), { sshPath: bin, home, timeoutMs: 800 }), 'SSH_TIMEOUT');
+      expect(Date.now() - t0).toBeLessThan(5000);
+    } finally {
+      const pid = Number((await readFile(pidFile, 'utf8').catch(() => '')).trim());
+      if (pid > 0) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+  });
+
   it('DNS, refused or unreachable: SSH_CONNECT_FAILED with ssh own words; ssh timing out: SSH_TIMEOUT', async () => {
     for (const line of [
       'ssh: Could not resolve hostname nohost.invalid: nodename nor servname provided, or not known',
@@ -477,6 +625,25 @@ describe.skipIf(!HAS_SSH)('testSshConnection with the real ssh, local sockets on
 
   // Navette mode in the temp home: ssh reads only the generated config (never the user's ~/.ssh).
   const host = (port: number): WpEngineHost => ({ type: 'wpengine', install: 'acmeprod', gateway: { host: '127.0.0.1', port, user: 'acmeprod' } });
+
+  it('a fresh, non-shared connection whatever the ssh config and the host options say (ssh -G, a scratch config only)', async () => {
+    // Stands in for the user's ~/.ssh/config: multiplexing on, a master kept forever.
+    const cfg = path.join(dir, 'user ssh config');
+    await writeFile(cfg, `Host *\n  ControlMaster auto\n  ControlPath "${path.join(dir, 'cm-%C')}"\n  ControlPersist yes\n`);
+    const dump = path.join(dir, 'ssh-G.txt');
+    const bin = path.join(dir, 'ssh-G');
+    await writeFile(bin, `#!/bin/bash\ncat > /dev/null\nexec /usr/bin/ssh -G -F '${cfg}' "$@" > '${dump}' 2>&1\n`);
+    await chmod(bin, 0o755);
+    const host = sshHost({
+      ssh: { identityFile: '/keys/id_ed25519', options: { IdentityAgent: 'none', UserKnownHostsFile: '/nonexistent/kh', ControlMaster: 'auto', ControlPath: '/nonexistent/cm-%C' } },
+    });
+    await testSshConnection(host, { sshPath: bin, home }).catch(() => undefined);
+    const conf = await readFile(dump, 'utf8');
+    expect(conf).toMatch(/^controlmaster false$/m);
+    expect(conf).not.toMatch(/^controlpath /m);
+    expect(conf).toMatch(/^controlpersist no$/m);
+    expect(conf).toMatch(/^userknownhostsfile \/nonexistent\/kh$/m);
+  });
 
   it('a closed port: SSH_CONNECT_FAILED', async () => {
     const id = await readyIdentity();

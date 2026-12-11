@@ -497,7 +497,8 @@ export class SshTransport implements Transport {
       // A step's signal (inStep) already follows the job's cancel when the step is cancellable.
       if (cancellable) execOpts.signal ??= ctx.signal;
     }
-    return exec(this.sshPath(), [...this.sshArgs(), '-T', sshDestination(this.endpoint), command], execOpts);
+    // `--`: the destination is never read as an option (resolveSshEndpoint refuses a leading `-` too).
+    return exec(this.sshPath(), [...this.sshArgs(), '-T', '--', sshDestination(this.endpoint), command], execOpts);
   }
 
   /** Run WP-CLI in the remote root (every argument must be a plain word, see remoteCommand). */
@@ -1433,7 +1434,7 @@ export class SshTransport implements Transport {
     } catch {
       return; // no master there
     }
-    await exec(this.sshPath(), [...args, '-O', 'exit', sshDestination(this.endpoint)], {
+    await exec(this.sshPath(), [...args, '-O', 'exit', '--', sshDestination(this.endpoint)], {
       logCommand: false,
       timeoutMs: 5_000,
       okExitCodes: [0, 255],
@@ -1510,7 +1511,7 @@ export class SshTransport implements Transport {
     } catch {
       return; // master never started or already gone
     }
-    await exec(this.sshPath(), [...this.sshArgs(), '-O', 'exit', sshDestination(this.endpoint)], {
+    await exec(this.sshPath(), [...this.sshArgs(), '-O', 'exit', '--', sshDestination(this.endpoint)], {
       logCommand: false,
       timeoutMs: 15_000,
       okExitCodes: [0, 255],

@@ -39,6 +39,22 @@ export function assertSafeRemotePath(p: string, what = 'remote path'): string {
   return p.length > 1 ? p.replace(/\/+$/, '') : p;
 }
 
+/**
+ * Throws SSH_UNSAFE_REMOTE_ARG for an ssh user or host that ssh would read as an option (leading `-`) or
+ * that cannot be one word of `user@host` (whitespace, control characters). The host schemas refuse a
+ * leading `-` already; this also covers host objects that were never validated (unsaved form values).
+ */
+export function assertSafeSshName(name: string, what: 'user' | 'host'): string {
+  // eslint-disable-next-line no-control-regex
+  if (name === '' || name.startsWith('-') || /[\s\u0000-\u001f\u007f]/.test(name)) {
+    throw new NavetteError(
+      'SSH_UNSAFE_REMOTE_ARG',
+      `Unsupported SSH ${what} "${name}": it must not be empty, start with "-" or contain spaces or control characters`,
+    );
+  }
+  return name;
+}
+
 /** Resolve the ssh endpoint of an environment (wpengine or ssh hosts). */
 export function resolveSshEndpoint(env: Environment): SshEndpoint {
   const h = env.host;
@@ -51,8 +67,8 @@ export function resolveSshEndpoint(env: Environment): SshEndpoint {
     }
     const ep: SshEndpoint = {
       hostType: 'wpengine',
-      host: h.gateway?.host ?? `${h.install}.${WPE_GATEWAY_DOMAIN}`,
-      user: h.gateway?.user ?? h.install,
+      host: assertSafeSshName(h.gateway?.host ?? `${h.install}.${WPE_GATEWAY_DOMAIN}`, 'host'),
+      user: assertSafeSshName(h.gateway?.user ?? h.install, 'user'),
       root: `/sites/${h.install}`,
       wpCliPath: 'wp',
       install: h.install,
@@ -64,8 +80,8 @@ export function resolveSshEndpoint(env: Environment): SshEndpoint {
   if (h.type === 'ssh') {
     const ep: SshEndpoint = {
       hostType: 'ssh',
-      host: h.host,
-      user: h.user,
+      host: assertSafeSshName(h.host, 'host'),
+      user: assertSafeSshName(h.user, 'user'),
       root: assertSafeRemotePath(h.root, 'remote root'),
       wpCliPath: assertPlainRemoteWord(h.wpCliPath ?? 'wp', 'WP-CLI path'),
       ssh: h.ssh ?? {},
@@ -136,8 +152,7 @@ export function buildSshArgs(ep: SshEndpoint, opts: SshArgsOptions = {}): string
   const o = new Map<string, string>(SSH_DEFAULT_OPTIONS);
   if (opts.controlPath) {
     o.set('ControlMaster', 'auto');
-    // `-o` values are parsed like config lines: a path with spaces must be double-quoted.
-    o.set('ControlPath', /\s/.test(opts.controlPath) ? `"${opts.controlPath}"` : opts.controlPath);
+    o.set('ControlPath', opts.controlPath);
     o.set('ControlPersist', String(opts.controlPersist ?? 300));
   }
   const args: string[] = [];
@@ -152,10 +167,55 @@ export function buildSshArgs(ep: SshEndpoint, opts: SshArgsOptions = {}): string
   }
   const out: string[] = [];
   if (sshIdentityMode(ep) === 'navette') out.push('-F', opts.configFile ?? navetteSshConfigPath(opts.home));
-  for (const [k, v] of o) out.push('-o', `${k}=${v}`);
+  for (const [k, v] of o) out.push('-o', sshOptionArg(k, v));
   out.push(...args);
   if (ep.port !== undefined) out.push('-p', String(ep.port));
   return out;
+}
+
+/**
+ * ssh options whose value is one path (lower case). ssh parses `-o` values like config lines, split on
+ * whitespace and honouring double quotes; command options (ProxyCommand, LocalCommand...) are not among
+ * them: ssh takes their value as it is, quotes included.
+ */
+const SSH_PATH_OPTIONS: ReadonlySet<string> = new Set([
+  'certificatefile',
+  'controlpath',
+  'globalknownhostsfile',
+  'identityagent',
+  'identityfile',
+  'pkcs11provider',
+  'revokedhostkeys',
+  'securitykeyprovider',
+  'userknownhostsfile',
+  'xauthlocation',
+]);
+
+/**
+ * `Name=value` for `ssh -o`. The value of a path option with whitespace is double-quoted, so ssh reads one
+ * path (`UserKnownHostsFile=/a b/kh` is not the two files `/a` and `b/kh`); a value that already has double
+ * quotes (`"/a b/kh" /c/kh`: several files) is passed as it is.
+ */
+export function sshOptionArg(name: string, value: string): string {
+  const quote = SSH_PATH_OPTIONS.has(name.toLowerCase()) && /\s/.test(value) && !value.includes('"');
+  return `${name}=${quote ? `"${value}"` : value}`;
+}
+
+/**
+ * The first file of a UserKnownHostsFile value as sshOptionArg passes it (`~` expanded with `home`), the one
+ * ssh adds new keys to; undefined for `none`.
+ */
+export function firstKnownHostsFile(value: string, home?: string): string | undefined {
+  const v = value.trim();
+  let first: string;
+  if (v.startsWith('"')) {
+    const end = v.indexOf('"', 1);
+    first = end === -1 ? v.slice(1) : v.slice(1, end);
+  } else {
+    first = v.includes('"') ? v.split(/\s+/)[0]! : v;
+  }
+  if (first === '' || first.toLowerCase() === 'none') return undefined;
+  return expandHome(first, home);
 }
 
 /** POSIX shell quoting for one word of a LOCAL command line (never for remote commands: see remoteCommand). */
