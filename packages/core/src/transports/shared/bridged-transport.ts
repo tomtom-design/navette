@@ -743,9 +743,14 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
         return timer.race(
           (async () => {
             for (const rel of files) {
+              // The step's signal too (a timeout, not only a cancel): a loop the step gave up on goes no
+              // further, and an answer that comes late never creates anything under destDir (which the
+              // engine removes once the step failed) (T170).
               ctx.throwIfCancelled();
+              signal.throwIfAborted();
               timer.touch();
               const st = await session.lstatMaybe(remote.abs(rel));
+              signal.throwIfAborted();
               if (!st) {
                 missing.push(rel);
                 continue;

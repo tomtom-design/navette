@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -112,5 +112,46 @@ describe('listDdevSnapshots / DdevLocalTarget.listSnapshots', () => {
     );
     // the root exists, no .ddev/db_snapshots yet
     expect(await runtime.localTarget(site).listSnapshots()).toEqual([]);
+  });
+});
+
+describe('DdevLocalTarget.removeSnapshot (T170)', () => {
+  const noProcess = (ran: string[]): DdevRuntime =>
+    new DdevRuntime({
+      binaries: { ddev: '/nonexistent/ddev', docker: '/nonexistent/docker' },
+      exec: (cmd, args) => {
+        ran.push([cmd, ...(args ?? [])].join(' '));
+        return Promise.reject(new Error('no process may run'));
+      },
+    });
+
+  it("removes host-side every file whose parsed snapshot name is the name, and an old-style folder named exactly so; nothing else; runs nothing", async () => {
+    const name = 'navette-20261211T120000Z-pre-pull';
+    await snap(`${name}-mariadb_11.8.zst`, 10, '2026-12-11T12:00:05.000Z');
+    await snap(`${name}-mysql_8.0.gz`, 10, '2026-12-11T12:00:05.000Z');
+    await snap(`${name}/ibdata1`, 10, '2026-12-11T12:00:05.000Z');
+    // other snapshots, a name that only starts like it, and files that are not snapshots stay
+    await snap('navette-20261211T120000Z-pre-pull-2-mariadb_11.8.zst', 10, '2026-12-11T12:00:05.000Z');
+    await snap('navette-20261210T120000Z-pre-pull-mariadb_11.8.zst', 10, '2026-12-10T12:00:05.000Z');
+    await snap(`${name}-mariadb_11.8.zst.tmp`, 10, '2026-12-11T12:00:05.000Z');
+    await snap('notes.txt', 10, '2026-12-11T12:00:05.000Z');
+    const ran: string[] = [];
+    await noProcess(ran).localTarget(site).removeSnapshot(name);
+    expect(ran).toEqual([]);
+    expect((await readdir(snapDir)).sort()).toEqual([
+      'navette-20261210T120000Z-pre-pull-mariadb_11.8.zst',
+      'navette-20261211T120000Z-pre-pull-2-mariadb_11.8.zst',
+      `${name}-mariadb_11.8.zst.tmp`,
+      'notes.txt',
+    ]);
+  });
+
+  it('no snapshot folder, no matching snapshot: nothing to do, no error', async () => {
+    const ran: string[] = [];
+    await expect(noProcess(ran).localTarget(site).removeSnapshot('navette-x')).resolves.toBeUndefined();
+    await snap('acme_20261211110419-mariadb_11.8.zst', 10, '2026-12-11T11:04:20.000Z');
+    await expect(noProcess(ran).localTarget(site).removeSnapshot('navette-x')).resolves.toBeUndefined();
+    expect(await readdir(snapDir)).toEqual(['acme_20261211110419-mariadb_11.8.zst']);
+    expect(ran).toEqual([]);
   });
 });

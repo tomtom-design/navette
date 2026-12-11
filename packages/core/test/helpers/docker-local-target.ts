@@ -201,6 +201,11 @@ export class DockerLocalTarget implements LocalTarget {
     return out.sort((a, b) => (b.at ?? '').localeCompare(a.at ?? ''));
   }
 
+  /** The snapshot's file in the shared host folder; none is not an error. */
+  async removeSnapshot(name: string): Promise<void> {
+    await rm(this.snapshotPath(name), { force: true });
+  }
+
   async searchReplace(pairs: Pair[], ctx: JobContext, env?: Record<string, string>): Promise<void> {
     for (const p of wpSearchReplacePasses(pairs)) {
       const args = ['search-replace', p.search, p.replace, ...(p.regex ? ['--regex'] : []), '--all-tables-with-prefix'];

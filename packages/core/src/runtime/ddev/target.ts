@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, rename, rm, stat } from 'node:fs/promises';
+import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { finished } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
@@ -15,7 +15,7 @@ import type { DbExportOptions, DbSnapshotInfo, LocalTarget } from '../types.js';
 import type { DdevCli } from './cli.js';
 import { CONTAINER_ROOT, relativeDocroot, TMP_DIR_REL } from './paths.js';
 import { readProjectDbName } from './project.js';
-import { DDEV_SNAPSHOTS_DIR_REL, listDdevSnapshots } from './snapshots.js';
+import { DDEV_SNAPSHOTS_DIR_REL, listDdevSnapshots, parseDdevSnapshotFileName } from './snapshots.js';
 import type { WebExec } from './web-exec.js';
 
 const DB_USER = 'root';
@@ -209,6 +209,27 @@ export class DdevLocalTarget implements LocalTarget {
     });
     if (!st?.isDirectory()) throw new NavetteError('SITE_ROOT_MISSING', `The site folder ${root} was not found`);
     return listDdevSnapshots(path.join(root, DDEV_SNAPSHOTS_DIR_REL));
+  }
+
+  /**
+   * Removes on the host every entry of `<root>/.ddev/db_snapshots` that is snapshot `name`: a file whose
+   * parsed snapshot name is `name` (any db type, version or compression) or an old-style folder named
+   * exactly `name`. Runs no `ddev` / container. An absent folder or no match does nothing.
+   */
+  async removeSnapshot(name: string, _ctx?: JobContext): Promise<void> {
+    const dir = path.join(this.site.root, DDEV_SNAPSHOTS_DIR_REL);
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return;
+      throw err;
+    }
+    for (const e of entries) {
+      const match = e.isFile() ? parseDdevSnapshotFileName(e.name)?.name === name : e.isDirectory() && e.name === name;
+      if (match) await rm(path.join(dir, e.name), { recursive: true, force: true });
+    }
   }
 
   async searchReplace(pairs: SearchReplacePair[], ctx: JobContext): Promise<void> {

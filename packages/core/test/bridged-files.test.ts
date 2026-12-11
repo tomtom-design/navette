@@ -445,3 +445,49 @@ describe.each<Kind>(['sftp', 'ftp'])('%s: backups and empty remote folders', (ki
     expect((await t.planFiles(spec('pull', false), createTestContext())).emptySourceDirs ?? []).toEqual([]);
   });
 });
+
+describe('sftp: a backup download abandoned after a step timeout (T170)', () => {
+  it('an answer that comes after the settle window does not recreate the backup folder the engine removed', async () => {
+    await put(remote(''), { 'wp-content/themes/a.txt': 'a' });
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let asked = false;
+    let answered = false;
+    const env: Environment = {
+      id: 'env-sftp',
+      name: 'staging',
+      host: { type: 'sftp', host: '127.0.0.1', port: 2222, user: 'u', root: '/public_html', secretRef: 'keychain:navette.sftp/u@127.0.0.1:2222', publicUrl: 'https://staging.example.test' },
+    };
+    const t = new SftpTransport(env, {
+      home: base,
+      bridgeJournalFile: path.join(base, 'sftp_bridges.json'),
+      secretResolver: { resolve: () => Promise.resolve(PASSWORD) },
+      openSession: () => {
+        const session = fakeSftpSession(remoteFs);
+        const lstatMaybe = session.lstatMaybe.bind(session);
+        // The server answers this lstat only when the test says so: long after the step gave up.
+        session.lstatMaybe = async (p: string) => {
+          if (p.endsWith('/wp-content/themes/a.txt')) {
+            asked = true;
+            await gate;
+            answered = true;
+          }
+          return lstatMaybe(p);
+        };
+        return Promise.resolve(session);
+      },
+      stepTimeoutsMs: { transfer: 100 },
+    });
+    open.push(t);
+    const dest = path.join(base, 'backup');
+    await expect(t.downloadFiles(['wp-content/themes/a.txt'], dest, createTestContext())).rejects.toMatchObject({ code: 'SYNC_STEP_TIMEOUT' });
+    expect(asked).toBe(true);
+    expect(answered).toBe(false);
+    // What the engine does when the backup step fails (removedOnFailure): the folder is removed.
+    await rm(dest, { recursive: true, force: true });
+    release();
+    await new Promise((r) => setTimeout(r, 300));
+    expect(answered).toBe(true);
+    await expect(readdir(dest)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});

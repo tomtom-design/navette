@@ -1,7 +1,7 @@
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   appendSyncHistory,
   BackupInventorySchema,
@@ -83,7 +83,7 @@ function runtimeListing(list: () => Promise<DbSnapshotInfo[]>): Pick<RuntimeProv
 describe('listSiteBackups: files in the backups folder', () => {
   it('returns an empty inventory when there is no folder and no history', async () => {
     const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
-    expect(inv).toEqual({ siteId: site.id, totalBytes: 0, items: [] });
+    expect(inv).toEqual({ siteId: site.id, totalBytes: 0, items: [], snapshots: 'listed' });
   });
 
   it('classifies files by name, sizes folders recursively, matches history entries and skips anything else', async () => {
@@ -294,7 +294,7 @@ describe('listSiteBackups: local database snapshots', () => {
     expect(inv.totalBytes).toBe(1500);
   });
 
-  it('without a runtime: files only, no snapshot items (not even missing ones) and one warning', async () => {
+  it('without a runtime: files only, no snapshot items (not even missing ones), snapshots not-listed and one warning', async () => {
     await file('20261208T100000Z-production-pre-push.sql.gz', 20);
     await appendSyncHistory(
       dataDir,
@@ -306,12 +306,14 @@ describe('listSiteBackups: local database snapshots', () => {
     );
     const inv = await listSiteBackups(dataDir, site);
     expect(inv.items.map((i) => i.kind)).toEqual(['remote-db']);
+    expect(inv.snapshots).toBe('not-listed');
+    expect(inv).not.toHaveProperty('snapshotsErrorCode');
     expect(inv.warnings).toHaveLength(1);
     expect(inv.warnings![0]).toMatch(/snapshot/i);
     expect(inv.totalBytes).toBe(20);
   });
 
-  it('when listing throws: files only, no snapshot items and one warning naming the error', async () => {
+  it('when listing throws: snapshots unreachable, the history-named snapshots unknown (T170) and one warning naming the error', async () => {
     await file('20261208T100000Z-production-pre-push.sql.gz', 20);
     await appendSyncHistory(
       dataDir,
@@ -322,7 +324,13 @@ describe('listSiteBackups: local database snapshots', () => {
       }),
     );
     const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.reject(new Error('EACCES: permission denied'))) });
-    expect(inv.items.map((i) => i.kind)).toEqual(['remote-db']);
+    expect(inv.items.map((i) => [i.kind, i.state])).toEqual([
+      ['remote-db', 'present'],
+      ['local-db-snapshot', 'unknown'],
+    ]);
+    expect(inv.snapshots).toBe('unreachable');
+    expect(inv).not.toHaveProperty('snapshotsErrorCode'); // not a NavetteError: no code
+    expect(inv.totalBytes).toBe(20);
     expect(inv.warnings).toEqual([expect.stringContaining('EACCES: permission denied')]);
   });
 });
@@ -419,7 +427,7 @@ describe("listSiteBackups: what proves an item is this site's (T167)", () => {
     expect(inv.items[0]).not.toHaveProperty('envNameSource');
   });
 
-  it('a site folder that is gone: no snapshot items and one warning; the snapshots the history names are not reported missing', async () => {
+  it('a site folder that is gone: one warning, snapshots unreachable (SITE_ROOT_MISSING); the snapshots the history names are unknown, never missing (T170)', async () => {
     const away = path.join(dir, 'moved-away');
     const gone = SiteSchema.parse({ ...site, root: away, docroot: path.join(away, 'public') });
     await file('20261208T100000Z-production-pre-push.sql.gz', 20);
@@ -436,7 +444,26 @@ describe("listSiteBackups: what proves an item is this site's (T167)", () => {
       exec: () => Promise.reject(new Error('no process may run')),
     });
     const inv = await listSiteBackups(dataDir, gone, { runtime });
-    expect(inv.items.map((i) => i.kind)).toEqual(['remote-db']);
+    expect(inv.snapshots).toBe('unreachable');
+    expect(inv.snapshotsErrorCode).toBe('SITE_ROOT_MISSING');
+    expect(inv.items).toEqual([
+      expect.objectContaining({ kind: 'remote-db', state: 'present', sizeBytes: 20 }),
+      {
+        id: 'snapshot:navette-20261205T090001Z-pre-pull',
+        kind: 'local-db-snapshot',
+        at: '2026-12-05T09:00:00.000Z',
+        envName: 'staging',
+        envNameSource: 'history',
+        envId: 'env-stg',
+        direction: 'pull',
+        name: 'navette-20261205T090001Z-pre-pull',
+        state: 'unknown',
+        verified: true,
+        historyEntryId: 'sync_pullA',
+        description: 'Local database before the pull',
+      },
+    ]);
+    expect(inv.totalBytes).toBe(20);
     expect(inv.warnings).toEqual([`Local database snapshots could not be listed: The site folder ${away} was not found`]);
   });
 });
@@ -449,6 +476,11 @@ describe('listSiteBackups: schema and engine round trip', () => {
     for (const item of inv.items) expect(BackupItemSchema.safeParse(item).success).toBe(true);
     expect(BackupInventorySchema.safeParse({ ...inv, items: [{ ...inv.items[0], kind: 'wpe-backup-point' }] }).success).toBe(false);
     expect(BackupInventorySchema.safeParse({ ...inv, items: [{ ...inv.items[0], state: 'gone' }] }).success).toBe(false);
+    expect(BackupInventorySchema.safeParse({ ...inv, items: [{ ...inv.items[0], state: 'unknown' }] }).success).toBe(true);
+    // snapshots is required, one of listed / not-listed / unreachable
+    const { snapshots: _snapshots, ...noStatus } = inv;
+    expect(BackupInventorySchema.safeParse(noStatus).success).toBe(false);
+    expect(BackupInventorySchema.safeParse({ ...inv, snapshots: 'gone' }).success).toBe(false);
     // verified is required; envNameSource is history or file-name only
     const { verified: _verified, ...unverified } = inv.items[0]!;
     expect(BackupItemSchema.safeParse(unverified).success).toBe(false);
@@ -489,5 +521,171 @@ describe('listSiteBackups: schema and engine round trip', () => {
     // the fake transport never writes the downloaded folder: the history still names it, so it is missing
     expect(byKind['remote-files']).toMatchObject({ state: 'missing', envName: 'production', direction: 'push' });
     expect(inv.items.every((i) => i.path === undefined || i.path.startsWith(bdir + path.sep))).toBe(true);
+  });
+});
+
+describe("listSiteBackups: another site id's history (T170)", () => {
+  const OLD_DUMP = '20261201T080000Z-production-pre-push.sql.gz';
+  /** This site: one backup its history names (verified), one file nobody's readable history names. */
+  async function ownBackups(): Promise<void> {
+    const tar = await file('20261207T125959Z-staging-pre-pull-files.tar.gz', 10);
+    await file('20261209T000000Z-staging-pre-push.sql.gz', 20);
+    await appendSyncHistory(
+      dataDir,
+      entry({ id: 'sync_pull1', startedAt: '2026-12-07T12:59:58.000Z', backups: [{ kind: 'local-files', path: tar, description: 'files' }] }),
+    );
+  }
+  const oldEntry = (p: string): SyncHistoryEntry =>
+    entry({
+      id: 'sync_old1',
+      siteId: 'site-old',
+      envId: 'env-old-prod',
+      envName: 'production',
+      direction: 'push',
+      startedAt: '2026-12-01T08:00:00.000Z',
+      backups: [{ kind: 'remote-db', path: p, description: 'production database before the push' }],
+    });
+
+  it('matches on the place in the backups folder (backups/<slug>/<name>): a path written through another spelling of the data folder (a symlink) is still that site\'s', async () => {
+    await file(OLD_DUMP, 100);
+    const linked = path.join(dir, 'data-link');
+    await symlink(dataDir, linked);
+    await appendSyncHistory(dataDir, oldEntry(path.join(backupsDir(linked, site.slug), OLD_DUMP)));
+    await ownBackups();
+    const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+    expect(inv.items.map((i) => i.id)).toEqual(['20261209T000000Z-staging-pre-push.sql.gz', '20261207T125959Z-staging-pre-pull-files.tar.gz']);
+    expect(inv.totalBytes).toBe(30);
+    expect(inv.warnings).toEqual([`1 backup(s) in ${bdir} belong to another site (removed, same slug): not listed`]);
+  });
+
+  it('fails closed: when another history file cannot be read, the unmatched files are not listed (one warning); verified ones are', async () => {
+    await ownBackups();
+    await mkdir(historyFile(dataDir, 'site-zzz')); // a history "file" that can't be read
+    const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+    expect(inv.items.map((i) => [i.id, i.verified])).toEqual([['20261207T125959Z-staging-pre-pull-files.tar.gz', true]]);
+    expect(inv.totalBytes).toBe(10);
+    expect(inv.warnings).toEqual(["1 unmatched backup(s) not listed: another site's sync history could not be read"]);
+  });
+
+  it('fails closed on a corrupt line of another history that names an unmatched file; a corrupt line naming none changes nothing', async () => {
+    await ownBackups();
+    await mkdir(path.dirname(historyFile(dataDir, 'site-old')), { recursive: true });
+    const cut = JSON.stringify(oldEntry(path.join(bdir, '20261209T000000Z-staging-pre-push.sql.gz'))).slice(0, -40);
+    await appendFile(historyFile(dataDir, 'site-old'), `{not json\n${cut}\n`);
+    const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+    expect(inv.items.map((i) => i.id)).toEqual(['20261207T125959Z-staging-pre-pull-files.tar.gz']);
+    expect(inv.warnings).toEqual(["1 unmatched backup(s) not listed: another site's sync history could not be read"]);
+  });
+
+  it('reads no further once every unmatched file is found, and parses only the lines that may name one', async () => {
+    await file(OLD_DUMP, 100);
+    await appendSyncHistory(dataDir, oldEntry(path.join(bdir, OLD_DUMP)));
+    await appendSyncHistory(
+      dataDir,
+      entry({
+        id: 'sync_beta1',
+        siteId: 'site-beta',
+        siteSlug: 'beta',
+        startedAt: '2026-12-02T08:00:00.000Z',
+        backups: [{ kind: 'remote-db', path: path.join(backupsDir(dataDir, 'beta'), '20261202T080000Z-staging-pre-push.sql.gz'), description: 'db' }],
+      }),
+    );
+    await mkdir(historyFile(dataDir, 'site-zzz')); // after site-old: never reached
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+      expect(inv.items).toEqual([]);
+      expect(inv.warnings).toEqual([`1 backup(s) in ${bdir} belong to another site (removed, same slug): not listed`]);
+      expect(parse.mock.calls.filter(([text]) => String(text).includes('sync_beta1'))).toEqual([]);
+      expect(parse.mock.calls.filter(([text]) => String(text).includes('sync_old1'))).toHaveLength(1);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+});
+
+describe('listSiteBackups: verified means the history path holds what the history says (T170)', () => {
+  const NOT_REGULAR = '4 backup(s) named in the sync history are not a regular backup file or folder: not verified';
+
+  it('a symlink, a file where the history says a folder, a nested path, a name of another kind: name-only, never verified, one warning', async () => {
+    const elsewhere = path.join(dir, 'elsewhere.sql.gz');
+    await writeFile(elsewhere, Buffer.alloc(100, 1));
+    await mkdir(bdir, { recursive: true });
+    const link = path.join(bdir, '20261201T080000Z-production-pre-push.sql.gz');
+    await symlink(elsewhere, link);
+    const notFolder = await file('20261202T080000Z-production-pre-push-files', 10);
+    const nested = await file('sub/20261203T080000Z-production-pre-push.sql.gz', 30);
+    const otherKind = await file('20261204T080000Z-production-pre-push.sql.gz', 20);
+    await appendSyncHistory(
+      dataDir,
+      entry({
+        id: 'sync_push1',
+        envId: PROD.id,
+        envName: PROD.name,
+        direction: 'push',
+        startedAt: '2026-12-05T08:00:00.000Z',
+        backups: [
+          { kind: 'remote-db', path: link, description: 'db' },
+          { kind: 'remote-files', path: notFolder, description: 'files' },
+          { kind: 'remote-db', path: nested, description: 'db' },
+          { kind: 'local-files', path: otherKind, description: 'files' },
+        ],
+      }),
+    );
+    const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+    expect(inv.warnings).toEqual([NOT_REGULAR]);
+    const byId = Object.fromEntries(inv.items.map((i) => [i.id, i]));
+    expect(Object.keys(byId).sort()).toEqual([
+      '20261201T080000Z-production-pre-push.sql.gz',
+      '20261202T080000Z-production-pre-push-files',
+      '20261204T080000Z-production-pre-push.sql.gz',
+      path.join('sub', '20261203T080000Z-production-pre-push.sql.gz'),
+    ]);
+    for (const i of inv.items) {
+      expect(i).toMatchObject({ state: 'present', verified: false });
+      for (const k of ['historyEntryId', 'envId', 'description']) expect(i).not.toHaveProperty(k);
+      expect(i.envNameSource).not.toBe('history');
+    }
+    // the link is not followed: no size; the scanned file of another kind keeps its own kind and size
+    expect(byId['20261201T080000Z-production-pre-push.sql.gz']).toEqual({
+      id: '20261201T080000Z-production-pre-push.sql.gz',
+      kind: 'remote-db',
+      at: '2026-12-01T08:00:00.000Z',
+      envName: 'production',
+      envNameSource: 'file-name',
+      direction: 'push',
+      path: link,
+      state: 'present',
+      verified: false,
+    });
+    expect(byId['20261202T080000Z-production-pre-push-files']).not.toHaveProperty('sizeBytes');
+    expect(byId[path.join('sub', '20261203T080000Z-production-pre-push.sql.gz')]).not.toHaveProperty('sizeBytes');
+    expect(byId['20261204T080000Z-production-pre-push.sql.gz']).toMatchObject({ kind: 'remote-db', sizeBytes: 20 });
+    expect(inv.totalBytes).toBe(20);
+  });
+
+  it('a history path spelled with another case (macOS disks are case-insensitive) is the scanned file: one item, counted once, newest entry wins', async () => {
+    const real = await file('20261207T125959Z-staging-pre-pull-files.tar.gz', 10);
+    const variant = path.join(bdir, '20261207T125959Z-STAGING-pre-pull-files.tar.gz');
+    await appendSyncHistory(dataDir, entry({ id: 'sync_a', startedAt: '2026-12-07T12:59:50.000Z', backups: [{ kind: 'local-files', path: real, description: 'a' }] }));
+    await appendSyncHistory(dataDir, entry({ id: 'sync_b', startedAt: '2026-12-07T12:59:58.000Z', backups: [{ kind: 'local-files', path: variant, description: 'b' }] }));
+    const caseInsensitive = await lstat(variant).then(
+      () => true,
+      () => false,
+    );
+    const inv = await listSiteBackups(dataDir, site, { runtime: runtimeListing(() => Promise.resolve([])) });
+    if (caseInsensitive) {
+      expect(inv.items).toEqual([
+        expect.objectContaining({ id: '20261207T125959Z-staging-pre-pull-files.tar.gz', path: real, sizeBytes: 10, state: 'present', verified: true, historyEntryId: 'sync_b' }),
+      ]);
+      expect(inv.warnings).toBeUndefined();
+    } else {
+      // a case-sensitive disk: another name, gone
+      expect(inv.items.map((i) => [i.id, i.state, i.historyEntryId])).toEqual([
+        ['20261207T125959Z-STAGING-pre-pull-files.tar.gz', 'missing', 'sync_b'],
+        ['20261207T125959Z-staging-pre-pull-files.tar.gz', 'present', 'sync_a'],
+      ]);
+    }
+    expect(inv.totalBytes).toBe(10);
   });
 });

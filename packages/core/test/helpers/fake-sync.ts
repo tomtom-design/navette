@@ -171,6 +171,11 @@ export class FakeLocal implements LocalTarget {
   listSnapshots(): Promise<DbSnapshotInfo[]> {
     return Promise.resolve([...this.snapshots]);
   }
+  removeSnapshot(name: string, _ctx?: JobContext): Promise<void> {
+    this.calls.push(`removeSnapshot:${name}`);
+    this.snapshots = this.snapshots.filter((s) => s.name !== name);
+    return Promise.resolve();
+  }
   async exportWithReplacements(pairs: { from: string; to: string }[], destFile: string): Promise<void> {
     this.calls.push(`exportWithReplacements:${pairs.length}`);
     await writeFile(destFile, '/*M!999999\\- enable the sandbox mode */\n' + DUMP);

@@ -99,6 +99,13 @@ export interface LocalTarget {
    */
   listSnapshots(ctx?: JobContext): Promise<DbSnapshotInfo[]>;
   /**
+   * Remove the snapshot `name` (everything the runtime keeps for it), e.g. what a failed or cancelled
+   * `snapshot` left behind. Never starts the site nor runs a container (DDEV: removes the matching
+   * entries of `.ddev/db_snapshots` on the host). No snapshot of that name is not an error. Best
+   * effort: callers swallow its errors (T170).
+   */
+  removeSnapshot(name: string, ctx?: JobContext): Promise<void>;
+  /**
    * Search-replace pairs on a COPY of the local DB and write the result to `destFile` (.sql),
    * leaving the live local DB untouched. Used before a push.
    * Pairs apply in order; `boundary: 'host'` pairs must be honoured (run wpSearchReplacePasses(pairs)).

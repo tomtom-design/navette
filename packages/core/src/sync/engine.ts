@@ -403,7 +403,17 @@ export class SyncSession {
         if (direction === 'pull') {
           if (plan.db) {
             const name = `navette-${fileTimestamp(ts)}-pre-pull`;
-            const snap = await local.snapshot(name, ctx);
+            let snap: string;
+            try {
+              snap = await local.snapshot(name, ctx);
+            } catch (err) {
+              // A failed or cancelled snapshot may have left a partial one: removed, best effort (T170);
+              // the snapshot's own error is the one reported.
+              await Promise.resolve()
+                .then(() => local.removeSnapshot(name))
+                .catch(() => undefined);
+              throw err;
+            }
             backups.push({ kind: 'local-db-snapshot', name: snap, description: 'Local database before the pull' });
           }
           if (touched.length > 0) {

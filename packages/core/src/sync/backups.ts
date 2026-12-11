@@ -2,15 +2,18 @@
  * Backups inventory (contract backups-inventory, T131): what a site's backups folder and its local
  * database snapshots hold, matched with the sync history entries that wrote them.
  */
-import { lstat, readdir } from 'node:fs/promises';
-import type { Dirent } from 'node:fs';
+import { lstat, readdir, readFile } from 'node:fs/promises';
+import type { Dirent, Stats } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { NavetteError } from '../errors.js';
 import type { DbSnapshotInfo, RuntimeProvider } from '../runtime/types.js';
 import type { Site } from '../types/index.js';
 import { isNotFound, treeBytes } from '../util/fs.js';
 import { isPathInside } from '../util/paths.js';
-import { backupsDir, historyFile, readSyncHistory, readSyncHistoryFile } from './history.js';
+import { backupsDir, historyFile, readSyncHistory } from './history.js';
+import { SyncHistoryEntrySchema } from './types.js';
+import type { SyncHistoryEntry } from './types.js';
 
 /** The `SyncBackup` kinds that are inventory items (WP Engine backup points are not: they live on WP Engine). */
 export const BACKUP_ITEM_KINDS = ['local-files', 'local-db-snapshot', 'remote-db', 'remote-files'] as const;
@@ -40,14 +43,27 @@ export const BackupItemSchema = z.object({
   path: z.string().optional(),
   /** local-db-snapshot: the snapshot name. */
   name: z.string().optional(),
-  /** Bytes on disk (a folder: recursive sum); absent when missing or unknown. */
-  sizeBytes: z.number().int().nonnegative().optional(),
-  state: z.enum(['present', 'missing']),
   /**
-   * True when a sync history entry of this site names the item (its path, or its snapshot name);
-   * missing items always are. False ("name only"): only its name says it is a backup of this site: a
-   * leftover of an older run or a hard kill, a lost history line, or a snapshot taken outside a sync
-   * (`navette db snapshot`, a runtime change). Restore and cleanup must ask before using a name-only item.
+   * Bytes on disk (a folder: recursive sum). Absent when missing or unknown, when it can't be read, and
+   * for what the history names that is not a regular backup file or folder (a symlink is never followed).
+   */
+  sizeBytes: z.number().int().nonnegative().optional(),
+  /**
+   * `present`: on disk. `missing`: the history names it, it is gone. `unknown` (T170): a snapshot the
+   * history names while the snapshots could not be listed (inventory `snapshots: 'unreachable'`, e.g.
+   * the site folder is gone): it may still exist; never in `totalBytes`, neither present nor missing.
+   */
+  state: z.enum(['present', 'missing', 'unknown']),
+  /**
+   * True when a sync history entry of this site names the item and what is there is what the entry
+   * says (T170): its snapshot name, or at its path, read without following a symlink, a regular file
+   * (`local-files`, `remote-db`) or a folder (`remote-files`) directly in the backups folder, whose name
+   * is that kind's. Missing and unknown items the history names always are. False ("name only"): only
+   * its name says it is a backup of this site: a leftover of an older run or a hard kill, a lost history
+   * line, a snapshot taken outside a sync (`navette db snapshot`, a runtime change), or a history path
+   * that holds something else (then without any history field, and a warning). A name-only file may
+   * also belong to an earlier site that had the same slug. Restore and cleanup must ask before using a
+   * name-only item.
    */
   verified: z.boolean(),
   /** SyncHistoryEntry.id when matched. */
@@ -59,10 +75,18 @@ export type BackupItem = z.infer<typeof BackupItemSchema>;
 
 export const BackupInventorySchema = z.object({
   siteId: z.string(),
-  /** Sum of `sizeBytes` of the present items. */
+  /** Sum of `sizeBytes` of the present items (missing and unknown ones count for nothing). */
   totalBytes: z.number().int().nonnegative(),
   /** Newest first. */
   items: z.array(BackupItemSchema),
+  /**
+   * The local database snapshots (T170): `listed` (read through the runtime), `not-listed` (no runtime
+   * was given: no snapshot items), `unreachable` (listing failed, e.g. the site folder is gone: the
+   * snapshots the history names are items with state `unknown`, with a warning).
+   */
+  snapshots: z.enum(['listed', 'not-listed', 'unreachable']),
+  /** With `unreachable`: the NavetteError code of the failure when it has one (e.g. SITE_ROOT_MISSING). */
+  snapshotsErrorCode: z.string().optional(),
   warnings: z.array(z.string()).optional(),
 });
 export type BackupInventory = z.infer<typeof BackupInventorySchema>;
@@ -143,41 +167,90 @@ function item(f: Omit<BackupItem, 'envId' | 'envNameSource' | 'verified' | 'hist
   };
 }
 
+/** A name as a default macOS disk compares it: case and Unicode form folded (in doubt, the same name). */
+const fold = (s: string): string => s.normalize('NFC').toLowerCase();
+
+/** Ids by their folded form. */
+function byFold(ids: Iterable<string>): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const id of ids) out.set(fold(id), [...(out.get(fold(id)) ?? []), id]);
+  return out;
+}
+
+/** What the sync history of the other site ids says about this site's unmatched files. */
+interface ForeignCheck {
+  /** Named by another site id's history: that site's (removed, its slug reused). */
+  foreign: Set<string>;
+  /** Possibly named by a line that does not parse: in doubt, not this site's. */
+  doubtful: Set<string>;
+  /** A history file (or the history folder) could not be read: any unmatched file may be another site's. */
+  unreadable: boolean;
+}
+
 /**
- * Absolute backup paths named by the sync history of every other site id: each `<dataDir>/history/*.jsonl`
- * but this site's, read like readSyncHistory (corrupt lines skipped).
+ * Which of `ids` (names directly in `root`, this slug's backups folder) the sync history of another site
+ * id names: each `<dataDir>/history/*.jsonl` but this site's. A history path matches by its place in a
+ * backups folder (`backups/<slug>/<name>`, names folded), never by the absolute path: another spelling of
+ * the data folder (a symlink, another case) still matches. That can only leave out more, never verify
+ * more. Only the lines that may name one of `ids` are parsed (a substring test first; a line with a JSON
+ * escape always is), and reading stops once every id is found. Never throws: an unreadable file sets
+ * `unreadable`, a line that may name an id but does not parse makes that id doubtful.
  */
-async function otherSitesBackupPaths(dataDir: string, siteId: string): Promise<Set<string>> {
+async function otherSitesBackupNames(dataDir: string, siteId: string, root: string, ids: readonly string[]): Promise<ForeignCheck> {
+  const out: ForeignCheck = { foreign: new Set(), doubtful: new Set(), unreadable: false };
+  const wanted = byFold(ids);
+  const slug = fold(path.basename(root));
   const own = path.resolve(historyFile(dataDir, siteId));
   const dir = path.dirname(own);
-  const paths = new Set<string>();
   let names: string[];
   try {
     names = await readdir(dir);
   } catch (err) {
-    if (isNotFound(err)) return paths;
-    throw err;
+    if (!isNotFound(err)) out.unreadable = true;
+    return out;
   }
   for (const n of names.sort()) {
     const file = path.join(dir, n);
     if (!n.endsWith('.jsonl') || file === own) continue;
-    for (const entry of await readSyncHistoryFile(file)) {
+    let text: string;
+    try {
+      text = await readFile(file, 'utf8');
+    } catch (err) {
+      if (!isNotFound(err)) out.unreadable = true;
+      continue;
+    }
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      const folded = fold(line);
+      const named = [...wanted].filter(([name]) => folded.includes(name)).flatMap(([, same]) => same);
+      if (named.length === 0 && !line.includes('\\')) continue;
+      let entry: SyncHistoryEntry | undefined;
+      try {
+        const parsed = SyncHistoryEntrySchema.safeParse(JSON.parse(line));
+        if (parsed.success) entry = parsed.data;
+      } catch {
+        // a corrupt line: below
+      }
+      if (!entry) {
+        for (const id of named) out.doubtful.add(id);
+        continue;
+      }
       if (entry.siteId === siteId) continue;
-      for (const b of entry.backups) if (b.path) paths.add(path.resolve(b.path));
+      for (const b of entry.backups) {
+        if (!b.path) continue;
+        const abs = path.resolve(b.path);
+        const parent = path.dirname(abs);
+        if (fold(path.basename(parent)) !== slug || fold(path.basename(path.dirname(parent))) !== 'backups') continue;
+        for (const id of wanted.get(fold(path.basename(abs))) ?? []) out.foreign.add(id);
+      }
+      if (out.foreign.size === ids.length) return out;
     }
   }
-  return paths;
+  return out;
 }
 
-/** Size of a backup the history names but the folder scan did not list: missing when gone, size unknown when unreadable. */
-async function probe(p: string): Promise<{ state: 'present' | 'missing'; sizeBytes?: number }> {
-  try {
-    return { state: 'present', sizeBytes: await treeBytes(p) };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? { state: 'missing' } : { state: 'present' };
-  }
-}
+/** The type on disk of a regular backup of `kind`: a folder for `remote-files`, a regular file for the others. */
+const holdsKind = (st: Stats, kind: BackupItemKind): boolean => (kind === 'remote-files' ? st.isDirectory() : st.isFile());
 
 /**
  * A site's backups, newest first: the files the sync engine wrote in backupsDir(dataDir, site.slug)
@@ -185,9 +258,13 @@ async function probe(p: string): Promise<{ state: 'present' | 'missing'; sizeByt
  * snapshots (`navette-*`), each matched with the sync history entry that names it. A backup the
  * history names whose file or snapshot is gone is `missing`; a file or snapshot with no history entry
  * is listed name-only (`verified: false`, no `historyEntryId`), unless another site id's history names
- * that file (a removed site whose slug was reused): then it is left out, with one warning. Snapshots
- * are listed only through `opts.runtime` (never starts the site); without one, or when listing fails
- * (e.g. the site folder is gone), there are no snapshot items and one warning. Read-only.
+ * that file (a removed site whose slug was reused): then it is left out, with one warning; when another
+ * site id's history can't be read, the unmatched files are left out too (one warning). A history path
+ * that holds something else than the history says (a symlink, another type, not directly in the folder,
+ * a name of another kind) is listed name-only, with one warning. Snapshots are listed only through
+ * `opts.runtime` (never starts the site): without one there are no snapshot items (`snapshots:
+ * 'not-listed'`); when listing fails (e.g. the site folder is gone) the snapshots the history names are
+ * `unknown` (`snapshots: 'unreachable'`); one warning either way. Read-only.
  */
 export async function listSiteBackups(dataDir: string, site: Site, opts: ListSiteBackupsOptions = {}): Promise<BackupInventory> {
   const root = path.resolve(backupsDir(dataDir, site.slug));
@@ -218,12 +295,24 @@ export async function listSiteBackups(dataDir: string, site: Site, opts: ListSit
     }
     items.set(e.name, item({ id: e.name, kind: c.kind, at: c.at ?? mtime.toISOString(), envName: c.envName, direction: c.direction, path: full, sizeBytes, state: 'present' }));
   }
+  const scanned = byFold(items.keys());
+  /** The scanned entry that is the file at `id` spelled another way (case, Unicode form), on a disk that does not tell them apart. */
+  const scannedTwin = async (id: string, st: Stats): Promise<BackupItem | undefined> => {
+    for (const other of scanned.get(fold(id)) ?? []) {
+      if (other === id) continue;
+      const o = await lstat(path.join(root, other)).catch(() => undefined);
+      if (o && o.ino === st.ino && o.dev === st.dev) return items.get(other);
+    }
+    return undefined;
+  };
 
   // 2. What the sync history says it backed up (newest entry first: the newest one naming a backup wins)
   const history = await readSyncHistory(dataDir, site.id);
   const snapshotRefs = new Map<string, HistoryRef>();
+  /** Ids of the items this site's history names, whatever is there. */
   const matched = new Set<string>();
   let outside = 0;
+  let notRegular = 0;
   for (const entry of history) {
     for (const b of entry.backups) {
       if (!isItemKind(b.kind)) continue;
@@ -249,44 +338,83 @@ export async function listSiteBackups(dataDir: string, site: Site, opts: ListSit
       }
       if (matched.has(id)) continue;
       matched.add(id);
-      const found = items.get(id);
-      if (found) {
-        items.set(id, item(found, ref));
-      } else {
-        const p = await probe(abs);
-        items.set(id, item({ id, kind: ref.kind, at: ref.at, path: abs, ...p }, ref));
+      // The scan lists only regular files and folders directly in the folder, named as a backup kind.
+      let target = items.get(id);
+      let st: Stats | undefined;
+      if (!target) {
+        try {
+          st = await lstat(abs); // a symlink is never followed
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === 'ENOENT' || code === 'ENOTDIR') {
+            items.set(id, item({ id, kind: ref.kind, at: ref.at, path: abs, state: 'missing' }, ref));
+            continue;
+          }
+        }
+        target = st && path.basename(id) === id ? await scannedTwin(id, st) : undefined;
+        if (target) {
+          if (matched.has(target.id)) continue; // a newer entry named it already
+          matched.add(target.id);
+        }
       }
+      if (target) {
+        if (target.kind === ref.kind) items.set(target.id, item(target, ref));
+        else notRegular++;
+        continue;
+      }
+      // Not in the scan (written since, or not a regular backup): the scan's checks, on the lstat.
+      const base = path.basename(id);
+      const c = classify(base, st?.isDirectory() ?? false);
+      if (st && holdsKind(st, ref.kind) && base === id && c?.kind === ref.kind) {
+        const sizeBytes = st.isDirectory() ? await treeBytes(abs).catch(() => undefined) : st.size;
+        items.set(id, item({ id, kind: ref.kind, at: ref.at, path: abs, sizeBytes, state: 'present' }, ref));
+        continue;
+      }
+      // Something else is there (or it can't be read): name-only, no history field, no size.
+      notRegular++;
+      const at = c?.at ?? compactUtc(base) ?? (st ? st.mtime : new Date(0)).toISOString();
+      items.set(id, item({ id, kind: c?.kind ?? ref.kind, at, envName: c?.envName, direction: c?.direction, path: abs, state: 'present' }));
     }
   }
   if (outside > 0) warnings.push(`${outside} backup(s) named in the sync history are outside ${root}: not listed`);
+  if (notRegular > 0) warnings.push(`${notRegular} backup(s) named in the sync history are not a regular backup file or folder: not verified`);
 
   // 2b. The folder is keyed by slug, the history by site id: a file this site's history does not name
   //     but another site id's does belongs to that site (removed, its slug reused). Not this site's.
-  const unmatched = [...items.values()].filter((i) => !i.verified && i.path !== undefined);
+  //     When the other histories can't all be read, an unmatched file may be another site's: not listed.
+  const unmatched = [...items.values()].filter((i) => i.path !== undefined && !matched.has(i.id));
   if (unmatched.length > 0) {
-    let foreign: Set<string> | undefined;
-    try {
-      foreign = await otherSitesBackupPaths(dataDir, site.id);
-    } catch (err) {
-      warnings.push(`Could not read the other sites' sync history: ${errText(err)}`);
-    }
+    const check = await otherSitesBackupNames(
+      dataDir,
+      site.id,
+      root,
+      unmatched.map((i) => i.id),
+    );
     let left = 0;
+    let unsure = 0;
     for (const i of unmatched) {
-      if (!foreign?.has(i.path!)) continue;
+      if (check.foreign.has(i.id)) left++;
+      else if (check.unreadable || check.doubtful.has(i.id)) unsure++;
+      else continue;
       items.delete(i.id);
-      left++;
     }
     if (left > 0) warnings.push(`${left} backup(s) in ${root} belong to another site (removed, same slug): not listed`);
+    if (unsure > 0) warnings.push(`${unsure} unmatched backup(s) not listed: another site's sync history could not be read`);
   }
 
   // 3. Navette's local database snapshots
+  let snapshots: BackupInventory['snapshots'] = 'not-listed';
+  let snapshotsErrorCode: string | undefined;
   if (!opts.runtime) {
     warnings.push('Local database snapshots are not listed: no runtime to list them');
   } else {
     let listed: DbSnapshotInfo[] | undefined;
     try {
       listed = await opts.runtime.localTarget(site).listSnapshots();
+      snapshots = 'listed';
     } catch (err) {
+      snapshots = 'unreachable';
+      if (err instanceof NavetteError) snapshotsErrorCode = err.code;
       warnings.push(`Local database snapshots could not be listed: ${errText(err)}`);
     }
     if (listed) {
@@ -302,10 +430,24 @@ export async function listSiteBackups(dataDir: string, site: Site, opts: ListSit
         const id = `snapshot:${name}`;
         items.set(id, item({ id, kind: 'local-db-snapshot', at: ref.at, name, state: 'missing' }, ref));
       }
+    } else {
+      // Not readable now (the site folder gone, maybe only moved): the snapshots the history names may still exist.
+      for (const [name, ref] of snapshotRefs) {
+        if (!name.startsWith(NAVETTE_SNAPSHOT_PREFIX)) continue;
+        const id = `snapshot:${name}`;
+        items.set(id, item({ id, kind: 'local-db-snapshot', at: ref.at, name, state: 'unknown' }, ref));
+      }
     }
   }
 
   const list = [...items.values()].sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const totalBytes = list.reduce((sum, i) => sum + (i.state === 'present' ? (i.sizeBytes ?? 0) : 0), 0);
-  return BackupInventorySchema.parse({ siteId: site.id, totalBytes, items: list, ...(warnings.length ? { warnings } : {}) });
+  return BackupInventorySchema.parse({
+    siteId: site.id,
+    totalBytes,
+    items: list,
+    snapshots,
+    ...(snapshotsErrorCode !== undefined ? { snapshotsErrorCode } : {}),
+    ...(warnings.length ? { warnings } : {}),
+  });
 }

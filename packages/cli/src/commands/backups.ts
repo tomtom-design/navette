@@ -11,7 +11,8 @@ export function whenLabel(iso: string): string {
 }
 
 function sizeLabel(i: BackupItem): string {
-  if (i.state === 'missing') return 'missing';
+  // unknown: a snapshot the history names while the snapshots could not be listed (the site folder is gone)
+  if (i.state === 'missing' || i.state === 'unknown') return i.state;
   return i.sizeBytes !== undefined ? formatBytes(i.sizeBytes) : '?';
 }
 
@@ -27,8 +28,9 @@ function itemRow(i: BackupItem): string[] {
 
 const NAME_ONLY_LEGEND = 'name only: no sync history entry names it; restore and cleanup ask before using it';
 
+/** Unknown items (not listable now) are neither. */
 const present = (inv: BackupInventory): number => inv.items.filter((i) => i.state === 'present').length;
-const missing = (inv: BackupInventory): number => inv.items.length - present(inv);
+const missing = (inv: BackupInventory): number => inv.items.filter((i) => i.state === 'missing').length;
 
 export function registerBackupsCommands(program: Command, io: CliIO): void {
   const backups = program.command('backups').description("Local backups of pushes and pulls (Navette's backups folder) and Navette's database snapshots");

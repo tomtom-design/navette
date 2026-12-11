@@ -139,6 +139,21 @@ describe('navette backups list', () => {
     expect(io.stdout()).not.toContain('(file name)');
   });
 
+  it('a site folder that is gone: the snapshots the history names show SIZE unknown and count neither as backups nor as missing (T170)', async () => {
+    await rm(acme.root, { recursive: true, force: true });
+    const io = memoryIO();
+    expect(await runCli(['backups', 'list', 'acme'], io)).toBe(0);
+    expect(io.stdout()).toMatch(/^2026-12-07 12:59:58\s+local-db-snapshot\s+staging\s+unknown\s+yes\s+navette-20261207T125959Z-pre-pull$/m);
+    expect(io.stdout()).toMatch(/Total: 3\.0 KB in 2 backup\(s\), 1 missing \(/);
+    expect(io.stderr()).toContain('Local database snapshots could not be listed');
+    const all = memoryIO();
+    expect(await runCli(['backups', 'list', '--all'], all)).toBe(0);
+    expect(all.stdout()).toMatch(/^acme\s+2\s+1\s+3\.0 KB$/m);
+    const json = memoryIO();
+    expect(await runCli(['backups', 'list', 'acme', '--json'], json)).toBe(0);
+    expect(BackupInventorySchema.parse(JSON.parse(json.stdout()))).toMatchObject({ snapshots: 'unreachable', snapshotsErrorCode: 'SITE_ROOT_MISSING' });
+  });
+
   it('--json prints the inventory (zod-valid)', async () => {
     const io = memoryIO();
     expect(await runCli(['backups', 'list', 'acme', '--json'], io)).toBe(0);

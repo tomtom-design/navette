@@ -8,6 +8,7 @@ import {
   applyPairs,
   assertConfirmed,
   confirmationPhrase,
+  DdevRuntime,
   executeSync,
   Job,
   JobManager,
@@ -1098,5 +1099,46 @@ describe('a failed or cancelled backup step leaves nothing behind (T167)', () =>
     expect(await leftovers()).toEqual([]);
     const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
     expect(entry).toMatchObject({ status: 'cancelled', backups: [] });
+  });
+
+  it.each(['fails', 'is cancelled'] as const)(
+    'pull: a pre-pull DB snapshot that %s half-way is removed (T170), the original error kept, no snapshot in the entry',
+    async (how) => {
+      // The DDEV removal (host-side, runs nothing) behind the fake target: the partial file is really gone.
+      const snapDir = path.join(site.root, '.ddev', 'db_snapshots');
+      const ddev = new DdevRuntime({
+        binaries: { ddev: '/nonexistent/ddev', docker: '/nonexistent/docker' },
+        exec: () => Promise.reject(new Error('no process may run')),
+      }).localTarget(site);
+      const ctx = createTestContext();
+      const taken: string[] = [];
+      local.snapshot = async (name: string) => {
+        taken.push(name);
+        await mkdir(snapDir, { recursive: true });
+        await writeFile(path.join(snapDir, `${name}-mariadb_10.11.zst`), 'partial');
+        if (how === 'is cancelled') ctx.abort();
+        throw new Error(how === 'fails' ? 'ddev snapshot failed: disk full' : 'aborted');
+      };
+      const removed: string[] = [];
+      local.removeSnapshot = (name: string) => {
+        removed.push(name);
+        return ddev.removeSnapshot(name);
+      };
+      const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+      await expect(executeSync(plan, ctx, deps('env-stg'))).rejects.toThrow(how === 'fails' ? 'ddev snapshot failed: disk full' : 'aborted');
+      expect(taken).toEqual([expect.stringMatching(/^navette-\d{8}T\d{6}Z-pre-pull$/)]);
+      expect(removed).toEqual(taken);
+      expect(await readdir(snapDir)).toEqual([]);
+      expect(transport.calls.some((c) => c.startsWith('dbExport'))).toBe(false);
+      const [entry] = await readSyncHistory(path.join(dir, 'data'), site.id);
+      expect(entry).toMatchObject({ status: how === 'fails' ? 'failed' : 'cancelled', backups: [] });
+    },
+  );
+
+  it('pull: a removal that fails after a failed snapshot does not hide the snapshot error', async () => {
+    local.snapshot = () => Promise.reject(new Error('ddev snapshot failed: disk full'));
+    local.removeSnapshot = () => Promise.reject(new Error('EACCES: permission denied'));
+    const plan = await planSync({ siteId: site.id, envId: 'env-stg', direction: 'pull', db: { mode: 'full' } }, deps('env-stg'), createTestContext());
+    await expect(executeSync(plan, createTestContext(), deps('env-stg'))).rejects.toThrow('ddev snapshot failed: disk full');
   });
 });
