@@ -48,6 +48,13 @@ export interface ExecOptions {
    * timeout/abort, so grandchildren die too (rsync spawns ssh). Default false.
    */
   killProcessGroup?: boolean;
+  /**
+   * Settle this many ms after the process exits, with the output read so far, instead of waiting for its
+   * stdout/stderr to close (they are then destroyed): a process it left behind outside its group (ssh's
+   * ControlPersist master, forked under `-v`) may hold them open for minutes. Not with `stdoutTo`. Default:
+   * wait for the pipes to close.
+   */
+  settleOnExitMs?: number;
 }
 
 export interface ExecResult {
@@ -180,9 +187,7 @@ export function exec(cmd: string, args: readonly string[] = [], opts: ExecOption
       killTimer = setTimeout(() => signalChild('SIGKILL'), opts.killGraceMs ?? 3000);
       killTimer.unref();
     };
-    child.once('exit', () => {
-      exited = true;
-    });
+    let drainTimer: NodeJS.Timeout | undefined;
     const timeoutTimer = opts.timeoutMs !== undefined ? setTimeout(() => kill('timeout'), opts.timeoutMs) : undefined;
     const onAbort = (): void => kill('abort');
     opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -190,15 +195,15 @@ export function exec(cmd: string, args: readonly string[] = [], opts: ExecOption
     const cleanup = (): void => {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (killTimer) clearTimeout(killTimer);
+      if (drainTimer) clearTimeout(drainTimer);
       opts.signal?.removeEventListener('abort', onAbort);
     };
 
-    child.once('error', (err) => {
-      cleanup();
-      reject(new ExecError('EXEC_SPAWN_FAILED', `Failed to start: ${command}: ${redact(err.message)}`, undefined, err));
-    });
-
-    child.once('close', (exitCode, signal) => {
+    let ended = false;
+    /** Once: on 'close' (the pipes closed), or settleOnExitMs after 'exit'. */
+    const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+      if (ended) return;
+      ended = true;
       cleanup();
       // Grandchildren still in the group (e.g. ssh after rsync died) must not outlive an abort.
       if (reason && opts.killProcessGroup && child.pid !== undefined) {
@@ -216,7 +221,26 @@ export function exec(cmd: string, args: readonly string[] = [], opts: ExecOption
           reject(new ExecError('EXEC_NONZERO', `Failed writing stdout of: ${command}: ${String(err)}`, undefined, err));
         },
       );
+    };
+
+    child.once('exit', (exitCode, signal) => {
+      exited = true;
+      if (opts.settleOnExitMs !== undefined && !opts.stdoutTo) {
+        drainTimer = setTimeout(() => {
+          // Whatever still holds the pipes is not this process: stop reading, settle with what came.
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(exitCode, signal);
+        }, opts.settleOnExitMs);
+      }
     });
+
+    child.once('error', (err) => {
+      cleanup();
+      reject(new ExecError('EXEC_SPAWN_FAILED', `Failed to start: ${command}: ${redact(err.message)}`, undefined, err));
+    });
+
+    child.once('close', (exitCode, signal) => finish(exitCode, signal));
 
     const settle = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
       const result: ExecResult = {

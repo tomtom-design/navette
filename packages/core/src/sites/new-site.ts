@@ -44,7 +44,7 @@ import type { TransportOptions } from '../transports/index.js';
 import { endpointLabel, resolveSshEndpoint } from '../transports/ssh/connection.js';
 import type { RemoteSiteInfo, Transport } from '../transports/types.js';
 import { IdSchema, MAJOR_MINOR_RE, SLUG_RE } from '../types/common.js';
-import { EnvironmentSchema, environmentNeedsInstall, SiteSchema } from '../types/site.js';
+import { EnvironmentSchema, environmentNeedsInstall, refineEnvironmentEdit, SiteSchema } from '../types/site.js';
 import type { Environment, Runtime, Site } from '../types/site.js';
 import { ExecError } from '../util/exec.js';
 import { newId } from '../util/ids.js';
@@ -166,7 +166,8 @@ const ADMIN_USER_RE = /^[A-Za-z0-9_.@-](?:[A-Za-z0-9_.@ -]{0,58}[A-Za-z0-9_.@-])
 /** `$table_prefix` values written into wp-config.php. */
 const TABLE_PREFIX_RE = /^[A-Za-z0-9_]{1,32}$/;
 
-const EnvironmentInputSchema = EnvironmentSchema.extend({ id: IdSchema.optional() });
+/** The environment to clone from, as typed in: checked as an edit (refineEnvironmentEdit), as SiteRegistry will. */
+const EnvironmentInputSchema = EnvironmentSchema.extend({ id: IdSchema.optional() }).superRefine(refineEnvironmentEdit);
 
 const NewSiteInputSchema = z.object({
   name: z

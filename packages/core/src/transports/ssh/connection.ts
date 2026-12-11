@@ -41,8 +41,9 @@ export function assertSafeRemotePath(p: string, what = 'remote path'): string {
 
 /**
  * Throws SSH_UNSAFE_REMOTE_ARG for an ssh user or host that ssh would read as an option (leading `-`) or
- * that cannot be one word of `user@host` (whitespace, control characters). The host schemas refuse a
- * leading `-` already; this also covers host objects that were never validated (unsaved form values).
+ * that cannot be one word of `user@host` (whitespace, control characters). Edits refuse a leading `-`
+ * already (EnvironmentEditSchema); this covers environments saved before that (the stored schema lets them
+ * load) and host objects that were never validated (unsaved form values).
  */
 export function assertSafeSshName(name: string, what: 'user' | 'host'): string {
   // eslint-disable-next-line no-control-regex
@@ -174,9 +175,9 @@ export function buildSshArgs(ep: SshEndpoint, opts: SshArgsOptions = {}): string
 }
 
 /**
- * ssh options whose value is one path (lower case). ssh parses `-o` values like config lines, split on
- * whitespace and honouring double quotes; command options (ProxyCommand, LocalCommand...) are not among
- * them: ssh takes their value as it is, quotes included.
+ * ssh options whose value is a path (lower case). ssh parses `-o` values like config lines: words split on
+ * whitespace, double and single quotes and `\` escapes honoured. Command options (ProxyCommand,
+ * LocalCommand...) are not among them: ssh takes their value as it is, quotes included.
  */
 const SSH_PATH_OPTIONS: ReadonlySet<string> = new Set([
   'certificatefile',
@@ -191,30 +192,70 @@ const SSH_PATH_OPTIONS: ReadonlySet<string> = new Set([
   'xauthlocation',
 ]);
 
+/** Path options whose value is a list of files, one per word (`~/.navette/kh ~/.ssh/known_hosts`). */
+const SSH_PATH_LIST_OPTIONS: ReadonlySet<string> = new Set(['globalknownhostsfile', 'userknownhostsfile']);
+
+/** How a path starts as ssh expands it: absolute, `~`, a `%` token, an `${ENV}` variable, relative `.`. */
+const PATH_START_RE = /^[/~%$.]/;
+
 /**
- * `Name=value` for `ssh -o`. The value of a path option with whitespace is double-quoted, so ssh reads one
- * path (`UserKnownHostsFile=/a b/kh` is not the two files `/a` and `b/kh`); a value that already has double
- * quotes (`"/a b/kh" /c/kh`: several files) is passed as it is.
+ * The value of `-o name=value` as Navette passes it. As it is, except a path option's value with whitespace
+ * and no quoting of its own (no `"`, `'` or `\`), which is double-quoted so that ssh reads ONE path
+ * (`UserKnownHostsFile=/a b/kh` is not the two files `/a` and `b/kh`) — unless the option takes a list of
+ * files (UserKnownHostsFile, GlobalKnownHostsFile) and every word starts like a path: that is the list
+ * (`~/.navette/kh ~/.ssh/known_hosts`), passed as it is. A value that quotes or escapes its own spaces
+ * (`"~/Library/Group Containers/x/agent.sock"`, `~/Library/Group\ Containers/...`) is never quoted again.
  */
+function sshOptionValue(name: string, value: string): string {
+  const option = name.toLowerCase();
+  if (!SSH_PATH_OPTIONS.has(option) || !/\s/.test(value) || value.trim() === '' || /["'\\]/.test(value)) return value;
+  const words = value.trim().split(/\s+/);
+  if (SSH_PATH_LIST_OPTIONS.has(option) && words.every((w) => PATH_START_RE.test(w))) return value;
+  return `"${value}"`;
+}
+
+/** `Name=value` for `ssh -o` (see sshOptionValue). */
 export function sshOptionArg(name: string, value: string): string {
-  const quote = SSH_PATH_OPTIONS.has(name.toLowerCase()) && /\s/.test(value) && !value.includes('"');
-  return `${name}=${quote ? `"${value}"` : value}`;
+  return `${name}=${sshOptionValue(name, value)}`;
 }
 
 /**
- * The first file of a UserKnownHostsFile value as sshOptionArg passes it (`~` expanded with `home`), the one
- * ssh adds new keys to; undefined for `none`.
+ * The words of a config line value as ssh splits them (OpenSSH's argv_split): whitespace separates words
+ * outside quotes; `"…"` and `'…'` quote; `\` escapes a quote, a backslash or (outside quotes) a space; a
+ * `#` where a word would start begins a comment. Undefined for an unterminated quote (ssh refuses the line).
+ */
+function sshConfigWords(line: string): string[] | undefined {
+  const words: string[] = [];
+  let i = 0;
+  while (i < line.length) {
+    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i++;
+    if (i >= line.length || line[i] === '#') break;
+    let word = '';
+    let quote: string | undefined;
+    for (; i < line.length; i++) {
+      const c = line[i]!;
+      const next = line[i + 1];
+      if (c === '\\' && next !== undefined && (next === '"' || next === "'" || next === '\\' || (quote === undefined && next === ' '))) {
+        word += next;
+        i++;
+      } else if (quote === undefined && (c === ' ' || c === '\t')) break;
+      else if (quote === undefined && (c === '"' || c === "'")) quote = c;
+      else if (quote !== undefined && c === quote) quote = undefined;
+      else word += c;
+    }
+    if (quote !== undefined) return undefined;
+    words.push(word);
+  }
+  return words;
+}
+
+/**
+ * The first file of a UserKnownHostsFile value as ssh reads what sshOptionArg passes (`~` expanded with
+ * `home`): the file ssh adds new keys to. Undefined for `none`, an empty value or one ssh cannot parse.
  */
 export function firstKnownHostsFile(value: string, home?: string): string | undefined {
-  const v = value.trim();
-  let first: string;
-  if (v.startsWith('"')) {
-    const end = v.indexOf('"', 1);
-    first = end === -1 ? v.slice(1) : v.slice(1, end);
-  } else {
-    first = v.includes('"') ? v.split(/\s+/)[0]! : v;
-  }
-  if (first === '' || first.toLowerCase() === 'none') return undefined;
+  const first = sshConfigWords(sshOptionValue('UserKnownHostsFile', value))?.[0];
+  if (first === undefined || first === '' || first.toLowerCase() === 'none') return undefined;
   return expandHome(first, home);
 }
 

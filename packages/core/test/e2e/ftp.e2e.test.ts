@@ -1,8 +1,9 @@
 /*
  * FTP transport e2e: ftp-wp (FTP/FTPS-only host, proftpd, chrooted, DB reached through the temporary
  * PHP bridge) <-> the SFTP suite's local stand-in (test/remotes/docker-compose.sftp-local.yml, port
- * 8084; e2e files run one at a time, and each suite resets it). Gated by NAVETTE_E2E=1 and skipped when
- * connection.json has no `ftpWp` entry. Recreates only ftp-wp + ftp-db (and ftp-strict) first (reset-ftp.sh,
+ * 8084; e2e files run one at a time, and each suite resets it). Gated by NAVETTE_E2E=1; under it, a
+ * connection.json without its `ftpWp` / `ftpStrict` entry (after the reset) FAILS the suite, never skips
+ * it. Recreates only ftp-wp + ftp-db (and ftp-strict) first (reset-ftp.sh,
  * from this checkout or NAVETTE_REMOTES_DIR) unless NAVETTE_E2E_NO_RESET=1; tears the stand-in down
  * afterwards unless NAVETTE_E2E_KEEP=1. From a git worktree set NAVETTE_REMOTES_DIR=<main checkout>/test/remotes.
  * The last block runs against ftp-strict (FTPS requiring TLS session reuse on data connections,
@@ -76,8 +77,12 @@ function readConn(entry: 'ftpWp' | 'ftpStrict' = 'ftpWp'): FtpConn | undefined {
     return undefined;
   }
 }
-const HAS_FTP = readConn() !== undefined;
-const HAS_STRICT = readConn('ftpStrict') !== undefined;
+/** A connection.json entry a suite needs: missing under NAVETTE_E2E=1 is a failure, not a skip. */
+function requireConn(entry: 'ftpWp' | 'ftpStrict'): FtpConn {
+  const conn = readConn(entry);
+  if (!conn) throw new Error(`test/remotes connection.json has no "${entry}" entry: run test/remotes/reset-ftp.sh (or up.sh)`);
+  return conn;
+}
 
 /** Run a command in ftp-wp as the site user (independent of the code under test). */
 async function remote(cmd: string): Promise<string> {
@@ -99,7 +104,7 @@ const remoteTempFiles = async (): Promise<string> => (await remote(`find ${REMOT
 /** Every entry of the FTP chroot (path, type, size, mtime, ctime, mode): any write on the remote changes it. */
 const remoteSnapshot = (): Promise<string> => remote(`find /home/${RUN_USER} -printf '%p %y %s %T@ %C@ %m\\n' | sort`);
 
-describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)', () => {
+describe.skipIf(!E2E)('FTP transport e2e (ftp-wp <-> local stand-in)', () => {
   let conn: FtpConn;
   let site: Site;
   let env: Environment;
@@ -145,7 +150,7 @@ describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)
     if (process.env.NAVETTE_E2E_NO_RESET !== '1' && RESET_SCRIPT) {
       await timed('reset ftp remote', () => run(RESET_SCRIPT, { maxBuffer: 64 * 1024 * 1024, env: { ...process.env, NAVETTE_REMOTES_DIR: REMOTES } }));
     }
-    conn = readConn()!;
+    conn = requireConn('ftpWp');
     dataDir = await mkdtemp(path.join(tmpdir(), 'navette-ftp-e2e-'));
     pinsFile = path.join(dataDir, 'ftp_tls_pins.json');
     env = { id: 'env-ftp', name: 'staging', host: hostOf() };
@@ -494,7 +499,7 @@ describe.skipIf(!E2E || !HAS_FTP)('FTP transport e2e (ftp-wp <-> local stand-in)
   });
 });
 
-describe.skipIf(!E2E || !HAS_STRICT)('FTPS requiring TLS session reuse (ftp-strict)', () => {
+describe.skipIf(!E2E)('FTPS requiring TLS session reuse (ftp-strict)', () => {
   let strict: FtpConn;
   let dir: string;
   let tlsPinsFile: string;
@@ -516,7 +521,7 @@ describe.skipIf(!E2E || !HAS_STRICT)('FTPS requiring TLS session reuse (ftp-stri
     FtpSession.open({ host: strict.host, port, username: strict.user, password: strict.password, security, tlsPinsFile });
 
   beforeAll(async () => {
-    strict = readConn('ftpStrict')!;
+    strict = requireConn('ftpStrict');
     dir = await mkdtemp(path.join(tmpdir(), 'navette-ftp-strict-e2e-'));
     tlsPinsFile = path.join(dir, 'ftp_tls_pins.json');
     await pinFtpTlsCertificate(tlsPinsFile, strict.host, strict.port, strict.tlsFingerprint256);

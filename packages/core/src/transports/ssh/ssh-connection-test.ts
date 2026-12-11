@@ -8,7 +8,11 @@
  * forced to a fresh, non-shared connection (FRESH_CONNECTION_OPTIONS, first on the command line so they win
  * over the host's options and the user's ~/.ssh/config): attaching to an existing master would skip the
  * host key check and the login, and a master forked by the test would outlive it (and, under `-v`, keep
- * ssh's stderr open). The remote command only looks: shell builtins (`echo`, `test`, `cd`) check the root and the
+ * ssh's stderr open). Jump hosts too: `ssh -G` with the same options first (it reads the config, connects
+ * nothing) and, for a `proxyjump`, an explicit ProxyCommand that runs every hop fresh (jumpProxyCommand).
+ * A hop of a user's own ProxyCommand is not rewritten; the test settles on ssh's own exit (plus
+ * SSH_OUTPUT_DRAIN_MS), so a master such a hop leaves holding the pipes cannot turn a pass into a timeout.
+ * The remote command only looks: shell builtins (`echo`, `test`, `cd`) check the root and the
  * WordPress markers, then `wp eval-file - --skip-wordpress` reads a one-line PHP payload from stdin that
  * prints WP-CLI's version (the way push/pull run PHP: `eval-file -`, see remoteCommand). Nothing is
  * written on the remote. Locally, accept-new may add the host key to the known_hosts file (as push/pull
@@ -31,7 +35,7 @@ import { inspectWordPressRoot } from '../shared/connection-test.js';
 import type { RootInspection, RootMarker, RootStat } from '../shared/connection-test.js';
 import { remoteJoin } from '../shared/remote-checks.js';
 import { errMessage } from '../shared/tree.js';
-import { buildSshArgs, firstKnownHostsFile, remoteCommand, resolveSshEndpoint, sshDestination, sshIdentityMode, WPE_GATEWAY_DOMAIN } from './connection.js';
+import { buildSshArgs, firstKnownHostsFile, remoteCommand, resolveSshEndpoint, shCommand, sshDestination, sshIdentityMode, WPE_GATEWAY_DOMAIN } from './connection.js';
 import type { SshEndpoint } from './connection.js';
 import { NAVETTE_SSH_KEY_ITEM, prepareNavetteSshIdentity } from './identity.js';
 import type { SshIdentitySettings } from './identity.js';
@@ -49,10 +53,92 @@ export const SSH_CONNECTION_TEST_TIMEOUT_MS = 20_000;
 const SSH_STOP_GRACE_MS = 2_000;
 
 /**
+ * Once ssh has exited, how long output still in its pipes may take to arrive before the test reads what it
+ * has, in ms: a process ssh left behind (a jump host's ControlPersist master from a ProxyCommand of the
+ * user's ssh config, forked under `-v`) may hold the pipes open long after (exec settleOnExitMs).
+ */
+const SSH_OUTPUT_DRAIN_MS = 250;
+
+/**
  * A fresh, non-shared connection: never attach to an existing master (ControlPath=none), never start one
  * (ControlMaster=no, ControlPersist=no). First on the command line: the first value ssh sees wins.
  */
 const FRESH_CONNECTION_OPTIONS: readonly string[] = ['-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no'];
+
+/** A jump host of a ProxyJump, as `ssh -G` prints it (`[user@]host[:port]`, `[v6]:port`, `ssh://…`). */
+interface JumpHop {
+  user?: string;
+  host: string;
+  port?: number;
+  /** As ssh printed it, for the log. */
+  text: string;
+}
+
+/** Hop users and hosts Navette passes as plain words to the hop's ssh (never starting with `-`). */
+const HOP_USER_RE = /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/;
+const HOP_HOST_RE = /^[A-Za-z0-9_][A-Za-z0-9_.:-]*$/;
+
+/**
+ * The hops of `ssh -G`'s `proxyjump` value, in connection order; [] for none; undefined when one of them is
+ * not a plain user / host / port (then ssh's own ProxyJump runs it, see jumpProxyCommand).
+ */
+function parseProxyJump(value: string): JumpHop[] | undefined {
+  const v = value.trim();
+  if (v === '' || v.toLowerCase() === 'none') return [];
+  const hops: JumpHop[] = [];
+  for (const text of v.split(',')) {
+    let rest = text.trim().replace(/^ssh:\/\//, '');
+    const at = rest.lastIndexOf('@');
+    const user = at === -1 ? undefined : rest.slice(0, at);
+    rest = at === -1 ? rest : rest.slice(at + 1);
+    const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(rest) ?? /^([^:[\]]+)(?::(\d+))?$/.exec(rest);
+    if (!m) return undefined;
+    const port = m[2] !== undefined ? Number(m[2]) : undefined;
+    if ((user !== undefined && !HOP_USER_RE.test(user)) || !HOP_HOST_RE.test(m[1]!) || (port !== undefined && (port < 1 || port > 65535))) return undefined;
+    hops.push({ ...(user !== undefined ? { user } : {}), host: m[1]!, ...(port !== undefined ? { port } : {}), text: text.trim() });
+  }
+  return hops;
+}
+
+/**
+ * The `proxyjump` value of `ssh -G` with the test's options (reads the ssh config, connects nothing);
+ * undefined without one, or when ssh -G fails (the test's ssh then reports why).
+ */
+async function proxyJumpOf(sshPath: string, args: readonly string[], signal: AbortSignal): Promise<string | undefined> {
+  try {
+    const { stdout } = await exec(sshPath, ['-G', ...args], { signal, killProcessGroup: true, logCommand: false, timeoutMs: 10_000, settleOnExitMs: SSH_OUTPUT_DRAIN_MS });
+    return /^proxyjump (.+)$/m.exec(stdout)?.[1]?.trim();
+  } catch {
+    if (signal.aborted) throw signal.reason;
+    return undefined;
+  }
+}
+
+/** `%` of a word for a ProxyCommand: ssh percent-expands the command before running it. */
+const percentEscape = (s: string): string => s.replace(/%/g, '%%');
+
+/**
+ * The ProxyCommand that replaces a ProxyJump so that every hop is a fresh connection too. ssh's own ProxyJump
+ * runs `ssh [-l user] [-p port] [-J earlier hops] [-F config] [-v] -W '[%h]:%p' <hop>` with none of the
+ * command line's `-o` options, so a hop follows the user's ssh config and may attach to, or become, a
+ * shared ControlPersist master. Here each hop is `<ssh> <fresh options> [-F config] -v [-o ProxyCommand=<the
+ * hop before>] [-l user] [-p port] -W '[%h]:%p' -- <hop>` (nested, `%` doubled once per level, each word
+ * shell-quoted: ssh runs a ProxyCommand through the user's shell). ssh's own forwarding is kept: the config
+ * file (`-F`) and `-v`, nothing else.
+ */
+function jumpProxyCommand(sshPath: string, hops: readonly JumpHop[], configFile: string | undefined): string {
+  let command: string | undefined;
+  for (const hop of hops) {
+    const words = [percentEscape(sshPath), ...FRESH_CONNECTION_OPTIONS, ...(configFile !== undefined ? ['-F', percentEscape(configFile)] : []), '-v'];
+    if (command !== undefined) words.push('-o', `ProxyCommand=${percentEscape(command)}`);
+    if (hop.user !== undefined) words.push('-l', hop.user);
+    if (hop.port !== undefined) words.push('-p', String(hop.port));
+    words.push('-W', '[%h]:%p', '--', hop.host);
+    command = shCommand(words);
+  }
+  if (command === undefined) throw new NavetteError('SSH_UNSAFE_REMOTE_ARG', 'No jump host');
+  return command;
+}
 
 /** An `ssh` or `wpengine` host, as saved or as edited in a form. */
 export type SshTestHost = SshHost | WpEngineHost;
@@ -355,8 +441,7 @@ function wpCliProblem(stderr: string, exitCode: number | null, t: TestTarget): s
 /**
  * Run `fn` within the test's budget: its signal aborts with SSH_TIMEOUT once `timeoutMs` has passed, or with
  * a CancelledError when the caller's signal aborts. Once aborted, `fn` gets SSH_STOP_GRACE_MS to stop ssh
- * and settle; then the test fails with that reason anyway (exec waits for ssh's pipes to close, and a
- * process outside ssh's group, such as a master forked through a ProxyJump's inner ssh, may hold them).
+ * and settle; then the test fails with that reason anyway (a backstop: ssh's runs settle on its own exit).
  */
 async function withSshBudget<T>(signal: AbortSignal | undefined, timeoutMs: number, t: TestTarget, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const cancelled = (): CancelledError => new CancelledError(`Connection test of ${t.endpoint} cancelled`);
@@ -416,23 +501,43 @@ export async function testSshConnection(host: SshTestHost, opts: SshConnectionTe
     } else {
       log(`SSH identity: ${ep.ssh.identityFile ? `key file ${ep.ssh.identityFile}` : 'your ssh config and agent'}`);
     }
-    // A fresh connection first (they win), the transport's options, then the destination after `--`.
-    const args = [
-      '-v',
-      ...FRESH_CONNECTION_OPTIONS,
-      ...buildSshArgs(ep, opts.home !== undefined ? { home: opts.home } : {}),
-      '-T',
-      '--',
-      sshDestination(ep),
-      sshConnectionTestCommand(ep),
-    ];
+    const sshPath = opts.sshPath ?? '/usr/bin/ssh';
+    const sshArgs = buildSshArgs(ep, opts.home !== undefined ? { home: opts.home } : {});
+    const configFile = sshArgs[0] === '-F' ? sshArgs[1] : undefined;
 
     const timeoutMs = opts.timeoutMs ?? SSH_CONNECTION_TEST_TIMEOUT_MS;
     return await withSshBudget(signal, timeoutMs, t, async (budget) => {
+      // A jump host (ProxyJump, from the ssh config or the host's options) is reached fresh too.
+      const jump = await proxyJumpOf(sshPath, [...FRESH_CONNECTION_OPTIONS, ...sshArgs, '--', sshDestination(ep)], budget);
+      const hops = jump !== undefined ? parseProxyJump(jump) : [];
+      if (hops === undefined) log(`Through jump host(s) ${jump}, run by ssh's own ProxyJump (not forced to a fresh connection)`);
+      else if (hops.length > 0) {
+        const names = hops.map((h) => h.text).join(', ');
+        log(hops.length === 1 ? `Through jump host ${names} (a fresh connection too)` : `Through jump hosts ${names} (each a fresh connection)`);
+      }
+      // A fresh connection first (they win, the ProxyCommand over a ProxyJump too), the transport's options,
+      // then the destination after `--`.
+      const args = [
+        '-v',
+        ...FRESH_CONNECTION_OPTIONS,
+        ...(hops !== undefined && hops.length > 0 ? ['-o', `ProxyCommand=${jumpProxyCommand(sshPath, hops, configFile)}`] : []),
+        ...sshArgs,
+        '-T',
+        '--',
+        sshDestination(ep),
+        sshConnectionTestCommand(ep),
+      ];
       log(`Connecting to ${t.endpoint}`);
       let res: ExecResult;
       try {
-        res = await exec(opts.sshPath ?? '/usr/bin/ssh', args, { input: SSH_CONNECTION_TEST_PHP, signal: budget, killProcessGroup: true, logCommand: false });
+        // Settled on ssh's own exit (plus a short drain), not on its pipes closing: see SSH_OUTPUT_DRAIN_MS.
+        res = await exec(sshPath, args, {
+          input: SSH_CONNECTION_TEST_PHP,
+          signal: budget,
+          killProcessGroup: true,
+          logCommand: false,
+          settleOnExitMs: SSH_OUTPUT_DRAIN_MS,
+        });
       } catch (err) {
         if (budget.aborted) throw budget.reason;
         if (!(err instanceof ExecError) || err.code !== 'EXEC_NONZERO' || !err.result) throw err;

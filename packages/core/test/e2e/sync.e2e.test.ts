@@ -554,6 +554,43 @@ describe.skipIf(!E2E)('sync engine e2e (ssh-wp <-> local-wp)', () => {
     expect(await processesUsing(controlDir)).toEqual([]);
   });
 
+  it('T176: a known_hosts list whose second file holds a WRONG key for the host: pulls and pushes are refused (accept-new)', async () => {
+    // No spaces in dataDir: the two paths are ssh's list of known_hosts files, as the user wrote them.
+    const empty = path.join(dataDir, 'kh-list-empty');
+    const wrong = path.join(dataDir, 'kh-list-wrong');
+    const key = path.join(dataDir, 'kh-list-other');
+    await run('/usr/bin/ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'other', '-f', key]);
+    const [type, blob] = (await readFile(`${key}.pub`, 'utf8')).trim().split(' ');
+    const sshHost = envSsh.host as Extract<Environment['host'], { type: 'ssh' }>;
+    await writeFile(empty, '');
+    await writeFile(wrong, `[${sshHost.host}]:${sshHost.port} ${type} ${blob}\n`);
+    // Navette's default StrictHostKeyChecking (accept-new): only the two files decide.
+    const env: Environment = {
+      ...envSsh,
+      id: 'env-kh-list',
+      name: 'kh-list',
+      host: { ...sshHost, ssh: { identityFile: sshHost.ssh!.identityFile!, options: { IdentityAgent: 'none', UserKnownHostsFile: `${empty} ${wrong}` } } },
+    };
+    const listSite = SiteSchema.parse({ ...site, environments: [...site.environments, env] });
+    const before = await remoteState();
+    for (const direction of ['pull', 'push'] as const) {
+      const ctx = createTestContext();
+      const err = await planSync(
+        { siteId: listSite.id, envId: env.id, direction, files: { paths: ['wp-content/themes/navette-test'] } },
+        { ...deps(env), site: listSite },
+        ctx,
+      ).then(
+        () => undefined,
+        (e: unknown) => e as { code?: string; message?: string },
+      );
+      expect(err?.code, `${direction}: ${err?.message}`).toBe('SSH_CONNECT_FAILED');
+      expect(err?.message).toMatch(/Host key verification failed|HOST IDENTIFICATION HAS CHANGED/);
+    }
+    // Nothing was accepted into the first file, nothing changed on the remote.
+    expect(await readFile(empty, 'utf8')).toBe('');
+    expect(await remoteState()).toBe(before);
+  });
+
   it('T111: a step that times out kills its ssh child; cleanup reuses the real master, which still answers; nothing is left behind', async () => {
     const ctx = createTestContext();
     // 1 ms: the import step times out on its first command (the private dir's mkdir), over the live master.

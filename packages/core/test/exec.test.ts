@@ -209,3 +209,33 @@ describe('exec killProcessGroup', () => {
   });
 });
 
+describe('exec settleOnExitMs (T176)', () => {
+  /** A child that prints, leaves a background process holding stdout/stderr open, and exits `code`. */
+  const leaver = (code: number): string[] => ['-c', `sleep 3 & echo "out line"; echo "err line" >&2; printf 'no newline'; exit ${code}`];
+
+  it('settles once the process exited plus the drain, with the output so far, though its pipes stay open', async () => {
+    const t0 = Date.now();
+    const res = await exec('/bin/sh', leaver(0), { settleOnExitMs: 200, killProcessGroup: true });
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(res).toMatchObject({ exitCode: 0, stdout: 'out line\nno newline\n', stderr: 'err line\n' });
+    const failed = await exec('/bin/sh', leaver(3), { settleOnExitMs: 200 }).then(
+      () => undefined,
+      (e: unknown) => e as ExecError,
+    );
+    expect(failed).toMatchObject({ code: 'EXEC_NONZERO', result: { exitCode: 3, stderr: 'err line\n' } });
+  });
+
+  it('without it, exec waits for the pipes to close (default behaviour unchanged)', async () => {
+    const t0 = Date.now();
+    await exec('/bin/sh', ['-c', 'sleep 1 & echo hi'], {});
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(900);
+  });
+
+  it('a process that closes its pipes settles at once, as before', async () => {
+    const t0 = Date.now();
+    const res = await exec('/bin/sh', ['-c', 'echo ok'], { settleOnExitMs: 5000 });
+    expect(res.stdout).toBe('ok\n');
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+});
+

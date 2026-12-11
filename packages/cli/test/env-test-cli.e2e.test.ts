@@ -2,9 +2,10 @@
  * T135 / T176 CLI e2e: `navette env test` against test/remotes. SSH and WP Engine through core's real SSH
  * test (ssh-wp, as a generic SSH host and as the fake WP Engine gateway); SFTP (sftp-wp) and FTP (ftp-wp,
  * ftp-strict) through core's real SFTP and FTP tests, with the password passed in (no Keychain entry).
- * Gated by NAVETTE_E2E=1; expects the remotes to be up, and skips the SFTP / FTP parts when connection.json
- * has no `sftpWp` / `ftpWp` / `ftpStrict` entry. Read-only on the remotes; host keys and pins go to a
- * scratch data dir and a scratch known_hosts file.
+ * Gated by NAVETTE_E2E=1; expects the remotes to be up. Under NAVETTE_E2E=1 a connection.json without its
+ * `sftpWp` / `ftpWp` / `ftpStrict` entry FAILS the SFTP / FTP parts (re-run test/remotes/up.sh), never
+ * skips them. Read-only on the remotes; host keys and pins go to a scratch data dir and a scratch
+ * known_hosts file.
  */
 import { readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -35,6 +36,13 @@ function readConn(): Partial<Conn> {
 }
 
 const CONN = E2E ? readConn() : {};
+
+/** The connection.json entry a suite needs: missing under NAVETTE_E2E=1 is a failure, not a skip. */
+function requireConn<K extends keyof Conn>(key: K): NonNullable<Conn[K]> {
+  const entry = CONN[key];
+  if (!entry) throw new Error(`test/remotes connection.json has no "${key}" entry: re-run test/remotes/up.sh`);
+  return entry;
+}
 
 type MemoryIO = CliIO & { stdout: () => string; stderr: () => string };
 
@@ -97,13 +105,14 @@ describe.skipIf(!E2E)('navette env test e2e (ssh-wp)', () => {
   });
 });
 
-describe.skipIf(!E2E || !CONN.sftpWp)('navette env test e2e (sftp-wp)', () => {
+describe.skipIf(!E2E)('navette env test e2e (sftp-wp)', () => {
   let dir: string;
   let dataDir: string;
   let io: () => MemoryIO;
-  const sftp = CONN.sftpWp!;
+  let sftp: NonNullable<Conn['sftpWp']>;
 
   beforeAll(async () => {
+    sftp = requireConn('sftpWp');
     ({ dir, dataDir, io } = await scratchSite('nv-env-test-sftp-e2e-', () => [
       {
         name: 'staging',
@@ -150,27 +159,26 @@ describe.skipIf(!E2E || !CONN.sftpWp)('navette env test e2e (sftp-wp)', () => {
   });
 });
 
-describe.skipIf(!E2E || !CONN.ftpWp)('navette env test e2e (ftp-wp, ftp-strict)', () => {
+describe.skipIf(!E2E)('navette env test e2e (ftp-wp, ftp-strict)', () => {
   let dir: string;
   let dataDir: string;
   let io: () => MemoryIO;
-  const ftp = CONN.ftpWp!;
-  const strict = CONN.ftpStrict;
+  let ftp: NonNullable<Conn['ftpWp']>;
+  let strict: NonNullable<Conn['ftpStrict']>;
 
   beforeAll(async () => {
+    ftp = requireConn('ftpWp');
+    strict = requireConn('ftpStrict');
     const environments: Array<Record<string, unknown>> = [
       { name: 'staging', host: { type: 'ftp', host: ftp.host, port: ftp.port, user: ftp.user, root: ftp.root, secretRef: 'keychain:navette-e2e/ftpuser', publicUrl: ftp.url } },
-    ];
-    if (strict) {
-      environments.push({
+      {
         name: 'strict',
         host: { type: 'ftp', host: strict.host, port: strict.port, user: strict.user, root: strict.root, secretRef: 'keychain:navette-e2e/ftpstrict', publicUrl: ftp.url },
-      });
-    }
+      },
+    ];
     ({ dir, dataDir, io } = await scratchSite('nv-env-test-ftp-e2e-', () => environments));
     // The password goes straight to core's real test: no Keychain entry.
-    envCliDeps.testFtp = (host, opts, ctx) =>
-      testFtpConnection(host, { ...opts, password: strict && host.port === strict.port ? strict.password : ftp.password }, ctx);
+    envCliDeps.testFtp = (host, opts, ctx) => testFtpConnection(host, { ...opts, password: host.port === strict.port ? strict.password : ftp.password }, ctx);
   });
 
   afterAll(async () => {
@@ -205,10 +213,10 @@ describe.skipIf(!E2E || !CONN.ftpWp)('navette env test e2e (ftp-wp, ftp-strict)'
     });
   });
 
-  it.skipIf(!strict)('ftp-strict (TLS session reuse required): pinned, the connection and the root listing pass; exit 1 only for its root, not a WordPress folder', async () => {
+  it('ftp-strict (TLS session reuse required): pinned, the connection and the root listing pass; exit 1 only for its root, not a WordPress folder', async () => {
     // ftp-strict has no database, hence no wp-config.php: the test connects and lists the root, then
     // reports the root as not WordPress (the CLI contract: exit 1), and nothing else.
-    await pinFtpTlsCertificate(path.join(dataDir, 'ftp_tls_pins.json'), strict!.host, strict!.port, strict!.tlsFingerprint256);
+    await pinFtpTlsCertificate(path.join(dataDir, 'ftp_tls_pins.json'), strict.host, strict.port, strict.tlsFingerprint256);
     const json = io();
     expect(await runCli(['env', 'test', 'e2e-local', 'strict', '--json'], json), json.stderr()).toBe(1);
     expect(json.stderr()).not.toMatch(/navette: FTP_/);
@@ -217,8 +225,8 @@ describe.skipIf(!E2E || !CONN.ftpWp)('navette env test e2e (ftp-wp, ftp-strict)'
       hostType: 'ftp',
       problems: [expect.stringMatching(/^\/public_html is not a WordPress folder \(found only wp-includes, wp-content\)/)],
       result: {
-        tls: { security: 'ftps-explicit', trust: 'pinned', fingerprint256: strict!.tlsFingerprint256 },
-        root: { path: strict!.root, exists: true, looksLikeWordPress: false, found: ['wp-includes', 'wp-content'] },
+        tls: { security: 'ftps-explicit', trust: 'pinned', fingerprint256: strict.tlsFingerprint256 },
+        root: { path: strict.root, exists: true, looksLikeWordPress: false, found: ['wp-includes', 'wp-content'] },
       },
     });
   });

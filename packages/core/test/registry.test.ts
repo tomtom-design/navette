@@ -2,8 +2,8 @@ import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { atomicWriteFile, defaultDataDir, REGISTRY_SCHEMA_VERSION, RegistryError, SiteRegistry } from '../src/index.js';
-import type { SiteInput, SitePatch } from '../src/index.js';
+import { atomicWriteFile, defaultDataDir, REGISTRY_SCHEMA_VERSION, RegistryError, resolveSshEndpoint, SiteRegistry, testSshConnection } from '../src/index.js';
+import type { SiteInput, SitePatch, SshHost } from '../src/index.js';
 
 let dir: string;
 beforeEach(async () => {
@@ -155,6 +155,49 @@ describe('SiteRegistry', () => {
     // all-or-nothing batch
     await expect(reg.addSites([siteInput('eps'), siteInput('gamma')])).rejects.toMatchObject({ code: 'REGISTRY_CONFLICT' });
     expect(await readFile(reg.filePath, 'utf8')).toBe(before);
+  });
+
+  it('an ssh user or host starting with "-" saved by an earlier build: the registry still loads, connecting refuses it; new or edited ones are refused (T176)', async () => {
+    const reg = new SiteRegistry({ dataDir: dir });
+    await reg.addSite(siteInput('omega'));
+    const raw = JSON.parse(await readFile(reg.filePath, 'utf8')) as { sites: Array<{ environments: Array<Record<string, unknown>> }> };
+    raw.sites[0]!.environments.push(
+      { id: 'env-dash-host', name: 'staging', host: { type: 'ssh', host: '-oProxyCommand=x', user: 'u', root: '/srv/www' } },
+      { id: 'env-dash-gw', name: 'dev', host: { type: 'wpengine', install: 'omegadev', gateway: { host: 'h', user: '-F/x' } } },
+    );
+    await writeFile(reg.filePath, JSON.stringify(raw));
+
+    // Reading never applies the edit-time rule: every site and environment is still there.
+    const site = await reg.requireSite('omega');
+    expect(site.environments.map((e) => e.name)).toEqual(['production', 'staging', 'dev']);
+    for (const env of site.environments.slice(1)) {
+      expect(() => resolveSshEndpoint(env), env.name).toThrow(expect.objectContaining({ code: 'SSH_UNSAFE_REMOTE_ARG' }) as Error);
+    }
+    const ssh = path.join(dir, 'ssh-never-runs');
+    await expect(testSshConnection(site.environments[1]!.host as SshHost, { sshPath: ssh, home: dir })).rejects.toMatchObject({ code: 'SSH_UNSAFE_REMOTE_ARG' });
+
+    // Other edits of the site and of that environment (no host in the patch) still work.
+    await reg.updateEnvironment('omega', 'production', { url: 'https://omega.com' });
+    expect((await reg.updateEnvironment('omega', 'staging', { protected: true })).protected).toBe(true);
+    // A host that is created or edited with such a name is refused, and nothing is written.
+    const before = await readFile(reg.filePath, 'utf8');
+    for (const p of [
+      reg.updateEnvironment('omega', 'staging', { host: { type: 'ssh', host: 'h', user: '-lroot', root: '/srv/www' } }),
+      reg.addEnvironment('omega', { name: 'qa', host: { type: 'ssh', host: '-oProxyCommand=y', user: 'u', root: '/srv/www' } }),
+      reg.addEnvironment('omega', { name: 'qa', host: { type: 'wpengine', install: 'omegaqa', gateway: { host: '-F/x' } } }),
+      reg.addSite(siteInput('psi', { environments: [{ name: 'p', host: { type: 'ssh', host: 'h', user: '-F/x', root: '/srv/www' } }] })),
+    ]) {
+      const err = (await p.then(
+        () => undefined,
+        (e: unknown) => e,
+      )) as { code?: string; message?: string } | undefined;
+      expect(err?.code).toBe('REGISTRY_INVALID');
+      expect(err?.message).toMatch(/must not start with "-"/);
+    }
+    expect(await readFile(reg.filePath, 'utf8')).toBe(before);
+    // Fixing the host is an edit like any other.
+    const fixed = await reg.updateEnvironment('omega', 'staging', { host: { type: 'ssh', host: 'vps.example.test', user: 'u', root: '/srv/www' } });
+    expect(resolveSshEndpoint(fixed).host).toBe('vps.example.test');
   });
 
   it('serializes concurrent mutations from one instance', async () => {

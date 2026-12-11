@@ -276,6 +276,10 @@ describe('planNewSite (read-only)', () => {
       },
     });
     expect(sftp.blockers.join()).toContain('SFTP');
+
+    // T176: an ssh user or host starting with "-" is refused where the environment is typed in.
+    const dash = await plan({ name: 'Acme Clone', source: { kind: 'environment', environment: { name: 'live', host: { type: 'ssh', host: '-oProxyCommand=x', user: 'u', root: '/srv/www' } } } });
+    expect(dash.blockers.join('\n')).toMatch(/\(source\.environment\.host\.host\): must not start with "-"/);
   });
 });
 

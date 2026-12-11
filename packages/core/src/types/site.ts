@@ -17,13 +17,14 @@ import {
 const SSH_OPTION_NAME_RE = /^[A-Za-z][A-Za-z0-9]*$/;
 
 /**
- * An ssh user or host name (generic SSH hosts, WP Engine gateway override): never starting with `-`, which
- * ssh (and rsync's remote spec) would read as an option (`-oProxyCommand=…`, `-F…`).
+ * An ssh user or host name (generic SSH hosts, WP Engine gateway override) must never start with `-`, which
+ * ssh (and rsync's remote spec) would read as an option (`-oProxyCommand=…`, `-F…`). Not a rule of the
+ * stored schemas (SshHostSchema, WpEngineGatewaySchema): an environment saved by an earlier build with such
+ * a name must not make the whole registry unreadable. It is refused where a host is created or edited
+ * (hostEditIssues, EnvironmentEditSchema) and where it is tested or used (resolveSshEndpoint:
+ * SSH_UNSAFE_REMOTE_ARG).
  */
-const SshNameSchema = z
-  .string()
-  .min(1)
-  .refine((s) => !s.startsWith('-'), 'must not start with "-" (ssh would read it as an option)');
+const SSH_NAME_DASH_MESSAGE = 'must not start with "-" (ssh would read it as an option)';
 
 /**
  * Which ssh identity a host uses:
@@ -48,9 +49,13 @@ export const SshConnectionOptionsSchema = z.object({
   /** Private key path (`~` allowed). Adds `-i <file> -o IdentitiesOnly=yes`. */
   identityFile: z.string().min(1).optional(),
   /**
-   * `-o Name=value` options; they take precedence over Navette's defaults. The value of a path option
-   * (UserKnownHostsFile, IdentityAgent, ControlPath…) is one path, spaces included; to give several files,
-   * double-quote each (`"/a b/kh" /c/kh`).
+   * `-o Name=value` options; they take precedence over Navette's defaults. ssh reads a value as a config
+   * line (words split on whitespace, `"…"`, `'…'` and `\ ` honoured); Navette passes it as it is, except the
+   * value of a path option (UserKnownHostsFile, IdentityAgent, ControlPath…) with spaces and no quote or
+   * backslash of its own, which is double-quoted as ONE path (`/a b/kh`) unless it is a list of known_hosts
+   * files: for UserKnownHostsFile / GlobalKnownHostsFile, a value whose every word starts like a path
+   * (`/`, `~`, `%`, `$`, `.`: `~/.navette/kh ~/.ssh/known_hosts`) stays that list. To mix a path with spaces
+   * into a list, quote or escape it yourself (`"/a b/kh" /c/kh`, `/a\ b/kh /c/kh`).
    */
   options: z
     .record(
@@ -60,12 +65,15 @@ export const SshConnectionOptionsSchema = z.object({
     .optional(),
 });
 
-/** Override of the WP Engine SSH Gateway endpoint (tests point it at the `ssh-wp` container). */
+/**
+ * Override of the WP Engine SSH Gateway endpoint (tests point it at the `ssh-wp` container). A leading `-` in
+ * `host` / `user` is refused when edited (hostEditIssues), not when stored.
+ */
 export const WpEngineGatewaySchema = z.object({
-  host: SshNameSchema,
+  host: z.string().min(1),
   port: z.number().int().min(1).max(65535).optional(),
   /** Default: the install name. */
-  user: SshNameSchema.optional(),
+  user: z.string().min(1).optional(),
 });
 
 export const WpEngineHostSchema = z.object({
@@ -86,11 +94,12 @@ export const WpEngineHostSchema = z.object({
   ssh: SshConnectionOptionsSchema.optional(),
 });
 
+/** A leading `-` in `host` / `user` is refused when edited (hostEditIssues), not when stored. */
 export const SshHostSchema = z.object({
   type: z.literal('ssh'),
-  host: SshNameSchema,
+  host: z.string().min(1),
   port: z.number().int().min(1).max(65535).optional(),
-  user: SshNameSchema,
+  user: z.string().min(1),
   /** WordPress root on the remote (absolute). */
   root: AbsolutePathSchema,
   wpCliPath: z.string().min(1).optional(),
@@ -233,6 +242,39 @@ export const EnvironmentSchema = z.object({
   /** Production defaults to true: push requires typed confirmation. */
   protected: z.boolean().optional(),
 });
+
+/**
+ * What a host as created or edited breaks that the stored schema lets through (see SSH_NAME_DASH_MESSAGE):
+ * an ssh user or host starting with `-` (`ssh` hosts, the WP Engine gateway override). Paths are under the
+ * host.
+ */
+export function hostEditIssues(host: Host): Array<{ path: string[]; message: string }> {
+  const issues: Array<{ path: string[]; message: string }> = [];
+  const check = (value: string | undefined, at: string[]): void => {
+    if (value?.startsWith('-')) issues.push({ path: at, message: SSH_NAME_DASH_MESSAGE });
+  };
+  if (host.type === 'ssh') {
+    check(host.host, ['host']);
+    check(host.user, ['user']);
+  } else if (host.type === 'wpengine' && host.gateway) {
+    check(host.gateway.host, ['gateway', 'host']);
+    check(host.gateway.user, ['gateway', 'user']);
+  }
+  return issues;
+}
+
+/**
+ * An environment as created or edited (SiteRegistry.addSites / addEnvironment / updateEnvironment of its
+ * host, a new site cloned from an environment): EnvironmentSchema plus hostEditIssues. Never used to read
+ * the registry, so one environment saved by an earlier build cannot make every site unreadable; that one
+ * fails when it is used (resolveSshEndpoint: SSH_UNSAFE_REMOTE_ARG) and can be fixed by editing its host.
+ */
+export const EnvironmentEditSchema = EnvironmentSchema.superRefine(refineEnvironmentEdit);
+
+/** The superRefine of EnvironmentEditSchema, for other shapes of an edited environment (`{ host }` at least). */
+export function refineEnvironmentEdit(env: { host: Host }, ctx: z.RefinementCtx): void {
+  for (const issue of hostEditIssues(env.host)) ctx.addIssue({ code: 'custom', path: ['host', ...issue.path], message: issue.message });
+}
 
 // ---------------------------------------------------------------------------
 // Site

@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { NavetteError } from '../errors.js';
-import { EnvironmentSchema, SiteSchema } from '../types/site.js';
+import { EnvironmentEditSchema, EnvironmentSchema, SiteSchema } from '../types/site.js';
 import type { Environment, Site } from '../types/site.js';
 import { atomicWriteFile, isNotFound } from '../util/fs.js';
 import { newId } from '../util/ids.js';
@@ -119,15 +119,12 @@ export class SiteRegistry {
       const ts = this.now().toISOString();
       const added: Site[] = [];
       for (const input of inputs) {
+        const environments = (input.environments ?? []).map((e) => ({ ...e, id: e.id ?? newId('env') }));
+        // New environments get the edit-time checks too (EnvironmentEditSchema), then the stored shape.
+        environments.forEach((e, i) => validate(EnvironmentEditSchema, e, `Invalid site "${input.slug}": environment ${i} ("${e.name}")`));
         const site = validate(
           SiteSchema,
-          {
-            ...input,
-            id: input.id ?? newId('site'),
-            environments: (input.environments ?? []).map((e) => ({ ...e, id: e.id ?? newId('env') })),
-            createdAt: ts,
-            updatedAt: ts,
-          },
+          { ...input, id: input.id ?? newId('site'), environments, createdAt: ts, updatedAt: ts },
           `Invalid site "${input.slug}"`,
         );
         if (data.sites.some((s) => s.id === site.id)) {
@@ -176,13 +173,16 @@ export class SiteRegistry {
     return this.mutate((data) => {
       const idx = indexOfSite(data, siteIdOrSlug);
       const site = data.sites[idx]!;
-      const env = validate(EnvironmentSchema, { ...input, id: input.id ?? newId('env') }, 'Invalid environment');
+      const env = validate(EnvironmentEditSchema, { ...input, id: input.id ?? newId('env') }, 'Invalid environment');
       data.sites[idx] = this.touch(site, [...site.environments, env]);
       return env;
     });
   }
 
-  /** A patch that contains `url` clears `urlSource` (the URL is now the caller's), unless it sets `urlSource` too. */
+  /**
+   * A patch that contains `url` clears `urlSource` (the URL is now the caller's), unless it sets `urlSource` too.
+   * A patch that contains `host` is checked as an edit (EnvironmentEditSchema).
+   */
   async updateEnvironment(siteIdOrSlug: string, envIdOrName: string, patch: EnvironmentPatch): Promise<Environment> {
     return this.mutate((data) => {
       const idx = indexOfSite(data, siteIdOrSlug);
@@ -191,7 +191,9 @@ export class SiteRegistry {
       const current = site.environments[envIdx]!;
       const merged: Environment = { ...current, ...patch, id: current.id };
       if ('url' in patch && !('urlSource' in patch)) delete merged.urlSource;
-      const env = validate(EnvironmentSchema, merged, 'Invalid environment');
+      // A patch that sets the host gets the edit-time checks; other edits of an environment saved by an
+      // earlier build with an unsafe ssh name (rename, URL, protection) stay possible.
+      const env = validate('host' in patch ? EnvironmentEditSchema : EnvironmentSchema, merged, 'Invalid environment');
       const envs = [...site.environments];
       envs[envIdx] = env;
       data.sites[idx] = this.touch(site, envs);

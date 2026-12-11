@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
@@ -11,13 +11,17 @@ import {
   buildSshArgs,
   createTransport,
   endpointLabel,
+  EnvironmentEditSchema,
   EnvironmentSchema,
+  firstKnownHostsFile,
+  hostEditIssues,
   parseDbSizeJson,
   parseProbeOutput,
   remoteWpCommand,
   resolveSshEndpoint,
   rsyncRemoteShell,
   shQuote,
+  sshOptionArg,
   SshTransport,
 } from '../src/index.js';
 import type { Environment } from '../src/index.js';
@@ -79,19 +83,25 @@ describe('resolveSshEndpoint', () => {
     expect(() => env({ type: 'ssh', host: 'h', user: 'u', root: '/x', ssh: { options: { ProxyCommand: 'a\nb' } } })).toThrow();
   });
 
-  it('the host schemas refuse a user or host that starts with "-" (ssh would read it as an option)', () => {
-    const bad: Array<Environment['host']> = [
-      { type: 'ssh', host: '-oProxyCommand=x', user: 'u', root: '/x' },
-      { type: 'ssh', host: 'h', user: '-F/x', root: '/x' },
-      { type: 'wpengine', install: 'acmeprod', gateway: { host: '-F/x' } },
-      { type: 'wpengine', install: 'acmeprod', gateway: { host: 'h', user: '-oProxyCommand=x' } },
+  it('a user or host that starts with "-" (ssh would read it as an option): refused as edited, never when the registry is read (T176)', () => {
+    const bad: Array<[Environment['host'], string]> = [
+      [{ type: 'ssh', host: '-oProxyCommand=x', user: 'u', root: '/x' }, 'host.host'],
+      [{ type: 'ssh', host: 'h', user: '-F/x', root: '/x' }, 'host.user'],
+      [{ type: 'wpengine', install: 'acmeprod', gateway: { host: '-F/x' } }, 'host.gateway.host'],
+      [{ type: 'wpengine', install: 'acmeprod', gateway: { host: 'h', user: '-oProxyCommand=x' } }, 'host.gateway.user'],
     ];
-    for (const host of bad) {
-      const res = EnvironmentSchema.safeParse({ id: 'e1', name: 'staging', host });
+    for (const [host, where] of bad) {
+      // The stored shape takes it (an environment saved by an earlier build keeps the registry readable)...
+      expect(EnvironmentSchema.safeParse({ id: 'e1', name: 'staging', host }).success, JSON.stringify(host)).toBe(true);
+      // ...the edit shape (desktop, CLI, registry writes) refuses it, on that field.
+      const res = EnvironmentEditSchema.safeParse({ id: 'e1', name: 'staging', host });
       expect(res.success, JSON.stringify(host)).toBe(false);
-      expect(JSON.stringify(res.error?.issues)).toMatch(/must not start with/);
+      expect(res.error?.issues.map((i) => [i.path.join('.'), i.message])).toEqual([[where, 'must not start with "-" (ssh would read it as an option)']]);
+      expect(hostEditIssues(host).map((i) => `host.${i.path.join('.')}`)).toEqual([where]);
     }
-    expect(EnvironmentSchema.safeParse({ id: 'e1', name: 'staging', host: { type: 'ssh', host: 'h-1.example.test', user: 'deploy-x', root: '/x' } }).success).toBe(true);
+    const good = { id: 'e1', name: 'staging', host: { type: 'ssh', host: 'h-1.example.test', user: 'deploy-x', root: '/x' } };
+    expect(EnvironmentEditSchema.safeParse(good).success).toBe(true);
+    expect(hostEditIssues({ type: 'sftp', host: '-x', user: '-y', root: '/x', secretRef: 's', publicUrl: 'https://x.test' })).toEqual([]);
   });
 
   it('resolveSshEndpoint refuses them too (unvalidated host objects, unsaved form values), and whitespace or control characters', () => {
@@ -179,6 +189,78 @@ describe('buildSshArgs', () => {
       CertificateFile: '/c/cert.pub',
       ControlPath: '"/c m/x"',
     });
+  });
+
+  it('known_hosts lists, and values that quote or escape their own spaces, are passed as they are (T176)', () => {
+    // UserKnownHostsFile / GlobalKnownHostsFile: every word starts like a path, so it is ssh's list of files.
+    for (const list of ['~/.navette/kh ~/.ssh/known_hosts', '/etc/ssh/kh1 /etc/ssh/kh2', '%d/.ssh/kh ${HOME}/kh2 ./kh3', '/a/kh\t~/kh2']) {
+      expect(sshOptionArg('UserKnownHostsFile', list)).toBe(`UserKnownHostsFile=${list}`);
+      expect(sshOptionArg('globalknownhostsfile', list)).toBe(`globalknownhostsfile=${list}`);
+    }
+    // A word that cannot start a path: one path with spaces, double-quoted (also for the other path options).
+    expect(sshOptionArg('UserKnownHostsFile', '/a b/kh')).toBe('UserKnownHostsFile="/a b/kh"');
+    expect(sshOptionArg('UserKnownHostsFile', '~/Library/Application Support/x/kh')).toBe('UserKnownHostsFile="~/Library/Application Support/x/kh"');
+    expect(sshOptionArg('IdentityFile', '/k/id one ~/x')).toBe('IdentityFile="/k/id one ~/x"');
+    // Already quoted or escaped: as they are (ssh unquotes them itself).
+    for (const v of [
+      '"~/Library/Group Containers/x/agent.sock"',
+      '~/Library/Group\\ Containers/x/agent.sock',
+      "'/s p/agent.sock'",
+      '"/a b/kh" /c/kh',
+      '/a\\ b/kh /c/kh',
+    ]) {
+      expect(sshOptionArg('IdentityAgent', v)).toBe(`IdentityAgent=${v}`);
+      expect(sshOptionArg('UserKnownHostsFile', v)).toBe(`UserKnownHostsFile=${v}`);
+    }
+    // Not a path option, or no whitespace: untouched.
+    expect(sshOptionArg('ProxyCommand', 'nc -X 5 %h %p')).toBe('ProxyCommand=nc -X 5 %h %p');
+    expect(sshOptionArg('IdentityAgent', 'none')).toBe('IdentityAgent=none');
+  });
+
+  it('firstKnownHostsFile: the first file as ssh reads the value sshOptionArg passes', () => {
+    const home = '/Users/someone';
+    expect(firstKnownHostsFile('~/.navette/kh ~/.ssh/known_hosts', home)).toBe('/Users/someone/.navette/kh');
+    expect(firstKnownHostsFile('/etc/kh1 /etc/kh2', home)).toBe('/etc/kh1');
+    expect(firstKnownHostsFile('/a b/kh', home)).toBe('/a b/kh');
+    expect(firstKnownHostsFile('/a  b/known hosts', home)).toBe('/a  b/known hosts');
+    expect(firstKnownHostsFile('"/a b/kh" /c/kh', home)).toBe('/a b/kh');
+    expect(firstKnownHostsFile('/a\\ b/kh /c/kh', home)).toBe('/a b/kh');
+    expect(firstKnownHostsFile("'/a b/kh' /c/kh", home)).toBe('/a b/kh');
+    expect(firstKnownHostsFile('~/kh', home)).toBe('/Users/someone/kh');
+    expect(firstKnownHostsFile('none', home)).toBeUndefined();
+    expect(firstKnownHostsFile('  ', home)).toBeUndefined();
+  });
+
+  it.skipIf(!existsSync('/usr/bin/ssh'))('with the real ssh (ssh -G, a scratch config only): a known_hosts list stays a list of files (T176)', async () => {
+    // No spaces in this dir: its files can be a list. The second file holds a WRONG key for the host.
+    const dir = await mkdtemp(path.join(tmpdir(), 'nv-ssh-G-kh-'));
+    try {
+      const cfg = path.join(dir, 'config');
+      await writeFile(cfg, 'Host *\n');
+      const kh1 = path.join(dir, 'kh1');
+      const kh2 = path.join(dir, 'kh2');
+      await writeFile(kh1, '');
+      await writeFile(kh2, '[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n');
+      const G = async (options: Record<string, string>): Promise<string> => {
+        const ep = resolveSshEndpoint(env({ type: 'ssh', host: '127.0.0.1', port: 2222, user: 'u', root: '/x', ssh: { options } }));
+        return (await run('/usr/bin/ssh', ['-G', '-F', cfg, ...buildSshArgs(ep), '--', 'u@127.0.0.1'])).stdout;
+      };
+      // Two files, both read by ssh: ssh -G prints them joined by one space.
+      const G1 = await G({ UserKnownHostsFile: `${kh1} ${kh2}`, GlobalKnownHostsFile: `${kh2} ${kh1}` });
+      expect(G1.split('\n')).toContain(`userknownhostsfile ${kh1} ${kh2}`);
+      expect(G1.split('\n')).toContain(`globalknownhostsfile ${kh2} ${kh1}`);
+      // `~` is expanded in each file of a list, so this tells a list from one quoted path.
+      const home = homedir();
+      expect(await G({ UserKnownHostsFile: '~/nv-kh-a ~/nv-kh-b' })).toMatch(new RegExp(`^userknownhostsfile ${home}/nv-kh-a ${home}/nv-kh-b$`, 'm'));
+      // Already quoted or escaped values reach ssh as the user wrote them.
+      const G2 = await G({ IdentityAgent: '~/Library/Group\\ Containers/x/agent.sock', UserKnownHostsFile: `"${kh1}" ~/nv-kh-b` });
+      expect(G2).toMatch(new RegExp(`^identityagent ${home}/Library/Group Containers/x/agent\\.sock$`, 'm'));
+      expect(G2).toMatch(new RegExp(`^userknownhostsfile ${kh1} ${home}/nv-kh-b$`, 'm'));
+      const G3 = await G({ IdentityAgent: '"~/Library/Group Containers/x/agent.sock"' });
+      expect(G3).toMatch(new RegExp(`^identityagent ${home}/Library/Group Containers/x/agent\\.sock$`, 'm'));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(!existsSync('/usr/bin/ssh'))('with the real ssh (ssh -G, a scratch config only): each path option reads as one path', async () => {

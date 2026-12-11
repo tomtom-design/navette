@@ -6,7 +6,7 @@
  */
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -103,6 +103,76 @@ describe.skipIf(!E2E)('testSshConnection e2e (ssh-wp)', () => {
     expect(await readFile(kh, 'utf8')).toContain(`[${conn.host}]:${conn.port} `);
     const again = await testSshConnection(sshHost(kh), {});
     expect(again.hostKey).toEqual({ status: 'known', fingerprint: first.hostKey.fingerprint, knownHostsFile: kh });
+  });
+
+  it('a known_hosts list (T176): ssh reads both files; a WRONG key for the host in the second one is refused', async () => {
+    // `dir` has no spaces: two paths in the option are ssh's list of files.
+    const real = path.join(dir, 'kh-list-real');
+    const learned = await testSshConnection(sshHost(real), {});
+    const empty = path.join(dir, 'kh-list-empty');
+    await writeFile(empty, '');
+    // The right key in the second file: known there, and nothing saved to the first.
+    const ok = await testSshConnection(sshHost(`${empty} ${real}`), {});
+    expect(ok.hostKey).toEqual({ status: 'known', fingerprint: learned.hostKey.fingerprint, knownHostsFile: real });
+    expect(await readFile(empty, 'utf8')).toBe('');
+
+    // A wrong key in the second file: the changed key is refused (accept-new only takes unknown hosts).
+    const key = path.join(dir, 'other-list');
+    await run('/usr/bin/ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'other', '-f', key]);
+    const [type, blob] = (await readFile(`${key}.pub`, 'utf8')).trim().split(' ');
+    const wrong = path.join(dir, 'kh-list-wrong');
+    await writeFile(wrong, `[${conn.host}]:${conn.port} ${type} ${blob}\n`);
+    const err = await codeOf(testSshConnection(sshHost(`${empty} ${wrong}`), {}));
+    expect(err.code, err.message).toBe('SSH_HOSTKEY_CHANGED');
+    expect(err.message).toContain(` in ${wrong}`);
+    expect(await readFile(empty, 'utf8')).toBe('');
+  });
+
+  it('through a jump host, with multiplexing on in the ssh config (T176): passes within its budget, no master left to either hop', async () => {
+    // A wrapper stands in for the user's ssh config (ssh -F): multiplexing on for every host (masters kept
+    // 60 s), the test key. The target is ssh-wp's own sshd as seen from inside (127.0.0.1:22), reached
+    // through ssh-wp as the jump host. Short socket dir: unix socket paths are limited to ~104 characters.
+    const sockDir = await mkdtemp('/tmp/nvj-');
+    const kh = path.join(dir, 'kh-jump');
+    const cfg = path.join(dir, 'jump-config');
+    await writeFile(
+      cfg,
+      [
+        'Host *',
+        '  ControlMaster auto',
+        `  ControlPath ${sockDir}/%C`,
+        '  ControlPersist 60',
+        '  BatchMode yes',
+        `  IdentityFile "${conn.keyPath}"`,
+        '  IdentitiesOnly yes',
+        '  IdentityAgent none',
+        `  UserKnownHostsFile ${kh}`,
+        '  StrictHostKeyChecking accept-new',
+        '',
+      ].join('\n'),
+    );
+    const bin = path.join(dir, 'ssh-wrapper');
+    await writeFile(bin, `#!/bin/bash\nexec /usr/bin/ssh -F '${cfg}' "$@"\n`);
+    await chmod(bin, 0o755);
+    const host = sshHost(kh, { host: '127.0.0.1', port: 22, ssh: sshOpts(kh, { ProxyJump: `${conn.user}@${conn.host}:${conn.port}` }) });
+    const ctx = testCtx();
+    const t0 = Date.now();
+    try {
+      const res = await testSshConnection(host, { sshPath: bin }, ctx);
+      expect(Date.now() - t0).toBeLessThan(15_000);
+      expect(res.root.looksLikeWordPress).toBe(true);
+      expect(res.wpCli.ok).toBe(true);
+      expect(res.hostKey).toMatchObject({ status: 'added', knownHostsFile: kh });
+      // No master socket: neither the target nor the jump hop became (or used) a ControlPersist master.
+      expect(await readdir(sockDir)).toEqual([]);
+      // ssh -G prints an IPv4 hop bracketed (`testsite@[127.0.0.1]:2222`).
+      expect(ctx.lines.join('\n')).toMatch(new RegExp(`Through jump host ${conn.user}@\\[?${conn.host.replaceAll('.', '\\.')}\\]?:${conn.port} \\(a fresh connection too\\)`));
+    } finally {
+      for (const sock of await readdir(sockDir)) {
+        await run('/usr/bin/ssh', ['-F', cfg, '-S', path.join(sockDir, sock), '-O', 'exit', 'x']).catch(() => undefined);
+      }
+      await rm(sockDir, { recursive: true, force: true });
+    }
   });
 
   it('a WP Engine environment through the (fake) gateway, as a job', async () => {
