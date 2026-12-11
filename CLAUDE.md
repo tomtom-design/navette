@@ -7,7 +7,7 @@ macOS replacement for the Local WordPress app: local runtime (DDEV on Docker) + 
 - `packages/core`: pure Node/TS, no Electron imports. `types/` (zod schemas = source of truth), `registry/`, `jobs/`, `util/exec` (spawn, never a shell), `importers/local/`, `runtime/` (contract in `runtime/types.ts`, `ddev/` implementation), `transports/`, `sync/`.
 - `packages/cli`: `navette` command over core (scripting, tests, Claude Code).
 - `apps/desktop`: Electron + electron-vite + React + Tailwind. Talks to core only through the typed preload bridge / IPC service.
-- `test/remotes`: docker-compose fake hosts (`ssh-wp`, `sftp-wp`, `local-wp`). See its README.
+- `test/remotes`: docker-compose fake hosts (`ssh-wp`, `sftp-wp`, `ftp-wp`, `ftp-strict`, `local-wp`). See its README.
 
 ## Commands
 
@@ -25,7 +25,7 @@ Use a scratch `NAVETTE_DATA_DIR` for anything that writes the registry during de
 
 - **Real sites are off limits unless Simon is present and asks.** Never write inside `~/LocalSites/<any site>/` other than this project, nor `~/Library/Application Support/Local/`. Reading is fine; avoid printing real DB contents (they hold license keys and personal data). Test on copies or throwaway sites in the session scratchpad, or `~/navette-e2e/` (delete afterwards).
 - **Never push or pull against real remote hosts** (WP Engine or other) without Simon's explicit go-ahead for that site and environment. All automated tests use `test/remotes`.
-- **Local is still in use.** Don't stop/start/reconfigure Local or its sites. Ports: 80/443 and 10000+ = Local; 8080/8443 = DDEV router; 8081/8082/8083 and 2222/2223 = test remotes.
+- **Local is still in use.** Don't stop/start/reconfigure Local or its sites. Ports: 80/443 and 10000+ = Local; 8080/8443 = DDEV router; 8081/8082/8083/8084/8085, 2222/2223, 2121/2122, 2990/2991 and 2130-2149 = test remotes.
 - Don't read `~/.ssh` or Local's `ssh/wpe-connect` key. SSH to real hosts goes through the user's normal ssh config (1Password agent); test hosts need `IdentitiesOnly=yes`, `IdentityAgent=none`.
 - Clean up DDEV projects and containers you create (`ddev list` should not show leftovers).
 
