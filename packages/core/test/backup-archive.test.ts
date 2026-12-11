@@ -169,7 +169,7 @@ describe('archiveProblems: every member checked before anything is written', () 
     expect(problems[1]!.reason).toMatch(/folder/);
   });
 
-  it('T172 targetProblems: a folder member where a file now stands (extracting it would replace the file); a link there is left alone', async () => {
+  it('T172/T174 targetProblems: a folder member where a file or a symbolic link now stands (extracting it would replace either)', async () => {
     await writeFile(path.join(root, 'now-a-file'), 'the user file');
     await mkdir(path.join(root, 'real-dir'));
     await symlink('real-dir', path.join(root, 'dir-link'));
@@ -185,11 +185,20 @@ describe('archiveProblems: every member checked before anything is written', () 
       ),
     );
     const problems = await targetProblems(root, members);
-    expect(problems).toEqual([{ name: 'now-a-file/', reason: 'a file stands there now, the archive has a folder' }]);
+    expect(problems).toEqual([
+      { name: 'now-a-file/', reason: 'a file stands there now, the archive has a folder' },
+      { name: 'dir-link/', reason: 'a symbolic link stands there now, the archive has a folder' },
+    ]);
     await expect(extractTarGz(await archive('y2.tar.gz', tarGz([{ name: 'now-a-file/', type: '5' }])), root, createTestContext())).rejects.toMatchObject({
       code: 'BACKUP_ARCHIVE_UNSAFE',
     });
     expect(await readFile(path.join(root, 'now-a-file'), 'utf8')).toBe('the user file');
+    // T174: bsdtar would replace the link with an empty real folder: refused, the link stays a link
+    await expect(extractTarGz(await archive('y3.tar.gz', tarGz([{ name: 'dir-link/', type: '5' }])), root, createTestContext())).rejects.toMatchObject({
+      code: 'BACKUP_ARCHIVE_UNSAFE',
+    });
+    expect((await lstat(path.join(root, 'dir-link'))).isSymbolicLink()).toBe(true);
+    expect(await readlink(path.join(root, 'dir-link'))).toBe('real-dir');
   });
 });
 

@@ -243,7 +243,7 @@ function memberProblem(m: TarMember, links: ReadonlySet<string>): string | undef
 /**
  * What makes members unsafe to extract under this root as it is now: a member whose parent folder is a
  * symbolic link on disk (the write would land wherever it points), a file member where a folder now
- * stands, or a folder member where a file now stands (T172). Read-only (lstat).
+ * stands, or a folder member where a file (T172) or a symbolic link (T174) now stands. Read-only (lstat).
  */
 export async function targetProblems(root: string, members: readonly TarMember[]): Promise<ArchiveProblem[]> {
   const problems: ArchiveProblem[] = [];
@@ -274,10 +274,12 @@ export async function targetProblems(root: string, members: readonly TarMember[]
     if (!reason && m.type !== 'dir' && parts.join('/') !== '' && (await kindOf(parts.join('/'))) === 'dir') {
       reason = 'a folder stands there now';
     }
-    // T172: tar would replace the file with the folder (that file is neither previewed nor backed up). A
-    // symbolic link there is left alone: bsdtar keeps it.
-    if (!reason && m.type === 'dir' && parts.join('/') !== '' && (await kindOf(parts.join('/'))) === 'file') {
-      reason = 'a file stands there now, the archive has a folder';
+    // T172/T174: bsdtar replaces a file, and a symbolic link, with the folder (an empty real folder where the
+    // link stood): neither is previewed nor backed up, so neither could be put back.
+    if (!reason && m.type === 'dir' && parts.join('/') !== '') {
+      const k = await kindOf(parts.join('/'));
+      if (k === 'file') reason = 'a file stands there now, the archive has a folder';
+      else if (k === 'link') reason = 'a symbolic link stands there now, the archive has a folder';
     }
     if (reason) problems.push({ name: m.name, reason });
   }
@@ -292,13 +294,20 @@ export function describeProblems(problems: readonly ArchiveProblem[], max = 5): 
 
 const firstLine = (err: unknown): string => ((err instanceof Error ? err.message : String(err)).split('\n')[0] ?? '').trim();
 
+export interface ExtractOptions {
+  /** Runs on the members just read, before any check or write (T174: the restore re-checks the archive it previewed); throw to refuse. */
+  check?: (members: readonly TarMember[]) => void | Promise<void>;
+}
+
 /**
- * Extract a tar.gz over `root` with the system tar. Every member is checked first (archiveProblems,
- * then targetProblems against the root as it is): any problem refuses the whole archive with
- * BACKUP_ARCHIVE_UNSAFE before a single file is written. Returns the files it wrote (restorableFiles).
+ * Extract a tar.gz over `root` with the system tar. Every member is checked first (`opts.check`, then
+ * archiveProblems, then targetProblems against the root as it is): any problem refuses the whole archive
+ * (BACKUP_ARCHIVE_UNSAFE, or what `check` throws) before a single file is written. Returns the files it
+ * wrote (restorableFiles).
  */
-export async function extractTarGz(archive: string, root: string, ctx: JobContext): Promise<TarMember[]> {
+export async function extractTarGz(archive: string, root: string, ctx: JobContext, opts: ExtractOptions = {}): Promise<TarMember[]> {
   const members = await readTarGzMembers(archive);
+  await opts.check?.(members);
   const problems = [...archiveProblems(members), ...(await targetProblems(root, members))];
   if (problems.length > 0) {
     throw new NavetteError('BACKUP_ARCHIVE_UNSAFE', `${archive} cannot be extracted safely: ${describeProblems(problems)}. Nothing was written`, {

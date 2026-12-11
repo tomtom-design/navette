@@ -145,9 +145,10 @@ const PRINT_LIMIT = 40;
 const undoable = (e: SyncHistoryEntry): boolean => historyEntryKind(e) === 'restore' || (historyEntryKind(e) === 'sync' && e.direction === 'pull');
 
 /**
- * Item ids: as given, or a sync history entry id = every local backup of that pull (or restore), and the
- * entry itself (`historyEntryId`, T172): the files it added are removed too, also when it has no files
- * archive (a pull that only added files, a restore that only put files back).
+ * Item ids: as given, or a sync history entry id = every local backup of that pull (or restore) still on
+ * disk (T174: the plan warns about one left out), and the entry itself (`historyEntryId`, T172): the files
+ * it added are removed too, also when it has no files archive (a pull that only added files, a restore
+ * that only put files back).
  */
 function restoreRefs(refs: readonly string[], inv: BackupInventory, history: readonly SyncHistoryEntry[]): { items: string[]; historyEntryId?: string } {
   const out: string[] = [];
@@ -158,7 +159,10 @@ function restoreRefs(refs: readonly string[], inv: BackupInventory, history: rea
       out.push(ref);
       continue;
     }
-    const local = inv.items.filter((i) => i.historyEntryId === ref && (i.kind === 'local-db-snapshot' || i.kind === 'local-files'));
+    // T174: a backup of the entry gone from disk (missing, e.g. pruned) is left out: the plan says what it held is NOT put back
+    const local = inv.items.filter(
+      (i) => i.historyEntryId === ref && (i.kind === 'local-db-snapshot' || i.kind === 'local-files') && i.state !== 'missing',
+    );
     const adds = undoable(entry) && entry.files?.addedList !== undefined;
     if (local.length === 0 && !adds) {
       throw new Error(`sync history entry ${ref} has no local backup to restore (a database snapshot or a files archive) and no list of the files it added`);
@@ -206,6 +210,19 @@ export function formatRestorePlan(plan: RestorePlan, slug: string, docroot: stri
     if (a.changed.length > 0) {
       lines.push('', 'Files the pull added and changed since: left in place');
       lines.push(...listLines(a.changed, '!', a.changed.length));
+    }
+    // T174: the folders it added go only alongside those files, once empty
+    const dirs = a.dirs ?? [];
+    const dirCount = a.dirCount ?? dirs.length;
+    if (dirCount > 0) {
+      lines.push('', `Folders the pull added: ${dirCount} ${keep ? 'KEPT (--keep-added)' : 'removed if left empty'}`);
+      lines.push(
+        ...listLines(
+          dirs.map((d) => `${d}/`),
+          keep ? '=' : '-',
+          dirCount,
+        ),
+      );
     }
   }
   const pre = [
@@ -295,6 +312,8 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
       const deps = { dataDir: registry.dataDir, site, runtime };
 
       const inv = await listSiteBackups(registry.dataDir, site, { runtime });
+      // T174: e.g. a backup the history names that is no longer a regular file (then not part of the restore)
+      for (const w of inv.warnings ?? []) io.err(`! ${w}`);
       const history = await readSyncHistory(registry.dataDir, site.id);
       const request = {
         siteId: site.id,

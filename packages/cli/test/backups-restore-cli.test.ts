@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -323,6 +323,69 @@ describe('navette backups restore', () => {
     expect(await runCli(['backups', 'restore', 'acme', h!.id, '--yes'], undo)).toBe(0);
     expect(await read(`${THEME}/style.css`)).toBeUndefined();
     expect(await read(`${THEME}/new.php`)).toBe('pulled new');
+  });
+
+  it("T174: prints the inventory's warnings; a history entry whose files archive is not a regular file: the preview says its files are NOT put back", async () => {
+    // the archive the pull's history names is now a symbolic link: listed name-only, not part of the entry's restore
+    const archive = path.join(backupsDir(dataDir, site.slug), archiveId);
+    const moved = path.join(dir, 'moved.tar.gz');
+    await rename(archive, moved);
+    await symlink(moved, archive);
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--dry-run'], io)).toBe(0);
+    expect(io.stderr()).toContain('! 1 backup(s) named in the sync history are not a regular backup file or folder: not verified');
+    const out = io.stdout();
+    expect(out).toContain(`${PULL_ID} made a files archive (${archiveId}) that is not part of this restore: the files it overwrote or deleted are NOT put back`);
+    expect(out).toContain(`Database: REPLACED by snapshot ${SNAP}`);
+    expect(out).not.toContain('Files: ');
+    expect(out).toContain(`  - ${THEME}/new.php`);
+  });
+
+  it('T174: a history entry whose files archive is gone (missing): the rest is restored, the preview says its files are NOT put back', async () => {
+    await rm(path.join(backupsDir(dataDir, site.slug), archiveId));
+    const dry = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--dry-run'], dry)).toBe(0);
+    expect(dry.stdout()).toContain(`${PULL_ID} made a files archive (${archiveId}) that is not part of this restore: the files it overwrote or deleted are NOT put back`);
+    expect(dry.stdout()).not.toContain('Files: ');
+    // the archive named alone is still refused: it is gone
+    const alone = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', archiveId, '--dry-run'], alone)).toBe(1);
+    expect(alone.stderr()).toMatch(/no longer on disk/);
+
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes'], io)).toBe(0);
+    expect(restoreCalls()).toEqual([expect.stringMatching(/-pre-restore$/), `restore:${SNAP}`]);
+    expect(await read(`${THEME}/new.php`)).toBeUndefined();
+    expect(await read(`${THEME}/style.css`)).toBe('pulled style');
+  });
+
+  it('T174: the preview lists the folders the pull added, removed if left empty', async () => {
+    const bdir = backupsDir(dataDir, site.slug);
+    await mkdir(path.join(site.docroot, THEME, 'lib'));
+    await writeFile(path.join(site.docroot, THEME, 'lib', 'x.php'), 'pulled x');
+    const list = path.join(bdir, '20261208T000000Z-staging-pre-pull-added.json.gz');
+    await writeAddedList(list, site.docroot, [`${THEME}/lib/`, `${THEME}/lib/x.php`]);
+    const [pulled] = await readSyncHistory(dataDir, site.id);
+    await appendSyncHistory(dataDir, {
+      ...pulled!,
+      id: 'sync_lib',
+      startedAt: '2026-12-08T00:00:00.000Z',
+      files: { paths: [], delete: false, counts: { add: 1, update: 0, delete: 0, dirsAdded: 1, dirsDeleted: 0 }, addedList: list },
+      db: undefined,
+      backups: [],
+    });
+    const dry = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', 'sync_lib', '--dry-run'], dry)).toBe(0);
+    expect(dry.stdout()).toContain('Folders the pull added: 1 removed if left empty');
+    expect(dry.stdout()).toContain(`  - ${THEME}/lib/`);
+    const kept = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', 'sync_lib', '--dry-run', '--keep-added'], kept)).toBe(0);
+    expect(kept.stdout()).toContain('Folders the pull added: 1 KEPT (--keep-added)');
+
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', 'sync_lib', '--yes'], io)).toBe(0);
+    expect(await read(`${THEME}/lib/x.php`)).toBeUndefined();
+    expect(await lstat(path.join(site.docroot, THEME, 'lib')).catch(() => undefined)).toBeUndefined();
   });
 
   it('T172: choosing only the database snapshot never removes files; the preview says the added files stay', async () => {
