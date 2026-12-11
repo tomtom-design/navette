@@ -338,7 +338,9 @@ describe('navette backups restore', () => {
     expect(out).toContain(`${PULL_ID} made a files archive (${archiveId}) that is not part of this restore: the files it overwrote or deleted are NOT put back`);
     expect(out).toContain(`Database: REPLACED by snapshot ${SNAP}`);
     expect(out).not.toContain('Files: ');
-    expect(out).toContain(`  - ${THEME}/new.php`);
+    // T177: without its files archive, the files it added are kept
+    expect(out).toContain('Files the pull added: 1 KEPT (its files archive is not part of this restore; --remove-added removes them)');
+    expect(out).toContain(`  = ${THEME}/new.php`);
   });
 
   it('T174: a history entry whose files archive is gone (missing): the rest is restored, the preview says its files are NOT put back', async () => {
@@ -352,11 +354,55 @@ describe('navette backups restore', () => {
     expect(await runCli(['backups', 'restore', 'acme', archiveId, '--dry-run'], alone)).toBe(1);
     expect(alone.stderr()).toMatch(/no longer on disk/);
 
+    // T177: the database is restored, the file the pull added is KEPT (--yes never removes it without the archive)
     const io = memoryIO();
     expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes'], io)).toBe(0);
     expect(restoreCalls()).toEqual([expect.stringMatching(/-pre-restore$/), `restore:${SNAP}`]);
+    expect(await read(`${THEME}/new.php`)).toBe('pulled new');
+    expect(await read(`${THEME}/style.css`)).toBe('pulled style');
+  });
+
+  it('T177: undoing a pull whose files archive is gone keeps the files it added (the preview says the files part cannot be undone); --remove-added removes them', async () => {
+    await rm(path.join(backupsDir(dataDir, site.slug), archiveId));
+    const dry = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--dry-run'], dry)).toBe(0);
+    expect(dry.stdout()).toContain('Files the pull added: 1 KEPT (its files archive is not part of this restore; --remove-added removes them)');
+    expect(dry.stdout()).toContain(`  = ${THEME}/new.php`);
+    expect(dry.stdout()).toMatch(/files part of sync_pull1 cannot be undone/);
+    const json = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--dry-run', '--json'], json)).toBe(0);
+    expect(RestorePlanSchema.parse(JSON.parse(json.stdout())).added).toMatchObject({ count: 1, kept: 'archiveLeftOut' });
+
+    const asked = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--dry-run', '--remove-added'], asked)).toBe(0);
+    expect(asked.stdout()).toContain('Files the pull added: 1 REMOVED');
+    expect(asked.stdout()).toContain(`  - ${THEME}/new.php`);
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes', '--remove-added'], io)).toBe(0);
+    expect(io.stdout()).toMatch(/1 added file\(s\) removed/);
     expect(await read(`${THEME}/new.php`)).toBeUndefined();
     expect(await read(`${THEME}/style.css`)).toBe('pulled style');
+  });
+
+  it('T177: with the archive and the snapshot gone, nothing is left to restore (blocked, the error names --remove-added); --remove-added removes the added files', async () => {
+    await rm(path.join(backupsDir(dataDir, site.slug), archiveId));
+    local.snapshots = local.snapshots.filter((s) => s.name !== SNAP);
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes'], io)).toBe(1);
+    expect(io.stderr()).toMatch(/Nothing to restore/);
+    expect(io.stderr()).toMatch(/--remove-added/);
+    expect(await read(`${THEME}/new.php`)).toBe('pulled new');
+
+    const anyway = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes', '--remove-added'], anyway)).toBe(0);
+    expect(await read(`${THEME}/new.php`)).toBeUndefined();
+    expect(restoreCalls().filter((c) => c.startsWith('restore:'))).toEqual([]);
+  });
+
+  it('T177: --keep-added and --remove-added together are refused', async () => {
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--dry-run', '--keep-added', '--remove-added'], io)).toBe(1);
+    expect(io.stderr()).toMatch(/--keep-added.*--remove-added|--remove-added.*--keep-added/);
   });
 
   it('T174: the preview lists the folders the pull added, removed if left empty', async () => {

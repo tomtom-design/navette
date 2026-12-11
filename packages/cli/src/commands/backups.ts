@@ -170,7 +170,8 @@ const undoable = (e: SyncHistoryEntry): boolean => historyEntryKind(e) === 'rest
  * Item ids: as given, or a sync history entry id = every local backup of that pull (or restore) still on
  * disk (T174: the plan warns about one left out), and the entry itself (`historyEntryId`, T172): the files
  * it added are removed too, also when it has no files archive (a pull that only added files, a restore
- * that only put files back).
+ * that only put files back). T177: when the files archive it made is left out, they are kept unless
+ * --remove-added.
  */
 function restoreRefs(refs: readonly string[], inv: BackupInventory, history: readonly SyncHistoryEntry[]): { items: string[]; historyEntryId?: string } {
   const out: string[] = [];
@@ -224,9 +225,13 @@ export function formatRestorePlan(plan: RestorePlan, slug: string, docroot: stri
   if (a && 'unknown' in a) {
     lines.push('', 'Files the pull added: not recorded (pulled before Navette listed them): they stay in place');
   } else if (a) {
-    const keep = plan.request?.keepAdded === true;
+    // T177: kept as asked (--keep-added), or because the entry's files archive is not part of the restore
+    const kept = a.kept ?? (plan.request?.keepAdded === true ? 'keepAdded' : undefined);
+    const keep = kept !== undefined;
+    const keptLabel =
+      kept === 'archiveLeftOut' ? 'KEPT (its files archive is not part of this restore; --remove-added removes them)' : 'KEPT (--keep-added)';
     if (a.count > 0) {
-      lines.push('', `Files the pull added: ${a.count} ${keep ? 'KEPT (--keep-added)' : 'REMOVED'}`);
+      lines.push('', `Files the pull added: ${a.count} ${keep ? keptLabel : 'REMOVED'}`);
       lines.push(...listLines(a.remove, keep ? '=' : '-', a.count));
     }
     if (a.changed.length > 0) {
@@ -237,7 +242,7 @@ export function formatRestorePlan(plan: RestorePlan, slug: string, docroot: stri
     const dirs = a.dirs ?? [];
     const dirCount = a.dirCount ?? dirs.length;
     if (dirCount > 0) {
-      lines.push('', `Folders the pull added: ${dirCount} ${keep ? 'KEPT (--keep-added)' : 'removed if left empty'}`);
+      lines.push('', `Folders the pull added: ${dirCount} ${keep ? keptLabel : 'removed if left empty'}`);
       lines.push(
         ...listLines(
           dirs.map((d) => `${d}/`),
@@ -307,6 +312,7 @@ interface RestoreCliOptions {
   yes?: boolean;
   json?: boolean;
   keepAdded?: boolean;
+  removeAdded?: boolean;
   unverified?: boolean;
 }
 
@@ -315,17 +321,22 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
   backups
     .command('restore <slug> <backup...>')
     .description(
-      'Restore local backups onto the local site: item ids from `backups list --json` (snapshot:<name>, a files archive), or a sync history id (every local backup of that pull, and the files it added are removed). A database snapshot alone never removes files. Backs up the current state first',
+      'Restore local backups onto the local site: item ids from `backups list --json` (snapshot:<name>, a files archive), or a sync history id (every local backup of that pull, and the files it added are removed; kept when its files archive is gone, unless --remove-added). A database snapshot alone never removes files. Backs up the current state first',
     )
     .option('--dry-run', 'show what would be overwritten and removed, change nothing')
     .option('-y, --yes', 'do not ask before restoring')
     .option('--json', 'print JSON (the plan with --dry-run, else { plan, result })')
     .option('--keep-added', 'leave the files the pull added in place')
     .option(
+      '--remove-added',
+      'with a sync history id whose files archive is gone (pruned, missing): remove the files it added anyway (what it overwrote is NOT put back)',
+    )
+    .option(
       '--unverified',
       "allow backups this site's sync history does not name (they may belong to another site that used the same name, or be incomplete)",
     )
     .action(async (slug: string, refs: string[], opts: RestoreCliOptions, cmd: Command) => {
+      if (opts.keepAdded && opts.removeAdded) throw new Error('--keep-added and --remove-added cannot be used together');
       const registry = registryFrom(cmd, io);
       const site = await registry.requireSite(slug);
       const runtime = restoreRuntime(registry);
@@ -341,6 +352,8 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
         siteId: site.id,
         ...restoreRefs(refs, inv, history),
         ...(opts.keepAdded ? { keepAdded: true } : {}),
+        // T177: only when asked, never implied by --yes
+        ...(opts.removeAdded ? { removeAddedWithoutArchive: true } : {}),
         ...(opts.unverified ? { allowUnverified: true } : {}),
       };
       const plan = await runJob(io, `${BACKUP_RESTORE_JOB_KIND}.plan`, `Plan restore ${site.slug}`, (ctx) => planBackupRestore(request, deps, ctx), verbose).catch(
@@ -358,7 +371,11 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
         return;
       }
       if (!opts.json) io.out(formatRestorePlan(plan, site.slug, docroot));
-      if (plan.blockers.length > 0) throw new Error(`restore blocked: ${plan.blockers.join('; ')}`);
+      if (plan.blockers.length > 0) {
+        const a = plan.added;
+        const hint = a && !('unknown' in a) && a.kept === 'archiveLeftOut' && a.count > 0 ? ' (--remove-added removes the files it added anyway)' : '';
+        throw new Error(`restore blocked: ${plan.blockers.join('; ')}${hint}`);
+      }
       if (!opts.yes) {
         if (opts.json) throw new Error('--json: pass --yes to restore (or --dry-run to preview)');
         if (!prompt) throw new Error('not interactive: pass --yes to restore');

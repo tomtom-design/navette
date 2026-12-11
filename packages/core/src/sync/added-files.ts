@@ -3,7 +3,8 @@
  * JSON sidecar in the backups folder, `[{ path, size, mtimeMs }]`, named by the history entry's
  * `files.addedList`. A later restore removes each one whose size and mtime still match.
  */
-import { lstat, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip, gzip } from 'node:zlib';
@@ -46,8 +47,19 @@ export async function writeAddedList(file: string, root: string, relPaths: reado
   return out.length;
 }
 
-/** The sidecar's entries (zod-checked). Throws when it cannot be read or is not such a list. */
+/**
+ * The sidecar's entries (zod-checked). Throws when it cannot be read or is not such a list. T177: never
+ * through a symbolic link at `file` itself, and only a regular file (a FIFO or a folder is never read).
+ */
 export async function readAddedList(file: string): Promise<AddedFile[]> {
-  const raw = await gunzipAsync(await readFile(file));
+  const fh = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let data: Buffer;
+  try {
+    if (!(await fh.stat()).isFile()) throw new Error(`${file} is not a regular file`);
+    data = await fh.readFile();
+  } finally {
+    await fh.close();
+  }
+  const raw = await gunzipAsync(data);
   return AddedFileListSchema.parse(JSON.parse(raw.toString('utf8')));
 }

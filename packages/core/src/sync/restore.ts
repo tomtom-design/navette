@@ -6,6 +6,7 @@
  * current local state, restore the DB, extract the files, remove the files the pull added.
  */
 import { createHash } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import { lstat, realpath, rm, rmdir, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -47,12 +48,19 @@ export const RestoreRequestSchema = z.object({
    * T172: the sync history entry this restore undoes, a pull or a restore of this site (the CLI sends it for a
    * history entry id, with that entry's local backups as `items`). Its added files are removed (unless
    * keepAdded), also when it has no files archive: a pull that only added files, a restore that only put
-   * files back. Without it, added files are removed only for the entry of the chosen files archive: a
-   * database snapshot alone never removes files.
+   * files back. T177: when it made a files archive that is not part of this restore (pruned, missing,
+   * name-only), they are kept unless removeAddedWithoutArchive. Without it, added files are removed only
+   * for the entry of the chosen files archive: a database snapshot alone never removes files.
    */
   historyEntryId: z.string().min(1).optional(),
   /** Leave the files the pull added in place. */
   keepAdded: z.boolean().optional(),
+  /**
+   * T177: with historyEntryId, remove the files the entry added even though the files archive it made is
+   * not part of this restore (what it overwrote or deleted is then NOT put back: a mix of its files and
+   * the local ones). Never implied; keepAdded wins.
+   */
+  removeAddedWithoutArchive: z.boolean().optional(),
   /** Allow items the site's sync history does not name (T167: BACKUP_UNVERIFIED otherwise). */
   allowUnverified: z.boolean().optional(),
 });
@@ -84,6 +92,12 @@ const AddedListedSchema = z.object({
   dirs: z.array(z.string()).optional(),
   /** T174: exact number of folders in `dirs`. */
   dirCount: z.number().int().nonnegative().optional(),
+  /**
+   * T177: set when the files in `remove` (and the folders in `dirs`) stay in place: `keepAdded` (asked), or
+   * `archiveLeftOut` (the entry undone made a files archive that is not part of this restore, and
+   * removeAddedWithoutArchive is not set: its files part cannot be undone). Absent: they are removed.
+   */
+  kept: z.enum(['keepAdded', 'archiveLeftOut']).optional(),
 });
 
 export const RestorePlanSchema = z.object({
@@ -249,12 +263,15 @@ async function inBackupsFolder(p: string, backupDir: string): Promise<string | u
   return (await real(path.dirname(abs))) === (await real(backupDir)) ? path.join(backupDir, base) : undefined;
 }
 
+/** Why the files an entry added stay in place (T177: `added.kept`); undefined: they are removed. */
+type KeepReason = 'keepAdded' | 'archiveLeftOut';
+
 async function addedFromEntry(
   entry: SyncHistoryEntry,
   docroot: string,
   backupDir: string,
   restoredPaths: ReadonlySet<string>,
-  keepAdded: boolean,
+  keep: KeepReason | undefined,
   warnings: string[],
 ): Promise<AddedResolution> {
   const what = historyEntryKind(entry) === 'restore' ? 'the restore' : 'the pull';
@@ -270,15 +287,21 @@ async function addedFromEntry(
   }
   const list = await inBackupsFolder(recorded, backupDir);
   if (list === undefined) return unknown(`The list of files ${what} added is outside the backups folder (${recorded}): they stay in place`);
+  const gone = `The list of files ${what} added is gone (${list}): they stay in place`;
+  const unreadable = (err: unknown): string => `Could not read the list of files ${what} added (${firstLine(err)}): they stay in place`;
+  // T177: the list itself is lstat-ed: a symbolic link (or anything but a regular file) at its name is never read
+  let st: Stats;
+  try {
+    st = await lstat(list);
+  } catch (err) {
+    return unknown(isNotFound(err) ? gone : unreadable(err));
+  }
+  if (!st.isFile()) return unknown(`The list of files ${what} added is not a regular file (${list}): they stay in place`);
   let entries: AddedFile[];
   try {
     entries = await readAddedList(list);
   } catch (err) {
-    return unknown(
-      isNotFound(err)
-        ? `The list of files ${what} added is gone (${list}): they stay in place`
-        : `Could not read the list of files ${what} added (${firstLine(err)}): they stay in place`,
-    );
+    return unknown(isNotFound(err) ? gone : unreadable(err));
   }
   const remove: AddedFile[] = [];
   const changed: string[] = [];
@@ -307,16 +330,25 @@ async function addedFromEntry(
   if (remove.length > 0) for (const d of [...listedDirs].sort()) if (await realFolder(docroot, d)) dirs.push(d);
   if (unsafe > 0) warnings.push(`${unsafe} entry(ies) of the list of files ${what} added are not docroot paths: ignored`);
   if (remove.length > 0) {
-    warnings.push(keepAdded ? `Keeping the ${remove.length} file(s) ${what} added` : `${remove.length} file(s) ${what} added are REMOVED`);
+    warnings.push(
+      keep === 'archiveLeftOut'
+        ? // T177: removing them alone would leave what it overwrote as it wrote it: a mix nobody chose
+          `Without its files archive, the files part of ${entry.id} cannot be undone: the ${remove.length} file(s) ${what} added are KEPT`
+        : keep === 'keepAdded'
+          ? `Keeping the ${remove.length} file(s) ${what} added`
+          : `${remove.length} file(s) ${what} added are REMOVED`,
+    );
   }
-  if (!keepAdded && remove.length > RESTORE_LIST_MAX) {
+  if (!keep && remove.length > RESTORE_LIST_MAX) {
     warnings.push(`${remove.length - RESTORE_LIST_MAX} of the ${remove.length} file(s) to remove are not listed in this preview (it lists the first ${RESTORE_LIST_MAX})`);
   }
-  if (!keepAdded && dirs.length > 0) {
+  if (!keep && dirs.length > 0) {
     warnings.push(
       `${dirs.length} folder(s) ${what} added are removed if left empty` +
         (dirs.length > RESTORE_LIST_MAX ? ` (this preview lists the first ${RESTORE_LIST_MAX})` : ''),
     );
+    // T177: the pre-restore archive holds files only: undoing this restore re-creates a folder only for a file in it
+    warnings.push('If this restore is undone, the folders it removes come back only with files in them: empty ones are not put back');
   }
   if (changed.length > 0) warnings.push(`${changed.length} file(s) ${what} added were changed since: left in place`);
   return {
@@ -332,6 +364,7 @@ async function addedFromEntry(
       ),
       dirs: dirs.slice(0, RESTORE_LIST_MAX),
       dirCount: dirs.length,
+      ...(keep ? { kept: keep } : {}),
     },
     remove,
     dirs,
@@ -347,6 +380,8 @@ interface Resolved {
   members: string[];
   remove: AddedFile[];
   dirs: string[];
+  /** T177: the added files stay in place (keepAdded, or the entry's files archive left out): `remove` and `dirs` are not removed. */
+  keepAdded: boolean;
   /** The environment recorded on the restore's history entry. */
   env: { id: string; name: string };
 }
@@ -458,9 +493,11 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
     }
   }
   const warnings: string[] = unverified.map(unverifiedNote);
+  const archiveMade = named?.backups.find((b) => b.kind === 'local-files');
+  /** T177: the entry undone made a files archive this restore leaves out: the files part cannot be undone. */
+  const archiveLeftOut = archiveMade !== undefined && !filesItem;
   if (named) {
     // T174: a backup the entry made that this restore leaves out (not chosen, name-only, missing): what it holds stays as it is now
-    const archiveMade = named.backups.find((b) => b.kind === 'local-files');
     if (archiveMade && !filesItem) {
       warnings.push(
         `${named.id} made a files archive (${path.basename(archiveMade.path ?? '') || '?'}) that is not part of this restore: the files it overwrote or deleted are NOT put back`,
@@ -566,17 +603,23 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
       warnings.push(`Only the database is restored: the files the ${what} added stay in place (to remove them too, restore the whole ${what}: ${e.id})`);
     }
   }
-  const keepAdded = request.keepAdded === true;
+  // T177: without the files archive of the entry undone, the files it added are kept unless asked otherwise
+  const keep: KeepReason | undefined =
+    request.keepAdded === true ? 'keepAdded' : archiveLeftOut && request.removeAddedWithoutArchive !== true ? 'archiveLeftOut' : undefined;
+  const keepAdded = keep !== undefined;
   const addedRes: AddedResolution =
     source && recordsAdds(source) && docrootOk
-      ? await addedFromEntry(source, docroot, backupDir, new Set(members), keepAdded, warnings)
+      ? await addedFromEntry(source, docroot, backupDir, new Set(members), keep, warnings)
       : { remove: [], dirs: [] };
   // T174: folders alone are never a restore (they go only alongside files to remove)
   if (!db && !files && (keepAdded || addedRes.remove.length === 0)) {
+    const id = named?.id ?? 'the entry';
     blockers.push(
-      keepAdded
-        ? `Nothing to restore: ${named?.id ?? 'the entry'} has no local backup, and the files it added are kept`
-        : `Nothing to restore: ${named?.id ?? 'the entry'} has no local backup, and none of the files it added is left as it wrote it`,
+      keep === 'keepAdded'
+        ? `Nothing to restore: ${id} has no local backup, and the files it added are kept`
+        : keep === 'archiveLeftOut' && addedRes.remove.length > 0
+          ? `Nothing to restore: no local backup of ${id} is part of this restore, and the files it added are kept because its files archive is not`
+          : `Nothing to restore: ${id} has no local backup, and none of the files it added is left as it wrote it`,
     );
   }
 
@@ -601,6 +644,7 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
     members,
     remove: addedRes.remove,
     dirs: addedRes.dirs,
+    keepAdded,
     env: envItem ? { id: envItem.envId ?? '', name: envItem.envName! } : source ? { id: source.envId, name: source.envName } : { id: '', name: 'local' },
   };
 }
@@ -615,9 +659,10 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
  * `historyEntryId`, else the entry of the chosen files archive (a snapshot alone never removes files: a
  * warning says they stay); the folders it added only alongside them (T174: `added.dirs`, never alone).
  * With `historyEntryId`, every item must be that entry's (SYNC_BAD_REQUEST), and a backup of the entry
- * left out is a warning (what it holds is NOT put back). Refuses remote kinds (BACKUP_RESTORE_UNSUPPORTED),
- * gone or unknown items and entries (BACKUP_MISSING) and items the history does not name without
- * allowUnverified (BACKUP_UNVERIFIED). Writes nothing.
+ * left out is a warning (what it holds is NOT put back); T177: when that is its files archive, the files
+ * it added are kept too (`added.kept: 'archiveLeftOut'`) unless removeAddedWithoutArchive. Refuses remote
+ * kinds (BACKUP_RESTORE_UNSUPPORTED), gone or unknown items and entries (BACKUP_MISSING) and items the
+ * history does not name without allowUnverified (BACKUP_UNVERIFIED). Writes nothing.
  */
 export async function planBackupRestore(request: RestoreRequest, deps: RestoreDeps, ctx: JobContext): Promise<RestorePlan> {
   return (await resolve(request, deps, ctx)).plan;
@@ -636,6 +681,7 @@ function sameAdded(a: RestorePlan['added'], b: RestorePlan['added']): boolean {
     sameList(a.changed, b.changed) &&
     sameList(a.dirs, b.dirs) &&
     (a.dirCount ?? 0) === (b.dirCount ?? 0) &&
+    a.kept === b.kept &&
     a.digest === b.digest
   );
 }
@@ -838,9 +884,10 @@ function restoreFailed(
  * of every file it overwrites or removes); re-check the plan and its backups again, right before the first
  * write (T174: SYNC_PLAN_STALE or SYNC_BLOCKED, nothing restored, the message and `details.preRestoreBackups`
  * name the backup taken; a history entry is written); restore the DB; extract the archive (every member
- * checked first, and T174 the archive itself: bytes, file time, every member, as previewed); remove the
- * files the pull added, then its listed folders once empty (unless keepAdded). Appends a history entry (`kind: 'restore'`,
- * `backups` = the pre-restore backups; `files.addedList` lists the files it put back that did not exist,
+ * checked first, and T174 the archive itself: bytes, file time, every member, as previewed; T177 a file
+ * that appeared since the backup where a member was absent: SYNC_PLAN_STALE, no file written); remove the
+ * files the pull added, then its listed folders once empty (unless kept: `added.kept`). Appends a history
+ * entry (`kind: 'restore'`, `backups` = the pre-restore backups; `files.addedList` lists the files it put back that did not exist,
  * so restoring its history entry id removes them again, even when nothing was backed up). A failure
  * from the backup on is BACKUP_RESTORE_FAILED naming the pre-restore backups (`details.preRestoreBackups`,
  * `details.restored`, `details.historyId`); a step that stopped midway is `details.interrupted` and the
@@ -864,7 +911,8 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
   if (fresh.plan.blockers.length > 0) throw new NavetteError('SYNC_BLOCKED', `Restore blocked: ${fresh.plan.blockers.join('; ')}`);
 
   const { local, docroot } = fresh;
-  const keepAdded = request.keepAdded === true;
+  /** keepAdded, or T177: the files archive of the entry undone left out (without removeAddedWithoutArchive). */
+  const keepAdded = fresh.keepAdded;
   const started = now();
   const historyId = newId('restore');
   const tmp = path.join(dataDir, 'tmp', historyId);
@@ -895,7 +943,8 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
         pre.push({ kind: 'local-db-snapshot', name: made, description: 'Local database before the restore' });
       }
       // T174: one pass: the members there now are saved, those not there yet are what the extraction creates
-      // (listed afterwards, so undoing the restore removes them), whatever appears in between.
+      // (listed afterwards, so undoing the restore removes them). T177: checked again right before the
+      // extraction: a file that appears in between stops it, a folder is no longer counted as created.
       const notThere = fresh.plan.files ? await notYetThere(docroot, fresh.members) : { files: [], dirs: [] };
       const absent = new Set(notThere.files);
       const save: string[] = fresh.plan.files ? fresh.members.filter((m) => !absent.has(m)) : [];
@@ -937,12 +986,30 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
     const previewed = fresh.plan.files;
     const archive = previewed?.archive;
     if (previewed && archive !== undefined) {
-      /** T174: the archive tar is about to extract is the one previewed and checked (bytes, file time, every member). */
-      const sameArchive = async (all: readonly TarMember[]): Promise<void> => {
+      /**
+       * Right before tar writes: T174, the archive is the one previewed and checked (bytes, file time, every
+       * member); T177, no file appeared since the backup step where a member was not there then (it is in no
+       * backup: never overwritten, never listed as created; SYNC_PLAN_STALE), and a folder that appeared is
+       * no longer counted as created by the restore.
+       */
+      const beforeWrite = async (all: readonly TarMember[]): Promise<void> => {
         const st = await lstat(archive).catch(() => undefined);
         if (!st || st.size !== previewed.sizeBytes || st.mtime.toISOString() !== previewed.modifiedAt || listDigest(restorableMembers(all)) !== previewed.digest) {
           throw new NavetteError('SYNC_PLAN_STALE', `${archive} changed after the preview: no file was written from it, preview again`);
         }
+        const current = await notYetThere(docroot, fresh.members);
+        const stillAbsent = new Set(current.files);
+        const appeared = created.files.filter((f) => !stillAbsent.has(f));
+        if (appeared.length > 0) {
+          const shown = appeared.slice(0, 5).join(', ') + (appeared.length > 5 ? ` and ${appeared.length - 5} more` : '');
+          throw new NavetteError(
+            'SYNC_PLAN_STALE',
+            `${appeared.length} file(s) appeared since the backup where ${path.basename(archive)} writes (${shown}): they are in no backup, so no file was written from it, preview again`,
+            { details: { appeared: appeared.slice(0, RESTORE_LIST_MAX) } },
+          );
+        }
+        const dirsAbsent = new Set(current.dirs);
+        created.dirs = created.dirs.filter((d) => dirsAbsent.has(d));
       };
       /** Lists what the extraction created that is there now: undoing the restore removes it (also after a failure midway). */
       const recordCreated = async (): Promise<void> => {
@@ -961,7 +1028,7 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
       };
       interrupted = 'files';
       try {
-        await ctx.step('Restore files', () => extractTarGz(archive, docroot, ctx, { check: sameArchive }));
+        await ctx.step('Restore files', () => extractTarGz(archive, docroot, ctx, { check: beforeWrite }));
       } catch (err) {
         // An unsafe or changed archive is refused before anything is written; any other failure may be midway.
         const code = (err as { code?: unknown }).code;
@@ -1036,7 +1103,7 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
 
 /** What a plan restores, for job titles: "database + files", "files", "database". */
 export function describeRestoreScope(plan: Pick<RestorePlan, 'db' | 'files' | 'added'>): string {
-  const files = plan.files !== undefined || (plan.added !== undefined && !('unknown' in plan.added) && plan.added.count > 0);
+  const files = plan.files !== undefined || (plan.added !== undefined && !('unknown' in plan.added) && plan.added.count > 0 && plan.added.kept === undefined);
   return [plan.db ? 'database' : '', files ? 'files' : ''].filter(Boolean).join(' + ') || 'nothing';
 }
 
