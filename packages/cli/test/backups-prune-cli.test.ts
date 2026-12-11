@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process';
 import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   acquireSiteLock,
@@ -426,5 +428,142 @@ describe('T175: review of T134', () => {
     expect(await runCli(['backups', 'list', '--all'], table)).toBe(0);
     expect(table.stdout()).toMatch(/^oldsite \(removed\)\s+2\s+0\s+100 B$/m);
     expect(table.stdout()).toMatch(/across 2 site\(s\)/);
+  });
+});
+
+describe('T178: last review round of T175', () => {
+  const LEFT_ID = '20261101T000000Z-staging-pre-push-files';
+  const leftPath = (): string => inAcme(`.navette-removing-0a1b2c3d-${LEFT_ID}`);
+
+  it('a prune whose only work is a leftover runs and frees it; the preview, the question and the result say so', async () => {
+    const left = leftPath();
+    await put(path.join(left, 'x.txt'), 33);
+    const dry = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '5', '--dry-run'], dry)).toBe(0);
+    expect(dry.stdout()).toContain('No backup to delete.');
+    expect(dry.stdout()).not.toContain('Nothing to delete.');
+    expect(dry.stdout()).toMatch(/Remove 1 folder\(s\) left by an earlier removal \(no longer backups\), freeing 33 B/);
+    expect(dry.stdout()).not.toMatch(/next prune/);
+    expect(await exists(left)).toBe(true);
+
+    answers.push('y');
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '5'], io)).toBe(0);
+    expect(prompts).toEqual([expect.stringMatching(/Remove 1 folder\(s\) left by an earlier removal in acme's backups\? \[y\/N\]/)]);
+    expect(io.stdout()).toMatch(/acme: Removed 1 folder\(s\) left by an earlier removal, freed 33 B/);
+    expect(await exists(left)).toBe(false);
+
+    // --json: the plan's leftovers, the result's swept
+    await put(path.join(left, 'x.txt'), 33);
+    const json = memoryIO();
+    expect(await runCli(['backups', 'prune', 'acme', '--keep', '5', '--yes', '--json'], json)).toBe(0);
+    const out = JSON.parse(json.stdout()) as { plan: unknown; result: unknown };
+    expect(PrunePlanSchema.parse(out.plan).leftovers).toEqual({ count: 1, bytes: 33 });
+    expect(PruneResultSchema.parse(out.result).swept).toEqual([{ id: LEFT_ID, path: left, bytes: 33 }]);
+    expect(await exists(left)).toBe(false);
+
+    // --all with only a leftover: asked and run too
+    await put(path.join(left, 'x.txt'), 33);
+    answers.push('y');
+    const all = memoryIO();
+    expect(await runCli(['backups', 'prune', '--all', '--keep', '5'], all)).toBe(0);
+    expect(prompts.at(-1)).toMatch(/Remove 1 folder\(s\) left by an earlier removal across 1 site\(s\)\? \[y\/N\]/);
+    expect(await exists(left)).toBe(false);
+  });
+
+  it('backups delete states what the sweep removed; anything else with the prefix is left alone', async () => {
+    const left = leftPath();
+    await put(path.join(left, 'x.txt'), 33);
+    const other = inAcme('.navette-removing-keep-20261101T000000Z-staging-pre-push-files');
+    await put(path.join(other, 'x.txt'), 5);
+    const io = memoryIO();
+    expect(await runCli(['backups', 'delete', 'acme', acme.a.file, '--yes'], io)).toBe(0);
+    expect(io.stdout()).toMatch(/Also removed 1 folder\(s\) left by an earlier removal, freed 33 B/);
+    expect(io.stdout()).toContain(left);
+    expect(io.stdout()).not.toContain(other);
+    expect(await exists(left)).toBe(false);
+    expect(await exists(other)).toBe(true);
+    expect(io.stderr()).toContain(`${other} starts with .navette-removing-`);
+  });
+
+  it('prune --all: a site whose plan fails is reported (--json: plan null and its error), the others are pruned, the exit code is non-zero', async () => {
+    const registry = new SiteRegistry({ dataDir });
+    const root = path.join(dir, 'beta');
+    await mkdir(path.join(root, 'public'), { recursive: true });
+    const beta = await registry.addSite({
+      slug: 'beta',
+      name: 'Beta',
+      root,
+      docroot: path.join(root, 'public'),
+      localUrl: 'https://beta.ddev.site:8443',
+      runtime: { provider: 'ddev', php: '8.3', database: { type: 'mysql', version: '8.0' }, webserver: 'nginx-fpm' },
+      environments: [{ name: 'staging', host: { type: 'wpengine', install: 'betastg' } }],
+    });
+    // its history cannot be read: the plan fails
+    await mkdir(path.join(dataDir, 'history', `${beta.id}.jsonl`), { recursive: true });
+
+    const dry = memoryIO();
+    expect(await runCli(['backups', 'prune', '--all', '--keep', '1', '--dry-run', '--json'], dry)).toBe(1);
+    const d = JSON.parse(dry.stdout()) as { plans: unknown[]; errors: Array<{ slug: string; code?: string; message: string }> };
+    expect(d.plans.map((p) => PrunePlanSchema.parse(p).slug)).toEqual(['acme', 'oldsite']);
+    expect(d.errors).toHaveLength(1);
+    expect(d.errors[0]).toMatchObject({ slug: 'beta', message: expect.any(String) as unknown });
+    expect(await exists(inAcme(acme.a.file))).toBe(true);
+
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', '--all', '--keep', '1', '--yes', '--json'], io)).toBe(1);
+    const out = JSON.parse(io.stdout()) as { sites: Array<{ slug: string; plan: unknown; result: unknown; error?: { code?: string; message: string } }> };
+    expect(out.sites.map((s) => s.slug)).toEqual(['acme', 'beta', 'oldsite']);
+    expect(out.sites[1]).toMatchObject({ slug: 'beta', plan: null, result: { deleted: [], freedBytes: 0, failed: [] }, error: { message: expect.any(String) as unknown } });
+    expect(out.sites[0]!.error).toBeUndefined();
+    expect(PruneResultSchema.parse(out.sites[0]!.result).deleted).toHaveLength(4);
+    expect(PruneResultSchema.parse(out.sites[2]!.result).deleted).toEqual([old.a]);
+    expect(await exists(inAcme(acme.a.file))).toBe(false);
+    expect(await exists(path.join(backupsDir(dataDir, 'oldsite'), old.a))).toBe(false);
+    expect(io.stderr()).toMatch(/1 site\(s\) not pruned/);
+
+    // text: the failing site on stderr, the others' previews printed; nothing left to delete still exits non-zero
+    const text = memoryIO();
+    expect(await runCli(['backups', 'prune', '--all', '--keep', '1', '--yes'], text)).toBe(1);
+    expect(text.stderr()).toMatch(/! beta: /);
+    expect(text.stdout()).toContain('Prune acme');
+    expect(text.stdout()).toContain('Prune oldsite');
+    // one site: its own error, as before
+    expect(await runCli(['backups', 'prune', 'beta', '--keep', '1', '--yes'], memoryIO())).toBe(1);
+  });
+
+  it.runIf(process.platform === 'darwin')('a folder whose deletion failed after the rename: a line says what is not freed yet, the exit code stays 0', async () => {
+    const run = promisify(execFile);
+    const folders: string[] = [];
+    for (const [i, at] of [new Date('2020-01-01T00:00:00.000Z'), new Date('2020-02-01T00:00:00.000Z')].entries()) {
+      const id = `${fileTimestamp(at)}-staging-pre-push-files`;
+      await put(inAcme(path.join(id, 'sub', 'b.txt')), 20);
+      await appendSyncHistory(
+        dataDir,
+        entry({ id: `push-files-${i}`, direction: 'push', startedAt: at.toISOString(), backups: [{ kind: 'remote-files', path: inAcme(id), description: 'Remote files' }] }),
+      );
+      await run('chflags', ['uchg', inAcme(path.join(id, 'sub', 'b.txt'))]);
+      folders.push(id);
+    }
+    try {
+      const io = memoryIO();
+      expect(await runCli(['backups', 'prune', 'acme', '--keep', '1', '--yes'], io)).toBe(0);
+      expect(io.stderr()).toMatch(new RegExp(`! ${folders[0]} removed as a backup, 20 B not freed yet \\(.+\\.navette-removing-[0-9a-f]{8}-${folders[0]}\\)`));
+      const json = memoryIO();
+      expect(await runCli(['backups', 'delete', 'acme', folders[1]!, '--yes', '--json'], json)).toBe(0);
+      const result = PruneResultSchema.parse(JSON.parse(json.stdout()));
+      expect(result.deleted).toEqual([folders[1]]);
+      expect(result.leftovers?.map((l) => l.id).sort()).toEqual([...folders].sort());
+    } finally {
+      await run('chflags', ['-R', 'nouchg', backupsDir(dataDir, 'acme')]).catch(() => undefined);
+    }
+  });
+
+  it('undoing a history entry whose backups cleanup removed says so, and when', async () => {
+    expect(await runCli(['backups', 'delete', 'acme', acme.a.file, '--yes'], memoryIO())).toBe(0);
+    expect(await runCli(['backups', 'delete', 'acme', acme.a.snap, '--yes'], memoryIO())).toBe(0);
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', `pull-${fileTimestamp(new Date('2020-01-01T00:00:00.000Z'))}`, '--dry-run'], io)).toBe(1);
+    expect(io.stderr()).toMatch(/its backup\(s\) were removed by cleanup on \d{4}-\d{2}-\d{2}/);
   });
 });

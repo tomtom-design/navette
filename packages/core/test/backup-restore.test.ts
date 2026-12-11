@@ -1129,6 +1129,29 @@ describe('T177: the files part without its archive, members that appear before e
     expect(h!.files?.addedList).toBeUndefined();
   });
 
+  it('T178: the archive unreadable before the pre-write check (a file appeared meanwhile): nothing recorded as created, no "some files may be written"', async () => {
+    const entry = await pull(); // deleted old.php: absent at backup time, a member of the archive
+    const plan = await planBackupRestore(req(localItems(entry)), deps, createTestContext());
+    const restore = local.restoreSnapshot.bind(local);
+    local.restoreSnapshot = async (name: string, ctx?: JobContext) => {
+      await restore(name, ctx);
+      // after the 1b re-check: the user re-creates old.php, and the archive goes away (another process's cleanup)
+      await writeFile(path.join(docroot, THEME, 'old.php'), 'written by the user meanwhile');
+      await rm(entry.backups.find((b) => b.kind === 'local-files')!.path!);
+    };
+    const err = (await executeBackupRestore(plan, deps, createTestContext()).catch((e: unknown) => e)) as Failed;
+    expect(err.code).toBe('BACKUP_RESTORE_FAILED');
+    expect(err.details.interrupted).toBeUndefined();
+    expect(err.message).not.toMatch(/some files may be written/);
+    expect(err.details.restored).toEqual({ db: entry.backups.find((b) => b.kind === 'local-db-snapshot')!.name });
+    expect(await read(`${THEME}/old.php`)).toBe('written by the user meanwhile');
+    const [h] = await readSyncHistory(dataDir, site.id);
+    expect(h).toMatchObject({ id: err.details.historyId, kind: 'restore', status: 'failed' });
+    expect(h!.files?.addedList).toBeUndefined();
+    expect(h!.files?.counts?.add ?? 0).toBe(0);
+    expect(h!.warnings.join('\n')).not.toMatch(/some files may be written/);
+  });
+
   it('a files-only restore: a file that appears after the backup stops it before any write (SYNC_PLAN_STALE, the backup named); a folder that appears is not listed as created', async () => {
     await mkdir(path.join(docroot, THEME, 'sub'));
     await writeFile(path.join(docroot, THEME, 'sub', 'a.php'), 'local a');

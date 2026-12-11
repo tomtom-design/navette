@@ -40,8 +40,15 @@ const SNAPSHOT_ID_PREFIX = 'snapshot:';
  * T175: a pre-push files folder is renamed `.navette-removing-<hex>-<id>` in the same backups folder before
  * it is deleted. From then on it is no backup (a dot name: the inventory never lists it), even when the
  * deletion stops midway. A leftover is removed by the next prune or delete, and counted by listBackupFolders.
+ * T178: only a name of that exact shape is a leftover (see isLeftover); anything else is left alone.
  */
 const REMOVING_PREFIX = '.navette-removing-';
+/** T178: what removingName writes: the prefix, 8 lower-case hex, then a backup id (`s`: any character in the id). */
+const LEFTOVER_NAME = /^\.navette-removing-[0-9a-f]{8}-(.+)$/s;
+/** The suffix of a pre-push files folder (the only kind renamed): kept when a long id is shortened. */
+const PRE_PUSH_FILES_SUFFIX = '-pre-push-files';
+/** A name length every macOS disk takes, in UTF-8 bytes (NAME_MAX is 255), with room to spare. */
+const MAX_NAME_BYTES = 200;
 
 /** A name as a default macOS disk compares it: case and Unicode form folded (as the inventory's). */
 const fold = (s: string): string => s.normalize('NFC').toLowerCase();
@@ -99,15 +106,34 @@ export const PrunePlanSchema = z.object({
   /** Never pruned by rule: name-only items, `missing` ones (not those Navette removed), `unknown` snapshots. */
   skipped: z.object({ nameOnly: z.number().int().nonnegative(), missing: z.number().int().nonnegative(), unknown: z.number().int().nonnegative() }),
   warnings: z.array(z.string()),
+  /**
+   * T178: what an earlier removal left in the backups folder (no longer backups, not in `delete` nor
+   * `freedBytes`); absent when there is none. Execute removes them first, so a plan with nothing to
+   * delete but leftovers is still work to run.
+   */
+  leftovers: z.object({ count: z.number().int().nonnegative(), bytes: z.number().int().nonnegative() }).optional(),
 });
 export type PrunePlan = z.infer<typeof PrunePlanSchema>;
+
+/** T178: a folder (or file) an earlier removal left: the backup id it was, where it is, its size. */
+const PruneLeftoverSchema = z.object({ id: z.string(), path: z.string(), bytes: z.number().int().nonnegative() });
+type PruneLeftover = z.infer<typeof PruneLeftoverSchema>;
 
 export const PruneResultSchema = z.object({
   /** BackupItem ids deleted. */
   deleted: z.array(z.string()),
+  /** Bytes the deletion of `deleted` freed (not those of `swept`). */
   freedBytes: z.number().int().nonnegative(),
   /** Items whose deletion failed (re-check skips are warnings in the job log, not failures). */
   failed: z.array(z.object({ id: z.string(), message: z.string() })),
+  /** T178: what an earlier removal left, removed first by this run (bytes: freed); absent when none. */
+  swept: z.array(PruneLeftoverSchema).optional(),
+  /**
+   * T178: still on disk, not freed: a folder in `deleted` whose deletion failed after its rename (bytes: not
+   * freed), and a leftover the sweep could not remove. No longer backups; the next prune or delete retries
+   * them. Absent when none. Never a failure: the exit code is unchanged.
+   */
+  leftovers: z.array(PruneLeftoverSchema).optional(),
 });
 export type PruneResult = z.infer<typeof PruneResultSchema>;
 
@@ -225,21 +251,44 @@ async function assertRemovedSite(dataDir: string, target: BackupTarget): Promise
   }
 }
 
-/** T175: the entries an earlier folder removal left in `folder`, and their size. */
-async function leftovers(folder: string): Promise<{ paths: string[]; bytes: number }> {
-  const out = { paths: [] as string[], bytes: 0 };
-  let entries: Dirent[];
+/**
+ * T178: the backup id a leftover named `name` was, when `name` has the exact shape removingName writes
+ * (`.navette-removing-<8 hex>-<id>`, the id one backupEntryKind recognises for a folder, or for a file when
+ * `folder` is false); else undefined.
+ */
+function leftoverId(name: string, folder: boolean): string | undefined {
+  const id = LEFTOVER_NAME.exec(name)?.[1];
+  return id !== undefined && backupEntryKind(id, folder) !== undefined ? id : undefined;
+}
+
+/** T178: why an entry with the prefix is not removed. */
+const notALeftover = (p: string): string =>
+  `${p} starts with ${REMOVING_PREFIX} but is not what Navette leaves when it removes a backup: left alone`;
+
+/**
+ * T175: what an earlier folder removal left directly in `folder`, and its size. T178: only a real folder
+ * or a regular file (lstat: never through a symbolic link) whose name has the exact shape removingName
+ * writes; anything else with the prefix is `foreign` (left alone, reported).
+ */
+async function leftovers(folder: string): Promise<{ found: PruneLeftover[]; foreign: string[] }> {
+  const out = { found: [] as PruneLeftover[], foreign: [] as string[] };
+  let names: string[];
   try {
-    entries = await readdir(folder, { withFileTypes: true });
+    names = await readdir(folder);
   } catch {
     return out;
   }
-  for (const e of entries) {
-    if (!e.name.startsWith(REMOVING_PREFIX)) continue;
-    const p = path.join(folder, e.name);
-    out.paths.push(p);
-    const bytes = await treeBytes(p).catch(() => 0);
-    out.bytes += bytes;
+  for (const name of names.sort()) {
+    if (!name.startsWith(REMOVING_PREFIX)) continue;
+    const p = path.join(folder, name);
+    const st = await lstat(p).catch(() => undefined);
+    if (!st) continue; // removed meanwhile
+    const id = st.isDirectory() || st.isFile() ? leftoverId(name, st.isDirectory()) : undefined;
+    if (id === undefined) {
+      out.foreign.push(p);
+      continue;
+    }
+    out.found.push({ id, path: p, bytes: st.isDirectory() ? await treeBytes(p).catch(() => 0) : st.size });
   }
   return out;
 }
@@ -266,11 +315,14 @@ export async function planBackupPrune(dataDir: string, target: BackupTarget, rul
   const sel = select(inv, r, now);
   const left = await leftovers(path.resolve(backupsDir(dataDir, target.slug)));
   const warnings = [...(inv.warnings ?? [])];
-  if (left.paths.length > 0) {
+  const leftBytes = left.found.reduce((n, l) => n + l.bytes, 0);
+  if (left.found.length > 0) {
+    // T178: execute removes them first, also when the rule deletes nothing (the plan's `leftovers`)
     warnings.push(
-      `${left.paths.length} folder(s) left by an earlier removal (${left.bytes} bytes, ${left.paths.join(', ')}): the next prune or delete that runs on these backups removes them`,
+      `${left.found.length} folder(s) left by an earlier removal (${leftBytes} bytes, ${left.found.map((l) => l.path).join(', ')}): no longer backups; the prune removes them first`,
     );
   }
+  warnings.push(...left.foreign.map(notALeftover));
   return PrunePlanSchema.parse({
     id: newId('prune'),
     slug: target.slug,
@@ -281,6 +333,7 @@ export async function planBackupPrune(dataDir: string, target: BackupTarget, rul
     freedBytes: bytesOf(sel.delete),
     skipped: sel.skipped,
     warnings,
+    ...(left.found.length > 0 ? { leftovers: { count: left.found.length, bytes: leftBytes } } : {}),
   });
 }
 
@@ -319,16 +372,47 @@ async function removeTree(p: string): Promise<void> {
   await rm(p, { recursive: true });
 }
 
-/** T175: remove what an earlier folder removal left in `root` (under the lock); a failure is a warning. */
-async function sweepLeftovers(root: string, ctx: JobContext): Promise<void> {
-  for (const p of (await leftovers(root)).paths) {
+/**
+ * T175: remove what an earlier folder removal left in `root` (under the lock); a failure is a warning.
+ * T178: only what `leftovers` recognises (anything else with the prefix: a warning, left alone). Returns
+ * what it removed (`swept`) and what is still there (`left`, its bytes now).
+ */
+async function sweepLeftovers(root: string, ctx: JobContext): Promise<{ swept: PruneLeftover[]; left: PruneLeftover[] }> {
+  const out = { swept: [] as PruneLeftover[], left: [] as PruneLeftover[] };
+  const { found, foreign } = await leftovers(root);
+  for (const p of foreign) ctx.warn(notALeftover(p));
+  for (const l of found) {
     try {
-      await removeTree(p);
-      ctx.info(`Removed ${p}, left by an earlier removal`);
+      await removeTree(l.path);
+      out.swept.push(l);
+      ctx.info(`Removed ${l.path}, left by an earlier removal`);
     } catch (err) {
-      ctx.warn(`Could not remove ${p}, left by an earlier removal (${firstLine(err)})`);
+      out.left.push({ ...l, bytes: await treeBytes(l.path).catch(() => 0) });
+      ctx.warn(`Could not remove ${l.path}, left by an earlier removal (${firstLine(err)})`);
     }
   }
+  return out;
+}
+
+/** The sweep's and the deletions' leftovers on a result, only when there are any. */
+function withLeftovers(result: PruneResult, swept: readonly PruneLeftover[], left: readonly PruneLeftover[]): PruneResult {
+  return { ...result, ...(swept.length > 0 ? { swept: [...swept] } : {}), ...(left.length > 0 ? { leftovers: [...left] } : {}) };
+}
+
+/**
+ * T178: the hidden name of a folder being removed: `.navette-removing-<8 hex>-<id>`, the shape the sweep
+ * recognises. An id too long for that name is shortened, its kind's suffix kept: still a backup id.
+ */
+function removingName(id: string): string {
+  const head = `${REMOVING_PREFIX}${randomBytes(4).toString('hex')}-`;
+  if (Buffer.byteLength(head + id) <= MAX_NAME_BYTES) return head + id;
+  const room = MAX_NAME_BYTES - Buffer.byteLength(head + PRE_PUSH_FILES_SUFFIX);
+  let short = '';
+  for (const ch of id) {
+    if (Buffer.byteLength(short + ch) > room) break;
+    short += ch;
+  }
+  return head + short + PRE_PUSH_FILES_SUFFIX;
 }
 
 /**
@@ -336,10 +420,17 @@ async function sweepLeftovers(root: string, ctx: JobContext): Promise<void> {
  * recorded there). Files: only a regular file (a folder for `remote-files`), never a symbolic link, directly
  * in `root` (the site's backups folder), named as its kind. A folder is first renamed to a hidden name in
  * `root` (T175): a deletion that stops midway leaves no backup, only a leftover the next prune or delete
- * removes (a warning; only the bytes really freed count). Snapshots: only Navette's (by the names it writes
- * or by the history; never the user's own), through the runtime, then checked gone. Returns the bytes freed.
+ * removes (a warning, and `leftover` (T178); only the bytes really freed count). Snapshots: only Navette's
+ * (by the names it writes or by the history; never the user's own), through the runtime, then checked gone.
+ * Returns the bytes freed.
  */
-async function removeItem(root: string, item: BackupItem, local: LocalTarget | undefined, ctx: JobContext, gone: (bytes: number) => Promise<void>): Promise<number> {
+async function removeItem(
+  root: string,
+  item: BackupItem,
+  local: LocalTarget | undefined,
+  ctx: JobContext,
+  gone: (bytes: number) => Promise<void>,
+): Promise<{ bytes: number; leftover?: PruneLeftover }> {
   const bytes = item.sizeBytes ?? 0;
   if (item.kind === 'local-db-snapshot') {
     const name = item.name ?? '';
@@ -358,7 +449,7 @@ async function removeItem(root: string, item: BackupItem, local: LocalTarget | u
     }
     if (after?.some((s) => s.name === name)) throw new Error(`The database snapshot ${name} is still there after its removal`);
     await gone(bytes);
-    return bytes;
+    return { bytes };
   }
   const abs = path.resolve(item.path ?? '');
   if (abs === root || !isPathInside(abs, root) || path.dirname(abs) !== root || path.basename(abs) !== item.id) {
@@ -372,21 +463,21 @@ async function removeItem(root: string, item: BackupItem, local: LocalTarget | u
   if (!folder) {
     await unlink(abs);
     await gone(bytes);
-    return bytes;
+    return { bytes };
   }
   // T175: renamed first, in the same folder (atomic): from here on it is no backup, whatever the deletion does
-  const hidden = path.join(root, `${REMOVING_PREFIX}${randomBytes(4).toString('hex')}-${item.id}`.slice(0, 200));
+  const hidden = path.join(root, removingName(item.id));
   await rename(abs, hidden);
   await gone(bytes);
   try {
     await removeTree(hidden);
-    return bytes;
+    return { bytes };
   } catch (err) {
     const left = await treeBytes(hidden).catch(() => 0);
     ctx.warn(
       `${item.id} is removed as a backup, but ${hidden} could not be deleted completely (${firstLine(err)}): ${left} bytes not freed; the next prune or delete removes it`,
     );
-    return Math.max(0, bytes - left);
+    return { bytes: Math.max(0, bytes - left), leftover: { id: item.id, path: hidden, bytes: left } };
   }
 }
 
@@ -448,7 +539,8 @@ export async function executeBackupPrune(input: PrunePlan, deps: PruneDeps, ctx:
   return await withSiteLock(deps.dataDir, lockId(target), { op: 'prune', jobId: ctx.jobId, planId: plan.id }, async () => {
     await assertRemovedSite(deps.dataDir, target);
     const root = path.resolve(backupsDir(deps.dataDir, target.slug));
-    await sweepLeftovers(root, ctx);
+    const sweep = await sweepLeftovers(root, ctx);
+    const left = [...sweep.left];
     const fresh = await ctx.step('Check the backups', () => listSiteBackups(deps.dataDir, target, { runtime: deps.runtime }));
     const byId = new Map(fresh.items.map((i) => [i.id, i]));
     const newest = rule.all ? new Set<string>() : newestPerGroup(fresh.items.filter(candidate));
@@ -469,9 +561,10 @@ export async function executeBackupPrune(input: PrunePlan, deps: PruneDeps, ctx:
           continue;
         }
         try {
-          const bytes = await removeItem(root, current!, local, ctx, (b) => recordRemoval(root, planned.id, b, deps.now?.() ?? new Date(), ctx));
+          const removed = await removeItem(root, current!, local, ctx, (b) => recordRemoval(root, planned.id, b, deps.now?.() ?? new Date(), ctx));
           result.deleted.push(planned.id);
-          result.freedBytes += bytes;
+          result.freedBytes += removed.bytes;
+          if (removed.leftover) left.push(removed.leftover);
           ctx.info(`Deleted ${planned.id}`);
         } catch (err) {
           result.failed.push({ id: planned.id, message: firstLine(err) });
@@ -480,14 +573,17 @@ export async function executeBackupPrune(input: PrunePlan, deps: PruneDeps, ctx:
       }
     });
     ctx.info(`Deleted ${result.deleted.length} backup(s), ${result.freedBytes} bytes freed${result.failed.length ? `, ${result.failed.length} failed` : ''}`);
-    return result;
+    return withLeftovers(result, sweep.swept, left);
   });
 }
 
 /** Queue executeBackupPrune on a JobManager (kind `backup.prune`, the site's job key: never beside a sync or a restore). */
 export function enqueueBackupPrune(jobs: JobManager, plan: PrunePlan, deps: PruneDeps): Job<PruneResult> {
   return jobs.enqueue(BACKUP_PRUNE_JOB_KIND, (ctx) => executeBackupPrune(plan, deps, ctx), {
-    title: `Delete ${plan.delete.length} backup(s) of ${deps.site?.name ?? plan.slug}`,
+    title:
+      plan.delete.length === 0 && plan.leftovers !== undefined
+        ? `Remove what an earlier removal left in the backups of ${deps.site?.name ?? plan.slug}`
+        : `Delete ${plan.delete.length} backup(s) of ${deps.site?.name ?? plan.slug}`,
     exclusiveKey: plan.siteId !== undefined ? siteJobKey(plan.siteId) : backupsJobKey({ slug: plan.slug }),
     meta: { ...(plan.siteId !== undefined ? { siteId: plan.siteId } : {}), slug: plan.slug, planId: plan.id },
   });
@@ -549,17 +645,20 @@ export async function deleteBackup(dataDir: string, target: BackupTarget, itemId
     const root = path.resolve(backupsDir(dataDir, target.slug));
     const inv = await listSiteBackups(dataDir, target, { runtime: opts.runtime });
     const item = findDeletableBackup(inv, itemId, { slug: target.slug, allowUnverified: opts.allowUnverified });
-    await sweepLeftovers(root, ctx);
+    const sweep = await sweepLeftovers(root, ctx);
     const local = opts.runtime && isSite(target) && inv.snapshots === 'listed' ? opts.runtime.localTarget(target) : undefined;
-    let bytes: number;
+    let removed: Awaited<ReturnType<typeof removeItem>>;
     try {
-      bytes = await removeItem(root, item, local, ctx, (b) => recordRemoval(root, itemId, b, opts.now?.() ?? new Date(), ctx));
+      removed = await removeItem(root, item, local, ctx, (b) => recordRemoval(root, itemId, b, opts.now?.() ?? new Date(), ctx));
     } catch (err) {
       ctx.warn(`Could not delete ${itemId}: ${firstLine(err)}`);
-      return { deleted: [], freedBytes: 0, failed: [{ id: itemId, message: firstLine(err) }] };
+      return withLeftovers({ deleted: [], freedBytes: 0, failed: [{ id: itemId, message: firstLine(err) }] }, sweep.swept, sweep.left);
     }
     ctx.info(`Deleted ${itemId}`);
-    return { deleted: [itemId], freedBytes: bytes, failed: [] };
+    return withLeftovers({ deleted: [itemId], freedBytes: removed.bytes, failed: [] }, sweep.swept, [
+      ...sweep.left,
+      ...(removed.leftover ? [removed.leftover] : []),
+    ]);
   });
 }
 
@@ -615,13 +714,10 @@ export async function listBackupFolders(dataDir: string): Promise<BackupFolder[]
     }
     let count = 0;
     let totalBytes = 0;
+    // T175: still on disk, not backups; T178: the same leftovers as the sweep removes
+    for (const l of (await leftovers(folder)).found) totalBytes += l.bytes;
     for (const e of entries) {
       const full = path.join(folder, e.name);
-      if (e.name.startsWith(REMOVING_PREFIX)) {
-        const left = await treeBytes(full).catch(() => 0); // T175: still on disk, not a backup
-        totalBytes += left;
-        continue;
-      }
       if (!(e.isFile() || e.isDirectory()) || backupEntryKind(e.name, e.isDirectory()) === undefined) continue;
       const bytes = e.isDirectory()
         ? await treeBytes(full).catch(() => undefined)

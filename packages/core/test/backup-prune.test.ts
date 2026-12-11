@@ -28,6 +28,7 @@ import {
   REMOVED_LOG_NAME,
   SiteRegistry,
   SiteSchema,
+  writeAddedList,
 } from '../src/index.js';
 import type { JobContext, PruneDeps, RuntimeProvider, Site, SyncHistoryEntry } from '../src/index.js';
 import { createTestContext } from './helpers/fake-context.js';
@@ -822,5 +823,188 @@ describe('T175: removal records', () => {
       code: 'BACKUP_MISSING',
       message: expect.stringContaining('removed by cleanup on 2026-12-11') as unknown,
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T178: last review round of T175
+// ---------------------------------------------------------------------------
+
+/** What removeItem names a pre-push files folder before deleting it: `.navette-removing-<8 hex>-<backup id>`. */
+const LEFT_ID = '20261101T000000Z-production-pre-push-files';
+const LEFT = `${REMOVING}0a1b2c3d-${LEFT_ID}`;
+
+describe('T178: the leftover sweep removes only what Navette wrote', () => {
+  it('only real folders and regular files named .navette-removing-<8 hex>-<backup id>; anything else with the prefix is left alone and reported', async () => {
+    const f = await standard();
+    await put(path.join(LEFT, 'x', 'y.txt'), 33);
+    const leftFile = `${REMOVING}0a1b2c3e-20261101T000000Z-production-pre-push.sql.gz`;
+    await put(leftFile, 4);
+    const foreignFolders = [
+      `${REMOVING}keep-20261201T101010Z-prod-pre-push-files`, // a hand-renamed copy: no 8 hex
+      `${REMOVING}ABCDEF12-20261101T000000Z-production-pre-push-files`, // Navette writes lower-case hex
+      `${REMOVING}0a1b2c3d-notes`, // no backup id
+      `${REMOVING}0a1b2c3d-20261101T000000Z-production-pre-push.sql.gz`, // a folder with a file backup's id
+    ];
+    for (const n of foreignFolders) await put(path.join(n, 'z.txt'), 11);
+    const fileWithFolderId = `${REMOVING}0a1b2c3f-20261101T000000Z-production-pre-push-files`;
+    await put(fileWithFolderId, 6);
+    const outside = path.join(dir, 'outside');
+    await put('keep.txt', 9, outside);
+    const link = `${REMOVING}1a2b3c4d-20261102T000000Z-production-pre-push-files`;
+    await symlink(outside, path.join(bdir, link));
+    const foreign = [...foreignFolders, fileWithFolderId, link];
+
+    // the plan: the two it removes counted, the others named as left alone
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    expect(plan.leftovers).toEqual({ count: 2, bytes: 37 });
+    const planWarnings = plan.warnings.join('\n');
+    for (const n of foreign) expect(planWarnings).toContain(`${path.join(bdir, n)} `);
+    expect(planWarnings).toMatch(/left alone/);
+    // listBackupFolders counts the same leftovers as the sweep removes
+    expect((await listBackupFolders(dataDir))[0]).toMatchObject({ slug: 'acme', count: 8, totalBytes: 150 + 140 + 120 + 110 + 101 + 55 + 12 + 5 + 37 });
+
+    const ctx = createTestContext();
+    const result = await deleteBackup(dataDir, site, f.p50.file, { runtime, now }, ctx);
+    expect(result.deleted).toEqual([f.p50.file]);
+    expect(result.swept).toEqual([
+      { id: LEFT_ID, path: path.join(bdir, LEFT), bytes: 33 },
+      { id: '20261101T000000Z-production-pre-push.sql.gz', path: path.join(bdir, leftFile), bytes: 4 },
+    ]);
+    expect(await exists(path.join(bdir, LEFT))).toBe(false);
+    expect(await exists(path.join(bdir, leftFile))).toBe(false);
+    for (const n of foreign) expect(await exists(path.join(bdir, n))).toBe(true);
+    expect(await exists(path.join(outside, 'keep.txt'))).toBe(true);
+    for (const n of foreign) expect(warnings(ctx)).toContain(path.join(bdir, n));
+  });
+
+  it.runIf(process.platform === 'darwin')('a folder with a long name is renamed to a name of that exact shape (shortened), so the next prune frees it', async () => {
+    const id = `20261101T000000Z-${'a'.repeat(199)}-pre-push-files`;
+    await put(path.join(id, 'sub', 'b.txt'), 20);
+    await run('chflags', ['uchg', path.join(bdir, id, 'sub', 'b.txt')]);
+    try {
+      const result = await deleteBackup(dataDir, site, id, { runtime, now, allowUnverified: true }, createTestContext());
+      expect(result.deleted).toEqual([id]);
+      const left = await leftovers();
+      expect(left).toHaveLength(1);
+      expect(Buffer.byteLength(left[0]!)).toBeLessThanOrEqual(200);
+      expect(left[0]).toMatch(/^\.navette-removing-[0-9a-f]{8}-20261101T000000Z-a+-pre-push-files$/);
+      expect(result.leftovers).toEqual([{ id, path: path.join(bdir, left[0]!), bytes: 20 }]);
+      await run('chflags', ['-R', 'nouchg', bdir]);
+      const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+      expect(plan.leftovers).toEqual({ count: 1, bytes: 20 });
+      await executeBackupPrune(plan, deps, createTestContext());
+      expect(await leftovers()).toEqual([]);
+    } finally {
+      await run('chflags', ['-R', 'nouchg', bdir]).catch(() => undefined);
+    }
+  });
+});
+
+describe('T178: a prune whose only work is a leftover', () => {
+  it('the plan exposes the leftovers (count, bytes); execute frees them and says so (swept)', async () => {
+    await pushFiles(3);
+    expect((await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now })).leftovers).toBeUndefined();
+    await put(path.join(LEFT, 'x', 'y.txt'), 33);
+    const plan = await planBackupPrune(dataDir, site, { keep: 1 }, { runtime, now });
+    expect(plan.delete).toEqual([]);
+    expect(plan.leftovers).toEqual({ count: 1, bytes: 33 });
+    expect(plan.warnings.join('\n')).not.toMatch(/next prune/);
+    const result = await executeBackupPrune(plan, deps, createTestContext());
+    expect(result).toEqual({ deleted: [], freedBytes: 0, failed: [], swept: [{ id: LEFT_ID, path: path.join(bdir, LEFT), bytes: 33 }] });
+    expect(PruneResultSchema.parse(result)).toEqual(result);
+    expect(await leftovers()).toEqual([]);
+  });
+});
+
+describe('T178: a folder whose deletion failed after the rename', () => {
+  it.runIf(process.platform === 'darwin')('is reported in leftovers (id, path, bytes not freed), still deleted and not failed: prune and delete', async () => {
+    const old = await pushFiles(9);
+    const older = await pushFiles(12);
+    await pushFiles(3);
+    await run('chflags', ['uchg', path.join(old.folder, 'wp-content', 'sub', 'b.txt')]);
+    await run('chflags', ['uchg', path.join(older.folder, 'wp-content', 'sub', 'b.txt')]);
+    try {
+      const plan = await planBackupPrune(dataDir, site, { keep: 2 }, { runtime, now });
+      expect(ids(plan.delete)).toEqual([older.id]);
+      const result = await executeBackupPrune(plan, deps, createTestContext());
+      expect(result.deleted).toEqual([older.id]);
+      expect(result.failed).toEqual([]);
+      const first = await leftovers();
+      expect(first).toHaveLength(1);
+      expect(result.leftovers).toEqual([{ id: older.id, path: path.join(bdir, first[0]!), bytes: 40 - result.freedBytes }]);
+      expect(PruneResultSchema.parse(result)).toEqual(result);
+
+      const del = await deleteBackup(dataDir, site, old.id, { runtime, now }, createTestContext());
+      expect(del.deleted).toEqual([old.id]);
+      expect(del.failed).toEqual([]);
+      const both = await leftovers();
+      expect(both).toHaveLength(2);
+      const mine = both.find((n) => n !== first[0])!;
+      // the earlier leftover could not be swept either: still on disk, reported with the backup id it was
+      expect(del.leftovers).toEqual(
+        expect.arrayContaining([
+          { id: older.id, path: path.join(bdir, first[0]!), bytes: expect.any(Number) as unknown },
+          { id: old.id, path: path.join(bdir, mine), bytes: 40 - del.freedBytes },
+        ]),
+      );
+      expect(del.leftovers).toHaveLength(2);
+    } finally {
+      await run('chflags', ['-R', 'nouchg', bdir]).catch(() => undefined);
+    }
+  });
+});
+
+describe('T178: undoing a history entry whose backups cleanup removed', () => {
+  const restoreRuntime = (): { localTarget: () => FakeLocal; status: () => Promise<{ state: 'running' }> } => ({
+    localTarget: () => local,
+    status: () => Promise.resolve({ state: 'running' as const }),
+  });
+
+  it('without a list of the files it added: refused, saying cleanup removed its backups and when', async () => {
+    const f = await standard();
+    await deleteBackup(dataDir, site, f.p10.file, { runtime, now }, createTestContext());
+    await deleteBackup(dataDir, site, f.p10.snap, { runtime, now }, createTestContext());
+    await expect(
+      planBackupRestore({ siteId: site.id, items: [], historyEntryId: 'pull-staging-10' }, { dataDir, site, runtime: restoreRuntime(), now }, createTestContext()),
+    ).rejects.toMatchObject({
+      code: 'BACKUP_MISSING',
+      message: expect.stringContaining('removed by cleanup on 2026-12-11') as unknown,
+      details: { historyEntryId: 'pull-staging-10', removedAt: NOW.toISOString() },
+    });
+  });
+
+  it('with a list of the files it added: the plan says its archive and its snapshot were removed by cleanup on <date>', async () => {
+    const d = ago(5);
+    const ts = fileTimestamp(d);
+    const docroot = path.join(dir, 'public');
+    await mkdir(path.join(docroot, 'wp-content'), { recursive: true });
+    await writeFile(path.join(docroot, 'wp-content', 'new.php'), 'new');
+    await mkdir(bdir, { recursive: true });
+    const list = path.join(bdir, `${ts}-staging-pre-pull-added.json.gz`);
+    await writeAddedList(list, docroot, ['wp-content/new.php']);
+    const file = `${ts}-staging-pre-pull-files.tar.gz`;
+    const p = await put(file, 100);
+    const snap = `navette-${ts}-pre-pull`;
+    local.snapshots.push({ name: snap, at: d.toISOString(), sizeBytes: 1000 });
+    await appendSyncHistory(
+      dataDir,
+      entry({
+        id: 'pull-added',
+        startedAt: d.toISOString(),
+        files: { paths: ['wp-content'], delete: false, addedList: list },
+        backups: [
+          { kind: 'local-db-snapshot', name: snap, description: 'Local database before the pull' },
+          { kind: 'local-files', path: p, description: 'Local files the pull overwrites' },
+        ],
+      }),
+    );
+    await deleteBackup(dataDir, site, file, { runtime, now }, createTestContext());
+    await deleteBackup(dataDir, site, `snapshot:${snap}`, { runtime, now }, createTestContext());
+    const plan = await planBackupRestore({ siteId: site.id, items: [], historyEntryId: 'pull-added' }, { dataDir, site, runtime: restoreRuntime(), now }, createTestContext());
+    const all = plan.warnings.join('\n');
+    expect(all).toContain(`made a files archive (${file}) that was removed by cleanup on 2026-12-11`);
+    expect(all).toContain(`made a database snapshot (${snap}) that was removed by cleanup on 2026-12-11`);
+    expect(all).not.toMatch(/not part of this restore/);
   });
 });

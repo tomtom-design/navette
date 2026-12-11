@@ -188,6 +188,12 @@ function restoreRefs(refs: readonly string[], inv: BackupInventory, history: rea
     );
     const adds = undoable(entry) && entry.files?.addedList !== undefined;
     if (local.length === 0 && !adds) {
+      // T178: local backups Navette's cleanup removed say so, and when
+      const cleaned = inv.items.filter(
+        (i) => i.historyEntryId === ref && (i.kind === 'local-db-snapshot' || i.kind === 'local-files') && i.state === 'missing' && i.removedAt !== undefined,
+      );
+      const days = [...new Set(cleaned.map((i) => i.removedAt!.slice(0, 10)))].sort();
+      if (days.length > 0) throw new Error(`sync history entry ${ref}: its backup(s) were removed by cleanup on ${days.join(', ')}: nothing to restore`);
       throw new Error(`sync history entry ${ref} has no local backup to restore (a database snapshot or a files archive) and no list of the files it added`);
     }
     if (undoable(entry)) {
@@ -373,7 +379,9 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
       if (!opts.json) io.out(formatRestorePlan(plan, site.slug, docroot));
       if (plan.blockers.length > 0) {
         const a = plan.added;
-        const hint = a && !('unknown' in a) && a.kept === 'archiveLeftOut' && a.count > 0 ? ' (--remove-added removes the files it added anyway)' : '';
+        // T178: only on the blocker --remove-added lifts (core's "Nothing to restore ... its files archive is not"): no database, no files part
+        const lifts = !plan.db && !plan.files && a !== undefined && !('unknown' in a) && a.kept === 'archiveLeftOut' && a.count > 0;
+        const hint = lifts ? ' (--remove-added removes the files it added anyway)' : '';
         throw new Error(`restore blocked: ${plan.blockers.join('; ')}${hint}`);
       }
       if (!opts.yes) {
@@ -435,10 +443,14 @@ const ITEM_HEADERS = ['WHEN', 'KIND', 'ENV', 'SIZE', 'VERIFIED', 'PATH'];
 /** Human-readable prune preview. */
 export function formatPrunePlan(plan: PrunePlan): string {
   const lines = [`Prune ${plan.slug}: ${describePruneRule(plan.rule)}`];
-  if (plan.delete.length === 0) lines.push('Nothing to delete.');
+  // T178: what an earlier removal left is removed first, also when no backup is deleted
+  if (plan.delete.length === 0) lines.push(plan.leftovers ? 'No backup to delete.' : 'Nothing to delete.');
   else {
     lines.push(`Delete ${plan.delete.length} backup(s), freeing ${formatBytes(plan.freedBytes)}:`);
     lines.push(table(ITEM_HEADERS, plan.delete.map(itemRow)));
+  }
+  if (plan.leftovers) {
+    lines.push(`Remove ${plan.leftovers.count} folder(s) left by an earlier removal (no longer backups), freeing ${formatBytes(plan.leftovers.bytes)}.`);
   }
   const never = [
     plan.skipped.nameOnly ? `${plan.skipped.nameOnly} name only` : '',
@@ -477,6 +489,38 @@ async function allBackupTargets(registry: SiteRegistry): Promise<BackupTarget[]>
 
 const EMPTY_RESULT: PruneResult = { deleted: [], freedBytes: 0, failed: [] };
 
+/** T178: a plan to run: backups to delete, or what an earlier removal left. */
+const hasWork = (plan: PrunePlan): boolean => plan.delete.length > 0 || plan.leftovers !== undefined;
+
+/** An error as `{ code?, message }` (its first line). */
+function errorEntry(err: unknown): { code?: string; message: string } {
+  const code = (err as { code?: unknown }).code;
+  const message = ((err instanceof Error ? err.message : String(err)).split('\n')[0] ?? '').trim();
+  return { ...(typeof code === 'string' ? { code } : {}), message };
+}
+
+/** T178: the question before a prune: the backups it deletes, and what an earlier removal left. */
+function pruneQuestion(backups: number, leftovers: number, where: { slug: string } | { sites: number }): string {
+  const rest = leftovers > 0 ? ` (and remove ${leftovers} folder(s) left by an earlier removal)` : '';
+  if (backups > 0) return `\nDelete these ${backups} backup(s) ${'slug' in where ? `of ${where.slug}` : `across ${where.sites} site(s)`}${rest}? [y/N] `;
+  return `\nRemove ${leftovers} folder(s) left by an earlier removal ${'slug' in where ? `in ${where.slug}'s backups` : `across ${where.sites} site(s)`}? [y/N] `;
+}
+
+/**
+ * T178: what a run removed that an earlier removal left (stdout, after `lead`: "Removed", "Also removed"),
+ * and what it could not free yet (stderr).
+ */
+function leftoverLines(io: CliIO, result: PruneResult, lead: string): void {
+  const swept = result.swept ?? [];
+  if (swept.length > 0) {
+    io.out(`${lead} ${swept.length} folder(s) left by an earlier removal, freed ${formatBytes(swept.reduce((n, l) => n + l.bytes, 0))}:`);
+    for (const l of swept) io.out(`  - ${l.path}`);
+  }
+  for (const l of result.leftovers ?? []) {
+    io.err(`! ${l.id} removed as a backup, ${formatBytes(l.bytes)} not freed yet (${l.path}): the next prune or delete removes it`);
+  }
+}
+
 interface PruneCliOptions {
   all?: boolean;
   keep?: string;
@@ -506,7 +550,7 @@ function registerPruneCommands(backups: Command, io: CliIO): void {
     .option('-y, --yes', 'do not ask before deleting')
     .option(
       '--json',
-      'print JSON (the plan with --dry-run, else { plan, result }; with --all: { plans } or { sites: [{ plan, result, error? }] }, a site that could not be pruned carrying its error)',
+      'print JSON (the plan with --dry-run, else { plan, result }; with --all: { plans, errors? } or { sites: [{ slug, plan, result, error? }] }, a site that could not be pruned carrying its error, plan null when its plan failed)',
     )
     .action(async (slug: string | undefined, opts: PruneCliOptions, cmd: Command) => {
       if (opts.all && slug) throw new Error('give either a site slug or --all, not both');
@@ -517,37 +561,65 @@ function registerPruneCommands(backups: Command, io: CliIO): void {
       const verbose = verboseFrom(cmd);
       const prompt = backupsCliDeps.prompt ?? (process.stdin.isTTY && process.stderr.isTTY ? ttyPrompt : undefined);
       const targets = opts.all ? await allBackupTargets(registry) : [await backupsTarget(registry, slug!)];
-      const runs: Array<{ target: BackupTarget; plan: PrunePlan }> = [];
-      for (const target of targets) runs.push({ target, plan: await planBackupPrune(registry.dataDir, target, rule, { runtime }) });
-      const total = runs.reduce((n, r) => n + r.plan.delete.length, 0);
+      /**
+       * T175 (--all): why a site was not pruned: its plan (T178) or its job failed, or it was not reached
+       * after an interrupt. By index in `runs`.
+       */
+      const errors = new Map<number, { code?: string; message: string }>();
+      /** `plan` undefined: its plan failed (--all only; one site throws, as before). */
+      const runs: Array<{ target: BackupTarget; plan?: PrunePlan }> = [];
+      for (const [i, target] of targets.entries()) {
+        try {
+          runs.push({ target, plan: await planBackupPrune(registry.dataDir, target, rule, { runtime }) });
+        } catch (err) {
+          if (!opts.all) throw err;
+          // T178: --all goes on with the next site, and the site carries its error
+          errors.set(i, errorEntry(err));
+          runs.push({ target });
+          if (!opts.json) io.err(`! ${target.slug}: ${errors.get(i)!.message}`);
+        }
+      }
+      const planned = runs.filter((r): r is { target: BackupTarget; plan: PrunePlan } => r.plan !== undefined);
+      const total = planned.reduce((n, r) => n + r.plan.delete.length, 0);
+      const leftoverCount = planned.reduce((n, r) => n + (r.plan.leftovers?.count ?? 0), 0);
+      /** T178: a plan that failed (--all) makes the exit code non-zero, whatever else happens. */
+      const planFailures = (): void => {
+        if (errors.size > 0) throw new Error(`${errors.size} site(s) not pruned`);
+      };
 
       if (opts.dryRun) {
-        if (opts.json) io.out(JSON.stringify(opts.all ? { plans: runs.map((r) => r.plan) } : runs[0]!.plan, null, 2));
-        else io.out(`${runs.map((r) => formatPrunePlan(r.plan)).join('\n\n')}\n\nDry run: nothing deleted.`);
+        if (opts.json) {
+          const failedPlans = [...errors].map(([i, e]) => ({ slug: runs[i]!.target.slug, ...e }));
+          io.out(JSON.stringify(opts.all ? { plans: planned.map((r) => r.plan), ...(failedPlans.length ? { errors: failedPlans } : {}) } : planned[0]!.plan, null, 2));
+        } else io.out(`${planned.map((r) => formatPrunePlan(r.plan)).join('\n\n')}\n\nDry run: nothing deleted.`);
+        planFailures();
         return;
       }
-      /** T175 (--all): why a site was not pruned: its job failed, or it was not reached after an interrupt. */
-      const errors = new Map<number, { code?: string; message: string }>();
       const output = (results: readonly PruneResult[]): void => {
         if (!opts.json) return;
-        const sites = runs.map((r, i) => ({ plan: r.plan, result: results[i] ?? EMPTY_RESULT, ...(errors.has(i) ? { error: errors.get(i) } : {}) }));
+        const sites = runs.map((r, i) => ({
+          ...(opts.all ? { slug: r.target.slug } : {}),
+          plan: r.plan ?? null,
+          result: results[i] ?? EMPTY_RESULT,
+          ...(errors.has(i) ? { error: errors.get(i) } : {}),
+        }));
         io.out(JSON.stringify(opts.all ? { sites } : sites[0], null, 2));
       };
-      if (!opts.json) io.out(runs.map((r) => formatPrunePlan(r.plan)).join('\n\n'));
-      if (total === 0) {
+      if (!opts.json) io.out(planned.map((r) => formatPrunePlan(r.plan)).join('\n\n'));
+      if (total === 0 && leftoverCount === 0) {
         output([]);
+        planFailures();
         return;
       }
       if (!opts.yes) {
         if (opts.json) throw new Error('--json: pass --yes to delete (or --dry-run to preview)');
         if (!prompt) throw new Error('not interactive: pass --yes to delete');
-        const sitesWithWork = runs.filter((r) => r.plan.delete.length > 0).length;
-        const question = opts.all
-          ? `\nDelete these ${total} backup(s) across ${sitesWithWork} site(s)? [y/N] `
-          : `\nDelete these ${total} backup(s) of ${runs[0]!.plan.slug}? [y/N] `;
+        const sitesWithWork = planned.filter((r) => hasWork(r.plan)).length;
+        const question = pruneQuestion(total, leftoverCount, opts.all ? { sites: sitesWithWork } : { slug: planned[0]!.plan.slug });
         const ok = (await prompt(question)).trim().toLowerCase();
         if (ok !== 'y' && ok !== 'yes') {
           io.out('Nothing done.');
+          planFailures();
           return;
         }
       }
@@ -560,12 +632,18 @@ function registerPruneCommands(backups: Command, io: CliIO): void {
       if (opts.all) process.on('SIGINT', onSigint);
       try {
         for (const [i, { target, plan }] of runs.entries()) {
+          // T178: a site whose plan failed carries its error already
+          if (!plan) {
+            results.push(EMPTY_RESULT);
+            continue;
+          }
           if (interrupted) {
             errors.set(i, { code: 'CANCELLED', message: 'Not pruned: the prune was interrupted' });
             results.push(EMPTY_RESULT);
             continue;
           }
-          if (plan.delete.length === 0) {
+          // T178: a plan whose only work is what an earlier removal left still runs (it removes them first)
+          if (!hasWork(plan)) {
             results.push(EMPTY_RESULT);
             continue;
           }
@@ -576,18 +654,19 @@ function registerPruneCommands(backups: Command, io: CliIO): void {
           } catch (err) {
             if (!opts.all) throw err; // one site: its own error, as before
             // T175: --all goes on with the next site, and the site carries its error
-            const code = (err as { code?: unknown }).code;
-            const message = ((err instanceof Error ? err.message : String(err)).split('\n')[0] ?? '').trim();
-            errors.set(i, { ...(typeof code === 'string' ? { code } : {}), message });
+            const error = errorEntry(err);
+            errors.set(i, error);
             results.push(EMPTY_RESULT);
-            if (!opts.json) io.err(`! ${plan.slug}: ${message}`);
-            if (code === 'CANCELLED') interrupted = true;
+            if (!opts.json) io.err(`! ${plan.slug}: ${error.message}`);
+            if (error.code === 'CANCELLED') interrupted = true;
             continue;
           }
           results.push(result);
           if (!opts.json) {
-            io.out(`\n${plan.slug}: Deleted ${result.deleted.length} backup(s), freed ${formatBytes(result.freedBytes)}`);
+            io.out('');
+            if (plan.delete.length > 0) io.out(`${plan.slug}: Deleted ${result.deleted.length} backup(s), freed ${formatBytes(result.freedBytes)}`);
             for (const f of result.failed) io.err(`! could not delete ${f.id}: ${f.message}`);
+            leftoverLines(io, result, `${plan.slug}: Removed`);
           }
         }
       } finally {
@@ -655,7 +734,11 @@ function registerPruneCommands(backups: Command, io: CliIO): void {
         verbose,
       ).catch(withHint);
       if (opts.json) io.out(JSON.stringify(result, null, 2));
-      else if (result.deleted.length > 0) io.out(`Deleted ${id}, freed ${formatBytes(result.freedBytes)}`);
+      else {
+        if (result.deleted.length > 0) io.out(`Deleted ${id}, freed ${formatBytes(result.freedBytes)}`);
+        // T178: what the sweep removed, and what is not freed yet
+        leftoverLines(io, result, 'Also removed');
+      }
       const failure = result.failed[0];
       if (failure) throw new Error(`could not delete ${failure.id}: ${failure.message}`);
     });

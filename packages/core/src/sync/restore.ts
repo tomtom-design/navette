@@ -487,9 +487,16 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
       });
     }
     if (items.length === 0 && !named.files?.addedList) {
-      throw new NavetteError('BACKUP_MISSING', `${named.id} has no local backup to restore and no list of the files it added: nothing to restore`, {
-        details: { historyEntryId: named.id },
-      });
+      // T178: its backups removed by Navette's cleanup say so, and when
+      const cleaned = inventory.items
+        .filter((i) => i.historyEntryId === named.id && (i.kind === 'local-db-snapshot' || i.kind === 'local-files') && i.state === 'missing' && i.removedAt !== undefined)
+        .map((i) => i.removedAt!);
+      const days = [...new Set(cleaned.map((at) => at.slice(0, 10)))].sort();
+      throw new NavetteError(
+        'BACKUP_MISSING',
+        `${named.id} has no local backup to restore and no list of the files it added: nothing to restore${days.length ? ` (its backup(s) were removed by cleanup on ${days.join(', ')})` : ''}`,
+        { details: { historyEntryId: named.id, ...(cleaned.length ? { removedAt: cleaned.sort().at(-1) } : {}) } },
+      );
     }
   }
   const warnings: string[] = unverified.map(unverifiedNote);
@@ -497,15 +504,22 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
   /** T177: the entry undone made a files archive this restore leaves out: the files part cannot be undone. */
   const archiveLeftOut = archiveMade !== undefined && !filesItem;
   if (named) {
+    // T178: the backup of that kind Navette's cleanup removed: when, for the warning
+    const cleanedOn = (kind: BackupItem['kind']): string | undefined =>
+      inventory.items.find((i) => i.historyEntryId === named.id && i.kind === kind && i.state === 'missing' && i.removedAt !== undefined)?.removedAt?.slice(0, 10);
+    const leftOut = (kind: BackupItem['kind']): string => {
+      const on = cleanedOn(kind);
+      return on !== undefined ? `that was removed by cleanup on ${on}` : 'that is not part of this restore';
+    };
     // T174: a backup the entry made that this restore leaves out (not chosen, name-only, missing): what it holds stays as it is now
     if (archiveMade && !filesItem) {
       warnings.push(
-        `${named.id} made a files archive (${path.basename(archiveMade.path ?? '') || '?'}) that is not part of this restore: the files it overwrote or deleted are NOT put back`,
+        `${named.id} made a files archive (${path.basename(archiveMade.path ?? '') || '?'}) ${leftOut('local-files')}: the files it overwrote or deleted are NOT put back`,
       );
     }
     const snapshotMade = named.backups.find((b) => b.kind === 'local-db-snapshot');
     if (snapshotMade && !dbItem) {
-      warnings.push(`${named.id} made a database snapshot (${snapshotMade.name ?? '?'}) that is not part of this restore: the database is NOT put back`);
+      warnings.push(`${named.id} made a database snapshot (${snapshotMade.name ?? '?'}) ${leftOut('local-db-snapshot')}: the database is NOT put back`);
     }
   }
   const blockers: string[] = [];
@@ -986,6 +1000,8 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
     const previewed = fresh.plan.files;
     const archive = previewed?.archive;
     if (previewed && archive !== undefined) {
+      /** T178: set once beforeWrite passed: before that, the extraction only read the archive (nothing written). */
+      let checked = false;
       /**
        * Right before tar writes: T174, the archive is the one previewed and checked (bytes, file time, every
        * member); T177, no file appeared since the backup step where a member was not there then (it is in no
@@ -1010,6 +1026,7 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
         }
         const dirsAbsent = new Set(current.dirs);
         created.dirs = created.dirs.filter((d) => dirsAbsent.has(d));
+        checked = true;
       };
       /** Lists what the extraction created that is there now: undoing the restore removes it (also after a failure midway). */
       const recordCreated = async (): Promise<void> => {
@@ -1031,8 +1048,9 @@ async function runRestore(plan: RestorePlan, request: RestoreRequest, deps: Rest
         await ctx.step('Restore files', () => extractTarGz(archive, docroot, ctx, { check: beforeWrite }));
       } catch (err) {
         // An unsafe or changed archive is refused before anything is written; any other failure may be midway.
+        // T178: one before the pre-write check passed (the archive unreadable) wrote nothing either: nothing recorded.
         const code = (err as { code?: unknown }).code;
-        if (code === 'BACKUP_ARCHIVE_UNSAFE' || code === 'SYNC_PLAN_STALE') interrupted = undefined;
+        if (code === 'BACKUP_ARCHIVE_UNSAFE' || code === 'SYNC_PLAN_STALE' || !checked) interrupted = undefined;
         else await recordCreated();
         throw err;
       }

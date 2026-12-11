@@ -399,6 +399,17 @@ describe('navette backups restore', () => {
     expect(restoreCalls().filter((c) => c.startsWith('restore:'))).toEqual([]);
   });
 
+  it('T178: the --remove-added hint only on the blocker it lifts: archive gone, snapshot there, site stopped says "Start the site first" alone', async () => {
+    await rm(path.join(backupsDir(dataDir, site.slug), archiveId));
+    state = 'stopped';
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--yes'], io)).toBe(1);
+    expect(io.stderr()).toMatch(/restore blocked: Start the site first/);
+    expect(io.stderr()).not.toMatch(/--remove-added/);
+    expect(restoreCalls()).toEqual([]);
+    expect(await read(`${THEME}/new.php`)).toBe('pulled new');
+  });
+
   it('T177: --keep-added and --remove-added together are refused', async () => {
     const io = memoryIO();
     expect(await runCli(['backups', 'restore', 'acme', PULL_ID, '--dry-run', '--keep-added', '--remove-added'], io)).toBe(1);
