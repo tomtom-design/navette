@@ -285,7 +285,7 @@ describe('planBackupRestore', () => {
     expect(plan.added).toBeUndefined();
 
     // a name-only Navette snapshot (`navette db snapshot`): in the inventory, verified false; same refusal, same way past it
-    const own = 'navette-20261203T000000Z';
+    const own = 'navette-20261203000000'; // T175: the name `navette db snapshot` writes
     local.snapshots = [{ name: own, at: '2026-12-03T00:00:00.000Z' }];
     const listed = (await listSiteBackups(dataDir, site, { runtime: deps.runtime })).items.find((i) => i.id === `snapshot:${own}`)!;
     expect(listed).toMatchObject({ state: 'present', verified: false });

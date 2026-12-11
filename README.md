@@ -265,7 +265,7 @@ navette push atelier-nord staging --files --db
 navette push atelier-nord production --db --confirm ateliernord  # protected: typed confirmation
 navette sync history atelier-nord --limit 5                      # with each sync's backup paths / snapshot names
 navette backups list atelier-nord                                # local backups (pre-pull/pre-push files and dumps, Navette's DB snapshots), sizes, total
-navette backups list --all                                       # backups and total size per site
+navette backups list --all                                       # backups and total size per site, removed sites' folders too
 navette db snapshots atelier-nord                                # every local DB snapshot, read from disk (the site may be stopped)
 navette backups restore atelier-nord <sync-id> --dry-run         # undo a pull locally: its DB snapshot + files archive, files it added removed
 navette backups restore atelier-nord <sync-id> --yes             # backs up the current state first (prints how to undo the restore)

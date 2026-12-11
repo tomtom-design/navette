@@ -3,25 +3,28 @@
  * backups by rule (keep the newest N per kind and environment, and/or older than D days). A plan first
  * (planBackupPrune: what would be deleted and the space freed; nothing deleted), then a job
  * (executeBackupPrune, kind `backup.prune`, under the site's job key and cross-process lock) that
- * re-checks each item before deleting it. Only what the inventory lists is ever deleted: files directly
- * in the site's backups folder (path checked) and Navette's own (`navette-*`) local DB snapshots, through
- * `LocalTarget.removeSnapshot`. Snapshots the user made are never listed, so never touched. Each removal
- * is recorded in the folder's `.navette-removed.jsonl`: the sync history keeps its record and the
- * inventory reports the backup as removed.
+ * re-checks each item, and re-applies the rule (T175), before deleting it. Only what the inventory lists
+ * is ever deleted: files directly in the site's backups folder (path checked) and Navette's own local DB
+ * snapshots (by the names it writes or by the history, see snapshotNameOrigin), through
+ * `LocalTarget.removeSnapshot`. Snapshots the user made are never touched: DDEV's and other names are never
+ * listed, the user's `navette db snapshot` ones are listed `userMade`. Each removal is recorded in the
+ * folder's `.navette-removed.jsonl`: the sync history keeps its record and the inventory reports the
+ * backup as removed.
  */
-import { lstat, readdir, rm, unlink } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { chmod, lstat, readdir, realpath, rename, rm, unlink } from 'node:fs/promises';
 import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { NavetteError } from '../errors.js';
 import type { Job, JobContext, JobManager } from '../jobs/index.js';
 import { SiteRegistry } from '../registry/index.js';
-import type { LocalTarget, RuntimeProvider } from '../runtime/types.js';
+import type { DbSnapshotInfo, LocalTarget, RuntimeProvider } from '../runtime/types.js';
 import type { Site } from '../types/index.js';
 import { isNotFound, treeBytes } from '../util/fs.js';
 import { newId } from '../util/ids.js';
 import { isPathInside } from '../util/paths.js';
-import { backupEntryKind, BackupItemSchema, listSiteBackups, NAVETTE_SNAPSHOT_PREFIX } from './backups.js';
+import { backupEntryKind, BackupItemSchema, listSiteBackups, snapshotNameOrigin } from './backups.js';
 import type { BackupInventory, BackupItem, BackupTarget } from './backups.js';
 import { backupsDir, siteJobKey, withSiteLock } from './history.js';
 import { appendRemovedLog } from './removed-log.js';
@@ -32,6 +35,16 @@ export const BACKUP_PRUNE_JOB_KIND = 'backup.prune';
 
 const DAY_MS = 86_400_000;
 const SNAPSHOT_ID_PREFIX = 'snapshot:';
+
+/**
+ * T175: a pre-push files folder is renamed `.navette-removing-<hex>-<id>` in the same backups folder before
+ * it is deleted. From then on it is no backup (a dot name: the inventory never lists it), even when the
+ * deletion stops midway. A leftover is removed by the next prune or delete, and counted by listBackupFolders.
+ */
+const REMOVING_PREFIX = '.navette-removing-';
+
+/** A name as a default macOS disk compares it: case and Unicode form folded (as the inventory's). */
+const fold = (s: string): string => s.normalize('NFC').toLowerCase();
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -126,8 +139,8 @@ function parseRule(rule: unknown): PruneRule {
 const groupKey = (i: BackupItem): string => `${i.kind}\u0000${i.envId ? `id:${i.envId}` : `name:${i.envName ?? ''}`}`;
 const time = (i: BackupItem): number => Date.parse(i.at) || 0;
 const newestFirst = (items: readonly BackupItem[]): BackupItem[] => [...items].sort((a, b) => time(b) - time(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-/** Rule candidates: verified and present. */
-const candidate = (i: BackupItem): boolean => i.state === 'present' && i.verified;
+/** Rule candidates: verified and present (never the user's own snapshot: T175). */
+const candidate = (i: BackupItem): boolean => i.state === 'present' && i.verified && i.userMade !== true;
 
 /** Ids of the newest item of each kind per environment. */
 function newestPerGroup(items: readonly BackupItem[]): Set<string> {
@@ -144,13 +157,15 @@ function newestPerGroup(items: readonly BackupItem[]): Set<string> {
 
 function select(inv: BackupInventory, rule: PruneRule, now: Date): Pick<PrunePlan, 'delete' | 'keepCount' | 'skipped'> {
   const present = inv.items.filter((i) => i.state === 'present');
+  // T175: the user's own snapshots are never swept, not even by `all` (name-only: counted there)
+  const sweepable = present.filter((i) => i.userMade !== true);
   const skipped = {
-    nameOnly: rule.all ? 0 : present.filter((i) => !i.verified).length,
+    nameOnly: rule.all ? present.length - sweepable.length : present.filter((i) => !i.verified).length,
     // what Navette removed is not skipped: it is gone on purpose
     missing: inv.items.filter((i) => i.state === 'missing' && i.removedAt === undefined).length,
     unknown: inv.items.filter((i) => i.state === 'unknown').length,
   };
-  if (rule.all) return { delete: present, keepCount: 0, skipped };
+  if (rule.all) return { delete: sweepable, keepCount: 0, skipped };
   const candidates = inv.items.filter(candidate);
   const cutoff = rule.olderThanDays !== undefined ? now.getTime() - rule.olderThanDays * DAY_MS : undefined;
   const rank = new Map<string, number>();
@@ -170,6 +185,65 @@ function select(inv: BackupInventory, rule: PruneRule, now: Date): Pick<PrunePla
 
 const bytesOf = (items: readonly BackupItem[]): number => items.reduce((sum, i) => sum + (i.sizeBytes ?? 0), 0);
 
+/**
+ * T175: the registry site whose backups folder `backupsDir(dataDir, slug)` is: the same folder name with
+ * case and Unicode form folded (a default macOS disk does not tell them apart), or the same folder by
+ * realpath (a symbolic link). Undefined when no registry site owns it: a removed site's folder.
+ */
+export async function backupsFolderOwner(dataDir: string, slug: string): Promise<Site | undefined> {
+  const sites = await new SiteRegistry({ dataDir }).listSites();
+  const folder = backupsDir(dataDir, slug);
+  const name = fold(path.basename(folder));
+  const same = sites.find((s) => fold(path.basename(backupsDir(dataDir, s.slug))) === name);
+  if (same) return same;
+  const real = await realpath(folder).catch(() => undefined);
+  if (real === undefined) return undefined;
+  for (const s of sites) {
+    const r = await realpath(backupsDir(dataDir, s.slug)).catch(() => undefined);
+    if (r !== undefined && fold(r) === fold(real)) return s;
+  }
+  return undefined;
+}
+
+/**
+ * T175: a `{ slug }` target is a removed site's backups folder. Refused (SYNC_BAD_REQUEST) when a registry
+ * site owns that folder (it is pruned as that site: its lock and job key), and when the slug is no folder
+ * name. Checked at plan, then again under the lock at execute and delete (a site created since the plan).
+ */
+async function assertRemovedSite(dataDir: string, target: BackupTarget): Promise<void> {
+  if (isSite(target)) return;
+  if (target.slug === '' || target.slug.startsWith('.')) {
+    throw new NavetteError('SYNC_BAD_REQUEST', `"${target.slug}" is not the name of a backups folder`, { details: { slug: target.slug } });
+  }
+  const owner = await backupsFolderOwner(dataDir, target.slug);
+  if (owner) {
+    throw new NavetteError(
+      'SYNC_BAD_REQUEST',
+      `The backups of "${target.slug}" are those of the site ${owner.slug}: work on them as that site (its lock and job key), not as a removed site`,
+      { details: { slug: target.slug, siteId: owner.id } },
+    );
+  }
+}
+
+/** T175: the entries an earlier folder removal left in `folder`, and their size. */
+async function leftovers(folder: string): Promise<{ paths: string[]; bytes: number }> {
+  const out = { paths: [] as string[], bytes: 0 };
+  let entries: Dirent[];
+  try {
+    entries = await readdir(folder, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    if (!e.name.startsWith(REMOVING_PREFIX)) continue;
+    const p = path.join(folder, e.name);
+    out.paths.push(p);
+    const bytes = await treeBytes(p).catch(() => 0);
+    out.bytes += bytes;
+  }
+  return out;
+}
+
 export interface PlanBackupPruneOptions {
   /** Lists (and so lets prune) the local DB snapshots of a registry site. Without it: files only. */
   runtime?: Pick<RuntimeProvider, 'localTarget'>;
@@ -181,13 +255,22 @@ export interface PlanBackupPruneOptions {
  * it frees. Only verified, present items are candidates; the newest of each kind per environment is
  * always kept; name-only, missing and unknown items are counted in `skipped`. With `rule.all` (a site
  * being deleted): every present item the inventory lists. `target` is a registry site, or `{ slug }`
- * for a removed site's backups. Refuses a rule that selects nothing (SYNC_BAD_REQUEST). Deletes nothing.
+ * for a removed site's backups (T175: refused when a registry site owns that folder, in any letter case or
+ * through a link). Refuses a rule that selects nothing (SYNC_BAD_REQUEST). Deletes nothing.
  */
 export async function planBackupPrune(dataDir: string, target: BackupTarget, rule: PruneRule, opts: PlanBackupPruneOptions = {}): Promise<PrunePlan> {
   const r = parseRule(rule);
+  await assertRemovedSite(dataDir, target);
   const now = opts.now?.() ?? new Date();
   const inv = await listSiteBackups(dataDir, target, { runtime: opts.runtime });
   const sel = select(inv, r, now);
+  const left = await leftovers(path.resolve(backupsDir(dataDir, target.slug)));
+  const warnings = [...(inv.warnings ?? [])];
+  if (left.paths.length > 0) {
+    warnings.push(
+      `${left.paths.length} folder(s) left by an earlier removal (${left.bytes} bytes, ${left.paths.join(', ')}): the next prune or delete that runs on these backups removes them`,
+    );
+  }
   return PrunePlanSchema.parse({
     id: newId('prune'),
     slug: target.slug,
@@ -197,7 +280,7 @@ export async function planBackupPrune(dataDir: string, target: BackupTarget, rul
     keepCount: sel.keepCount,
     freedBytes: bytesOf(sel.delete),
     skipped: sel.skipped,
-    warnings: inv.warnings ?? [],
+    warnings,
   });
 }
 
@@ -214,21 +297,68 @@ export interface PruneDeps {
   now?: () => Date;
 }
 
+/** Give the owner rwx on `dir` and every folder under it, never through a symbolic link. Best effort. */
+async function ownerWritable(dir: string): Promise<void> {
+  const st = await lstat(dir).catch(() => undefined);
+  if (!st?.isDirectory()) return;
+  await chmod(dir, (st.mode & 0o7777) | 0o700).catch(() => undefined);
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [] as Dirent[]);
+  for (const e of entries) if (e.isDirectory()) await ownerWritable(path.join(dir, e.name));
+}
+
+/** `rm -r`; on EACCES/EPERM (a read-only folder, its permissions kept from the remote), once more after ownerWritable. */
+async function removeTree(p: string): Promise<void> {
+  try {
+    await rm(p, { recursive: true });
+    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'EACCES' && code !== 'EPERM') throw err;
+  }
+  await ownerWritable(p);
+  await rm(p, { recursive: true });
+}
+
+/** T175: remove what an earlier folder removal left in `root` (under the lock); a failure is a warning. */
+async function sweepLeftovers(root: string, ctx: JobContext): Promise<void> {
+  for (const p of (await leftovers(root)).paths) {
+    try {
+      await removeTree(p);
+      ctx.info(`Removed ${p}, left by an earlier removal`);
+    } catch (err) {
+      ctx.warn(`Could not remove ${p}, left by an earlier removal (${firstLine(err)})`);
+    }
+  }
+}
+
 /**
- * Delete one item the inventory lists. Files: only a regular file (a folder for `remote-files`), never a
- * symbolic link, directly in `root` (the site's backups folder), named as its kind. Snapshots: only
- * `navette-*`, through the runtime, then checked gone. Returns the bytes freed.
+ * Delete one item the inventory lists; `gone(bytes)` runs once it is no longer a backup (the removal is
+ * recorded there). Files: only a regular file (a folder for `remote-files`), never a symbolic link, directly
+ * in `root` (the site's backups folder), named as its kind. A folder is first renamed to a hidden name in
+ * `root` (T175): a deletion that stops midway leaves no backup, only a leftover the next prune or delete
+ * removes (a warning; only the bytes really freed count). Snapshots: only Navette's (by the names it writes
+ * or by the history; never the user's own), through the runtime, then checked gone. Returns the bytes freed.
  */
-async function removeItem(root: string, item: BackupItem, local: LocalTarget | undefined, ctx: JobContext): Promise<number> {
+async function removeItem(root: string, item: BackupItem, local: LocalTarget | undefined, ctx: JobContext, gone: (bytes: number) => Promise<void>): Promise<number> {
+  const bytes = item.sizeBytes ?? 0;
   if (item.kind === 'local-db-snapshot') {
     const name = item.name ?? '';
-    if (!name.startsWith(NAVETTE_SNAPSHOT_PREFIX) || item.id !== `${SNAPSHOT_ID_PREFIX}${name}`) {
+    const navettes = item.verified || snapshotNameOrigin(name) === 'navette';
+    if (!navettes || item.userMade === true || item.id !== `${SNAPSHOT_ID_PREFIX}${name}`) {
       throw new Error(`${item.id} is not one of Navette's snapshots: not deleted`);
     }
     if (!local) throw new Error(`No runtime to remove the database snapshot ${name}: not deleted`);
     await local.removeSnapshot(name, ctx);
-    if ((await local.listSnapshots(ctx)).some((s) => s.name === name)) throw new Error(`The database snapshot ${name} is still there after its removal`);
-    return item.sizeBytes ?? 0;
+    // T175: removed once removeSnapshot resolves; a listing that fails now does not undo that
+    let after: DbSnapshotInfo[] | undefined;
+    try {
+      after = await local.listSnapshots(ctx);
+    } catch (err) {
+      ctx.warn(`Removed the database snapshot ${name}, but the snapshots could not be listed to check it is gone (${firstLine(err)})`);
+    }
+    if (after?.some((s) => s.name === name)) throw new Error(`The database snapshot ${name} is still there after its removal`);
+    await gone(bytes);
+    return bytes;
   }
   const abs = path.resolve(item.path ?? '');
   if (abs === root || !isPathInside(abs, root) || path.dirname(abs) !== root || path.basename(abs) !== item.id) {
@@ -239,9 +369,25 @@ async function removeItem(root: string, item: BackupItem, local: LocalTarget | u
   if (st.isSymbolicLink() || (folder ? !st.isDirectory() : !st.isFile()) || backupEntryKind(item.id, folder) !== item.kind) {
     throw new Error(`${item.id} is not a regular ${item.kind} backup: not deleted`);
   }
-  if (folder) await rm(abs, { recursive: true });
-  else await unlink(abs);
-  return item.sizeBytes ?? 0;
+  if (!folder) {
+    await unlink(abs);
+    await gone(bytes);
+    return bytes;
+  }
+  // T175: renamed first, in the same folder (atomic): from here on it is no backup, whatever the deletion does
+  const hidden = path.join(root, `${REMOVING_PREFIX}${randomBytes(4).toString('hex')}-${item.id}`.slice(0, 200));
+  await rename(abs, hidden);
+  await gone(bytes);
+  try {
+    await removeTree(hidden);
+    return bytes;
+  } catch (err) {
+    const left = await treeBytes(hidden).catch(() => 0);
+    ctx.warn(
+      `${item.id} is removed as a backup, but ${hidden} could not be deleted completely (${firstLine(err)}): ${left} bytes not freed; the next prune or delete removes it`,
+    );
+    return Math.max(0, bytes - left);
+  }
 }
 
 /** Record a removal (the inventory then reports it `removedAt`); a failure to record is a warning. */
@@ -263,7 +409,14 @@ function targetOf(plan: PrunePlan, deps: PruneDeps): BackupTarget {
 }
 
 /** Why a planned item is not deleted now (`skip`: a warning; `fail`: in `failed`), or nothing when it may be. */
-function recheck(planned: BackupItem, fresh: BackupInventory, current: BackupItem | undefined, rule: PruneRule, newest: ReadonlySet<string>): { skip: string } | { fail: string } | undefined {
+function recheck(
+  planned: BackupItem,
+  fresh: BackupInventory,
+  current: BackupItem | undefined,
+  rule: PruneRule,
+  newest: ReadonlySet<string>,
+  still: ReadonlySet<string>,
+): { skip: string } | { fail: string } | undefined {
   const id = planned.id;
   if (planned.kind === 'local-db-snapshot' && fresh.snapshots !== 'listed') {
     return { fail: `The local database snapshots could not be listed (${fresh.snapshots}): snapshot ${planned.name ?? id} not deleted` };
@@ -274,32 +427,39 @@ function recheck(planned: BackupItem, fresh: BackupInventory, current: BackupIte
   if (current.sizeBytes !== planned.sizeBytes) return { skip: `${id} changed size since the plan: skipped` };
   if (!rule.all && !current.verified) return { skip: `${id} is no longer named in the sync history: skipped` };
   if (newest.has(id)) return { skip: `${id} is now the newest ${current.kind} backup of ${current.envName ?? 'its environment'}: kept` };
+  // T175: the rule re-applied to the backups as they are now (a stale plan never leaves fewer than `keep`)
+  if (!still.has(id)) return { skip: `${id} is no longer selected by the rule (the backups changed since the plan): kept` };
   return undefined;
 }
 
 /**
  * Run a prune plan (job kind `backup.prune`; see enqueueBackupPrune) under the site's cross-process lock
- * (op `prune`; a removed site: one lock per slug). Each item is re-checked against a fresh inventory
+ * (op `prune`; a removed site: one lock per slug, refused when a registry site owns the folder, T175).
+ * What an earlier folder removal left is removed first. Each item is re-checked against a fresh inventory
  * (same id, kind, path, size, still present, still verified, not now the newest of its kind per
- * environment: otherwise skipped with a warning), then deleted (see removeItem) and recorded. A plan for
- * another site is refused (SYNC_BAD_REQUEST); a deletion that fails is in `failed`.
+ * environment, and still selected by the rule re-applied to that inventory (T175): otherwise skipped with a
+ * warning), then deleted (see removeItem) and recorded. Only the intersection of the plan and the fresh
+ * selection is deleted. A plan for another site is refused (SYNC_BAD_REQUEST); a deletion that fails is in `failed`.
  */
 export async function executeBackupPrune(input: PrunePlan, deps: PruneDeps, ctx: JobContext): Promise<PruneResult> {
   const plan = PrunePlanSchema.parse(input);
   const rule = parseRule(plan.rule);
   const target = targetOf(plan, deps);
   return await withSiteLock(deps.dataDir, lockId(target), { op: 'prune', jobId: ctx.jobId, planId: plan.id }, async () => {
+    await assertRemovedSite(deps.dataDir, target);
     const root = path.resolve(backupsDir(deps.dataDir, target.slug));
+    await sweepLeftovers(root, ctx);
     const fresh = await ctx.step('Check the backups', () => listSiteBackups(deps.dataDir, target, { runtime: deps.runtime }));
     const byId = new Map(fresh.items.map((i) => [i.id, i]));
     const newest = rule.all ? new Set<string>() : newestPerGroup(fresh.items.filter(candidate));
+    const still = new Set(select(fresh, rule, deps.now?.() ?? new Date()).delete.map((i) => i.id));
     const local = deps.runtime && isSite(target) && fresh.snapshots === 'listed' ? deps.runtime.localTarget(target) : undefined;
     const result: PruneResult = { deleted: [], freedBytes: 0, failed: [] };
     await ctx.step(`Delete ${plan.delete.length} backup(s)`, async () => {
       for (const planned of plan.delete) {
         ctx.throwIfCancelled();
         const current = byId.get(planned.id);
-        const why = recheck(planned, fresh, current, rule, newest);
+        const why = recheck(planned, fresh, current, rule, newest, still);
         if (why && 'skip' in why) {
           ctx.warn(why.skip);
           continue;
@@ -309,11 +469,10 @@ export async function executeBackupPrune(input: PrunePlan, deps: PruneDeps, ctx:
           continue;
         }
         try {
-          const bytes = await removeItem(root, current!, local, ctx);
+          const bytes = await removeItem(root, current!, local, ctx, (b) => recordRemoval(root, planned.id, b, deps.now?.() ?? new Date(), ctx));
           result.deleted.push(planned.id);
           result.freedBytes += bytes;
           ctx.info(`Deleted ${planned.id}`);
-          await recordRemoval(root, planned.id, bytes, deps.now?.() ?? new Date(), ctx);
         } catch (err) {
           result.failed.push({ id: planned.id, message: firstLine(err) });
           ctx.warn(`Could not delete ${planned.id}: ${firstLine(err)}`);
@@ -344,16 +503,22 @@ export interface DeleteBackupOptions {
 
 /**
  * The item `id` of an inventory, if it may be deleted on request: present (BACKUP_MISSING when absent,
- * gone, unknown, or a snapshot that is not Navette's), verified unless `allowUnverified`
+ * gone, unknown, a snapshot that is not Navette's, or one the user took: `userMade`), verified unless `allowUnverified`
  * (BACKUP_UNVERIFIED, restore's wording). The newest of its kind may be.
  */
 export function findDeletableBackup(inv: BackupInventory, id: string, opts: { slug: string; allowUnverified?: boolean }): BackupItem {
   const item = inv.items.find((i) => i.id === id);
   if (!item) {
-    if (id.startsWith(SNAPSHOT_ID_PREFIX) && !id.slice(SNAPSHOT_ID_PREFIX.length).startsWith(NAVETTE_SNAPSHOT_PREFIX)) {
+    if (id.startsWith(SNAPSHOT_ID_PREFIX) && snapshotNameOrigin(id.slice(SNAPSHOT_ID_PREFIX.length)) === undefined) {
       throw new NavetteError('BACKUP_MISSING', `${id} is not one of Navette's snapshots: Navette never deletes a snapshot it did not take`, { details: { id } });
     }
     throw new NavetteError('BACKUP_MISSING', `No backup "${id}" for ${opts.slug} (navette backups list ${opts.slug} shows them)`, { details: { id } });
+  }
+  // T175: a snapshot the user asked for (`navette db snapshot`) is the user's own
+  if (item.userMade === true) {
+    throw new NavetteError('BACKUP_MISSING', `${id} is a snapshot you took (navette db snapshot): Navette never deletes a snapshot the user made`, {
+      details: { id, userMade: true },
+    });
   }
   if (item.state !== 'present') {
     throw new NavetteError(
@@ -374,24 +539,26 @@ export function findDeletableBackup(inv: BackupInventory, id: string, opts: { sl
 
 /**
  * Delete one backup on explicit request (contract backups-prune), the newest of its kind included,
- * under the target's cross-process lock (op `prune`). Refuses what findDeletableBackup refuses. A
- * deletion that fails is in `failed`; a removal is recorded as by a prune.
+ * under the target's cross-process lock (op `prune`). Refuses what findDeletableBackup refuses, and (T175)
+ * a `{ slug }` target whose folder a registry site owns. A deletion that fails is in `failed`; a removal
+ * is recorded as by a prune. What an earlier folder removal left is removed too.
  */
 export async function deleteBackup(dataDir: string, target: BackupTarget, itemId: string, opts: DeleteBackupOptions, ctx: JobContext): Promise<PruneResult> {
   return await withSiteLock(dataDir, lockId(target), { op: 'prune', jobId: ctx.jobId, backup: itemId }, async () => {
+    await assertRemovedSite(dataDir, target);
     const root = path.resolve(backupsDir(dataDir, target.slug));
     const inv = await listSiteBackups(dataDir, target, { runtime: opts.runtime });
     const item = findDeletableBackup(inv, itemId, { slug: target.slug, allowUnverified: opts.allowUnverified });
+    await sweepLeftovers(root, ctx);
     const local = opts.runtime && isSite(target) && inv.snapshots === 'listed' ? opts.runtime.localTarget(target) : undefined;
     let bytes: number;
     try {
-      bytes = await removeItem(root, item, local, ctx);
+      bytes = await removeItem(root, item, local, ctx, (b) => recordRemoval(root, itemId, b, opts.now?.() ?? new Date(), ctx));
     } catch (err) {
       ctx.warn(`Could not delete ${itemId}: ${firstLine(err)}`);
       return { deleted: [], freedBytes: 0, failed: [{ id: itemId, message: firstLine(err) }] };
     }
     ctx.info(`Deleted ${itemId}`);
-    await recordRemoval(root, itemId, bytes, opts.now?.() ?? new Date(), ctx);
     return { deleted: [itemId], freedBytes: bytes, failed: [] };
   });
 }
@@ -412,18 +579,19 @@ export function enqueueBackupDelete(jobs: JobManager, dataDir: string, target: B
 export const BackupFolderSchema = z.object({
   /** The folder name under `backups/`: the site's slug. */
   slug: z.string(),
-  /** The registry site with that slug; absent for a removed site. */
+  /** The registry site whose backups folder it is (T175: in any letter case); absent for a removed site. */
   siteId: z.string().optional(),
   /** Backups in the folder (files and pre-push folders, classified as the inventory does; no snapshots). */
   count: z.number().int().nonnegative(),
+  /** Their size, and (T175) what an earlier folder removal left there (not a backup, not in `count`). */
   totalBytes: z.number().int().nonnegative(),
 });
 export type BackupFolder = z.infer<typeof BackupFolderSchema>;
 
 /**
  * Every folder under `<dataDir>/backups/`, registry site or not, by slug: its backups counted (files only,
- * no runtime so no snapshots, the inventory's classification, verified or not) and their total size.
- * Read-only.
+ * no runtime so no snapshots, the inventory's classification, verified or not) and their total size, with
+ * what an earlier folder removal left there. Read-only.
  */
 export async function listBackupFolders(dataDir: string): Promise<BackupFolder[]> {
   const root = path.join(dataDir, 'backups');
@@ -448,8 +616,13 @@ export async function listBackupFolders(dataDir: string): Promise<BackupFolder[]
     let count = 0;
     let totalBytes = 0;
     for (const e of entries) {
-      if (!(e.isFile() || e.isDirectory()) || backupEntryKind(e.name, e.isDirectory()) === undefined) continue;
       const full = path.join(folder, e.name);
+      if (e.name.startsWith(REMOVING_PREFIX)) {
+        const left = await treeBytes(full).catch(() => 0); // T175: still on disk, not a backup
+        totalBytes += left;
+        continue;
+      }
+      if (!(e.isFile() || e.isDirectory()) || backupEntryKind(e.name, e.isDirectory()) === undefined) continue;
       const bytes = e.isDirectory()
         ? await treeBytes(full).catch(() => undefined)
         : await lstat(full).then(
@@ -460,7 +633,7 @@ export async function listBackupFolders(dataDir: string): Promise<BackupFolder[]
       count++;
       totalBytes += bytes;
     }
-    const site = sites.find((s) => path.basename(backupsDir(dataDir, s.slug)) === d.name);
+    const site = sites.find((s) => fold(path.basename(backupsDir(dataDir, s.slug))) === fold(d.name));
     out.push({ slug: d.name, ...(site ? { siteId: site.id } : {}), count, totalBytes });
   }
   return out.sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));

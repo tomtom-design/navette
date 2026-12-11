@@ -17,11 +17,12 @@ import { table } from '../format.js';
 import type { CliIO } from '../io.js';
 import { JobFailedError, runJob } from '../job-runner.js';
 import { ttyPrompt } from './sync.js';
-import { stat } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import {
   BACKUP_PRUNE_JOB_KIND,
   backupsDir,
+  backupsFolderOwner,
   DEFAULT_BACKUP_RETENTION,
   deleteBackup,
   executeBackupPrune,
@@ -63,10 +64,20 @@ function envLabel(i: BackupItem): string {
 }
 
 function itemRow(i: BackupItem): string[] {
-  return [whenLabel(i.at), i.kind, envLabel(i), sizeLabel(i), i.verified ? 'yes' : 'name only', i.path ?? i.name ?? ''];
+  // T175: a snapshot the user took (`navette db snapshot`) is the user's own
+  return [whenLabel(i.at), i.kind, envLabel(i), sizeLabel(i), i.verified ? 'yes' : i.userMade ? 'yours' : 'name only', i.path ?? i.name ?? ''];
 }
 
 const NAME_ONLY_LEGEND = 'name only: no sync history entry names it; restore and cleanup ask before using it';
+const YOURS_LEGEND = 'yours: a snapshot you took (navette db snapshot); restore asks before using it, cleanup never deletes it';
+
+/** The legends of the VERIFIED column the rows use. */
+function legends(items: readonly BackupItem[]): string[] {
+  return [
+    ...(items.some((i) => !i.verified && !i.userMade) ? [NAME_ONLY_LEGEND] : []),
+    ...(items.some((i) => !i.verified && i.userMade) ? [YOURS_LEGEND] : []),
+  ];
+}
 
 /** Unknown items (not listable now) are neither. */
 const present = (inv: BackupInventory): number => inv.items.filter((i) => i.state === 'present').length;
@@ -81,7 +92,7 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
     .description(
       "List a site's backups: pre-pull files, pre-push database dumps and files, Navette's local database snapshots (--all: a total per site)",
     )
-    .option('--all', 'every site: number of backups and total size per site')
+    .option('--all', 'every site, and every removed site that still has a backups folder: number of backups and total size per site')
     .option('--json', 'print JSON')
     .action(async (slug: string | undefined, opts: { all?: boolean; json?: boolean }, cmd: Command) => {
       if (opts.all && slug) throw new Error('give either a site slug or --all, not both');
@@ -91,9 +102,12 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
       const runtime = new DdevRuntime({ listSites: () => registry.listSites() });
 
       if (opts.all) {
-        const sites = await registry.listSites();
-        const all = [];
-        for (const site of sites) all.push({ slug: site.slug, inventory: await listSiteBackups(registry.dataDir, site, { runtime }) });
+        // T175: the backups folders of removed sites too (by slug), marked `removed`
+        const all: Array<{ slug: string; removed?: true; inventory: BackupInventory }> = [];
+        for (const target of await allBackupTargets(registry)) {
+          const removed = 'id' in target ? {} : { removed: true as const };
+          all.push({ slug: target.slug, ...removed, inventory: await listSiteBackups(registry.dataDir, target, { runtime }) });
+        }
         const totalBytes = all.reduce((sum, s) => sum + s.inventory.totalBytes, 0);
         if (opts.json) {
           io.out(JSON.stringify({ totalBytes, sites: all }, null, 2));
@@ -107,11 +121,19 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
         io.out(
           table(
             ['SITE', 'BACKUPS', 'MISSING', 'SIZE'],
-            all.map((s) => [s.slug, String(present(s.inventory)), String(missing(s.inventory)), formatBytes(s.inventory.totalBytes)]),
+            all.map((s) => [
+              s.removed ? `${s.slug} (removed)` : s.slug,
+              String(present(s.inventory)),
+              String(missing(s.inventory)),
+              formatBytes(s.inventory.totalBytes),
+            ]),
           ),
         );
         const count = all.reduce((sum, s) => sum + present(s.inventory), 0);
-        io.out(`\nTotal: ${formatBytes(totalBytes)} in ${count} backup(s) across ${all.length} site(s)`);
+        const gone = all.filter((s) => s.removed).length;
+        io.out(
+          `\nTotal: ${formatBytes(totalBytes)} in ${count} backup(s) across ${all.length} site(s)${gone ? ` (${gone} removed from Navette, their backups kept)` : ''}`,
+        );
         return;
       }
 
@@ -127,7 +149,7 @@ export function registerBackupsCommands(program: Command, io: CliIO): void {
         return;
       }
       io.out(table(['WHEN', 'KIND', 'ENV', 'SIZE', 'VERIFIED', 'PATH'], inv.items.map(itemRow)));
-      if (inv.items.some((i) => !i.verified)) io.out(NAME_ONLY_LEGEND);
+      for (const l of legends(inv.items)) io.out(l);
       const gone = missing(inv);
       const removed = removedCount(inv);
       io.out(
@@ -368,18 +390,17 @@ function registerRestoreCommand(backups: Command, io: CliIO): void {
 // ---------------------------------------------------------------------------
 
 /**
- * A registry site (by slug or id), else a removed site whose backups folder is still there (by slug);
- * else the registry's usual "no such site" error.
+ * A registry site (by slug or id), else a removed site whose backups folder is still there (by slug: a
+ * folder of exactly that name under `backups/`); else the registry's usual "no such site" error. T175: a
+ * slug that names a registry site's backups folder another way (letter case, a link) is refused.
  */
 export async function backupsTarget(registry: SiteRegistry, slug: string): Promise<BackupTarget> {
   const site = await registry.getSite(slug);
   if (site) return site;
-  const folder = backupsDir(registry.dataDir, slug);
-  const isFolder = await stat(folder).then(
-    (s) => s.isDirectory(),
-    () => false,
-  );
-  if (isFolder && path.basename(folder) === slug) return { slug };
+  const owner = await backupsFolderOwner(registry.dataDir, slug);
+  if (owner) throw new Error(`No site "${slug}" (did you mean ${owner.slug}? its backups are in that folder)`);
+  const entries = await readdir(path.join(registry.dataDir, 'backups'), { withFileTypes: true }).catch(() => []);
+  if (!slug.startsWith('.') && entries.some((e) => e.name === slug && e.isDirectory())) return { slug };
   return registry.requireSite(slug);
 }
 
@@ -466,7 +487,10 @@ function registerPruneCommands(backups: Command, io: CliIO): void {
     .option('--older-than <days>', 'delete only backups older than this many days')
     .option('--dry-run', 'show what would be deleted and the space freed, delete nothing')
     .option('-y, --yes', 'do not ask before deleting')
-    .option('--json', 'print JSON (the plan with --dry-run, else { plan, result }; with --all: { plans } or { sites: [{ plan, result }] })')
+    .option(
+      '--json',
+      'print JSON (the plan with --dry-run, else { plan, result }; with --all: { plans } or { sites: [{ plan, result, error? }] }, a site that could not be pruned carrying its error)',
+    )
     .action(async (slug: string | undefined, opts: PruneCliOptions, cmd: Command) => {
       if (opts.all && slug) throw new Error('give either a site slug or --all, not both');
       if (!opts.all && !slug) throw new Error('give a site slug, or --all for every site');
@@ -485,9 +509,11 @@ function registerPruneCommands(backups: Command, io: CliIO): void {
         else io.out(`${runs.map((r) => formatPrunePlan(r.plan)).join('\n\n')}\n\nDry run: nothing deleted.`);
         return;
       }
+      /** T175 (--all): why a site was not pruned: its job failed, or it was not reached after an interrupt. */
+      const errors = new Map<number, { code?: string; message: string }>();
       const output = (results: readonly PruneResult[]): void => {
         if (!opts.json) return;
-        const sites = runs.map((r, i) => ({ plan: r.plan, result: results[i] ?? EMPTY_RESULT }));
+        const sites = runs.map((r, i) => ({ plan: r.plan, result: results[i] ?? EMPTY_RESULT, ...(errors.has(i) ? { error: errors.get(i) } : {}) }));
         io.out(JSON.stringify(opts.all ? { sites } : sites[0], null, 2));
       };
       if (!opts.json) io.out(runs.map((r) => formatPrunePlan(r.plan)).join('\n\n'));
@@ -509,22 +535,51 @@ function registerPruneCommands(backups: Command, io: CliIO): void {
         }
       }
       const results: PruneResult[] = [];
-      for (const { target, plan } of runs) {
-        if (plan.delete.length === 0) {
-          results.push(EMPTY_RESULT);
-          continue;
+      // T175 (--all): an interrupt (Ctrl-C) cancels the running site's job and stops the loop; every site is still reported
+      let interrupted = false;
+      const onSigint = (): void => {
+        interrupted = true;
+      };
+      if (opts.all) process.on('SIGINT', onSigint);
+      try {
+        for (const [i, { target, plan }] of runs.entries()) {
+          if (interrupted) {
+            errors.set(i, { code: 'CANCELLED', message: 'Not pruned: the prune was interrupted' });
+            results.push(EMPTY_RESULT);
+            continue;
+          }
+          if (plan.delete.length === 0) {
+            results.push(EMPTY_RESULT);
+            continue;
+          }
+          const deps = { dataDir: registry.dataDir, ...('id' in target ? { site: target } : {}), runtime };
+          let result: PruneResult;
+          try {
+            result = await runJob(io, BACKUP_PRUNE_JOB_KIND, `Prune backups of ${plan.slug}`, (ctx) => executeBackupPrune(plan, deps, ctx), verbose);
+          } catch (err) {
+            if (!opts.all) throw err; // one site: its own error, as before
+            // T175: --all goes on with the next site, and the site carries its error
+            const code = (err as { code?: unknown }).code;
+            const message = ((err instanceof Error ? err.message : String(err)).split('\n')[0] ?? '').trim();
+            errors.set(i, { ...(typeof code === 'string' ? { code } : {}), message });
+            results.push(EMPTY_RESULT);
+            if (!opts.json) io.err(`! ${plan.slug}: ${message}`);
+            if (code === 'CANCELLED') interrupted = true;
+            continue;
+          }
+          results.push(result);
+          if (!opts.json) {
+            io.out(`\n${plan.slug}: Deleted ${result.deleted.length} backup(s), freed ${formatBytes(result.freedBytes)}`);
+            for (const f of result.failed) io.err(`! could not delete ${f.id}: ${f.message}`);
+          }
         }
-        const deps = { dataDir: registry.dataDir, ...('id' in target ? { site: target } : {}), runtime };
-        const result = await runJob(io, BACKUP_PRUNE_JOB_KIND, `Prune backups of ${plan.slug}`, (ctx) => executeBackupPrune(plan, deps, ctx), verbose);
-        results.push(result);
-        if (!opts.json) {
-          io.out(`\n${plan.slug}: Deleted ${result.deleted.length} backup(s), freed ${formatBytes(result.freedBytes)}`);
-          for (const f of result.failed) io.err(`! could not delete ${f.id}: ${f.message}`);
-        }
+      } finally {
+        process.off('SIGINT', onSigint);
       }
       output(results);
       const failed = results.reduce((n, r) => n + r.failed.length, 0);
-      if (failed > 0) throw new Error(`${failed} backup(s) could not be deleted`);
+      const problems = [errors.size ? `${errors.size} site(s) not pruned` : '', failed ? `${failed} backup(s) could not be deleted` : ''].filter(Boolean);
+      if (problems.length > 0) throw new Error(`${interrupted ? 'interrupted: ' : ''}${problems.join(', ')}`);
     });
 
   backups

@@ -415,10 +415,13 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
     if (item.state !== 'present') {
       throw new NavetteError(
         'BACKUP_MISSING',
-        item.state === 'missing'
-          ? `${id} is named in the sync history but is no longer on disk`
-          : `${id} could not be checked (its listing failed): it is not restored`,
-        { details: { id, state: item.state } },
+        // T175: one Navette's cleanup removed says so
+        item.state === 'missing' && item.removedAt !== undefined
+          ? `${id} was removed by cleanup on ${item.removedAt.slice(0, 10)}: it can no longer be restored`
+          : item.state === 'missing'
+            ? `${id} is named in the sync history but is no longer on disk`
+            : `${id} could not be checked (its listing failed): it is not restored`,
+        { details: { id, state: item.state, ...(item.removedAt !== undefined ? { removedAt: item.removedAt } : {}) } },
       );
     }
     if (!isVerifiedBackup(item)) {

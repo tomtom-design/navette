@@ -260,7 +260,17 @@ describe('listSiteBackups: local database snapshots', () => {
         state: 'present',
         verified: false,
       },
-      { id: 'snapshot:navette-20261210120000', kind: 'local-db-snapshot', at: '2026-12-10T12:00:00.000Z', name: 'navette-20261210120000', sizeBytes: 200, state: 'present', verified: false },
+      // T175: `navette db snapshot`'s: the user's own
+      {
+        id: 'snapshot:navette-20261210120000',
+        kind: 'local-db-snapshot',
+        at: '2026-12-10T12:00:00.000Z',
+        name: 'navette-20261210120000',
+        sizeBytes: 200,
+        state: 'present',
+        verified: false,
+        userMade: true,
+      },
       {
         id: 'snapshot:navette-20261206T090001Z-pre-pull',
         kind: 'local-db-snapshot',

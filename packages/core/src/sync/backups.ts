@@ -72,6 +72,12 @@ export const BackupItemSchema = z.object({
    * name-only item.
    */
   verified: z.boolean(),
+  /**
+   * T175: a snapshot the user asked for (`navette db snapshot`'s default name, the app's Take Snapshot:
+   * `navette-<yyyymmddhhmmss>`), no history entry naming it. Listed (it can be restored) but the user's
+   * own: never pruned, never swept by `PruneRule.all`, never deleted by `deleteBackup`.
+   */
+  userMade: z.literal(true).optional(),
   /** SyncHistoryEntry.id when matched. */
   historyEntryId: z.string().optional(),
   /** From the history entry. */
@@ -97,8 +103,32 @@ export const BackupInventorySchema = z.object({
 });
 export type BackupInventory = z.infer<typeof BackupInventorySchema>;
 
-/** Every snapshot Navette takes starts with this: pre-pull, runtime change, `navette db snapshot`'s default name. */
+/**
+ * Every snapshot Navette takes starts with this: pre-pull, runtime change, `navette db snapshot`'s default name.
+ * A prefix only (T175): DDEV names a project's own snapshots `<project>_<timestamp>`, so a site whose slug
+ * starts with `navette-` has user snapshots with it too. Recognise Navette's with snapshotNameOrigin.
+ */
 export const NAVETTE_SNAPSHOT_PREFIX = 'navette-';
+
+/** The snapshots Navette takes by itself, by the names it writes (T175). */
+const AUTO_SNAPSHOT_NAMES: readonly RegExp[] = [
+  /^navette-\d{8}T\d{6}Z-pre-(?:pull|restore)$/, // a pull's and a restore's backup of the database (sync engine, restore)
+  /^navette-(?:php|database|url)-\d{14}-[0-9a-f]{4}$/, // a runtime change (runtime/ddev/edits)
+  /^navette-\d{14}-pre-import$/, // the app's database import, first
+];
+/** `navette db snapshot`'s default name and the app's Take Snapshot: a snapshot the user asked for. */
+const USER_SNAPSHOT_NAME = /^navette-\d{14}$/;
+
+/**
+ * T175: whose snapshot `name` is, by the names Navette writes: `navette` (taken by Navette itself: a pull's,
+ * a restore's, a runtime change's, before an import), `user` (`navette db snapshot`'s default name, the app's
+ * Take Snapshot), else undefined (DDEV's own, any other name). A snapshot a sync history entry names is
+ * Navette's whatever its name.
+ */
+export function snapshotNameOrigin(name: string): 'navette' | 'user' | undefined {
+  if (AUTO_SNAPSHOT_NAMES.some((re) => re.test(name))) return 'navette';
+  return USER_SNAPSHOT_NAME.test(name) ? 'user' : undefined;
+}
 
 /**
  * Whose backups (T134): a registry site, or `{ slug }` for a site no longer in the registry (its backups
@@ -172,6 +202,8 @@ interface HistoryRef {
  * verified; without one, the environment is the file name's (never resolved to an envId).
  */
 function item(f: Omit<BackupItem, 'envId' | 'envNameSource' | 'verified' | 'historyEntryId' | 'description'>, ref?: HistoryRef): BackupItem {
+  // T175: a snapshot the user asked for, unless a history entry names it
+  const userMade = f.userMade === true && ref === undefined;
   const envName = ref ? ref.envName : f.envName;
   const direction = ref?.direction ?? f.direction;
   return {
@@ -187,6 +219,7 @@ function item(f: Omit<BackupItem, 'envId' | 'envNameSource' | 'verified' | 'hist
     state: f.state,
     ...(f.removedAt !== undefined && f.state === 'missing' ? { removedAt: f.removedAt } : {}),
     verified: ref !== undefined,
+    ...(userMade ? { userMade: true as const } : {}),
     ...(ref ? { historyEntryId: ref.historyEntryId, description: ref.description } : {}),
   };
 }
@@ -281,7 +314,8 @@ const holdsKind = (st: Stats, kind: BackupItemKind): boolean => (kind === 'remot
 /**
  * A site's backups, newest first: the files the sync engine wrote in backupsDir(dataDir, site.slug)
  * (pre-pull files archive, pre-push SQL dump, pre-push files folder) and Navette's own local DB
- * snapshots (`navette-*`), each matched with the sync history entry that names it. A backup the
+ * snapshots (T175: by the names Navette writes, see snapshotNameOrigin, or named by the history; the
+ * user's `navette db snapshot` ones `userMade`), each matched with the sync history entry that names it. A backup the
  * history names whose file or snapshot is gone is `missing`; a file or snapshot with no history entry
  * is listed name-only (`verified: false`, no `historyEntryId`), unless another site id's history names
  * that file (a removed site whose slug was reused): then it is left out, with one warning; when another
@@ -479,20 +513,23 @@ export async function listSiteBackups(dataDir: string, target: BackupTarget, opt
     if (listed) {
       const names = new Set(listed.map((s) => s.name));
       for (const s of listed) {
-        if (!s.name.startsWith(NAVETTE_SNAPSHOT_PREFIX)) continue;
+        // T175: Navette's by the names it writes or by the history, never by the bare prefix
+        const ref = snapshotRefs.get(s.name);
+        const origin = ref ? 'navette' : snapshotNameOrigin(s.name);
+        if (origin === undefined) continue;
         const at = s.at ?? compactUtc(s.name) ?? new Date(0).toISOString();
         const id = `snapshot:${s.name}`;
-        items.set(id, item({ id, kind: 'local-db-snapshot', at, name: s.name, sizeBytes: s.sizeBytes, state: 'present' }, snapshotRefs.get(s.name)));
+        const f = { id, kind: 'local-db-snapshot' as const, at, name: s.name, sizeBytes: s.sizeBytes, state: 'present' as const };
+        items.set(id, item(origin === 'user' ? { ...f, userMade: true } : f, ref));
       }
       for (const [name, ref] of snapshotRefs) {
-        if (names.has(name) || !name.startsWith(NAVETTE_SNAPSHOT_PREFIX)) continue;
+        if (names.has(name)) continue;
         const id = `snapshot:${name}`;
         items.set(id, item({ id, kind: 'local-db-snapshot', at: ref.at, name, state: 'missing', removedAt: removed.get(id) }, ref));
       }
     } else {
       // Not readable now (the site folder gone, maybe only moved): the snapshots the history names may still exist.
       for (const [name, ref] of snapshotRefs) {
-        if (!name.startsWith(NAVETTE_SNAPSHOT_PREFIX)) continue;
         const id = `snapshot:${name}`;
         items.set(id, item({ id, kind: 'local-db-snapshot', at: ref.at, name, state: 'unknown' }, ref));
       }

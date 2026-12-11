@@ -2,7 +2,16 @@ import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { appendSyncHistory, BackupInventorySchema, backupsDir, fileTimestamp, PrunePlanSchema, PruneResultSchema, SiteRegistry } from '@navette/core';
+import {
+  acquireSiteLock,
+  appendSyncHistory,
+  BackupInventorySchema,
+  backupsDir,
+  fileTimestamp,
+  PrunePlanSchema,
+  PruneResultSchema,
+  SiteRegistry,
+} from '@navette/core';
 import type { RuntimeState, Site, SyncHistoryEntry } from '@navette/core';
 import { runCli } from '../src/program.js';
 import { backupsCliDeps } from '../src/commands/backups.js';
@@ -326,5 +335,96 @@ describe('navette backups delete', () => {
     const none = memoryIO();
     expect(await runCli(['backups', 'delete', 'nosuch', 'x.tar.gz', '--yes'], none)).toBe(1);
     expect(await runCli(['backups', 'list', 'nosuch'], memoryIO())).toBe(1);
+  });
+});
+
+describe('T175: review of T134', () => {
+  it('a slug that names a registry site’s backups folder another way is refused, never a removed site outside the site lock', async () => {
+    for (const args of [
+      ['backups', 'delete', 'Acme', stray, '--unverified', '--yes'],
+      ['backups', 'prune', 'ACME', '--keep', '1', '--yes'],
+      ['backups', 'list', 'Acme'],
+    ]) {
+      const io = memoryIO();
+      expect(await runCli(args, io)).toBe(1);
+      expect(io.stderr()).toMatch(/did you mean acme/);
+    }
+    expect(await exists(inAcme(stray))).toBe(true);
+    expect(await exists(inAcme(acme.a.file))).toBe(true);
+    // a removed site is taken only under the folder's own name
+    const io = memoryIO();
+    expect(await runCli(['backups', 'list', 'OldSite'], io)).toBe(1);
+  });
+
+  it('prune --all continues past a site that fails, prints every site (--json: an error per site) and exits non-zero', async () => {
+    const held = await acquireSiteLock(dataDir, site.id, { op: 'sync' });
+    try {
+      const io = memoryIO();
+      expect(await runCli(['backups', 'prune', '--all', '--keep', '1', '--yes', '--json'], io)).toBe(1);
+      const out = JSON.parse(io.stdout()) as { sites: Array<{ plan: unknown; result: unknown; error?: { code?: string; message: string } }> };
+      expect(out.sites.map((s) => PrunePlanSchema.parse(s.plan).slug)).toEqual(['acme', 'oldsite']);
+      expect(out.sites[0]!.error).toMatchObject({ code: 'SYNC_SITE_BUSY', message: expect.any(String) as unknown });
+      expect(PruneResultSchema.parse(out.sites[0]!.result)).toEqual({ deleted: [], freedBytes: 0, failed: [] });
+      expect(out.sites[1]!.error).toBeUndefined();
+      expect(PruneResultSchema.parse(out.sites[1]!.result).deleted).toEqual([old.a]);
+      expect(await exists(path.join(backupsDir(dataDir, 'oldsite'), old.a))).toBe(false);
+      expect(await exists(inAcme(acme.a.file))).toBe(true);
+
+      // without --json: the failing site on stderr, the exit code non-zero
+      await put(path.join(backupsDir(dataDir, 'oldsite'), '20190101T000000Z-staging-pre-pull-files.tar.gz'), 3);
+      const text = memoryIO();
+      expect(await runCli(['backups', 'prune', '--all', '--keep', '1', '--yes'], text)).toBe(1);
+      expect(text.stderr()).toMatch(/! acme: /);
+    } finally {
+      await held.release();
+    }
+  });
+
+  it('prune --all stops at an interrupt: the running site and the ones after it carry CANCELLED, the JSON is still printed', async () => {
+    const remove = local.removeSnapshot.bind(local);
+    local.removeSnapshot = async (name, ctx) => {
+      process.emit('SIGINT'); // Ctrl-C while acme is pruned (runJob cancels its job)
+      return remove(name, ctx);
+    };
+    const io = memoryIO();
+    expect(await runCli(['backups', 'prune', '--all', '--keep', '1', '--yes', '--json'], io)).toBe(1);
+    const out = JSON.parse(io.stdout()) as { sites: Array<{ plan: unknown; result: unknown; error?: { code?: string; message: string } }> };
+    expect(out.sites[0]!.error).toMatchObject({ code: 'CANCELLED' });
+    expect(out.sites[1]!.error).toMatchObject({ code: 'CANCELLED', message: expect.stringMatching(/Not pruned/) as unknown });
+    expect(await exists(path.join(backupsDir(dataDir, 'oldsite'), old.a))).toBe(true);
+    expect(io.stderr()).toMatch(/interrupted: 2 site\(s\) not pruned/);
+  });
+
+  it('a snapshot the user took with `navette db snapshot` is listed as the user’s own, never pruned nor deleted', async () => {
+    // `backups list` reads the snapshots from the site's .ddev/db_snapshots on disk; prune and delete through the fake runtime
+    await put(path.join(site.root, '.ddev', 'db_snapshots', 'navette-20200101000000-mysql_8.0.gz'), 9);
+    local.snapshots.push({ name: 'navette-20200101000000', at: '2020-01-01T00:00:00.000Z', sizeBytes: 9 });
+    const io = memoryIO();
+    expect(await runCli(['backups', 'list', 'acme'], io)).toBe(0);
+    expect(io.stdout()).toMatch(/\s+local-db-snapshot\s+-\s+9 B\s+yours\s+navette-20200101000000$/m);
+    expect(io.stdout()).toMatch(/yours: a snapshot you took/);
+    const del = memoryIO();
+    expect(await runCli(['backups', 'delete', 'acme', 'snapshot:navette-20200101000000', '--unverified', '--yes'], del)).toBe(1);
+    expect(del.stderr()).toMatch(/snapshot you took/);
+    expect(await runCli(['backups', 'prune', '--all', '--keep', '1', '--yes'], memoryIO())).toBe(0);
+    expect(local.snapshots.map((s) => s.name)).toContain('navette-20200101000000');
+  });
+
+  it('backups list --all includes removed sites’ folders, marked as removed sites', async () => {
+    const json = memoryIO();
+    expect(await runCli(['backups', 'list', '--all', '--json'], json)).toBe(0);
+    const out = JSON.parse(json.stdout()) as { totalBytes: number; sites: Array<{ slug: string; removed?: boolean; inventory: unknown }> };
+    expect(out.sites.map((s) => [s.slug, s.removed ?? false])).toEqual([
+      ['acme', false],
+      ['oldsite', true],
+    ]);
+    const acmeInv = BackupInventorySchema.parse(out.sites[0]!.inventory);
+    expect(BackupInventorySchema.parse(out.sites[1]!.inventory).totalBytes).toBe(100);
+    expect(out.totalBytes).toBe(acmeInv.totalBytes + 100);
+
+    const table = memoryIO();
+    expect(await runCli(['backups', 'list', '--all'], table)).toBe(0);
+    expect(table.stdout()).toMatch(/^oldsite \(removed\)\s+2\s+0\s+100 B$/m);
+    expect(table.stdout()).toMatch(/across 2 site\(s\)/);
   });
 });
