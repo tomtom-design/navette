@@ -24,7 +24,9 @@ export default tseslint.config(
       globals: { ...globals.node },
       parserOptions: {
         projectService: {
-          allowDefaultProject: ['eslint.config.js'],
+          // T130: the one renderer-component test (apps/desktop/src/renderer/tsconfig.json reaches it via a
+          // relative `include` glob for `tsc`, but ESLint's project service only looks at ancestor tsconfigs).
+          allowDefaultProject: ['eslint.config.js', 'apps/desktop/test/skip-folder-hint-render.test.tsx'],
         },
         tsconfigRootDir: import.meta.dirname,
       },

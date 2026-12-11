@@ -24,7 +24,7 @@ import {
   unusableSkipHint,
   unusableSkipOptions,
 } from './sync-safety.js';
-import type { SkipOption } from './sync-safety.js';
+import type { SkipOption, UnusableSkipHint } from './sync-safety.js';
 import { DB_IMPORT_FAILED, dbImportInterruptedProblem, stepTimeoutProblem, SYNC_STEP_TIMEOUT, WPE_BACKUP_TIMEOUT, wpeBackupTimeoutProblem } from './transport-errors.js';
 
 /**
@@ -314,7 +314,7 @@ export interface SyncProblem extends SftpProblem {
   /** SYNC_NAME_COLLISION (T123): what the sheet's Skip a Folder… lists (folders of file groups, a folder group's names). */
   skipOptions?: SkipOption[];
   /** SYNC_NAME_COLLISION (T127): the folders Skip a Folder… can't list (a name core can't write), in plain words. */
-  skipHint?: string;
+  skipHint?: UnusableSkipHint;
   /** SYNC_NAME_COLLISION (T123): a pull of files only, which Keep the Newest of Each resolves. */
   resolvable?: true;
   /** SYNC_BACKUP_FAILED: the file that could not be backed up (core's `details.path`), shown under the fix. */

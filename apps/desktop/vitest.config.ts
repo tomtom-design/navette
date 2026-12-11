@@ -10,7 +10,9 @@ export default defineConfig({
   resolve: { conditions: [SOURCE, ...defaultClientConditions] },
   ssr: { resolve: { conditions: [SOURCE, ...defaultServerConditions] } },
   test: {
-    include: ['test/**/*.test.ts'],
+    // T130: a renderer-component test (SyncSafetyParts) is the one `.tsx` exception; it SSR-renders with
+    // react-dom/server (environment stays 'node', no jsdom needed).
+    include: ['test/**/*.test.ts', 'test/**/*.test.tsx'],
     environment: 'node',
     // Under load (other builds, e2e runs) a service test can take seconds: the 5 s default flaked (T107).
     testTimeout: 20_000,

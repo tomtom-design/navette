@@ -8,10 +8,10 @@
  */
 import type { NameCollisionGroup } from '@navette/core';
 import { AlertOctagon, AlertTriangle, ChevronDown, ChevronRight } from 'lucide-react';
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { ignoreErrorText, ignorePathProblem, topLevelIgnoreWarning } from '../../../shared/ignore-list';
 import { collisionGroupView, keptCollisionsView, SAME_TIME_NOTE, SKIPPED_SHOWN, skippedList } from '../../../shared/sync-safety';
-import type { ListedEmptyView, SkippedGroup, SkippedItem, SkipOption } from '../../../shared/sync-safety';
+import type { ListedEmptyView, SkippedGroup, SkippedItem, SkipOption, UnusableSkipHint } from '../../../shared/sync-safety';
 import type { SyncProblem } from '../../../shared/sync-view';
 import { api } from '../lib/api';
 import { count } from '../lib/format';
@@ -103,7 +103,7 @@ export function NameCollisionActions({
   onKeepNewest?: () => void;
   onSkipped: () => void;
   /** T127: why some folders are not listed (shared/sync-safety.ts unusableSkipHint). */
-  hint?: string | undefined;
+  hint?: UnusableSkipHint | undefined;
   className?: string;
 }) {
   const [choosing, setChoosing] = useState(false);
@@ -136,9 +136,26 @@ export function NameCollisionActions({
         )}
       </div>
       {hint && (
-        // T129: one line per folder, and the lines to add to .navette-ignore each on its own.
-        <div className="mt-1.5 whitespace-pre-line break-words text-[11.5px] leading-snug text-fg-2" data-skip-folder-hint>
-          {hint}
+        // T129: one block per folder. T130: each suggested .navette-ignore line is its own selectable monospace
+        // element (whitespace-pre-wrap), not folded into the sentence, so a run of spaces or a trailing escaped
+        // space stays exactly as typed and can be copied.
+        <div className="mt-1.5 text-[11.5px] leading-snug text-fg-2" data-skip-folder-hint>
+          {hint.map((block, i) => (
+            <div key={i} className={cx('break-words', i > 0 && 'mt-1')}>
+              {block.text}
+              {block.lines?.map((line, j) => (
+                <Fragment key={j}>
+                  {'\n'}
+                  <code
+                    className="selectable mt-0.5 block whitespace-pre-wrap break-all font-mono text-[11px] text-fg"
+                    data-skip-folder-hint-line
+                  >
+                    {line}
+                  </code>
+                </Fragment>
+              ))}
+            </div>
+          ))}
         </div>
       )}
       {choosing && options.length > 0 && (

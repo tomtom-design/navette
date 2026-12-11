@@ -243,41 +243,63 @@ function unusableWhy(o: UnusableSkipOption): string {
 }
 
 /**
- * What to do instead: a hand edit of .navette-ignore only where core reads the line as exactly these paths (`lines`),
- * never at the top of the site folder (every later pull and push would leave it out); else rename on the server.
+ * What to do instead, and any hand-edit line(s) to show as data (T130: kept out of the sentence, so the renderer can
+ * give each its own selectable element instead of folding it into running text). A hand edit of .navette-ignore only
+ * where core reads the line as exactly these paths (`lines`), never at the top of the site folder (every later pull
+ * and push would leave it out); else rename on the server.
  */
-function unusableWhat(o: UnusableSkipOption): string {
+function unusableWhat(o: UnusableSkipOption): { text: string; lines?: string[] } {
   const rename = o.names ? 'Rename one of them on the server, then preview again.' : 'Rename it on the server, then preview again.';
-  if (o.topLevel) return `${o.names ? 'They are' : 'It is'} at the top of the site folder: ${rename.charAt(0).toLowerCase()}${rename.slice(1)}`;
-  if (!o.lines) return rename;
+  if (o.topLevel) return { text: `${o.names ? 'They are' : 'It is'} at the top of the site folder: ${rename.charAt(0).toLowerCase()}${rename.slice(1)}` };
+  if (!o.lines) return { text: rename };
   const them = o.names ? 'them' : 'it';
   // Too long but nothing to escape: the path as is, after a slash (the line would only repeat the long name).
   if (o.reason === 'too-long' && o.lines.every((l) => !l.includes('\\'))) {
-    return `To skip ${them}, add ${o.names ? 'each path' : 'its path'} to ${NAVETTE_IGNORE_FILE} in the site folder yourself, as a line that starts with /.`;
+    return { text: `To skip ${them}, add ${o.names ? 'each path' : 'its path'} to ${NAVETTE_IGNORE_FILE} in the site folder yourself, as a line that starts with /.` };
   }
   const where = `${NAVETTE_IGNORE_FILE} in the site folder`;
-  return o.lines.length === 1 ? `To skip ${them}, add this line to ${where}: ${o.lines[0]}` : `To skip ${them}, add these lines to ${where}:\n${o.lines.join('\n')}`;
+  return o.lines.length === 1
+    ? { text: `To skip ${them}, add this line to ${where}:`, lines: [o.lines[0]!] }
+    : { text: `To skip ${them}, add these lines to ${where}:`, lines: o.lines };
 }
 
+/** T129/T130: one block of the "Not listed" hint: its sentence, and any suggested .navette-ignore line(s) to show as data. */
+export interface UnusableSkipHintBlock {
+  /** The sentence, rendered as plain text (never holds a suggested line: those are `lines`, each its own element). */
+  text: string;
+  /**
+   * T130: the suggested .navette-ignore line(s) `text` points to (unusableWhat), kept out of the sentence so the
+   * renderer gives each its own selectable monospace element (runs of spaces, and a trailing escaped space, stay as
+   * typed and copyable); absent when `text` ends in a rename instead.
+   */
+  lines?: string[];
+}
+
+export type UnusableSkipHint = UnusableSkipHintBlock[];
+
 /**
- * T127: the text under Skip a Folder… when some folders could not be listed; undefined when none. T129: each with its
- * real reason, one per line past the first (the renderer keeps line breaks), at most UNUSABLE_SHOWN_MAX then how many
- * more; a hand edit of .navette-ignore only where it works (unusableWhat). Control characters are shown as "\ufffd".
+ * T127: the blocks under Skip a Folder… when some folders could not be listed; undefined when none. T129: each with
+ * its real reason, at most UNUSABLE_SHOWN_MAX then how many more. T130: a hand edit's suggested line(s) are their own
+ * `lines` on the block, not folded into `text` (unusableWhat). Control characters are shown as "\ufffd".
  */
-export function unusableSkipHint(options: readonly UnusableSkipOption[]): string | undefined {
+export function unusableSkipHint(options: readonly UnusableSkipOption[]): UnusableSkipHint | undefined {
   if (options.length === 0) return undefined;
   const label = (o: UnusableSkipOption) => o.label.replace(CONTROL_SHOWN, '\ufffd');
+  const block = (text: string, what: { text: string; lines?: string[] }): UnusableSkipHintBlock => ({
+    text: `${text} ${what.text}`,
+    ...(what.lines ? { lines: what.lines } : {}),
+  });
   if (options.length === 1) {
     const o = options[0]!;
-    return `Not listed: ${label(o)}, which Navette can’t add to ${NAVETTE_IGNORE_FILE}: ${unusableWhy(o)}. ${unusableWhat(o)}`;
+    return [block(`Not listed: ${label(o)}, which Navette can’t add to ${NAVETTE_IGNORE_FILE}: ${unusableWhy(o)}.`, unusableWhat(o))];
   }
-  const shown = options.slice(0, UNUSABLE_SHOWN_MAX).map((o) => `${label(o)}: ${unusableWhy(o)}. ${unusableWhat(o)}`);
+  const shown = options.slice(0, UNUSABLE_SHOWN_MAX).map((o) => block(`${label(o)}: ${unusableWhy(o)}.`, unusableWhat(o)));
   const more = options.length - shown.length;
   return [
-    `Not listed: ${options.length.toLocaleString('en-US')} folders Navette can’t add to ${NAVETTE_IGNORE_FILE}.`,
+    { text: `Not listed: ${options.length.toLocaleString('en-US')} folders Navette can’t add to ${NAVETTE_IGNORE_FILE}.` },
     ...shown,
-    ...(more > 0 ? [`…and ${more.toLocaleString('en-US')} more.`] : []),
-  ].join('\n');
+    ...(more > 0 ? [{ text: `…and ${more.toLocaleString('en-US')} more.` }] : []),
+  ];
 }
 
 /** One group as the list shows it: the folder its names share ('' at the root), then the names ("Logo.png / logo.png"). */

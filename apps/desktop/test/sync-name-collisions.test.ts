@@ -207,9 +207,12 @@ describe('SYNC_NAME_COLLISION details (engine T122)', () => {
     expect(unusableSkipHint([])).toBeUndefined();
     const problem = syncProblem('SYNC_NAME_COLLISION', 'sftp', { direction: 'pull', details: d && { paths: d.groups, groups: [], folders: d.folders, resolvable: false } });
     expect(problem?.skipOptions?.map((o) => o.label)).toEqual(['wp-content/uploads/']);
-    expect(problem?.skipHint).toBe(
-      `Not listed: ${odd}/, which Navette can’t add to .navette-ignore: its path holds * ? [ or \\. To skip it, add this line to .navette-ignore in the site folder: /wp-content/uploads/gallery\\[old]/`,
-    );
+    expect(problem?.skipHint).toEqual([
+      {
+        text: `Not listed: ${odd}/, which Navette can’t add to .navette-ignore: its path holds * ? [ or \\. To skip it, add this line to .navette-ignore in the site folder:`,
+        lines: ['/wp-content/uploads/gallery\\[old]/'],
+      },
+    ]);
   });
 
   describe('T129: the "Not listed" hint gives each folder’s real reason, and a hand edit only where core can honour it', () => {
@@ -218,12 +221,17 @@ describe('SYNC_NAME_COLLISION details (engine T122)', () => {
     const filesIn = (folder: string) => ({ paths: [`${folder}/Photo.jpg`, `${folder}/photo.jpg`], kind: 'files' as const });
     /** Advice to write .navette-ignore by hand, in any wording. */
     const HAND_EDIT = /\.navette-ignore in the site folder|edit \.navette-ignore|add (?:this|these|its|each)/;
+    /** All of a hint's block text, joined (T130: the suggested lines are data on `lines`, not in `text`). */
+    const hintText = (hint: ReturnType<typeof unusableSkipHint>) => hint!.map((b) => b.text).join('\n');
 
     it('a wildcard character (* ? [ \\): the exact line(s) to add, escaped as core and rsync read them', () => {
       const star = unusable([{ paths: ['wp-content/uploads/Star*', 'wp-content/uploads/star*'], kind: 'folders' }]);
-      expect(unusableSkipHint(star)).toBe(
-        'Not listed: wp-content/uploads/Star* / star*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. To skip them, add these lines to .navette-ignore in the site folder:\n/wp-content/uploads/Star\\*/\n/wp-content/uploads/star\\*/',
-      );
+      expect(unusableSkipHint(star)).toEqual([
+        {
+          text: 'Not listed: wp-content/uploads/Star* / star*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. To skip them, add these lines to .navette-ignore in the site folder:',
+          lines: ['/wp-content/uploads/Star\\*/', '/wp-content/uploads/star\\*/'],
+        },
+      ]);
       // A backslash alone (no * ? [): rsync reads the pattern literally, so the line keeps it as is.
       const slash = 'wp-content/uploads/a\\b';
       expect(unusable([filesIn(slash)], [{ path: slash, groups: 1 }])).toEqual([{ label: `${slash}/`, reason: 'wildcard', lines: [`/${slash}/`] }]);
@@ -232,18 +240,14 @@ describe('SYNC_NAME_COLLISION details (engine T122)', () => {
       // A backslash before a space: the file reads "\\ " as a space, so no line can say it; rename on the server.
       const both = unusable([{ paths: ['wp-content/A\\ b*', 'wp-content/a\\ b*'], kind: 'folders' }]);
       expect(both).toEqual([{ label: 'wp-content/A\\ b* / a\\ b*', reason: 'wildcard', names: true }]);
-      expect(unusableSkipHint(both)).toBe(
-        'Not listed: wp-content/A\\ b* / a\\ b*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. Rename one of them on the server, then preview again.',
-      );
+      expect(unusableSkipHint(both)).toEqual([{ text: 'Not listed: wp-content/A\\ b* / a\\ b*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. Rename one of them on the server, then preview again.' }]);
     });
 
     it('a special space at the end of a name: a line of .navette-ignore drops it, so renaming on the server is the way', () => {
       const nbsp = unusable([{ paths: ['wp-content/uploads/Scans\u00a0', 'wp-content/uploads/scans\u00a0'], kind: 'mixed' }]);
       const hint = unusableSkipHint(nbsp)!;
-      expect(hint).toBe(
-        'Not listed: wp-content/uploads/Scans\u00a0 / scans\u00a0, which Navette can’t add to .navette-ignore: their names end with a special space (such as a no-break space), which a line of .navette-ignore drops. Rename one of them on the server, then preview again.',
-      );
-      expect(hint).not.toMatch(HAND_EDIT);
+      expect(hint).toEqual([{ text: 'Not listed: wp-content/uploads/Scans\u00a0 / scans\u00a0, which Navette can’t add to .navette-ignore: their names end with a special space (such as a no-break space), which a line of .navette-ignore drops. Rename one of them on the server, then preview again.' }]);
+      expect(hintText(hint)).not.toMatch(HAND_EDIT);
     });
 
     it('a control character: never a hand edit; the name is shown without it', () => {
@@ -252,10 +256,8 @@ describe('SYNC_NAME_COLLISION details (engine T122)', () => {
       const ctl = unusable([{ paths: scans, kind: 'folders' }]);
       expect(ctl).toEqual([{ label: 'wp-content/uploads/Scan\u0007s / scan\u0007s', reason: 'control', names: true }]);
       const hint = unusableSkipHint(ctl)!;
-      expect(hint).toBe(
-        'Not listed: wp-content/uploads/Scan\ufffds / scan\ufffds, which Navette can’t add to .navette-ignore: their paths hold a control character (such as a line break). Rename one of them on the server, then preview again.',
-      );
-      expect(hint).not.toMatch(HAND_EDIT);
+      expect(hint).toEqual([{ text: 'Not listed: wp-content/uploads/Scan\ufffds / scan\ufffds, which Navette can’t add to .navette-ignore: their paths hold a control character (such as a line break). Rename one of them on the server, then preview again.' }]);
+      expect(hintText(hint)).not.toMatch(HAND_EDIT);
       // With a wildcard too: the control character decides (no line can hold it).
       expect(unusable([{ paths: scans.map((p) => `${p}*`), kind: 'folders' }])[0]).toMatchObject({ reason: 'control' });
       expect(unusable([{ paths: scans.map((p) => `${p}*`), kind: 'folders' }])[0]!.lines).toBeUndefined();
@@ -266,19 +268,15 @@ describe('SYNC_NAME_COLLISION details (engine T122)', () => {
       expect(`${deep}/`.length).toBeGreaterThan(1024);
       const long = unusable([filesIn(deep)], [{ path: deep, groups: 1 }]);
       expect(long).toEqual([{ label: `${deep}/`, reason: 'too-long', lines: [`/${deep}/`] }]);
-      expect(unusableSkipHint(long)).toBe(
-        `Not listed: ${deep}/, which Navette can’t add to .navette-ignore: its path is longer than 1,024 characters. To skip it, add its path to .navette-ignore in the site folder yourself, as a line that starts with /.`,
-      );
+      expect(unusableSkipHint(long)).toEqual([{ text: `Not listed: ${deep}/, which Navette can’t add to .navette-ignore: its path is longer than 1,024 characters. To skip it, add its path to .navette-ignore in the site folder yourself, as a line that starts with /.` }]);
     });
 
     it('a set at the top of the site folder: renaming on the server, never a hand edit that would leave it out everywhere', () => {
       const top = unusable([{ paths: ['Backup*', 'backup*'], kind: 'mixed' }]);
       expect(top).toEqual([{ label: 'Backup* / backup*', reason: 'wildcard', names: true, topLevel: true, lines: ['/Backup\\*', '/backup\\*'] }]);
       const hint = unusableSkipHint(top)!;
-      expect(hint).toBe(
-        'Not listed: Backup* / backup*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. They are at the top of the site folder: rename one of them on the server, then preview again.',
-      );
-      expect(hint).not.toMatch(HAND_EDIT);
+      expect(hint).toEqual([{ text: 'Not listed: Backup* / backup*, which Navette can’t add to .navette-ignore: their paths hold * ? [ or \\. They are at the top of the site folder: rename one of them on the server, then preview again.' }]);
+      expect(hintText(hint)).not.toMatch(HAND_EDIT);
     });
 
     it('several: one line each, with its own reason; past three, how many more', () => {
@@ -291,19 +289,20 @@ describe('SYNC_NAME_COLLISION details (engine T122)', () => {
         [{ path: 'wp-content/uploads/gallery[old]', groups: 1 }],
       );
       expect(many.map((o) => o.reason)).toEqual(['wildcard', 'control', 'special-space']);
-      expect(unusableSkipHint(many)).toBe(
-        [
-          'Not listed: 3 folders Navette can’t add to .navette-ignore.',
-          'wp-content/uploads/gallery[old]/: its path holds * ? [ or \\. To skip it, add this line to .navette-ignore in the site folder: /wp-content/uploads/gallery\\[old]/',
-          'wp-content/uploads/Scan\ufffds / scan\ufffds: their paths hold a control character (such as a line break). Rename one of them on the server, then preview again.',
-          'wp-content/Scans\u00a0 / scans\u00a0: their names end with a special space (such as a no-break space), which a line of .navette-ignore drops. Rename one of them on the server, then preview again.',
-        ].join('\n'),
-      );
+      expect(unusableSkipHint(many)).toEqual([
+        { text: 'Not listed: 3 folders Navette can’t add to .navette-ignore.' },
+        {
+          text: 'wp-content/uploads/gallery[old]/: its path holds * ? [ or \\. To skip it, add this line to .navette-ignore in the site folder:',
+          lines: ['/wp-content/uploads/gallery\\[old]/'],
+        },
+        { text: 'wp-content/uploads/Scan\ufffds / scan\ufffds: their paths hold a control character (such as a line break). Rename one of them on the server, then preview again.' },
+        { text: 'wp-content/Scans\u00a0 / scans\u00a0: their names end with a special space (such as a no-break space), which a line of .navette-ignore drops. Rename one of them on the server, then preview again.' },
+      ]);
       const five = [...many, { label: 'a*/', reason: 'wildcard' as const, lines: ['/a\\*/'] }, { label: 'b*/', reason: 'wildcard' as const, lines: ['/b\\*/'] }];
-      const lines = unusableSkipHint(five)!.split('\n');
-      expect(lines[0]).toBe('Not listed: 5 folders Navette can’t add to .navette-ignore.');
-      expect(lines).toHaveLength(5);
-      expect(lines[4]).toBe('…and 2 more.');
+      const blocks = unusableSkipHint(five)!;
+      expect(blocks[0]).toEqual({ text: 'Not listed: 5 folders Navette can’t add to .navette-ignore.' });
+      expect(blocks).toHaveLength(5);
+      expect(blocks[4]).toEqual({ text: '…and 2 more.' });
     });
   });
 

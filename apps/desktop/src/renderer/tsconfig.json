@@ -11,5 +11,5 @@
     "jsx": "react-jsx",
     "customConditions": ["@navette/source"]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "../shared/**/*.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "../shared/**/*.ts", "../../test/**/*.test.tsx"]
 }
