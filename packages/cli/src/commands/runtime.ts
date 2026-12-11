@@ -20,9 +20,12 @@ import type { CliIO } from '../io.js';
 import { runJob } from '../job-runner.js';
 import { whenLabel } from './backups.js';
 
+/** Overridable dependency (tests inject a mocked DDEV runtime instead of the real DDEV/Docker). */
+export const runtimeCliDeps: { runtime?: () => DdevRuntime } = {};
+
 function setup(cmd: Command, io: CliIO) {
   const registry = registryFrom(cmd, io);
-  const runtime = new DdevRuntime({ listSites: () => registry.listSites() });
+  const runtime = runtimeCliDeps.runtime?.() ?? new DdevRuntime({ listSites: () => registry.listSites() });
   return { registry, runtime, site: (slug: string): Promise<Site> => registry.requireSite(slug), verbose: verboseFrom(cmd) };
 }
 

@@ -44,6 +44,30 @@ export async function isDockerRunning(bins: BinaryPaths, run: ExecFn = exec): Pr
   }
 }
 
+/** Default install location for Docker Desktop on macOS. */
+export const DEFAULT_DOCKER_APP_PATH = '/Applications/Docker.app';
+
+/**
+ * Whether the `docker` binary is actually installed, as distinct from merely not running:
+ * `bins.docker` is an absolute path only when `findBinary` already found it executable at a
+ * well-known location, so that alone counts as installed; otherwise fall back to `docker
+ * --version` through the injected `run` (found via PATH) and finally to the Docker Desktop app
+ * bundle existing (its path is an argument so tests don't depend on this Mac).
+ */
+export async function isDockerInstalled(
+  bins: BinaryPaths,
+  run: ExecFn = exec,
+  appPath: string = DEFAULT_DOCKER_APP_PATH,
+): Promise<boolean> {
+  if (path.isAbsolute(bins.docker) && (await exists(bins.docker))) return true;
+  try {
+    await run(bins.docker, ['--version'], { env: ddevEnv(), timeoutMs: 15_000, capture: false, logCommand: false });
+    return true;
+  } catch {
+    return exists(appPath);
+  }
+}
+
 /** Start Docker Desktop (`open -a Docker`) if needed and wait until `docker info` answers. */
 export async function ensureDocker(
   bins: BinaryPaths,
@@ -80,7 +104,12 @@ export function parseDdevVersion(out: string): string | undefined {
   return /\bv\d+\.\d+\.\d+[\w.-]*/.exec(out)?.[0] ?? /\b\d+\.\d+\.\d+[\w.-]*/.exec(out)?.[0];
 }
 
-export async function checkHealth(bins: BinaryPaths, home: string = homedir(), run: ExecFn = exec): Promise<RuntimeHealth> {
+export async function checkHealth(
+  bins: BinaryPaths,
+  home: string = homedir(),
+  run: ExecFn = exec,
+  opts: { dockerAppPath?: string } = {},
+): Promise<RuntimeHealth> {
   const problems: RuntimeHealth['problems'] = [];
   const health: RuntimeHealth = { ok: false, dockerRunning: false, providerInstalled: false, problems };
 
@@ -90,12 +119,24 @@ export async function checkHealth(bins: BinaryPaths, home: string = homedir(), r
     const v = parseDdevVersion(r.stdout);
     if (v) health.providerVersion = v;
   } catch {
-    problems.push({ message: 'DDEV is not installed', fix: 'brew install ddev/ddev/ddev' });
+    problems.push({ code: 'DDEV_NOT_INSTALLED', message: 'DDEV is not installed', fix: 'brew install ddev/ddev/ddev' });
   }
 
   health.dockerRunning = await isDockerRunning(bins, run);
   if (!health.dockerRunning) {
-    problems.push({ message: 'Docker is not running', fix: 'open -a Docker  (then wait for Docker Desktop to be ready)' });
+    if (await isDockerInstalled(bins, run, opts.dockerAppPath)) {
+      problems.push({
+        code: 'DOCKER_NOT_RUNNING',
+        message: 'Docker is not running',
+        fix: 'open -a Docker  (then wait for Docker Desktop to be ready)',
+      });
+    } else {
+      problems.push({
+        code: 'DOCKER_NOT_INSTALLED',
+        message: 'Docker is not installed',
+        fix: 'Install Docker Desktop: brew install --cask docker  (then open it once)',
+      });
+    }
   }
 
   const ports = await readRouterPorts(home);
@@ -107,12 +148,17 @@ export async function checkHealth(bins: BinaryPaths, home: string = homedir(), r
     const r = await run(bins.mkcert, ['-CAROOT'], { env: ddevEnv(), timeoutMs: 15_000, logCommand: false });
     caroot = r.stdout.trim().split('\n')[0]?.trim();
   } catch {
-    problems.push({ message: 'mkcert is not installed (needed for trusted local HTTPS)', fix: 'brew install mkcert' });
+    problems.push({
+      code: 'MKCERT_NOT_INSTALLED',
+      message: 'mkcert is not installed (needed for trusted local HTTPS)',
+      fix: 'brew install mkcert',
+    });
   }
   if (caroot) {
     const ok = (await exists(path.join(caroot, 'rootCA.pem'))) && (await exists(path.join(caroot, 'rootCA-key.pem')));
     if (!ok) {
       problems.push({
+        code: 'MKCERT_CA_NOT_TRUSTED',
         message: 'The mkcert local CA is not installed/trusted: browsers will warn on https://*.ddev.site',
         fix: `${bins.mkcert} -install  (asks for your password once)`,
       });

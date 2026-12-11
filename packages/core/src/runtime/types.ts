@@ -14,6 +14,16 @@ import type { Site } from '../types/index.js';
 
 export type RuntimeState = 'running' | 'stopped' | 'paused' | 'missing' | 'unhealthy' | 'unknown';
 
+/** Stable identifiers for `RuntimeHealth.problems[].code`, one per known check. */
+export const HEALTH_PROBLEM_CODES = [
+  'DDEV_NOT_INSTALLED',
+  'DOCKER_NOT_INSTALLED',
+  'DOCKER_NOT_RUNNING',
+  'MKCERT_NOT_INSTALLED',
+  'MKCERT_CA_NOT_TRUSTED',
+] as const;
+export type HealthProblemCode = (typeof HEALTH_PROBLEM_CODES)[number];
+
 export interface RuntimeSiteStatus {
   state: RuntimeState;
   /** Browser URL (https on the router's https port): `site.localUrl` when DDEV serves its hostname. */
@@ -34,7 +44,7 @@ export interface RuntimeHealth {
   providerVersion?: string;
   routerPorts?: { http: number; https: number };
   /** Human-readable problems with a suggested fix each. */
-  problems: { message: string; fix?: string }[];
+  problems: { message: string; fix?: string; code?: HealthProblemCode }[];
 }
 
 export interface DbExportOptions {
