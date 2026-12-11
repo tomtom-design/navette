@@ -10,6 +10,7 @@ import {
   DEFAULT_EXCLUDE_PATTERNS,
   filterArgs,
   gitignoreLineToRule,
+  isTopLevelIgnorePath,
   normalizeSelectedPaths,
   parseIgnoreFile,
   pathSelectionRules,
@@ -313,5 +314,15 @@ describe('.navette-ignore API (T122, contract sync-name-collisions)', () => {
       expect(await removeNavetteIgnorePath({ docroot }, 'wp-content/uploads/dup/')).toEqual({ removed: true });
       expect(await readFile(file, 'utf8')).toBe('!/wp-content/uploads/dup/\n');
     });
+  });
+});
+
+describe('isTopLevelIgnorePath (T132)', () => {
+  it('true for a depth-1 path (folder or file, with or without a trailing slash)', () => {
+    expect(['wp-content', 'wp-content/', 'debug.log'].map(isTopLevelIgnorePath)).toEqual([true, true, true]);
+  });
+
+  it('false for a deeper path, an empty string or "/"', () => {
+    expect(['wp-content/uploads', '', '/'].map(isTopLevelIgnorePath)).toEqual([false, false, false]);
   });
 });

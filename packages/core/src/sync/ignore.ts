@@ -293,6 +293,19 @@ function ignoreLine(relPath: string): string {
   return `/${relPath.replace(/ +$/, (s) => '\\ '.repeat(s.length))}`;
 }
 
+/**
+ * T132: whether `p` (a docroot-relative path as `ignore add` takes it, a trailing `/` for a folder) is at
+ * the top of the site folder (`wp-content`, `wp-content/`, `debug.log`): every later pull and push of the
+ * site would leave it out, with everything in it when it is a folder. Strip one trailing `/`; top-level
+ * when what remains is non-empty and holds no `/`. Does not change addNavetteIgnorePath's own behaviour;
+ * callers (the CLI) decide whether to refuse or ask first. Same rule as apps/desktop's own
+ * isTopLevelIgnorePath (T127).
+ */
+export function isTopLevelIgnorePath(p: string): boolean {
+  const bare = p.endsWith('/') ? p.slice(0, -1) : p;
+  return bare !== '' && !bare.includes('/');
+}
+
 /** Writes `text` over the ignore file atomically (through a symlink to its target), keeping its mode. */
 async function writeIgnoreFile(site: Pick<Site, 'docroot'>, file: string, text: string): Promise<void> {
   const st = await stat(site.docroot).catch(() => undefined);
