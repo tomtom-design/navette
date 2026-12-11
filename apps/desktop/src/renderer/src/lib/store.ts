@@ -1,10 +1,10 @@
 import { useRef, useSyncExternalStore } from 'react';
 import type {
+  AppHealth,
   AppInfo,
   BridgeLeftoversView,
   JobEvent,
   JobSnapshot,
-  RuntimeHealth,
   RuntimeSiteStatus,
   Settings,
   Site,
@@ -125,7 +125,7 @@ export interface Toast {
 export interface State {
   info?: AppInfo;
   settings?: Settings;
-  health?: RuntimeHealth;
+  health?: AppHealth;
   sites: Site[];
   sitesLoaded: boolean;
   statuses: Record<string, RuntimeSiteStatus>;

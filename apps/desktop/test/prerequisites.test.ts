@@ -11,8 +11,8 @@ import path from 'node:path';
 import { checkHealth, HEALTH_PROBLEM_CODES } from '@navette/core';
 import type { ExecFn, RuntimeHealth } from '@navette/core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DEMO_HEALTH_ENV, demoHealth, demoHealthFlags, DemoRuntime } from '../src/main/service/demo/runtime.js';
-import { runtimePrerequisites } from '../src/shared/prerequisites.js';
+import { DEMO_HEALTH_ENV, DEMO_HEALTH_FLAGS, demoHealth, demoHealthFlags, demoHomebrew, DemoRuntime } from '../src/main/service/demo/runtime.js';
+import { needsHomebrew, prerequisitesNeedAttention, runtimePrerequisites } from '../src/shared/prerequisites.js';
 import { healthProblemCode, healthProblemView, runtimeProblem, runtimeProblemHint } from '../src/shared/runtime-problem.js';
 import type { HealthProblem, HealthTool } from '../src/shared/runtime-problem.js';
 
@@ -53,11 +53,16 @@ function fakeRun(answers: Answers): ExecFn {
 const coreHealth = (answers: Answers) => checkHealth(BINS, home, fakeRun(answers), { dockerAppPath: path.join(home, 'Docker.app') });
 const READY: Answers = { ddev: 'ddev version v1.25.6', dockerVersion: 'Docker version 28.4.0', dockerInfo: '28.4.0' };
 
-/** A T171 problem: a check that could not finish, the tool it names, no fix. */
+const LABEL: Record<HealthTool, string> = { ddev: 'DDEV', docker: 'Docker', mkcert: 'mkcert' };
+
+/** A T171 problem in core's words (runtime/ddev/health.ts): a check that could not finish, the tool it names, no fix. */
 const t171 = (code: 'CHECK_TIMED_OUT' | 'CHECK_FAILED', tool?: HealthTool): HealthProblem => ({
   code,
   ...(tool ? { tool } : {}),
-  message: `The ${tool ?? 'runtime'} check could not finish. Try again.`,
+  message:
+    code === 'CHECK_TIMED_OUT'
+      ? `${tool ? LABEL[tool] : 'A tool'} did not answer in time, so Navette could not check it. Try again in a moment.`
+      : `Navette could not check ${tool ? LABEL[tool] : 'a tool'}: Command failed (exit code 1): ${tool ?? 'tool'} --version`,
 });
 
 /** Core's problems without their code (a provider that leaves it out): only the message and fix are left. */
@@ -102,10 +107,10 @@ describe('T171: a check that could not finish (CHECK_TIMED_OUT, CHECK_FAILED)', 
 
     const failed = healthProblemView(t171('CHECK_FAILED', 'mkcert'));
     expect(failed).toMatchObject({ code: 'CHECK_FAILED', tool: 'mkcert', title: 'Navette couldn’t check mkcert' });
-    expect(failed.fix).toMatch(/Try again\.$/);
+    expect(failed.fix).toMatch(/Try again/);
     expect(failed.command).toBeUndefined();
 
-    for (const v of [timedOut, failed, healthProblemView(t171('CHECK_FAILED'))]) expect(`${v.title} ${v.fix}`).not.toMatch(/install/i);
+    for (const v of [timedOut, failed, healthProblemView(t171('CHECK_FAILED'))]) expect(`${v.title} ${v.fix} ${v.detail ?? ''}`).not.toMatch(/install/i);
     // No tool named: still in plain words.
     expect(healthProblemView(t171('CHECK_TIMED_OUT')).title).toBe('Navette couldn’t finish its checks');
   });
@@ -179,16 +184,19 @@ describe('health problem codes: core’s code first, its message as the fallback
 describe('a health problem as the main window shows it (T148)', () => {
   it('the command is core’s fix without its note; Docker gets a sentence and no command', async () => {
     for (const problems of [(await coreHealth({})).problems, withoutCodes(await coreHealth({}))]) {
-      const views = problems.map(healthProblemView);
+      const views = problems.map((p) => healthProblemView(p));
       expect(views.map((v) => [v.code, v.title, v.command])).toEqual([
         ['DDEV_NOT_INSTALLED', 'DDEV isn’t installed', 'brew install ddev/ddev/ddev'],
         ['DOCKER_NOT_INSTALLED', 'Docker isn’t installed', undefined],
         ['MKCERT_NOT_INSTALLED', 'mkcert isn’t installed', 'brew install mkcert'],
       ]);
       expect(views[1]!.fix).toMatch(/Install Docker Desktop/);
+      // Where to get it: a link main opens (a fixed page), never a command.
+      expect(views[1]!.link).toEqual({ label: 'Get Docker Desktop', target: 'docker-desktop' });
+      expect(views[0]!.link).toBeUndefined();
     }
 
-    const stopped = (await coreHealth({ ...READY, dockerInfo: undefined, mkcert: `${home}/caroot` })).problems.map(healthProblemView);
+    const stopped = (await coreHealth({ ...READY, dockerInfo: undefined, mkcert: `${home}/caroot` })).problems.map((p) => healthProblemView(p));
     expect(stopped.map((v) => [v.code, v.command])).toEqual([
       ['DOCKER_NOT_RUNNING', undefined],
       ['MKCERT_CA_NOT_TRUSTED', `${MKCERT} -install`],
@@ -304,6 +312,7 @@ describe('demo health: NAVETTE_DEMO_HEALTH (T148)', () => {
       ['MKCERT_CA_NOT_TRUSTED', `${MKCERT} -install  (asks for your password once)`],
     ]);
     for (const flag of ['ddev-missing', 'docker-missing', 'docker-stopped', 'mkcert-missing', 'ca-untrusted'] as const) {
+      expect(DEMO_HEALTH_FLAGS, flag).toContain(flag);
       expect(one(flag).ok, flag).toBe(false);
       // Core's message alone maps to the same code (the fallback the real backend uses today).
       const p = one(flag).problems[0]!;
@@ -325,5 +334,116 @@ describe('demo health: NAVETTE_DEMO_HEALTH (T148)', () => {
     expect(h.ok).toBe(false);
     expect(h.providerVersion).toBe('v1.25.6 (demo)');
     expect(h.problems.map((p) => p.code)).toEqual(['DOCKER_NOT_RUNNING']);
+  });
+});
+
+describe('T148 review: a check that failed shows core’s reason (CHECK_FAILED)', () => {
+  it('the reason core gave, under the sentence, without repeating the title; none for a timeout', () => {
+    const failed = healthProblemView(t171('CHECK_FAILED', 'mkcert'));
+    expect(failed.detail).toBe('Command failed (exit code 1): mkcert --version');
+    // Not a bare "Try again" that loops: it points at the reason.
+    expect(failed.fix).toMatch(/keeps failing/);
+    expect(healthProblemView(t171('CHECK_TIMED_OUT', 'docker')).detail).toBeUndefined();
+    // A message in other words: shown as it is. Only the code (no message of its own): no detail.
+    expect(healthProblemView({ code: 'CHECK_FAILED', tool: 'ddev', message: 'ddev answered something odd' }).detail).toBe('ddev answered something odd');
+    expect(healthProblemView({ code: 'CHECK_FAILED', message: 'CHECK_FAILED' }).detail).toBeUndefined();
+  });
+
+  it('the demo answers as core does: CHECK_TIMED_OUT for Docker, CHECK_FAILED for mkcert, no fix', () => {
+    const timedOut = demoHealth(['docker-check-timeout']);
+    expect(timedOut.problems).toEqual([{ code: 'CHECK_TIMED_OUT', tool: 'docker', message: 'Docker did not answer in time, so Navette could not check it. Try again in a moment.' }]);
+    expect(timedOut.dockerRunning).toBe(false);
+    const failed = demoHealth(['mkcert-check-failed']);
+    expect(failed.problems).toEqual([{ code: 'CHECK_FAILED', tool: 'mkcert', message: 'Navette could not check mkcert: Command failed (exit code 1): /opt/homebrew/bin/mkcert -CAROOT' }]);
+    expect(failed.dockerRunning).toBe(true);
+    expect(healthProblemView(failed.problems[0]!).detail).toBe('Command failed (exit code 1): /opt/homebrew/bin/mkcert -CAROOT');
+    // One problem per tool, as core: missing or stopped wins over a check that didn't finish.
+    expect(demoHealth(['docker-check-timeout', 'docker-stopped', 'mkcert-check-failed', 'ca-untrusted']).problems.map((p) => p.code)).toEqual([
+      'DOCKER_NOT_RUNNING',
+      'MKCERT_CA_NOT_TRUSTED',
+    ]);
+  });
+});
+
+describe('T148 review: Homebrew, which the DDEV and mkcert commands need', () => {
+  const DDEV_MISSING: RuntimeHealth = { ok: false, dockerRunning: true, providerInstalled: false, problems: [{ code: 'DDEV_NOT_INSTALLED', message: 'DDEV is not installed', fix: 'brew install ddev/ddev/ddev' }] };
+
+  it('main asks only when a fix is a brew command', () => {
+    expect(needsHomebrew(DDEV_MISSING)).toBe(true);
+    expect(needsHomebrew({ ...DDEV_MISSING, providerInstalled: true, problems: [{ code: 'MKCERT_NOT_INSTALLED', message: 'm', fix: 'brew install mkcert' }] })).toBe(true);
+    // Only the flag, no problem line: the default command is brew's too.
+    expect(needsHomebrew({ ...DDEV_MISSING, problems: [] })).toBe(true);
+    for (const code of ['DOCKER_NOT_INSTALLED', 'DOCKER_NOT_RUNNING', 'MKCERT_CA_NOT_TRUSTED', 'CHECK_FAILED'] as const) {
+      expect(needsHomebrew({ ...DDEV_MISSING, providerInstalled: true, problems: [{ code, message: 'x' }] }), code).toBe(false);
+    }
+    expect(needsHomebrew({ ...DDEV_MISSING, ok: true, providerInstalled: true, problems: [] })).toBe(false);
+  });
+
+  it('without Homebrew, a brew command says so first and links brew.sh; with it (or not asked), nothing more', () => {
+    const [ddev] = runtimePrerequisites({ ...DDEV_MISSING, homebrew: false }).problems;
+    expect(ddev).toMatchObject({ code: 'DDEV_NOT_INSTALLED', command: 'brew install ddev/ddev/ddev', link: { label: 'brew.sh', target: 'homebrew' } });
+    expect(ddev!.note).toMatch(/Homebrew/);
+    expect(ddev!.note).toMatch(/brew\.sh/);
+    const mkcert = healthProblemView({ code: 'MKCERT_NOT_INSTALLED', message: 'm', fix: 'brew install mkcert' }, { homebrew: false });
+    expect(mkcert.link?.target).toBe('homebrew');
+    // The CA's command is mkcert's own: no Homebrew needed.
+    expect(healthProblemView({ code: 'MKCERT_CA_NOT_TRUSTED', message: 'x', fix: `${MKCERT} -install` }, { homebrew: false }).note).toBeUndefined();
+    for (const homebrew of [true, undefined]) {
+      const [view] = runtimePrerequisites({ ...DDEV_MISSING, ...(homebrew === undefined ? {} : { homebrew }) }).problems;
+      expect(view!.note, String(homebrew)).toBeUndefined();
+      expect(view!.link, String(homebrew)).toBeUndefined();
+    }
+    // The checklist item carries the same view.
+    expect(runtimePrerequisites({ ...DDEV_MISSING, homebrew: false }).items[0]!.problem?.link?.target).toBe('homebrew');
+  });
+
+  it('the demo: homebrew-missing makes main answer that Homebrew isn’t there', () => {
+    expect(demoHomebrew({})).toBe(true);
+    expect(demoHomebrew({ [DEMO_HEALTH_ENV]: 'ddev-missing,homebrew-missing' })).toBe(false);
+    // Not a health problem of its own: core's answer is unchanged.
+    expect(demoHealth(demoHealthFlags({ [DEMO_HEALTH_ENV]: 'homebrew-missing' })).problems).toEqual([]);
+  });
+});
+
+describe('T148 review: the first-run checklist shows only while something needs attention', () => {
+  it('not while checking, not when all is green; any problem shows it', () => {
+    expect(prerequisitesNeedAttention(undefined)).toBe(false);
+    expect(prerequisitesNeedAttention({ ok: true, dockerRunning: true, providerInstalled: true, problems: [] })).toBe(false);
+    expect(prerequisitesNeedAttention({ ok: false, dockerRunning: false, providerInstalled: true, problems: [] })).toBe(true);
+    expect(prerequisitesNeedAttention({ ok: false, dockerRunning: true, providerInstalled: true, problems: [{ message: 'The router port 8443 is taken' }] })).toBe(true);
+    expect(prerequisitesNeedAttention(demoHealth(['ca-untrusted']))).toBe(true);
+  });
+});
+
+describe('T148 review: the demo list fails like `ddev list` without DDEV or Docker', () => {
+  const saved = process.env[DEMO_HEALTH_ENV];
+  afterEach(() => {
+    if (saved === undefined) delete process.env[DEMO_HEALTH_ENV];
+    else process.env[DEMO_HEALTH_ENV] = saved;
+  });
+
+  it('statusAll rejects with DDEV or Docker missing or stopped; status of one site and the rest still answer', async () => {
+    const site = {
+      id: 'site_acme',
+      slug: 'acme',
+      name: 'Acme',
+      root: '/tmp/acme',
+      docroot: '/tmp/acme/app/public',
+      localUrl: 'https://acme.ddev.site:8443',
+      runtime: { php: '8.2', database: { type: 'mysql', version: '8.0' } },
+      environments: [],
+    } as unknown as Parameters<DemoRuntime['status']>[0];
+    const runtime = new DemoRuntime({ listSites: () => Promise.resolve([site]), speed: 0, initiallyRunning: [] });
+    delete process.env[DEMO_HEALTH_ENV];
+    expect((await runtime.statusAll()).get('site_acme')?.state).toBe('stopped');
+    for (const flag of ['ddev-missing', 'docker-missing', 'docker-stopped'] as const) {
+      process.env[DEMO_HEALTH_ENV] = flag;
+      await expect(runtime.statusAll(), flag).rejects.toThrow(flag === 'ddev-missing' ? /Failed to start: ddev/ : /docker/i);
+      expect((await runtime.status(site)).state, flag).toBe('stopped');
+    }
+    for (const flag of ['mkcert-missing', 'ca-untrusted', 'docker-check-timeout', 'mkcert-check-failed', 'homebrew-missing'] as const) {
+      process.env[DEMO_HEALTH_ENV] = flag;
+      expect((await runtime.statusAll()).get('site_acme')?.state, flag).toBe('stopped');
+    }
   });
 });

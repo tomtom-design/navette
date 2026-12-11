@@ -160,7 +160,7 @@ It brings its own data: the synthetic sites of `src/shared/screenshots.ts` (`SHO
 ```bash
 cd apps/desktop    # build first: pnpm --filter desktop build
 NAVETTE_BACKEND=demo NAVETTE_DATA_DIR="$SCRATCHPAD/shots/data" NAVETTE_SCREENSHOT_DIR="$SCRATCHPAD/shots/png" \
-  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 238 PNGs = 119 scenes x light/dark (<theme>-<nn>-<scene>.png)
+  "$(node e2e/agent-electron.ts)" .     # about 2.5 min, 244 PNGs = 122 scenes x light/dark (<theme>-<nn>-<scene>.png)
 # or from the sources: same variables, then `pnpm --filter desktop dev`
 ```
 
@@ -217,12 +217,18 @@ The demo engines read these from main's `process.env` on each call, so a test fl
   `restore-fails` (restoring fails too: DB_RESTORE_FAILED, naming the snapshot and `ddev snapshot restore`). The demo
   export writes no file, and it never runs DDEV.
 - `NAVETTE_DEMO_HEALTH` (T148): a comma list of what this Mac lacks, read on each health check (`ddev-missing`,
-  `docker-missing`, `docker-stopped`, `mkcert-missing`, `ca-untrusted`; unset: all green), each problem with engine's
-  `code` and core's wording. With sites, the main window shows the banner above the site (`[data-prerequisite-banner]`,
-  region "Prerequisites", one `[data-health-problem="<code>"]` each); with none, the empty state's checklist (region
-  "Before you start", `[data-prerequisite="ddev|docker|https|ssh"][data-status]`, the SSH key from
-  `NAVETTE_DEMO_SSH_IDENTITY`). Main keeps a health answer about 2 s: after flipping it, ask again
-  (`drive ipc runtime.health`, or Check Again) and the change reaches the window as a `runtime-health` event.
+  `docker-missing`, `docker-stopped`, `mkcert-missing`, `ca-untrusted`, checks that didn't finish `docker-check-timeout`
+  and `mkcert-check-failed`, and `homebrew-missing` for the brew commands; unset: all green), each problem with engine's
+  `code` and core's wording. As on a real Mac, `ddev-missing`, `docker-missing` and `docker-stopped` make the status list
+  fail like `ddev list`: every site's state is then unknown, and the window still loads. With sites, the main window
+  shows the banner above the site (`[data-prerequisite-banner]`, region "Prerequisites", one
+  `[data-health-problem="<code>"]` each; `[data-health-detail]` is CHECK_FAILED's reason, `[data-tool-download]` the Get
+  Docker Desktop / brew.sh links, recorded in `__navetteOpens` by a background launch); with none, the empty state's
+  checklist while something needs attention, gone when all is green (region "Before you start",
+  `[data-prerequisite="ddev|docker|https|ssh"][data-status]`; the SSH key, from `NAVETTE_DEMO_SSH_IDENTITY`, is `ok` or
+  `optional`, never a problem). Main keeps a health answer about 2 s: after flipping it, ask again (`drive ipc
+  runtime.health`, Check Again, or the window's focus while a problem shows) and the change reaches the window as a
+  `runtime-health` event.
   Never click Copy in a test: it writes the real clipboard.
 - `NAVETTE_DEMO_SFTP`, `NAVETTE_DEMO_OP`, `NAVETTE_DEMO_SSH_IDENTITY`, `NAVETTE_DEMO_DEPLOY`, `NAVETTE_DEMO_ADMIN_LOGIN`:
   see `src/main/service/demo/*.ts`.

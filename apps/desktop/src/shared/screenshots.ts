@@ -202,8 +202,10 @@ export const SCREENSHOT_SCENES = [
   'db-import-confirm',
   'db-import-restored',
   // What Navette needs on this Mac (T148, NAVETTE_DEMO_HEALTH): first launch with no sites, the empty state's checklist
-  // with Docker stopped, local HTTPS not trusted yet and Navette's SSH key missing (each item's status, the fixes), then
-  // all green; then the main window's banner above a stopped site for each health problem on its own.
+  // with Docker stopped (so `ddev list` fails: the window loads all the same), local HTTPS not trusted yet and Navette's
+  // SSH key not set up (optional, neutral), each item's status and fix; then all green, the checklist gone; then the main
+  // window's banner above a stopped site for each health problem on its own: Docker missing with Get Docker Desktop, a
+  // check that timed out, one that failed with core's reason, and DDEV missing on a Mac without Homebrew (brew.sh).
   'first-run-checklist',
   'first-run-ready',
   'prerequisite-ddev-missing',
@@ -211,6 +213,9 @@ export const SCREENSHOT_SCENES = [
   'prerequisite-docker-stopped',
   'prerequisite-mkcert-missing',
   'prerequisite-ca-untrusted',
+  'prerequisite-check-timed-out',
+  'prerequisite-check-failed',
+  'prerequisite-homebrew-missing',
 ] as const;
 
 export type ScreenshotScene = (typeof SCREENSHOT_SCENES)[number];

@@ -468,4 +468,9 @@ export interface Backends {
   updates?: UpdatesBackend;
   /** Absent (tests): Export / Import Database… and Take Snapshot report DATABASE_UNAVAILABLE; nothing is called. */
   database?: DatabaseBackend;
+  /**
+   * T148: whether Homebrew is installed (real: a file check for the brew binary; demo: NAVETTE_DEMO_HEALTH's
+   * `homebrew-missing`), asked when a health fix is a `brew` command. Absent (tests): health is core's answer as is.
+   */
+  homebrew?: () => Promise<boolean>;
 }

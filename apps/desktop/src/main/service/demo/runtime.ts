@@ -13,10 +13,22 @@ export interface DemoRuntimeOptions {
 
 /**
  * Dev switch for the health check (T148): a comma list of what this Mac lacks, read on each call (screenshot scenes
- * and e2e set it): `ddev-missing`, `docker-missing`, `docker-stopped`, `mkcert-missing`, `ca-untrusted`. Unset: all green.
+ * and e2e set it): `ddev-missing`, `docker-missing`, `docker-stopped`, `mkcert-missing`, `ca-untrusted`; checks that
+ * could not finish (T171): `docker-check-timeout` (CHECK_TIMED_OUT), `mkcert-check-failed` (CHECK_FAILED, with core's
+ * reason); `homebrew-missing` (main says Homebrew isn't installed, for the brew commands). Unset: all green. As on a
+ * real Mac, without DDEV or with Docker missing or stopped `ddev list` fails: so does statusAll.
  */
 export const DEMO_HEALTH_ENV = 'NAVETTE_DEMO_HEALTH';
-export const DEMO_HEALTH_FLAGS = ['ddev-missing', 'docker-missing', 'docker-stopped', 'mkcert-missing', 'ca-untrusted'] as const;
+export const DEMO_HEALTH_FLAGS = [
+  'ddev-missing',
+  'docker-missing',
+  'docker-stopped',
+  'docker-check-timeout',
+  'mkcert-missing',
+  'ca-untrusted',
+  'mkcert-check-failed',
+  'homebrew-missing',
+] as const;
 export type DemoHealthFlag = (typeof DEMO_HEALTH_FLAGS)[number];
 
 export function demoHealthFlags(env: NodeJS.ProcessEnv = process.env): DemoHealthFlag[] {
@@ -24,9 +36,15 @@ export function demoHealthFlags(env: NodeJS.ProcessEnv = process.env): DemoHealt
   return wanted.filter((x): x is DemoHealthFlag => (DEMO_HEALTH_FLAGS as readonly string[]).includes(x));
 }
 
+/** Homebrew installed, unless `homebrew-missing` (main asks when a fix is a brew command). */
+export function demoHomebrew(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !demoHealthFlags(env).includes('homebrew-missing');
+}
+
 /**
- * The demo's health answer: core's checkHealth problems (runtime/ddev/health.ts: code, message and fix). Like core, a
- * missing Docker is not also stopped, and the CA is only checked once mkcert is there.
+ * The demo's health answer: core's checkHealth problems (runtime/ddev/health.ts: code, message and fix). Like core, one
+ * problem per tool: a missing Docker is not also stopped, a check that didn't finish only when it's there, and the CA
+ * is only checked once mkcert is there.
  */
 export function demoHealth(flags: readonly DemoHealthFlag[]): RuntimeHealth {
   const on = (f: DemoHealthFlag) => flags.includes(f);
@@ -36,6 +54,8 @@ export function demoHealth(flags: readonly DemoHealthFlag[]): RuntimeHealth {
     problems.push({ code: 'DOCKER_NOT_INSTALLED', message: 'Docker is not installed', fix: 'Install Docker Desktop: brew install --cask docker  (then open it once)' });
   } else if (on('docker-stopped')) {
     problems.push({ code: 'DOCKER_NOT_RUNNING', message: 'Docker is not running', fix: 'open -a Docker  (then wait for Docker Desktop to be ready)' });
+  } else if (on('docker-check-timeout')) {
+    problems.push({ code: 'CHECK_TIMED_OUT', tool: 'docker', message: 'Docker did not answer in time, so Navette could not check it. Try again in a moment.' });
   }
   if (on('mkcert-missing')) problems.push({ code: 'MKCERT_NOT_INSTALLED', message: 'mkcert is not installed (needed for trusted local HTTPS)', fix: 'brew install mkcert' });
   else if (on('ca-untrusted')) {
@@ -44,9 +64,11 @@ export function demoHealth(flags: readonly DemoHealthFlag[]): RuntimeHealth {
       message: 'The mkcert local CA is not installed/trusted: browsers will warn on https://*.ddev.site',
       fix: '/opt/homebrew/bin/mkcert -install  (asks for your password once)',
     });
+  } else if (on('mkcert-check-failed')) {
+    problems.push({ code: 'CHECK_FAILED', tool: 'mkcert', message: 'Navette could not check mkcert: Command failed (exit code 1): /opt/homebrew/bin/mkcert -CAROOT' });
   }
   const providerInstalled = !on('ddev-missing');
-  const dockerRunning = !on('docker-missing') && !on('docker-stopped');
+  const dockerRunning = !on('docker-missing') && !on('docker-stopped') && !on('docker-check-timeout');
   return {
     ok: problems.length === 0,
     dockerRunning,
@@ -92,7 +114,18 @@ export class DemoRuntime implements RuntimeBackend {
     return this.states.get(site.id) ?? stopped(site);
   }
 
+  /** Like `ddev list`: fails without DDEV, or with Docker missing or stopped (NAVETTE_DEMO_HEALTH, read on each call). */
   async statusAll(): Promise<Map<string, RuntimeSiteStatus>> {
+    const flags = demoHealthFlags();
+    if (flags.includes('ddev-missing')) throw new Error('Failed to start: ddev: spawn ddev ENOENT (demo)');
+    if (flags.includes('docker-missing') || flags.includes('docker-stopped')) {
+      throw new Error('Command failed (exit code 1): ddev list -j\nCould not connect to a docker provider. Please start or install a docker provider. (demo)');
+    }
+    return this.simulatedStates();
+  }
+
+  /** The simulated state of every site, whatever NAVETTE_DEMO_HEALTH says (the demo setup's seed). */
+  async simulatedStates(): Promise<Map<string, RuntimeSiteStatus>> {
     await this.seed();
     const sites = await this.opts.listSites();
     return new Map(sites.map((s) => [s.id, this.states.get(s.id) ?? stopped(s)]));

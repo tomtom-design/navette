@@ -244,6 +244,8 @@ export async function createTestService(
     databaseEnv?: NodeJS.ProcessEnv;
     /** Export / Import Database… panels (T147, main: the save and open panels); resolves undefined when cancelled. */
     chooseDatabaseFile?: (request: FilePanelRequest) => Promise<string | undefined>;
+    /** T148: whether Homebrew is installed (main: a file check); default none, so health is core's answer as it is. */
+    homebrew?: () => Promise<boolean>;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -298,6 +300,7 @@ export async function createTestService(
             updates: opts.updates ? opts.updates({ runtime, setup }) : new DemoUpdates({ runtime, setupState: (site) => setup.state(site), speed, now: () => clock.now }),
           }),
       ...(opts.database === null ? {} : { database: opts.database ? opts.database({ runtime }) : new DemoDatabase({ runtime, speed, env: opts.databaseEnv ?? {} }) }),
+      ...(opts.homebrew ? { homebrew: opts.homebrew } : {}),
     },
     shell,
     local: { dataDir: fx.localDir, logsDir: false },

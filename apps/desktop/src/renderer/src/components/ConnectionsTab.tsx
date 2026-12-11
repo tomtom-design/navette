@@ -20,7 +20,7 @@ export function identityState(v: SshIdentityView): IdentityState {
   return 'ready';
 }
 
-export const BADGES: Record<IdentityState, { tone: Tone; label: string }> = {
+const BADGES: Record<IdentityState, { tone: Tone; label: string }> = {
   ready: { tone: 'green', label: 'Ready' },
   missing: { tone: 'orange', label: 'Public key missing' },
   'no-agent': { tone: 'orange', label: 'SSH agent unavailable' },

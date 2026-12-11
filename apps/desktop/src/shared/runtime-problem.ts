@@ -5,6 +5,7 @@
  * first-run checklist. Pure, renderer-safe (type-only imports).
  */
 import type { HealthProblemCode, HealthTool, RuntimeHealth } from '@navette/core';
+import type { ToolDownload } from './types.js';
 
 /** Core's codes (CONTRACTS.md#health-problem-codes) and the tool a check that could not finish names. */
 export type { HealthProblemCode, HealthTool };
@@ -122,19 +123,48 @@ export interface HealthProblemView extends RuntimeProblem {
   tool?: HealthTool;
   /** Run in Terminal (copyable): core's `fix` when it is a command. Never for Docker nor a check that didn't finish. */
   command?: string;
+  /** CHECK_FAILED: core's reason (what the tool answered), shown under the sentence, selectable. */
+  detail?: string;
+  /** Said before the command: it needs Homebrew, which this Mac lacks (health's `homebrew` is false). */
+  note?: string;
+  /** Where to get what's missing: a fixed page main opens (Docker Desktop's download page; brew.sh with `note`). */
+  link?: { label: string; target: ToolDownload };
 }
 
-export function healthProblemView(p: HealthProblem): HealthProblemView {
+/** What main says about this Mac beyond core's problems (AppHealth): whether Homebrew is there, when it was asked. */
+export interface HealthContext {
+  homebrew?: boolean;
+}
+
+/** Core's CHECK_FAILED message names the tool, then its reason (runtime/ddev/health.ts): the reason alone. */
+function checkFailedReason(p: HealthProblem): string | undefined {
+  if (p.message === p.code) return undefined;
+  const reason = p.message.replace(/^Navette could not check [^:]+:\s*/, '').trim();
+  return reason || undefined;
+}
+
+export function healthProblemView(p: HealthProblem, ctx: HealthContext = {}): HealthProblemView {
   const code = healthProblemCode(p);
   const tool = p.tool;
   const known = code && runtimeProblem(code, 'check', tool);
   if (!code || !known) return { title: p.message, fix: p.fix ?? '' };
   const fallback = DEFAULT_COMMANDS[code];
   const command = fallback === undefined ? undefined : (commandFromFix(p.fix) ?? fallback);
-  return { code, ...(tool ? { tool } : {}), ...known, ...(command ? { command } : {}) };
+  const view: HealthProblemView = { code, ...(tool ? { tool } : {}), ...known, ...(command ? { command } : {}) };
+  if (code === 'CHECK_FAILED') {
+    const detail = checkFailedReason(p);
+    if (detail) Object.assign(view, { fix: `${known.fix} If it keeps failing, the reason below says what went wrong.`, detail });
+  }
+  // Docker Desktop is a download, not a command: where to get it.
+  if (code === 'DOCKER_NOT_INSTALLED') view.link = { label: 'Get Docker Desktop', target: 'docker-desktop' };
+  if (command?.startsWith('brew ') && ctx.homebrew === false) {
+    view.note = 'This needs Homebrew, which isn’t on this Mac yet: install it from brew.sh first, then run this in Terminal.';
+    view.link = { label: 'brew.sh', target: 'homebrew' };
+  }
+  return view;
 }
 
 /** The view of one of core's codes (a problem the health flags imply without a problem line). */
-export function healthProblemViewOf(code: HealthProblemCode): HealthProblemView {
-  return healthProblemView({ code, message: code });
+export function healthProblemViewOf(code: HealthProblemCode, ctx: HealthContext = {}): HealthProblemView {
+  return healthProblemView({ code, message: code }, ctx);
 }

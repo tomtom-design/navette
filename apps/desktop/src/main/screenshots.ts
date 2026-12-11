@@ -88,6 +88,9 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'prerequisite-docker-stopped': { NAVETTE_DEMO_HEALTH: 'docker-stopped' },
   'prerequisite-mkcert-missing': { NAVETTE_DEMO_HEALTH: 'mkcert-missing' },
   'prerequisite-ca-untrusted': { NAVETTE_DEMO_HEALTH: 'ca-untrusted' },
+  'prerequisite-check-timed-out': { NAVETTE_DEMO_HEALTH: 'docker-check-timeout' },
+  'prerequisite-check-failed': { NAVETTE_DEMO_HEALTH: 'mkcert-check-failed' },
+  'prerequisite-homebrew-missing': { NAVETTE_DEMO_HEALTH: 'ddev-missing,homebrew-missing' },
 };
 
 /**

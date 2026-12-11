@@ -295,14 +295,18 @@ async function firstRunScene(until: () => boolean): Promise<boolean> {
 
 const prerequisiteStatus = (id: string) => document.querySelector(`[data-prerequisites] [data-prerequisite="${id}"]`)?.getAttribute('data-status');
 
-/** T148: the main window's banner above a stopped site, showing the problem of `code` (main sets NAVETTE_DEMO_HEALTH). */
-async function prerequisiteBannerScene(code: string): Promise<boolean> {
+/**
+ * T148: the main window's banner above a stopped site, showing the problem of `code` (main sets NAVETTE_DEMO_HEALTH),
+ * with `inside` in its row when given. Without DDEV or Docker the status list fails: the site's state is then unknown.
+ */
+async function prerequisiteBannerScene(code: string, inside?: string): Promise<boolean> {
   reset();
   const site = shotSite('stopped');
   if (!site) return false;
   await show(site);
   if (!(await ensureStopped(site))) return false;
-  return waitFor(() => !!document.querySelector(`[data-prerequisite-banner] [data-health-problem="${code}"]`) && document.querySelectorAll('[data-prerequisite-banner] [data-health-problem]').length === 1);
+  const row = `[data-prerequisite-banner] [data-health-problem="${code}"]`;
+  return waitFor(() => !!document.querySelector(inside ? `${row} ${inside}` : row) && document.querySelectorAll('[data-prerequisite-banner] [data-health-problem]').length === 1);
 }
 
 const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
@@ -1100,17 +1104,26 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
   },
   async 'first-run-checklist'() {
     return firstRunScene(
-      () => prerequisiteStatus('docker') === 'problem' && prerequisiteStatus('https') === 'problem' && prerequisiteStatus('ssh') === 'problem' && prerequisiteStatus('ddev') === 'ok',
+      () => prerequisiteStatus('docker') === 'problem' && prerequisiteStatus('https') === 'problem' && prerequisiteStatus('ssh') === 'optional' && prerequisiteStatus('ddev') === 'ok',
     );
   },
+  // All green: the checklist is gone, the empty state alone.
   async 'first-run-ready'() {
-    return firstRunScene(() => ['ddev', 'docker', 'https', 'ssh'].every((id) => prerequisiteStatus(id) === 'ok'));
+    reset();
+    setState({ sites: [], selectedSiteId: undefined });
+    return waitFor(() => {
+      const health = getState().health;
+      return !!health && health.problems.length === 0 && !!document.querySelector('main')?.textContent?.includes('Bring your sites over') && !document.querySelector('[data-prerequisites]');
+    });
   },
   'prerequisite-ddev-missing': () => prerequisiteBannerScene('DDEV_NOT_INSTALLED'),
-  'prerequisite-docker-missing': () => prerequisiteBannerScene('DOCKER_NOT_INSTALLED'),
+  'prerequisite-docker-missing': () => prerequisiteBannerScene('DOCKER_NOT_INSTALLED', '[data-tool-download="docker-desktop"]'),
   'prerequisite-docker-stopped': () => prerequisiteBannerScene('DOCKER_NOT_RUNNING'),
   'prerequisite-mkcert-missing': () => prerequisiteBannerScene('MKCERT_NOT_INSTALLED'),
   'prerequisite-ca-untrusted': () => prerequisiteBannerScene('MKCERT_CA_NOT_TRUSTED'),
+  'prerequisite-check-timed-out': () => prerequisiteBannerScene('CHECK_TIMED_OUT'),
+  'prerequisite-check-failed': () => prerequisiteBannerScene('CHECK_FAILED', '[data-health-detail]'),
+  'prerequisite-homebrew-missing': () => prerequisiteBannerScene('DDEV_NOT_INSTALLED', '[data-tool-download="homebrew"]'),
   async 'sync-listed-empty'() {
     reset();
     // Main sets NAVETTE_DEMO_SYNC=listed-empty: with Delete extraneous files on, the server lists wp-content/uploads/2024 empty.

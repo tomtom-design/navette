@@ -98,6 +98,8 @@ export const ShellTargetSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('vendorSite') }).strict(),
   // T88: a release page of Navette's fixed GitHub repository (main builds the URL); a version, never a URL.
   z.object({ kind: z.literal('releasePage'), version: z.string().max(64).regex(RELEASE_TAG_VERSION_RE, 'must be a version (1.2.3)').optional() }).strict(),
+  // T148: where to get Docker Desktop or Homebrew: a tool name, never a URL (main opens its fixed page).
+  z.object({ kind: z.literal('toolDownload'), tool: z.enum(['docker-desktop', 'homebrew']) }).strict(),
 ]);
 
 /** Setup choices: a folder name (not a path), a DB source, the reimport flag. sitesRoot comes from settings in main. */

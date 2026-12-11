@@ -76,6 +76,15 @@ export type {
 
 export type BackendKind = 'demo' | 'real';
 
+/**
+ * Core's health answer as main sends it (T148). `homebrew`: whether Homebrew is installed, asked only when a fix is a
+ * `brew` command (main looks for the brew binary); absent otherwise.
+ */
+export type AppHealth = RuntimeHealth & { homebrew?: boolean };
+
+/** Where to get a tool Navette needs (T148): a fixed page main opens (Docker Desktop's download page, brew.sh). */
+export type ToolDownload = 'docker-desktop' | 'homebrew';
+
 export interface AppInfo {
   name: string;
   version: string;
@@ -434,7 +443,9 @@ export type ShellTarget =
    * Navette's GitHub releases (T88): a version's release page, or the list. Main builds the URL from its fixed
    * repository and the checked version: the renderer never sends a URL.
    */
-  | { kind: 'releasePage'; version?: string };
+  | { kind: 'releasePage'; version?: string }
+  /** T148: where to get a tool this Mac lacks (Docker Desktop, Homebrew): main opens its fixed page, the renderer sends none. */
+  | { kind: 'toolDownload'; tool: ToolDownload };
 
 /** A site link: Open Site, Mailpit, an environment URL (checked against the site's hosts in main). */
 export type SiteUrlTarget = Extract<ShellTarget, { kind: 'url' }>;
@@ -491,7 +502,7 @@ export type ServiceEvent =
   /** States that changed since main last knew them (a fresh `statusAll`: refresh on focus, after a start/stop…; T68). */
   | { type: 'runtime-statuses'; statuses: RuntimeStatusMap }
   /** Docker / DDEV health changed (a fresh `health`; T68). */
-  | { type: 'runtime-health'; health: RuntimeHealth }
+  | { type: 'runtime-health'; health: AppHealth }
   | { type: 'sites-changed' }
   | { type: 'history-changed'; siteId: string }
   /** The active theme was detected again (e.g. after a pull replaced the local database). */
@@ -683,7 +694,7 @@ export interface NavetteService {
     run(siteId: string, opts?: SetupOptions): Promise<JobSnapshot>;
   };
   runtime: {
-    health(): Promise<RuntimeHealth>;
+    health(): Promise<AppHealth>;
     statusAll(): Promise<RuntimeStatusMap>;
     start(siteId: string): Promise<JobSnapshot>;
     stop(siteId: string): Promise<JobSnapshot>;

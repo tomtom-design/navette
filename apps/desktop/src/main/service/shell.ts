@@ -5,7 +5,7 @@ import { isPathInside, NavetteError } from '@navette/core';
 import type { RuntimeSiteStatus, Site } from '@navette/core';
 import { isKnownBrowser } from '../../shared/browsers.js';
 import { githubRunUrl } from '../../shared/deploy.js';
-import type { EditorId, EditorInfo, ShellTarget, TerminalId, TerminalInfo, ThemeLaunch, ThemeOpenTarget } from '../../shared/types.js';
+import type { EditorId, EditorInfo, ShellTarget, TerminalId, TerminalInfo, ThemeLaunch, ThemeOpenTarget, ToolDownload } from '../../shared/types.js';
 import { warpTabConfig, warpTabConfigPath, warpTabUri } from './theme.js';
 
 /** OS side effects, injected so the allowlist logic is testable without Electron. */
@@ -42,6 +42,12 @@ const DB_CLIENTS = [
 
 /** The only page the `vendorSite` target opens (About Navette's "Made by" link): fixed here, never sent by the renderer. */
 export const VENDOR_SITE_URL = 'https://tomtom.design';
+
+/** T148: where to get a tool this Mac lacks (the `toolDownload` target): fixed here, never sent by the renderer. */
+export const TOOL_DOWNLOAD_URLS: Record<ToolDownload, string> = {
+  'docker-desktop': 'https://www.docker.com/products/docker-desktop/',
+  homebrew: 'https://brew.sh/',
+};
 
 /** Navette's releases (T88: the `releasePage` target): the repository is fixed here, never sent by the renderer. */
 export const RELEASES_URL = 'https://github.com/tomtom-design/navette/releases';
@@ -147,6 +153,10 @@ export class ShellService {
     }
     if (target.kind === 'releasePage') {
       await this.adapter.openExternal(releasePageUrl(target.version));
+      return;
+    }
+    if (target.kind === 'toolDownload') {
+      await this.adapter.openExternal(TOOL_DOWNLOAD_URLS[target.tool]);
       return;
     }
     const site = ctx.site;

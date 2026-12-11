@@ -26,6 +26,7 @@ import { errorMessage } from './lib/api';
 import { installDebugHook } from './lib/debug';
 import { closeOverSheet, dismissToast, setState, useStore } from './lib/store';
 import { installScreenshotDriver } from './lib/screenshot';
+import { prerequisitesNeedAttention } from '../../shared/prerequisites';
 
 export function App() {
   const [fatal, setFatal] = useState<string>();
@@ -38,6 +39,8 @@ export function App() {
   const activityOpen = useStore((s) => s.activity.open);
   const sidebarHidden = useStore((s) => s.sidebarHidden);
   const info = useStore((s) => s.info);
+  // T148: the first-run checklist, once health answered with a problem; gone when all is green.
+  const checklist = useStore((s) => prerequisitesNeedAttention(s.health));
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrolled, setScrolled] = useState(false);
 
@@ -96,8 +99,8 @@ export function App() {
             <EmptyState
               icon={Layers}
               title="Bring your sites over"
-              // T148: what Navette needs on this Mac, each item with its status.
-              footer={<FirstRunChecklist />}
+              // T148: what Navette needs on this Mac, each item with its status, while something needs attention.
+              footer={checklist ? <FirstRunChecklist /> : undefined}
               actions={
                 <>
                   <Button size="lg" variant="primary" icon={Download} onClick={() => setState({ sheet: { kind: 'import' } })}>

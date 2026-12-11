@@ -3,12 +3,13 @@
  * local CA (trusted https://). The first-run checklist lists each with its status; the main window's banner lists
  * the problems. Pure, renderer-safe.
  */
-import type { RuntimeHealth } from '@navette/core';
+import type { AppHealth } from './types.js';
 import { healthProblemView, healthProblemViewOf } from './runtime-problem.js';
 import type { HealthProblemCode, HealthProblemView, HealthTool } from './runtime-problem.js';
 
 export type PrerequisiteId = 'ddev' | 'docker' | 'https';
-export type PrerequisiteStatus = 'ok' | 'problem' | 'checking';
+/** `optional`: neither ready nor a problem (Navette's SSH key: a user's own agent or ~/.ssh/config works too). */
+export type PrerequisiteStatus = 'ok' | 'problem' | 'checking' | 'optional';
 
 export interface PrerequisiteItem {
   id: PrerequisiteId;
@@ -48,22 +49,23 @@ const LABELS: Record<PrerequisiteId, string> = { ddev: 'DDEV', docker: 'Docker D
  * Each prerequisite with its status (`checking` until health answered), the problems Navette doesn't know (`others`,
  * core's words), and every problem in item order then the others (`problems`: what the banner lists).
  */
-export function runtimePrerequisites(health: RuntimeHealth | undefined): { items: PrerequisiteItem[]; others: HealthProblemView[]; problems: HealthProblemView[] } {
+export function runtimePrerequisites(health: AppHealth | undefined): { items: PrerequisiteItem[]; others: HealthProblemView[]; problems: HealthProblemView[] } {
   const ids: PrerequisiteId[] = ['ddev', 'docker', 'https'];
   if (!health) return { items: ids.map((id) => ({ id, label: LABELS[id], status: 'checking', state: 'Checking…' })), others: [], problems: [] };
 
+  const ctx = health.homebrew === undefined ? {} : { homebrew: health.homebrew };
   const found = new Map<PrerequisiteId, HealthProblemView>();
   const others: HealthProblemView[] = [];
   for (const p of health.problems) {
-    const view = healthProblemView(p);
+    const view = healthProblemView(p, ctx);
     const id = view.code && (ITEM_OF[view.code] ?? (view.tool ? ITEM_OF_TOOL[view.tool] : undefined));
     if (!id) others.push(view);
     else if (!found.has(id)) found.set(id, view);
   }
   // Core always words these; a provider that only sets the flags (no problem at all) still shows on their items.
   if (health.problems.length === 0) {
-    if (!health.providerInstalled) found.set('ddev', healthProblemViewOf('DDEV_NOT_INSTALLED'));
-    if (!health.dockerRunning) found.set('docker', healthProblemViewOf('DOCKER_NOT_RUNNING'));
+    if (!health.providerInstalled) found.set('ddev', healthProblemViewOf('DDEV_NOT_INSTALLED', ctx));
+    if (!health.dockerRunning) found.set('docker', healthProblemViewOf('DOCKER_NOT_RUNNING', ctx));
   }
 
   const okState: Record<PrerequisiteId, string> = { ddev: health.providerVersion ?? 'Installed', docker: 'Running', https: 'Trusted' };
@@ -74,4 +76,17 @@ export function runtimePrerequisites(health: RuntimeHealth | undefined): { items
       : { id, label: LABELS[id], status: 'ok', state: okState[id] };
   });
   return { items, others, problems: [...items.flatMap((i) => (i.problem ? [i.problem] : [])), ...others] };
+}
+
+/**
+ * The first-run checklist shows only while something needs attention: once health answered with a problem. Not while
+ * checking (no flash on a Mac that has it all), and it goes away when all is green; the SSH key, optional, never keeps it.
+ */
+export function prerequisitesNeedAttention(health: AppHealth | undefined): boolean {
+  return runtimePrerequisites(health).problems.length > 0;
+}
+
+/** Main asks whether Homebrew is installed only when a fix is a `brew` command (DDEV, mkcert). */
+export function needsHomebrew(health: AppHealth): boolean {
+  return runtimePrerequisites(health).problems.some((p) => p.command?.startsWith('brew ') === true);
 }

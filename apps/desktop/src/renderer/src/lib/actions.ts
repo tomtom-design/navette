@@ -2,6 +2,7 @@ import { databaseBlocker, databaseJobSummary, DB_JOB_PREFIX } from '../../../sha
 import { deployModeOf, deployNoun } from '../../../shared/deploy';
 import type { DeployResultView, SiteDeployRuns } from '../../../shared/deploy';
 import type { RuntimeEditMode } from '../../../shared/runtime-edit';
+import { prerequisitesNeedAttention } from '../../../shared/prerequisites';
 import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { isUpdatesReport, SITE_UPDATES_JOB_KIND } from '../../../shared/site-updates';
 import { sameValue } from '../../../shared/same-value';
@@ -116,6 +117,9 @@ export async function bootstrap(): Promise<void> {
   window.addEventListener('focus', () => {
     const siteId = getState().selectedSiteId;
     if (siteId) void loadBridgeLeftovers(siteId);
+    // T148: back from Terminal or Docker Desktop while the banner or checklist shows a problem: health again now (main's
+    // own focus refresh waits 30 s between two). When all is green, nothing more is asked.
+    if (prerequisitesNeedAttention(getState().health)) void refreshHealth();
   });
 
   const [info, settings, sites, replay, setup, update] = await Promise.all([
@@ -134,8 +138,23 @@ export async function bootstrap(): Promise<void> {
   void loadJobLogs();
   if (sites[0] && !getState().selectedSiteId) selectSite(firstSite(sites).id);
   // Shared with the menu-bar item's request in main; kept fresh afterwards by runtime-statuses / runtime-health events.
-  const [statuses, health] = await Promise.all([api.runtime.statusAll(), api.runtime.health()]);
-  setState((s) => ({ statuses: replaceStatuses(s.statuses, statuses), health: sameValue(s.health, health) ? s.health : health }));
+  // Each on its own (T148): a status list that fails (no DDEV) leaves the states unknown, and health still arrives, so
+  // the window loads and says what's missing.
+  const [statuses, health] = await Promise.all([api.runtime.statusAll().catch(() => undefined), api.runtime.health().catch(() => undefined)]);
+  setState((s) => ({
+    ...(statuses ? { statuses: replaceStatuses(s.statuses, statuses) } : {}),
+    ...(health && !sameValue(s.health, health) ? { health } : {}),
+  }));
+}
+
+/** Health from main once more (Check Again, the window back while a problem shows); every window also gets it as an event. */
+export async function refreshHealth(): Promise<void> {
+  try {
+    const health = await api.runtime.health();
+    setState((s) => (sameValue(s.health, health) ? {} : { health }));
+  } catch {
+    // Kept as it was: the next check, event or Check Again tries again.
+  }
 }
 
 function firstSite(sites: Site[]): Site {
@@ -149,9 +168,9 @@ export async function refreshSites(): Promise<void> {
     setup,
     selectedSiteId: s.selectedSiteId && sites.some((x) => x.id === s.selectedSiteId) ? s.selectedSiteId : sites[0]?.id,
   }));
-  // Main answers the menu-bar item and every window with one request (T68).
-  const statuses = await api.runtime.statusAll();
-  setState((s) => ({ statuses: replaceStatuses(s.statuses, statuses) }));
+  // Main answers the menu-bar item and every window with one request (T68). Failed (T148): the states stay as they were.
+  const statuses = await api.runtime.statusAll().catch(() => undefined);
+  if (statuses) setState((s) => ({ statuses: replaceStatuses(s.statuses, statuses) }));
 }
 
 export function selectSite(id: string): void {

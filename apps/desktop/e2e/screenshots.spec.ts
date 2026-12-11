@@ -15,6 +15,9 @@ import { APP_DIR, appEnv, assertBuilt, createScratchRoot, electronBinary, scratc
 import type { Scratch } from './lib/scratch.ts';
 import { formatReport, VisibilityWatch } from './lib/visibility.ts';
 
+/** One run's limit, scaled with the scenes (122 took 248 s for one light pass at load ~120, T148): 4 s a scene, at least 240 s. */
+const RUN_LIMIT_MS = Math.max(240_000, SCREENSHOT_SCENES.length * 4_000);
+
 interface Run {
   name: string;
   code: number | null;
@@ -39,8 +42,8 @@ async function screenshotRun(name: string, s: Scratch, seeded: boolean, pids: Se
   const code = await new Promise<number | null>((resolve) => {
     // About 72 s with the git deploy scenes (a demo deploy followed to its failed run takes ~7 s), ~88 s since the redeploy scenes
     // (a redeploy followed to its end, then a push: ~14 s). Two runs side by side on a busy machine took over 120 s (T93: about
-    // 111 s for one light pass alone at load 40): 240 s leaves room.
-    const timer = setTimeout(() => child.kill('SIGKILL'), 240_000);
+    // 111 s for one light pass alone at load 40): RUN_LIMIT_MS leaves room as scenes are added.
+    const timer = setTimeout(() => child.kill('SIGKILL'), RUN_LIMIT_MS);
     child.on('exit', (c) => {
       clearTimeout(timer);
       resolve(c);
@@ -50,8 +53,8 @@ async function screenshotRun(name: string, s: Scratch, seeded: boolean, pids: Se
 }
 
 test('screenshot mode: every scene reports ready on empty and seeded scratch data', async () => {
-  // Above the runs' own 240 s limit, so a slow run reports its output instead of a bare test timeout.
-  test.setTimeout(260_000);
+  // Above the runs' own limit, so a slow run reports its output instead of a bare test timeout.
+  test.setTimeout(RUN_LIMIT_MS + 20_000);
   assertBuilt();
   const empty = scratchLayout(await createScratchRoot('navette-shots-empty-'));
   const seeded = scratchLayout(await createScratchRoot('navette-shots-seeded-'));

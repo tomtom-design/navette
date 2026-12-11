@@ -41,7 +41,6 @@ import type {
   NewSitePlan,
   RuntimeChangePlan,
   RuntimeEndpoint,
-  RuntimeHealth,
   RuntimeSiteStatus,
   Site,
   SyncHistoryEntry,
@@ -60,6 +59,7 @@ import type { NewSiteDraft, NewSitePlanView } from '../../shared/new-site.js';
 import { DELETE_SITE_JOB_KIND, deleteNameConfirmed, deleteSteps } from '../../shared/delete-site.js';
 import type { DeletePlanMode, DeleteResumeView, DeleteSitePlanView, RemoveReason } from '../../shared/delete-site.js';
 import type {
+  AppHealth,
   AppInfo,
   BridgeLeftoversView,
   ImportApplyResult,
@@ -87,6 +87,7 @@ import type { FolderContext } from './delete-site.js';
 import type { ChooseFile } from './connections.js';
 import { bridgeLeftoversView, isSyncResult } from '../../shared/sync-view.js';
 import { syncSkippedGroups } from '../../shared/sync-safety.js';
+import { needsHomebrew } from '../../shared/prerequisites.js';
 import { IGNORE_TOP_LEVEL, ignorePathProblem, isTopLevelIgnorePath, topLevelIgnoreProblem } from '../../shared/ignore-list.js';
 import type { IgnoreEntryView, IgnoreListView } from '../../shared/ignore-list.js';
 import { activeSiteJobs, runtimeToggle } from '../../shared/site-jobs.js';
@@ -503,10 +504,12 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
   const stateAnswer = new SharedFetch<RuntimeStatusMap>({
     clock: runtimeClock,
     fetch: async () => {
-      const map = await runtime.statusAll();
+      // T148: without DDEV (or with Docker down) `ddev list` fails: every site's state is unknown, not an error, so the
+      // window still loads and says what's missing. Not `missing`: a list that failed doesn't say the projects are gone.
+      const map = await runtime.statusAll().catch(() => undefined);
       const out: RuntimeStatusMap = {};
       for (const site of await registry.listSites()) {
-        const fresh = map.get(site.id) ?? { state: 'missing' };
+        const fresh: RuntimeSiteStatus = map ? (map.get(site.id) ?? { state: 'missing' }) : { state: 'unknown' };
         const known = statuses.get(site.id);
         // `ddev list` knows less than `ddev describe` (DB port…): a known state it agrees with stays as it is.
         out[site.id] = known && agreesWith(known, fresh) ? known : fresh;
@@ -523,10 +526,15 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       if (Object.keys(changed).length > 0) events.emit({ type: 'runtime-statuses', statuses: changed });
     },
   });
-  let lastHealth: RuntimeHealth | undefined;
-  const healthAnswer = new SharedFetch<RuntimeHealth>({
+  let lastHealth: AppHealth | undefined;
+  const homebrew = opts.backends.homebrew;
+  const healthAnswer = new SharedFetch<AppHealth>({
     clock: runtimeClock,
-    fetch: () => runtime.health(),
+    // T148: with a `brew install` fix (DDEV, mkcert), whether Homebrew is there (a file check in main).
+    fetch: async () => {
+      const health: AppHealth = await runtime.health();
+      return homebrew && needsHomebrew(health) ? { ...health, homebrew: await homebrew() } : health;
+    },
     onFresh: (health) => {
       if (sameValue(lastHealth, health)) return;
       lastHealth = health;
@@ -2298,7 +2306,7 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
     shell: {
       open: async (target) => {
         const s = await settings.get();
-        if (target.kind === 'dataDir' || target.kind === 'vendorSite' || target.kind === 'releasePage') {
+        if (target.kind === 'dataDir' || target.kind === 'vendorSite' || target.kind === 'releasePage' || target.kind === 'toolDownload') {
           await shell.open(target, { editorPreference: s.editor, dataDir: opts.dataDir });
           return;
         }

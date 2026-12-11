@@ -307,7 +307,8 @@ export class DemoSetup implements SetupBackend {
         }
         return;
       }
-      const statuses = await this.opts.runtime.statusAll();
+      // Not statusAll: NAVETTE_DEMO_HEALTH can make that one fail as `ddev list` does (T148).
+      const statuses = await this.opts.runtime.simulatedStates();
       const notSetUp: Site[] = [];
       let i = 0;
       for (const [n, site] of sites.entries()) {

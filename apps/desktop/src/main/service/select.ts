@@ -1,13 +1,14 @@
 import { DdevRuntime } from '@navette/core';
 import type { Site } from '@navette/core';
 import type { BackendKind } from '../../shared/types.js';
+import { homebrewInstalled } from '../homebrew.js';
 import type { Backends } from './backends.js';
 import { DemoAdminLogin } from './demo/admin-login.js';
 import { DemoDeleteSite } from './demo/delete-site.js';
 import { DemoDeploy } from './demo/deploy.js';
 import { DemoNewSite } from './demo/new-site.js';
 import { DemoRuntimeEdit } from './demo/runtime-edit.js';
-import { DemoRuntime } from './demo/runtime.js';
+import { DemoRuntime, demoHomebrew } from './demo/runtime.js';
 import { DemoSetup } from './demo/setup.js';
 import { DemoFtp } from './demo/ftp.js';
 import { DemoSftp } from './demo/sftp.js';
@@ -131,6 +132,8 @@ export function createBackends(
         }),
         // Database export, import and snapshot (T147): the CLI's LocalTarget calls, only when the user asks.
         database: new CoreDatabaseBackend(runtime),
+        // T148: Homebrew installed? A file check for the brew binary, only when a health fix is a brew command.
+        homebrew: () => Promise.resolve(homebrewInstalled()),
       },
     };
   }
@@ -187,6 +190,8 @@ export function createBackends(
       updates,
       // Simulated export, import and snapshot (NAVETTE_DEMO_DB=import-fails | restore-fails); never a file nor DDEV.
       database: new DemoDatabase({ runtime, ...speed }),
+      // T148: Homebrew there unless NAVETTE_DEMO_HEALTH says `homebrew-missing` (read on each check); no file looked at.
+      homebrew: () => Promise.resolve(demoHomebrew()),
     },
     resetDemo: () => {
       runtime.reset();
