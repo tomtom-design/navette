@@ -10,6 +10,7 @@ import {
   assertSafeRemotePath,
   buildSshArgs,
   createTransport,
+  detectRsync,
   endpointLabel,
   EnvironmentEditSchema,
   EnvironmentSchema,
@@ -24,7 +25,7 @@ import {
   sshOptionArg,
   SshTransport,
 } from '../src/index.js';
-import type { Environment } from '../src/index.js';
+import type { Environment, SshEndpoint } from '../src/index.js';
 import { createTestContext } from './helpers/fake-context.js';
 
 const run = promisify(execFile);
@@ -284,6 +285,158 @@ describe('buildSshArgs', () => {
       expect(stdout).toMatch(/^identityagent \/s p\/agent\.sock$/m);
       expect(stdout).toMatch(/^proxycommand nc -X 5 %h %p$/m);
       expect(stdout.split('\n')).toContain(`controlpath ${controlPath}`);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ssh option values, last edge cases: on the ssh argv and on the rsync -e string (T180)', () => {
+  const home = '/Users/someone';
+  /** Not parsed: a stored environment loads with any option value. */
+  const sshEnv = (options: Record<string, string>): Environment => ({ id: 'e1', name: 'staging', host: { type: 'ssh', host: 'h', user: 'u', root: '/x', ssh: { options } } });
+  /** An endpoint as resolveSshEndpoint builds it, without its checks: a value that reached emission anyway. */
+  const rawEp = (options: Record<string, string>): SshEndpoint => ({ hostType: 'ssh', host: 'h', user: 'u', root: '/x', wpCliPath: 'wp', ssh: { options } });
+  /** rsync's `-e` string as SshTransport builds it for file pulls and pushes. */
+  const transportShell = (options: Record<string, string>): string =>
+    (new SshTransport(sshEnv(options), { home }) as unknown as { remoteShell(): string }).remoteShell();
+  const KH_OPTIONS = ['UserKnownHostsFile', 'globalknownhostsfile'];
+
+  it('an unquoted known_hosts list whose later word starts like a path but not every word does is ambiguous: refused at edit, new site and connect, never one quoted path', () => {
+    const cases: Array<[value: string, suggestion: string]> = [
+      ['~/Library/Application Support/x/kh ~/.ssh/known_hosts', '"~/Library/Application Support/x/kh" ~/.ssh/known_hosts'],
+      ['/srv/my keys/kh /etc/ssh/kh2', '"/srv/my keys/kh" /etc/ssh/kh2'],
+      ['/a  b/kh c %d/kh2\t${HOME}/kh3', '"/a  b/kh c" %d/kh2 ${HOME}/kh3'],
+      ['known hosts ./kh2', '"known hosts" ./kh2'],
+    ];
+    for (const [value, suggestion] of cases) {
+      for (const opt of KH_OPTIONS) {
+        const host = { type: 'ssh' as const, host: 'h', user: 'u', root: '/x', ssh: { options: { [opt]: value } } };
+        // The stored schema takes it: sites.json always loads.
+        expect(EnvironmentSchema.safeParse({ id: 'e1', name: 'staging', host }).success, value).toBe(true);
+        // Edits, new environments and new sites refuse it, on that option, asking to quote the member with spaces.
+        const res = EnvironmentEditSchema.safeParse({ id: 'e1', name: 'staging', host });
+        expect(res.success, value).toBe(false);
+        expect(res.error?.issues.map((i) => i.path.join('.'))).toEqual([`host.ssh.options.${opt}`]);
+        expect(res.error?.issues[0]?.message).toContain(`quote or escape the file whose path has spaces, for example: ${suggestion}`);
+        expect(hostEditIssues({ type: 'wpengine', install: 'acmeprod', ssh: { options: { [opt]: value } } }).map((i) => i.path.join('.'))).toEqual([`ssh.options.${opt}`]);
+        // Connect and use refuse it too: the connection test and push/pull (ssh argv and rsync -e) resolve the endpoint first.
+        expect(() => resolveSshEndpoint(sshEnv({ [opt]: value })), value).toThrow(expect.objectContaining({ code: 'SSH_UNSAFE_REMOTE_ARG' }) as Error);
+        expect(() => transportShell({ [opt]: value }), value).toThrow(expect.objectContaining({ code: 'SSH_UNSAFE_REMOTE_ARG' }) as Error);
+        // Fail-safe: should it reach emission at all, verbatim (ssh still reads the later files), never one quoted path.
+        expect(sshOptionArg(opt, value)).toBe(`${opt}=${value}`);
+        expect(options(buildSshArgs(rawEp({ [opt]: value })))[opt]).toBe(value);
+        expect(rsyncRemoteShell('/usr/bin/ssh', buildSshArgs(rawEp({ [opt]: value })))).toContain(` '${opt}=${value}'`);
+      }
+      expect(firstKnownHostsFile(value, home)).toBeUndefined();
+    }
+    // Not ambiguous: one path (no later word starts like a path), a list (every word does), quoted or escaped members.
+    for (const value of ['/a b/kh', '~/Library/Application Support/x/kh', '~/.navette/kh ~/.ssh/known_hosts', '"/a b/kh" ~/kh2', '/a\\ b/kh ~/kh2', 'none']) {
+      for (const opt of KH_OPTIONS) {
+        expect(hostEditIssues({ type: 'ssh', host: 'h', user: 'u', root: '/x', ssh: { options: { [opt]: value } } }), value).toEqual([]);
+        expect(() => transportShell({ [opt]: value }), value).not.toThrow();
+      }
+    }
+    // Other path options take one path only: double-quoted as before, never refused.
+    expect(hostEditIssues({ type: 'ssh', host: 'h', user: 'u', root: '/x', ssh: { options: { IdentityFile: '/k/id one ~/x' } } })).toEqual([]);
+  });
+
+  it('a known_hosts list containing none passes verbatim (ssh refuses it loudly instead of Navette inventing a file name)', () => {
+    for (const value of ['none ~/.ssh/known_hosts', '~/.ssh/known_hosts none', 'None /srv/keys', 'none /a b/kh']) {
+      for (const opt of KH_OPTIONS) {
+        expect(sshOptionArg(opt, value)).toBe(`${opt}=${value}`);
+        expect(options(buildSshArgs(resolveSshEndpoint(sshEnv({ [opt]: value }))))[opt]).toBe(value);
+        expect(transportShell({ [opt]: value })).toContain(` '${opt}=${value}'`);
+      }
+      expect(firstKnownHostsFile(value, home), value).toBeUndefined();
+    }
+  });
+
+  it('firstKnownHostsFile: %d, ${HOME} and %% expanded as ssh does; undefined for other tokens or variables, ~user and relative paths', () => {
+    expect(firstKnownHostsFile('%d/.navette/kh', home)).toBe('/Users/someone/.navette/kh');
+    expect(firstKnownHostsFile('${HOME}/kh ~/kh2', home)).toBe('/Users/someone/kh');
+    expect(firstKnownHostsFile('/srv/100%%/kh', home)).toBe('/srv/100%/kh');
+    expect(firstKnownHostsFile('"%d/a b/kh" /c/kh', home)).toBe('/Users/someone/a b/kh');
+    for (const value of ['%h/kh', '%u/kh', '/srv/%C/kh', '/srv/kh%', '${XDG_DATA_HOME}/kh', '${HOME/kh', '~root/kh', '~root', 'kh', './kh', 'rel/kh', '$HOME/kh', '%%d/kh']) {
+      expect(firstKnownHostsFile(value, home), value).toBeUndefined();
+    }
+    // On the argv and the rsync -e string these values have no space: they pass as they are.
+    for (const value of ['%d/.navette/kh', '${HOME}/kh', '%h/kh']) {
+      expect(options(buildSshArgs(resolveSshEndpoint(sshEnv({ UserKnownHostsFile: value })))).UserKnownHostsFile).toBe(value);
+      expect(transportShell({ UserKnownHostsFile: value })).toMatch(new RegExp(` '?UserKnownHostsFile=${value.replace(/[$%{}.]/g, '\\$&')}'?(?: |$)`));
+    }
+  });
+
+  it('a path with an apostrophe in a name is double-quoted for ssh, and refused for rsync -e (SSH_UNQUOTABLE_ARG); an apostrophe that opens a quote is the user own quoting', () => {
+    const literal: Array<[opt: string, value: string, passed: string]> = [
+      ['IdentityAgent', "/a b/Alex's Keys/agent.sock", `"/a b/Alex's Keys/agent.sock"`],
+      ['IdentityAgent', "/a/Alex's/agent.sock", `"/a/Alex's/agent.sock"`],
+      ['IdentityFile', "/a/Alex's/x/Bob's/id", `"/a/Alex's/x/Bob's/id"`],
+      ['IdentityFile', "/srv/Kids' Stuff/id", `"/srv/Kids' Stuff/id"`],
+      ['UserKnownHostsFile', "/a/Alex's/kh", `"/a/Alex's/kh"`],
+      ['UserKnownHostsFile', "/a/Alex's/kh ~/kh2", `"/a/Alex's/kh" ~/kh2`],
+      ['GlobalKnownHostsFile', "/a b/Alex's kh", `"/a b/Alex's kh"`],
+    ];
+    for (const [opt, value, passed] of literal) {
+      expect(sshOptionArg(opt, value)).toBe(`${opt}=${passed}`);
+      expect(options(buildSshArgs(resolveSshEndpoint(sshEnv({ [opt]: value }))))[opt]).toBe(passed);
+      expect(() => transportShell({ [opt]: value }), value).toThrow(expect.objectContaining({ code: 'SSH_UNQUOTABLE_ARG' }) as Error);
+    }
+    expect(firstKnownHostsFile("/a/Alex's/kh ~/kh2", home)).toBe("/a/Alex's/kh");
+    expect(firstKnownHostsFile("/a b/Alex's kh", home)).toBe("/a b/Alex's kh");
+    // An apostrophe at the start of a word or of a path segment opens a quote: as the user wrote it.
+    for (const value of ["'/s p/agent.sock'", "~/Library/'Group Containers'/x/agent.sock", "'/a b/kh' /c/kh"]) {
+      expect(sshOptionArg('IdentityAgent', value)).toBe(`IdentityAgent=${value}`);
+      expect(sshOptionArg('UserKnownHostsFile', value)).toBe(`UserKnownHostsFile=${value}`);
+      expect(() => transportShell({ IdentityAgent: value })).toThrow(expect.objectContaining({ code: 'SSH_UNQUOTABLE_ARG' }) as Error);
+    }
+  });
+
+  it.skipIf(!existsSync('/usr/bin/ssh'))('with the real ssh -G (a scratch config only), on the argv and through the real rsync -e', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'nv-ssh-G-t180-'));
+    try {
+      const cfg = path.join(dir, 'config');
+      await writeFile(cfg, 'Host *\n');
+      const viaArgv = async (opts: Record<string, string>): Promise<string> =>
+        run('/usr/bin/ssh', ['-G', '-F', cfg, ...buildSshArgs(rawEp(opts)), '--', 'u@127.0.0.1']).then(
+          (r) => r.stdout,
+          (e: { stderr?: string }) => `failed: ${e.stderr ?? ''}`,
+        );
+      let rsync: { path: string } | undefined;
+      try {
+        rsync = await detectRsync();
+      } catch {
+        rsync = undefined; // no rsync on this machine: the argv half still runs
+      }
+      // rsync runs `-e`'s words as split by itself: a wrapper prints what ssh -G makes of them (nothing is reached).
+      const dump = path.join(dir, 'dump');
+      const wrapper = path.join(dir, 'ssh-G');
+      await writeFile(wrapper, `#!/bin/sh\n/usr/bin/ssh -G -F '${cfg}' "$@" > '${dump}' 2>&1 || echo "failed: $(cat '${dump}')" > '${dump}'\nexit 255\n`, { mode: 0o755 });
+      const viaRsync = async (opts: Record<string, string>): Promise<string | undefined> => {
+        if (!rsync) return undefined;
+        await rm(dump, { force: true });
+        await run(rsync.path, ['-e', rsyncRemoteShell(wrapper, buildSshArgs(rawEp(opts))), 'u@127.0.0.1:/x/', path.join(dir, 'dest') + '/'], { timeout: 20_000 }).catch(() => undefined);
+        return readFile(dump, 'utf8');
+      };
+      const both = async (opts: Record<string, string>): Promise<string[]> => [await viaArgv(opts), ...(rsync ? [(await viaRsync(opts))!] : [])];
+      const home = homedir();
+
+      // (1) The ambiguous list, if it ever got through: ssh still reads the later file (its `~` expanded on its own).
+      for (const out of await both({ UserKnownHostsFile: '~/Library/Application Support/nv-x/kh ~/nv-kh-b' })) {
+        expect(out).toMatch(new RegExp(`^userknownhostsfile ${home}/Library/Application Support/nv-x/kh ${home}/nv-kh-b$`, 'm'));
+      }
+      // (2) `none` in a list: ssh refuses the value loudly.
+      for (const out of await both({ UserKnownHostsFile: 'none ~/nv-kh-b' })) expect(out).toMatch(/^failed: .*"none" argument must appear alone/m);
+      // (3) The first file ssh reads is the one firstKnownHostsFile names.
+      for (const value of ['%d/nv-kh-a ~/nv-kh-b', '${HOME}/nv-kh-a', '/tmp/nv-100%%/kh', "/tmp/nv-Alex's/kh ~/nv-kh-b"]) {
+        const outs = value.includes("'") ? [await viaArgv({ UserKnownHostsFile: value })] : await both({ UserKnownHostsFile: value });
+        for (const out of outs) {
+          const first = /^userknownhostsfile (\S+)/m.exec(out)?.[1];
+          expect(first, `${value}: ${out}`).toBe(firstKnownHostsFile(value, home));
+        }
+      }
+      // (4) An apostrophe in a name: one path for ssh.
+      expect(await viaArgv({ IdentityAgent: "/a b/Alex's Keys/agent.sock" })).toMatch(/^identityagent \/a b\/Alex's Keys\/agent\.sock$/m);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

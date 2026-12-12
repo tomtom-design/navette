@@ -131,7 +131,7 @@ export function registerRuntimeCommands(program: Command, io: CliIO): void {
       io.out(`exported to ${file}`);
     });
   db.command('import <slug> <file>')
-    .description('Replace the local database with a .sql / .sql.gz file')
+    .description('Import a .sql / .sql.gz file into the local database (its tables replace the same tables; other tables stay)')
     .action(async (slug: string, file: string, _o: unknown, cmd: Command) => {
       const { runtime, site, verbose } = setup(cmd, io);
       const s = await site(slug);
@@ -277,7 +277,7 @@ export function registerRuntimeCommands(program: Command, io: CliIO): void {
     .option('--folder <name>', 'folder name of the copy under the sites root (default: the slug)')
     .option('--dry-run', 'print what adopt would do (read-only: writes nothing, starts nothing)')
     .option('--json', 'with --dry-run: print the plan as JSON')
-    .option('--reimport', 'adopt a site that is already set up (replaces its DDEV database)')
+    .option('--reimport', "adopt a site that is already set up (replaces the tables that are in Local's database; other tables stay)")
     .action(
       async (
         slug: string,

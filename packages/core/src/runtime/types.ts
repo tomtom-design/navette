@@ -93,7 +93,7 @@ export interface LocalTarget {
   homeUrl(ctx?: JobContext): Promise<string>;
   /** Export the local DB to a host file (plain .sql or .sql.gz per opts.gzip). */
   dbExport(destFile: string, ctx: JobContext, opts?: DbExportOptions): Promise<void>;
-  /** Replace the local DB with a host .sql / .sql.gz file. */
+  /** Import a host .sql / .sql.gz file into the local DB: the tables in the file replace the same tables, other tables stay. */
   dbImport(srcFile: string, ctx: JobContext): Promise<void>;
   /** Fast restorable snapshot of the local DB (pre-pull safety net). Returns the snapshot name. */
   snapshot(name: string, ctx: JobContext): Promise<string>;

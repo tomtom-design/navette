@@ -24,6 +24,7 @@ import type { TarMember } from './archive.js';
 import { BackupItemSchema, listSiteBackups } from './backups.js';
 import type { BackupItem } from './backups.js';
 import { appendSyncHistory, backupBaseName, backupsDir, fileTimestamp, readSyncHistory, siteJobKey, withSiteLock } from './history.js';
+import { removalDay } from './removed-log.js';
 import { removeFailedSnapshot, snapshotNamesBefore } from './snapshot-cleanup.js';
 import { historyEntryKind } from './types.js';
 import type { SyncBackup, SyncHistoryEntry } from './types.js';
@@ -382,7 +383,7 @@ interface Resolved {
   dirs: string[];
   /** T177: the added files stay in place (keepAdded, or the entry's files archive left out): `remove` and `dirs` are not removed. */
   keepAdded: boolean;
-  /** The environment recorded on the restore's history entry. */
+  /** The environment recorded on the restore's history entry: the restored pull's; `local` (id '') when there is none or a restore is undone (T180). */
   env: { id: string; name: string };
 }
 
@@ -450,9 +451,9 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
     if (item.state !== 'present') {
       throw new NavetteError(
         'BACKUP_MISSING',
-        // T175: one Navette's cleanup removed says so
+        // T175: one Navette removed says so; T180: neutral (a prune or `backups delete`), on the local day
         item.state === 'missing' && item.removedAt !== undefined
-          ? `${id} was removed by cleanup on ${item.removedAt.slice(0, 10)}: it can no longer be restored`
+          ? `${id} was removed by Navette on ${removalDay(item.removedAt)}: it can no longer be restored`
           : item.state === 'missing'
             ? `${id} is named in the sync history but is no longer on disk`
             : `${id} could not be checked (its listing failed): it is not restored`,
@@ -487,14 +488,14 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
       });
     }
     if (items.length === 0 && !named.files?.addedList) {
-      // T178: its backups removed by Navette's cleanup say so, and when
+      // T178: its backups Navette removed say so, and when (T180: neutral, the local day)
       const cleaned = inventory.items
         .filter((i) => i.historyEntryId === named.id && (i.kind === 'local-db-snapshot' || i.kind === 'local-files') && i.state === 'missing' && i.removedAt !== undefined)
         .map((i) => i.removedAt!);
-      const days = [...new Set(cleaned.map((at) => at.slice(0, 10)))].sort();
+      const days = [...new Set(cleaned.map(removalDay))].sort();
       throw new NavetteError(
         'BACKUP_MISSING',
-        `${named.id} has no local backup to restore and no list of the files it added: nothing to restore${days.length ? ` (its backup(s) were removed by cleanup on ${days.join(', ')})` : ''}`,
+        `${named.id} has no local backup to restore and no list of the files it added: nothing to restore${days.length ? ` (its backup(s) were removed by Navette on ${days.join(', ')})` : ''}`,
         { details: { historyEntryId: named.id, ...(cleaned.length ? { removedAt: cleaned.sort().at(-1) } : {}) } },
       );
     }
@@ -504,12 +505,14 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
   /** T177: the entry undone made a files archive this restore leaves out: the files part cannot be undone. */
   const archiveLeftOut = archiveMade !== undefined && !filesItem;
   if (named) {
-    // T178: the backup of that kind Navette's cleanup removed: when, for the warning
-    const cleanedOn = (kind: BackupItem['kind']): string | undefined =>
-      inventory.items.find((i) => i.historyEntryId === named.id && i.kind === kind && i.state === 'missing' && i.removedAt !== undefined)?.removedAt?.slice(0, 10);
+    // T178: the backup of that kind Navette removed: when, for the warning (T180: neutral, the local day)
+    const cleanedOn = (kind: BackupItem['kind']): string | undefined => {
+      const at = inventory.items.find((i) => i.historyEntryId === named.id && i.kind === kind && i.state === 'missing' && i.removedAt !== undefined)?.removedAt;
+      return at !== undefined ? removalDay(at) : undefined;
+    };
     const leftOut = (kind: BackupItem['kind']): string => {
       const on = cleanedOn(kind);
-      return on !== undefined ? `that was removed by cleanup on ${on}` : 'that is not part of this restore';
+      return on !== undefined ? `that was removed by Navette on ${on}` : 'that is not part of this restore';
     };
     // T174: a backup the entry made that this restore leaves out (not chosen, name-only, missing): what it holds stays as it is now
     if (archiveMade && !filesItem) {
@@ -637,7 +640,11 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
     );
   }
 
-  const envItem = [filesItem, dbItem].find((i) => i?.envName !== undefined);
+  // T180: the environment of the pull whose backups are restored; undoing a restore (a restore entry's
+  // backups, or a restore entry named) is local: never the environment that restore itself inherited.
+  const fromRestore = (e: SyncHistoryEntry | undefined): boolean => e !== undefined && historyEntryKind(e) === 'restore';
+  const envItem = [filesItem, dbItem].find((i) => i?.envName !== undefined && !fromRestore(entryOf(i)));
+  const envSource = source && !fromRestore(source) ? source : undefined;
   const plan: RestorePlan = {
     id: newId('restore'),
     siteId: site.id,
@@ -659,7 +666,7 @@ async function resolve(input: RestoreRequest, deps: RestoreDeps, ctx: JobContext
     remove: addedRes.remove,
     dirs: addedRes.dirs,
     keepAdded,
-    env: envItem ? { id: envItem.envId ?? '', name: envItem.envName! } : source ? { id: source.envId, name: source.envName } : { id: '', name: 'local' },
+    env: envItem ? { id: envItem.envId ?? '', name: envItem.envName! } : envSource ? { id: envSource.envId, name: envSource.envName } : { id: '', name: 'local' },
   };
 }
 

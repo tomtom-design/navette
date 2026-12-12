@@ -460,7 +460,11 @@ describe('planAdoptLocalSite', () => {
     expect(plan.approot).toBe(copyRoot);
     expect(plan.steps.map((s) => s.id)).toEqual(['extract', 'configure', 'start', 'import', 'rewrite', 'verify']);
     expect(plan.dbMethod).toBe('dump');
-    expect(plan.warnings.join('\n')).toMatch(/replaces the DDEV database/);
+    // T180: what `ddev import-db --no-drop` does: the dump's tables replace the same tables, the others stay
+    expect(plan.warnings).toContain(
+      "already set up: adopting again (reimport) replaces the tables that are in Local's database; tables that are only in the DDEV database stay",
+    );
+    expect(plan.warnings.join('\n')).not.toMatch(/replaces the DDEV database/);
     expect(plan.warnings.join('\n')).toMatch(/5 day\(s\) old/);
   });
 
@@ -586,6 +590,9 @@ describe('adoptLocalSite (mocked DDEV, real copy)', () => {
     const blocked = ddevMock();
     const r = await runAdopt(fx, adopted, blocked.fn);
     expect(r.snap.error?.code).toBe('ADOPT_ALREADY_SET_UP');
+    expect(r.snap.error?.message).toBe(
+      `${adopted.slug} is already set up in DDEV: adopting again replaces the tables Local has in its DDEV database, other tables stay (pass reimport to confirm)`,
+    );
     expect(blocked.calls).toEqual([]);
     expect(r.titles).toEqual([]);
 

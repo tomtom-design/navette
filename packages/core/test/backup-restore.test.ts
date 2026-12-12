@@ -1275,6 +1275,45 @@ describe('T177: the files part without its archive, members that appear before e
   });
 });
 
+describe('T180: the environment a restore records', () => {
+  const entryOf = async (id: string): Promise<SyncHistoryEntry> => (await readSyncHistory(dataDir, site.id)).find((h) => h.id === id)!;
+
+  it("undoing a restore (its pre-restore backups) records local, not the environment of the pull the first restore undid", async () => {
+    const entry = await pull();
+    const a = await executeBackupRestore(await planBackupRestore(req(localItems(entry)), deps, createTestContext()), deps, createTestContext());
+    const restoreA = await entryOf(a.historyId);
+    // restore A undoes the pull: it keeps the pull's environment
+    expect(restoreA).toMatchObject({ kind: 'restore', envId: STG.id, envName: 'staging' });
+    // its pre-restore backups are listed with that environment (from the history)
+    const inv = await listSiteBackups(dataDir, site, { runtime: deps.runtime });
+    expect(inv.items.filter((i) => i.historyEntryId === a.historyId).map((i) => i.envName)).toEqual(['staging', 'staging']);
+
+    const b = await executeBackupRestore(await planBackupRestore(req(localItems(restoreA)), deps, createTestContext()), deps, createTestContext());
+    expect(await entryOf(b.historyId)).toMatchObject({ kind: 'restore', envId: '', envName: 'local' });
+    expect(await entryOf(a.historyId)).toMatchObject({ envId: STG.id, envName: 'staging' });
+  });
+
+  it('undoing a restore by its history entry id records local too; undoing the pull by its id keeps the pull environment', async () => {
+    const entry = await pull();
+    const a = await executeBackupRestore(await planBackupRestore(req(localItems(entry), { historyEntryId: entry.id }), deps, createTestContext()), deps, createTestContext());
+    const restoreA = await entryOf(a.historyId);
+    expect(restoreA).toMatchObject({ envId: STG.id, envName: 'staging' });
+    const b = await executeBackupRestore(
+      await planBackupRestore(req(localItems(restoreA), { historyEntryId: a.historyId }), deps, createTestContext()),
+      deps,
+      createTestContext(),
+    );
+    expect(await entryOf(b.historyId)).toMatchObject({ kind: 'restore', envId: '', envName: 'local' });
+    // and a restore of B's own backups (a restore of a restore of a restore) is local as well
+    const c = await executeBackupRestore(
+      await planBackupRestore(req(localItems(await entryOf(b.historyId)), { historyEntryId: b.historyId }), deps, createTestContext()),
+      deps,
+      createTestContext(),
+    );
+    expect(await entryOf(c.historyId)).toMatchObject({ envId: '', envName: 'local' });
+  });
+});
+
 describe('inventory: pre-restore archives', () => {
   it('lists <ts>-local-pre-restore-files.tar.gz as local-files with no direction (and no environment from the name)', async () => {
     await mkdir(bdir, { recursive: true });

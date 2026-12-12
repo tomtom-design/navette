@@ -321,9 +321,9 @@ export const SyncHistoryEntrySchema = z.object({
   error: z.object({ code: z.string().optional(), message: z.string() }).optional(),
   /**
    * Absent = 'sync' (entries written before deploys were recorded). `restore` (T133): a restore of local
-   * backups (direction 'pull', the restored pull's environment, `backups` = the pre-restore backups). T136:
-   * direction 'push' is a remote restore (a push's backups put back on its environment, `backups` = the
-   * remote's pre-restore backups).
+   * backups (direction 'pull', the restored pull's environment, or `local` with envId '' when there is none
+   * or a restore is undone (T180), `backups` = the pre-restore backups). T136: direction 'push' is a remote
+   * restore (a push's backups put back on its environment, `backups` = the remote's pre-restore backups).
    */
   kind: z.enum(['sync', 'deploy', 'restore']).optional(),
   deploy: DeployHistoryInfoSchema.optional(),

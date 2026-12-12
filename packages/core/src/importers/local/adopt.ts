@@ -311,7 +311,10 @@ export async function planAdoptLocalSite(site: Site, opts: AdoptPlanOptions): Pr
     path.join(ddevDir, 'navette-prepend.php'),
     path.join(ddevDir, 'navette.json'),
   );
-  if (setup === 'set-up') warnings.push('already set up: adopting again (reimport) replaces the DDEV database with the one from Local');
+  // T180: `ddev import-db --no-drop`: the dump's tables replace the same tables, the others stay
+  if (setup === 'set-up') {
+    warnings.push("already set up: adopting again (reimport) replaces the tables that are in Local's database; tables that are only in the DDEV database stay");
+  }
 
   const targetUrl = await opts.runtime.expectedUrl(site);
   const dbSource = opts.dbSource ?? 'auto';
@@ -396,7 +399,7 @@ async function adopt(site: Site, ctx: JobContext, opts: AdoptOptions): Promise<A
   if (!opts.reimport && (await siteSetupState(site)) === 'set-up') {
     throw new NavetteError(
       'ADOPT_ALREADY_SET_UP',
-      `${site.slug} is already set up in DDEV: adopting again replaces its DDEV database (pass reimport to confirm)`,
+      `${site.slug} is already set up in DDEV: adopting again replaces the tables Local has in its DDEV database, other tables stay (pass reimport to confirm)`,
     );
   }
   const t = resolveTarget(site, opts);
@@ -501,7 +504,8 @@ async function adopt(site: Site, ctx: JobContext, opts: AdoptOptions): Promise<A
     const target = runtime.localTarget(adopted);
 
     await step('import', async () => {
-      // On a reimport the DDEV database is about to be replaced: not set up until the rewrite is done.
+      // On a reimport the tables in Local's dump are about to replace the same tables of the DDEV database
+      // (other tables stay): not set up until the rewrite is done.
       await clearProjectAdopted(adopted.root);
       await target.dbImport(dump, ctx);
     });

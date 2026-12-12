@@ -162,7 +162,8 @@ export class DdevLocalTarget implements LocalTarget {
   }
 
   /**
-   * Replace the site's database with a .sql / .sql.gz dump. Collations this site's server
+   * Import a .sql / .sql.gz dump into the site's database: the tables in the dump replace the same
+   * tables, other tables stay (--no-drop). Collations this site's server
    * (`site.runtime.database`) does not know, e.g. MySQL 8's utf8mb4_0900_* on MariaDB 10.11, are
    * rewritten on a copy next to the dump first, which is imported and then deleted.
    */
@@ -177,7 +178,7 @@ export class DdevLocalTarget implements LocalTarget {
   }
 
   private async importInto(db: string, srcFile: string, ctx: JobContext): Promise<void> {
-    // import-db with --no-drop: the tables in the file are replaced, other tables stay; it reads .sql / .sql.gz.
+    // import-db with --no-drop: the tables in the dump replace the same tables, other tables stay; it reads .sql / .sql.gz.
     await this.cli.ddev(['import-db', '--database', db, '--file', path.resolve(srcFile), '--no-drop', '--no-progress'], {
       cwd: this.site.root,
       log: ctx,

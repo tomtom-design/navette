@@ -10,6 +10,7 @@ import {
   listSiteBackups,
   planBackupRestore,
   readSyncHistory,
+  removalDay,
 } from '@navette/core';
 import type { BackupInventory, BackupItem, RestorePlan, RestoreResult, RestoreRuntime, SiteRegistry, SyncBackup, SyncHistoryEntry } from '@navette/core';
 import { registryFrom, verboseFrom } from '../context.js';
@@ -189,12 +190,12 @@ function restoreRefs(refs: readonly string[], inv: BackupInventory, history: rea
     );
     const adds = undoable(entry) && entry.files?.addedList !== undefined;
     if (local.length === 0 && !adds) {
-      // T178: local backups Navette's cleanup removed say so, and when
+      // T178: local backups Navette removed say so, and when (T180: neutral, prune or delete; the local day)
       const cleaned = inv.items.filter(
         (i) => i.historyEntryId === ref && (i.kind === 'local-db-snapshot' || i.kind === 'local-files') && i.state === 'missing' && i.removedAt !== undefined,
       );
-      const days = [...new Set(cleaned.map((i) => i.removedAt!.slice(0, 10)))].sort();
-      if (days.length > 0) throw new Error(`sync history entry ${ref}: its backup(s) were removed by cleanup on ${days.join(', ')}: nothing to restore`);
+      const days = [...new Set(cleaned.map((i) => removalDay(i.removedAt!)))].sort();
+      if (days.length > 0) throw new Error(`sync history entry ${ref}: its backup(s) were removed by Navette on ${days.join(', ')}: nothing to restore`);
       throw new Error(`sync history entry ${ref} has no local backup to restore (a database snapshot or a files archive) and no list of the files it added`);
     }
     if (undoable(entry)) {

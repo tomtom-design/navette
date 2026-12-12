@@ -8,6 +8,7 @@ import {
   SlugSchema,
   WPE_INSTALL_RE,
 } from './common.js';
+import { sshOptionValueIssue } from './ssh-option-value.js';
 
 // ---------------------------------------------------------------------------
 // Hosts
@@ -51,11 +52,22 @@ export const SshConnectionOptionsSchema = z.object({
   /**
    * `-o Name=value` options; they take precedence over Navette's defaults. ssh reads a value as a config
    * line (words split on whitespace, `"…"`, `'…'` and `\ ` honoured); Navette passes it as it is, except the
-   * value of a path option (UserKnownHostsFile, IdentityAgent, ControlPath…) with spaces and no quote or
-   * backslash of its own, which is double-quoted as ONE path (`/a b/kh`) unless it is a list of known_hosts
-   * files: for UserKnownHostsFile / GlobalKnownHostsFile, a value whose every word starts like a path
-   * (`/`, `~`, `%`, `$`, `.`: `~/.navette/kh ~/.ssh/known_hosts`) stays that list. To mix a path with spaces
-   * into a list, quote or escape it yourself (`"/a b/kh" /c/kh`, `/a\ b/kh /c/kh`).
+   * value of a path option (UserKnownHostsFile, IdentityAgent, ControlPath…) with spaces, or an apostrophe in
+   * a name (`Alex's`), and no quoting of its own (a `"`, a `\`, or an apostrophe that starts a word or a path
+   * segment), which is double-quoted as ONE path (`/a b/kh`), unless it is a list of known_hosts files
+   * (sshOptionValue in ssh-option-value.ts):
+   * - UserKnownHostsFile / GlobalKnownHostsFile: a value whose every word starts like a path (`/`, `~`, `%`,
+   *   `$`, `.`: `~/.navette/kh ~/.ssh/known_hosts`) stays that list, so a single path whose later word starts
+   *   like a path (`/srv/my .keys/kh`, a folder `my .keys`) must be quoted or escaped, as in ssh_config. A
+   *   list naming `none` is passed as it is (ssh refuses it: `none` must be alone). An unquoted value whose
+   *   later word starts like a path but not every word does (`~/Library/Application Support/x/kh
+   *   ~/.ssh/known_hosts`) is ambiguous: refused when edited (hostEditIssues) and used (resolveSshEndpoint),
+   *   never guessed. To mix a path with spaces into a list, quote or escape it (`"/a b/kh" /c/kh`,
+   *   `/a\ b/kh /c/kh`).
+   * - A path containing an apostrophe works for ssh (connection test, WP-CLI, database) but cannot be used for
+   *   file pulls and pushes over rsync, whose `-e` command line cannot carry it (SSH_UNQUOTABLE_ARG): use a
+   *   path without one, or a symlink to it.
+   * Ambiguous values are not refused here: sites.json must always load.
    */
   options: z
     .record(
@@ -244,9 +256,10 @@ export const EnvironmentSchema = z.object({
 });
 
 /**
- * What a host as created or edited breaks that the stored schema lets through (see SSH_NAME_DASH_MESSAGE):
- * an ssh user or host starting with `-` (`ssh` hosts, the WP Engine gateway override). Paths are under the
- * host.
+ * What a host as created or edited breaks that the stored schema lets through: an ssh user or host starting
+ * with `-` (`ssh` hosts, the WP Engine gateway override; see SSH_NAME_DASH_MESSAGE), and an ssh option value
+ * Navette cannot pass unambiguously (an unquoted known_hosts list mixing a path with spaces and other files,
+ * see sshOptionValueIssue). Paths are under the host.
  */
 export function hostEditIssues(host: Host): Array<{ path: string[]; message: string }> {
   const issues: Array<{ path: string[]; message: string }> = [];
@@ -259,6 +272,12 @@ export function hostEditIssues(host: Host): Array<{ path: string[]; message: str
   } else if (host.type === 'wpengine' && host.gateway) {
     check(host.gateway.host, ['gateway', 'host']);
     check(host.gateway.user, ['gateway', 'user']);
+  }
+  if (host.type === 'ssh' || host.type === 'wpengine') {
+    for (const [name, value] of Object.entries(host.ssh?.options ?? {})) {
+      const message = sshOptionValueIssue(name, value);
+      if (message !== undefined) issues.push({ path: ['ssh', 'options', name], message });
+    }
   }
   return issues;
 }

@@ -40,7 +40,8 @@ const SNAPSHOT_ID_PREFIX = 'snapshot:';
  * T175: a pre-push files folder is renamed `.navette-removing-<hex>-<id>` in the same backups folder before
  * it is deleted. From then on it is no backup (a dot name: the inventory never lists it), even when the
  * deletion stops midway. A leftover is removed by the next prune or delete, and counted by listBackupFolders.
- * T178: only a name of that exact shape is a leftover (see isLeftover); anything else is left alone.
+ * T178: only a name of that exact shape is a leftover (see leftovers); T180: and only a real folder. Anything
+ * else is left alone.
  */
 const REMOVING_PREFIX = '.navette-removing-';
 /** T178: what removingName writes: the prefix, 8 lower-case hex, then a backup id (`s`: any character in the id). */
@@ -252,13 +253,12 @@ async function assertRemovedSite(dataDir: string, target: BackupTarget): Promise
 }
 
 /**
- * T178: the backup id a leftover named `name` was, when `name` has the exact shape removingName writes
- * (`.navette-removing-<8 hex>-<id>`, the id one backupEntryKind recognises for a folder, or for a file when
- * `folder` is false); else undefined.
+ * T178: the backup id a leftover folder named `name` was, when `name` has the exact shape removingName
+ * writes (`.navette-removing-<8 hex>-<id>`, the id one backupEntryKind recognises for a folder); else undefined.
  */
-function leftoverId(name: string, folder: boolean): string | undefined {
+function leftoverId(name: string): string | undefined {
   const id = LEFTOVER_NAME.exec(name)?.[1];
-  return id !== undefined && backupEntryKind(id, folder) !== undefined ? id : undefined;
+  return id !== undefined && backupEntryKind(id, true) !== undefined ? id : undefined;
 }
 
 /** T178: why an entry with the prefix is not removed. */
@@ -267,8 +267,9 @@ const notALeftover = (p: string): string =>
 
 /**
  * T175: what an earlier folder removal left directly in `folder`, and its size. T178: only a real folder
- * or a regular file (lstat: never through a symbolic link) whose name has the exact shape removingName
- * writes; anything else with the prefix is `foreign` (left alone, reported).
+ * (lstat: never through a symbolic link) whose name has the exact shape removingName writes. T180: never a
+ * file, even of that shape (Navette only renames folders). Anything else with the prefix is `foreign` (left
+ * alone, reported).
  */
 async function leftovers(folder: string): Promise<{ found: PruneLeftover[]; foreign: string[] }> {
   const out = { found: [] as PruneLeftover[], foreign: [] as string[] };
@@ -283,12 +284,12 @@ async function leftovers(folder: string): Promise<{ found: PruneLeftover[]; fore
     const p = path.join(folder, name);
     const st = await lstat(p).catch(() => undefined);
     if (!st) continue; // removed meanwhile
-    const id = st.isDirectory() || st.isFile() ? leftoverId(name, st.isDirectory()) : undefined;
+    const id = st.isDirectory() ? leftoverId(name) : undefined;
     if (id === undefined) {
       out.foreign.push(p);
       continue;
     }
-    out.found.push({ id, path: p, bytes: st.isDirectory() ? await treeBytes(p).catch(() => 0) : st.size });
+    out.found.push({ id, path: p, bytes: await treeBytes(p).catch(() => 0) });
   }
   return out;
 }

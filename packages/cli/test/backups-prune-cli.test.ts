@@ -476,14 +476,20 @@ describe('T178: last review round of T175', () => {
     await put(path.join(left, 'x.txt'), 33);
     const other = inAcme('.navette-removing-keep-20261101T000000Z-staging-pre-push-files');
     await put(path.join(other, 'x.txt'), 5);
+    // T180: a regular file of the exact shape is not Navette's (it only renames folders)
+    const file = inAcme('.navette-removing-0a1b2c3e-20261101T000000Z-staging-pre-push.sql.gz');
+    await put(file, 4);
     const io = memoryIO();
     expect(await runCli(['backups', 'delete', 'acme', acme.a.file, '--yes'], io)).toBe(0);
     expect(io.stdout()).toMatch(/Also removed 1 folder\(s\) left by an earlier removal, freed 33 B/);
     expect(io.stdout()).toContain(left);
     expect(io.stdout()).not.toContain(other);
+    expect(io.stdout()).not.toContain(file);
     expect(await exists(left)).toBe(false);
     expect(await exists(other)).toBe(true);
+    expect(await exists(file)).toBe(true);
     expect(io.stderr()).toContain(`${other} starts with .navette-removing-`);
+    expect(io.stderr()).toContain(`${file} starts with .navette-removing-`);
   });
 
   it('prune --all: a site whose plan fails is reported (--json: plan null and its error), the others are pruned, the exit code is non-zero', async () => {
@@ -559,11 +565,12 @@ describe('T178: last review round of T175', () => {
     }
   });
 
-  it('undoing a history entry whose backups cleanup removed says so, and when', async () => {
+  it('undoing a history entry whose backups Navette removed says so, and when', async () => {
     expect(await runCli(['backups', 'delete', 'acme', acme.a.file, '--yes'], memoryIO())).toBe(0);
     expect(await runCli(['backups', 'delete', 'acme', acme.a.snap, '--yes'], memoryIO())).toBe(0);
     const io = memoryIO();
     expect(await runCli(['backups', 'restore', 'acme', `pull-${fileTimestamp(new Date('2020-01-01T00:00:00.000Z'))}`, '--dry-run'], io)).toBe(1);
-    expect(io.stderr()).toMatch(/its backup\(s\) were removed by cleanup on \d{4}-\d{2}-\d{2}/);
+    expect(io.stderr()).toMatch(/its backup\(s\) were removed by Navette on \d{4}-\d{2}-\d{2}/);
+    expect(io.stderr()).not.toMatch(/cleanup/);
   });
 });

@@ -200,6 +200,44 @@ describe('SiteRegistry', () => {
     expect(resolveSshEndpoint(fixed).host).toBe('vps.example.test');
   });
 
+  it('an ambiguous known_hosts list (a path with spaces mixed with other files, unquoted) saved by an earlier build: loads, connecting refuses it, edits refuse it (T180)', async () => {
+    const reg = new SiteRegistry({ dataDir: dir });
+    await reg.addSite(siteInput('omega'));
+    const kh = '~/Library/Application Support/x/kh ~/.ssh/known_hosts';
+    const sshOpts = { options: { UserKnownHostsFile: kh } };
+    const raw = JSON.parse(await readFile(reg.filePath, 'utf8')) as { sites: Array<{ environments: Array<Record<string, unknown>> }> };
+    raw.sites[0]!.environments.push({ id: 'env-kh', name: 'staging', host: { type: 'ssh', host: 'h', user: 'u', root: '/srv/www', ssh: sshOpts } });
+    await writeFile(reg.filePath, JSON.stringify(raw));
+
+    const site = await reg.requireSite('omega');
+    expect(site.environments.map((e) => e.name)).toEqual(['production', 'staging']);
+    expect(() => resolveSshEndpoint(site.environments[1]!)).toThrow(expect.objectContaining({ code: 'SSH_UNSAFE_REMOTE_ARG' }) as Error);
+    await expect(testSshConnection(site.environments[1]!.host as SshHost, { sshPath: path.join(dir, 'ssh-never-runs'), home: dir })).rejects.toMatchObject({
+      code: 'SSH_UNSAFE_REMOTE_ARG',
+    });
+    // A patch without host still works; a host written with that value is refused, nothing is written.
+    expect((await reg.updateEnvironment('omega', 'staging', { protected: true })).protected).toBe(true);
+    const before = await readFile(reg.filePath, 'utf8');
+    for (const p of [
+      reg.updateEnvironment('omega', 'staging', { host: { type: 'ssh', host: 'h', user: 'u', root: '/srv/www', ssh: sshOpts } }),
+      reg.addEnvironment('omega', { name: 'qa', host: { type: 'wpengine', install: 'omegaqa', ssh: sshOpts } }),
+      reg.addSite(siteInput('psi', { environments: [{ name: 'p', host: { type: 'ssh', host: 'h', user: 'u', root: '/srv/www', ssh: sshOpts } }] })),
+    ]) {
+      const err = (await p.then(
+        () => undefined,
+        (e: unknown) => e,
+      )) as { code?: string; message?: string } | undefined;
+      expect(err?.code).toBe('REGISTRY_INVALID');
+      expect(err?.message).toContain('"~/Library/Application Support/x/kh" ~/.ssh/known_hosts');
+    }
+    expect(await readFile(reg.filePath, 'utf8')).toBe(before);
+    // Quoting the member with spaces is the fix.
+    const fixed = await reg.updateEnvironment('omega', 'staging', {
+      host: { type: 'ssh', host: 'h', user: 'u', root: '/srv/www', ssh: { options: { UserKnownHostsFile: '"~/Library/Application Support/x/kh" ~/.ssh/known_hosts' } } },
+    });
+    expect(resolveSshEndpoint(fixed).host).toBe('h');
+  });
+
   it('serializes concurrent mutations from one instance', async () => {
     const reg = new SiteRegistry({ dataDir: dir });
     await Promise.all(Array.from({ length: 15 }, (_, i) => reg.addSite(siteInput(`s${i}`))));

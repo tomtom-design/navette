@@ -280,6 +280,15 @@ describe('planNewSite (read-only)', () => {
     // T176: an ssh user or host starting with "-" is refused where the environment is typed in.
     const dash = await plan({ name: 'Acme Clone', source: { kind: 'environment', environment: { name: 'live', host: { type: 'ssh', host: '-oProxyCommand=x', user: 'u', root: '/srv/www' } } } });
     expect(dash.blockers.join('\n')).toMatch(/\(source\.environment\.host\.host\): must not start with "-"/);
+    // T180: so is an ambiguous known_hosts list (a path with spaces mixed with other files, unquoted).
+    const kh = await plan({
+      name: 'Acme Clone',
+      source: {
+        kind: 'environment',
+        environment: { name: 'live', host: { type: 'ssh', host: 'h', user: 'u', root: '/srv/www', ssh: { options: { UserKnownHostsFile: '/srv/my keys/kh ~/.ssh/known_hosts' } } } },
+      },
+    });
+    expect(kh.blockers.join('\n')).toMatch(/\(source\.environment\.host\.ssh\.options\.UserKnownHostsFile\): .*quote or escape the file whose path has spaces/);
   });
 });
 

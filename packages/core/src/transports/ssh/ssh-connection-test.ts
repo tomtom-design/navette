@@ -9,9 +9,12 @@
  * over the host's options and the user's ~/.ssh/config): attaching to an existing master would skip the
  * host key check and the login, and a master forked by the test would outlive it (and, under `-v`, keep
  * ssh's stderr open). Jump hosts too: `ssh -G` with the same options first (it reads the config, connects
- * nothing) and, for a `proxyjump`, an explicit ProxyCommand that runs every hop fresh (jumpProxyCommand).
- * A hop of a user's own ProxyCommand is not rewritten; the test settles on ssh's own exit (plus
- * SSH_OUTPUT_DRAIN_MS), so a master such a hop leaves holding the pipes cannot turn a pass into a timeout.
+ * nothing) and, for a `proxyjump`, an explicit ProxyCommand that runs every hop fresh (jumpProxyCommand),
+ * the jump hosts the first hop itself goes through in the ssh config included (its own ProxyJump, probed with
+ * `ssh -G` too: expandJumpChain). Not rewritten, and said in the log: a user's own ProxyCommand (of the
+ * target, or of that first hop), a ProxyJump that is not plain words, a loop. The test settles on ssh's own
+ * exit (plus SSH_OUTPUT_DRAIN_MS), so a master such a hop leaves holding the pipes cannot turn a pass into a
+ * timeout.
  * The remote command only looks: shell builtins (`echo`, `test`, `cd`) check the root and the
  * WordPress markers, then `wp eval-file - --skip-wordpress` reads a one-line PHP payload from stdin that
  * prints WP-CLI's version (the way push/pull run PHP: `eval-file -`, see remoteCommand). Nothing is
@@ -21,7 +24,7 @@
  * ssh's debug output is parsed (host key fingerprint, known / added, failures), never logged as is. The
  * test handles no secret value: the key stays in the agent or the key file, nothing is typed or resolved.
  */
-import { realpath } from 'node:fs/promises';
+import { access, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
@@ -100,17 +103,82 @@ function parseProxyJump(value: string): JumpHop[] | undefined {
   return hops;
 }
 
+/** What `ssh -G` says about how ssh reaches a host: its `proxyjump` and `proxycommand` values, when set. */
+interface ProxyConfig {
+  proxyJump?: string;
+  proxyCommand?: string;
+}
+
 /**
- * The `proxyjump` value of `ssh -G` with the test's options (reads the ssh config, connects nothing);
- * undefined without one, or when ssh -G fails (the test's ssh then reports why).
+ * The proxy settings `ssh -G` prints with these options (reads the ssh config, connects nothing); undefined
+ * when ssh -G fails (the test's ssh then reports why).
  */
-async function proxyJumpOf(sshPath: string, args: readonly string[], signal: AbortSignal): Promise<string | undefined> {
+async function proxyConfigOf(sshPath: string, args: readonly string[], signal: AbortSignal): Promise<ProxyConfig | undefined> {
   try {
     const { stdout } = await exec(sshPath, ['-G', ...args], { signal, killProcessGroup: true, logCommand: false, timeoutMs: 10_000, settleOnExitMs: SSH_OUTPUT_DRAIN_MS });
-    return /^proxyjump (.+)$/m.exec(stdout)?.[1]?.trim();
+    const proxyJump = /^proxyjump (.+)$/m.exec(stdout)?.[1]?.trim();
+    const proxyCommand = /^proxycommand (.+)$/m.exec(stdout)?.[1]?.trim();
+    return { ...(proxyJump !== undefined ? { proxyJump } : {}), ...(proxyCommand !== undefined ? { proxyCommand } : {}) };
   } catch {
     if (signal.aborted) throw signal.reason;
     return undefined;
+  }
+}
+
+/** Most jump hosts the test follows through the ssh config (a first hop whose own config sets ProxyJump). */
+const MAX_JUMP_HOPS = 8;
+
+/** The hops to run fresh, and why the first of them still reaches further jump hosts its own way. */
+interface JumpChain {
+  hops: JumpHop[];
+  /** A sentence: what the first hop itself goes through that is not forced to a fresh connection. */
+  unforced?: string;
+}
+
+const hopKey = (hop: JumpHop): string => `${hop.user ?? ''}@${hop.host.toLowerCase()}:${hop.port ?? ''}`;
+
+/**
+ * The target's jump hosts with those the FIRST hop itself goes through in the ssh config (its own ProxyJump,
+ * followed again for the hop that adds) spliced in before it, so that jumpProxyCommand runs those fresh too.
+ * Only the first hop's own config counts: ssh runs each later hop with the hops before it (`-J`, here a
+ * ProxyCommand), which wins over that hop's own ProxyJump or ProxyCommand. Each first hop is probed as its
+ * ProxyCommand will run it (`ssh -G <fresh options> [-F config] [-l user] [-p port] -- <host>`). Kept as they
+ * are, said in `unforced`: a first hop with its own ProxyCommand (not rewritten), a ProxyJump that is not plain
+ * words, a loop, more than MAX_JUMP_HOPS hops.
+ */
+async function expandJumpChain(sshPath: string, hops: readonly JumpHop[], configFile: string | undefined, signal: AbortSignal): Promise<JumpChain> {
+  const chain = [...hops];
+  const seen = new Set(chain.map(hopKey));
+  const notForced = "run by ssh's own ProxyJump (not forced to a fresh connection)";
+  for (;;) {
+    const first = chain[0]!;
+    const config = await proxyConfigOf(
+      sshPath,
+      [
+        ...FRESH_CONNECTION_OPTIONS,
+        ...(configFile !== undefined ? ['-F', configFile] : []),
+        ...(first.user !== undefined ? ['-l', first.user] : []),
+        ...(first.port !== undefined ? ['-p', String(first.port)] : []),
+        '--',
+        first.host,
+      ],
+      signal,
+    );
+    if (config === undefined) return { hops: chain };
+    if (config.proxyCommand !== undefined && config.proxyJump === undefined) {
+      return { hops: chain, unforced: `${first.text} itself connects through the ProxyCommand of your ssh config, which is not forced to a fresh connection` };
+    }
+    const own = config.proxyJump !== undefined ? parseProxyJump(config.proxyJump) : [];
+    if (own === undefined) return { hops: chain, unforced: `${first.text} itself goes through ${config.proxyJump}, ${notForced}` };
+    if (own.length === 0) return { hops: chain };
+    if (own.some((h) => seen.has(hopKey(h)))) {
+      return { hops: chain, unforced: `${first.text} itself goes through ${config.proxyJump} again (a loop in your ssh config), ${notForced}` };
+    }
+    if (chain.length + own.length > MAX_JUMP_HOPS) {
+      return { hops: chain, unforced: `${first.text} itself goes through more jump hosts (${config.proxyJump}) than the test follows (${MAX_JUMP_HOPS} in all), ${notForced}` };
+    }
+    chain.unshift(...own);
+    for (const h of own) seen.add(hopKey(h));
   }
 }
 
@@ -124,7 +192,9 @@ const percentEscape = (s: string): string => s.replace(/%/g, '%%');
  * shared ControlPersist master. Here each hop is `<ssh> <fresh options> [-F config] -v [-o ProxyCommand=<the
  * hop before>] [-l user] [-p port] -W '[%h]:%p' -- <hop>` (nested, `%` doubled once per level, each word
  * shell-quoted: ssh runs a ProxyCommand through the user's shell). ssh's own forwarding is kept: the config
- * file (`-F`) and `-v`, nothing else.
+ * file (`-F`) and `-v`, nothing else. Every hop after the first gets the hops before it as its ProxyCommand,
+ * which wins over its own ProxyJump or ProxyCommand in the ssh config (as ssh's `-J` does); the first hop
+ * reads its own, so `hops` must already hold the jump hosts it goes through (expandJumpChain).
  */
 function jumpProxyCommand(sshPath: string, hops: readonly JumpHop[], configFile: string | undefined): string {
   let command: string | undefined;
@@ -162,7 +232,9 @@ export interface SshConnectionTest {
    * `added`: the key was not in the known_hosts file and the test saved it (accept-new); `known`: it matched.
    * `knownHostsFile`: the file it was saved to (`added`: the one push/pull use, `~/.ssh/known_hosts` in
    * `navette` identity mode) or found in (`known`); absent when ssh did not say and Navette cannot know (a
-   * `system` identity mode host without a UserKnownHostsFile option: the user's ssh config decides).
+   * `system` identity mode host without a UserKnownHostsFile option: the user's ssh config decides; a first
+   * file with a `%` token or variable other than `%d` / `${HOME}`, `~user` or a relative path), and never a
+   * file that does not exist.
    */
   hostKey: { status: 'known' | 'added'; fingerprint?: string; knownHostsFile?: string };
   /** As for SFTP/FTP: a missing root or a folder that is not WordPress is a result, not an error. */
@@ -302,14 +374,21 @@ function hostKeyOwner(stderr: string, t: TestTarget): string {
 }
 
 /**
- * The known_hosts file ssh saves a new key to for this test: the first file of the host's
+ * The known_hosts file ssh saved a new key to for this test: the first file of the host's
  * UserKnownHostsFile option (on the command line, it wins), else Navette's (its ssh config's, `navette`
- * identity mode). Undefined in `system` mode without that option: the user's ssh config decides.
+ * identity mode); only once it exists (ssh creates it as it saves the key, so a missing file means Navette
+ * read the value differently from ssh). `file` undefined: Navette cannot name it truthfully (a token it does
+ * not expand, `~user`, a relative path), or in `system` mode without that option (the user's ssh config
+ * decides); `fromOption` says which.
  */
-function newKeyFile(ep: SshEndpoint, home: string, navetteKnownHosts: string | undefined): string | undefined {
+async function newKeyFile(ep: SshEndpoint, home: string, navetteKnownHosts: string | undefined): Promise<{ file?: string; fromOption: boolean }> {
   const opt = Object.entries(ep.ssh.options ?? {}).find(([k]) => k.toLowerCase() === 'userknownhostsfile');
-  if (opt) return firstKnownHostsFile(opt[1], home);
-  return navetteKnownHosts;
+  const file = opt ? firstKnownHostsFile(opt[1], home) : navetteKnownHosts;
+  const exists = file !== undefined && (await access(file).then(
+    () => true,
+    () => false,
+  ));
+  return { ...(exists ? { file } : {}), fromOption: opt !== undefined };
 }
 
 /** Whether `file` is outside `~/.ssh` (also through a symlink): the only files whose keys the test may read. */
@@ -507,13 +586,17 @@ export async function testSshConnection(host: SshTestHost, opts: SshConnectionTe
 
     const timeoutMs = opts.timeoutMs ?? SSH_CONNECTION_TEST_TIMEOUT_MS;
     return await withSshBudget(signal, timeoutMs, t, async (budget) => {
-      // A jump host (ProxyJump, from the ssh config or the host's options) is reached fresh too.
-      const jump = await proxyJumpOf(sshPath, [...FRESH_CONNECTION_OPTIONS, ...sshArgs, '--', sshDestination(ep)], budget);
-      const hops = jump !== undefined ? parseProxyJump(jump) : [];
+      // A jump host (ProxyJump, from the ssh config or the host's options) is reached fresh too, and so are
+      // the jump hosts the first of them goes through in the ssh config (expandJumpChain).
+      const jump = (await proxyConfigOf(sshPath, [...FRESH_CONNECTION_OPTIONS, ...sshArgs, '--', sshDestination(ep)], budget))?.proxyJump;
+      const listed = jump !== undefined ? parseProxyJump(jump) : [];
+      const chain = listed !== undefined && listed.length > 0 ? await expandJumpChain(sshPath, listed, configFile, budget) : undefined;
+      const hops = chain?.hops ?? listed;
       if (hops === undefined) log(`Through jump host(s) ${jump}, run by ssh's own ProxyJump (not forced to a fresh connection)`);
       else if (hops.length > 0) {
         const names = hops.map((h) => h.text).join(', ');
-        log(hops.length === 1 ? `Through jump host ${names} (a fresh connection too)` : `Through jump hosts ${names} (each a fresh connection)`);
+        const fresh = hops.length === 1 ? `Through jump host ${names} (a fresh connection too)` : `Through jump hosts ${names} (each a fresh connection)`;
+        log(chain?.unforced !== undefined ? `${fresh}; ${chain.unforced}` : fresh);
       }
       // A fresh connection first (they win, the ProxyCommand over a ProxyJump too), the transport's options,
       // then the destination after `--`.
@@ -573,8 +656,12 @@ export async function testSshConnection(host: SshTestHost, opts: SshConnectionTe
       if (!out.has('shell')) throw connectionFailure(res.stderr, t, hk);
 
       const fp = hk.fingerprint ? ` ${hk.fingerprint}` : '';
-      const knownHostsFile = hk.added ? newKeyFile(ep, home, navetteKnownHosts) : hk.foundIn;
-      if (hk.added) log(`Host key${fp}: new, saved in ${knownHostsFile ? tildify(knownHostsFile, home) : 'the known hosts file of your ssh config'} (first use)`);
+      const saved = hk.added ? await newKeyFile(ep, home, navetteKnownHosts) : undefined;
+      const knownHostsFile = saved ? saved.file : hk.foundIn;
+      if (saved) {
+        const where = saved.file ? tildify(saved.file, home) : saved.fromOption ? 'the first file of its UserKnownHostsFile option' : 'the known hosts file of your ssh config';
+        log(`Host key${fp}: new, saved in ${where} (first use)`);
+      }
       // A fresh connection always exchanges keys; without ssh's word on it, claim nothing more than ssh did.
       else if (hk.fingerprint) log(`Host key${fp}: matches the saved key`);
       else log('Host key: accepted by ssh (fingerprint not reported)');

@@ -68,6 +68,17 @@ const sshHost = (over: Partial<SshHost> = {}): SshHost => ({
 
 const wpeHost = (over: Partial<WpEngineHost> = {}): WpEngineHost => ({ type: 'wpengine', install: 'acmeprod', ...over });
 
+/** The default host with `kh` as its UserKnownHostsFile option. */
+const withKh = (kh: string): SshHost => sshHost({ ssh: { identityFile: '/keys/id_ed25519', options: { IdentityAgent: 'none', userknownhostsfile: kh } } });
+
+/** An empty known_hosts file at `parts` (as ssh leaves it once it saved a key there); its path. */
+async function knownHosts(...parts: string[]): Promise<string> {
+  const file = path.join(...parts);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, '');
+  return file;
+}
+
 /** What the remote check command prints for a WordPress root with WP-CLI 3.0.1. */
 const WP_ROOT_OUT = [
   'NAVETTE_TEST:shell',
@@ -106,15 +117,17 @@ interface FakeSsh {
 
 /**
  * A fake ssh printing `out` / `err`, exiting with `code`, after `sleep` seconds (after reading stdin). Called
- * with `-G` (the probe of the ssh config), it prints `g` (default nothing) and exits 0.
+ * with `-G` (the probe of the ssh config), it prints `g` for the target (`… -- user@host`), `gHops[host]` for a
+ * jump hop (`… -- host`, T180), nothing otherwise, and exits 0.
  */
-async function fakeSsh(o: { out?: string; err?: string; code?: number; sleep?: number; g?: string } = {}): Promise<FakeSsh> {
+async function fakeSsh(o: { out?: string; err?: string; code?: number; sleep?: number; g?: string; gHops?: Record<string, string> } = {}): Promise<FakeSsh> {
   const fdir = await mkdtemp(path.join(dir, 'fake-'));
   const log = path.join(fdir, 'calls.log');
   const stdin = path.join(fdir, 'stdin');
   await writeFile(path.join(fdir, 'out'), o.out ?? '');
   await writeFile(path.join(fdir, 'err'), o.err ?? '');
   await writeFile(path.join(fdir, 'g'), o.g ?? '');
+  for (const [hop, g] of Object.entries(o.gHops ?? {})) await writeFile(path.join(fdir, `g-hop-${hop}`), g);
   const bin = path.join(fdir, 'ssh');
   await writeFile(
     bin,
@@ -122,7 +135,11 @@ async function fakeSsh(o: { out?: string; err?: string; code?: number; sleep?: n
       '#!/bin/bash',
       `for a in "$@"; do printf '%s\\n' "$a"; done >> '${log}'`,
       `printf -- '--END--\\n' >> '${log}'`,
-      `if [ "$1" = -G ]; then cat '${path.join(fdir, 'g')}'; exit 0; fi`,
+      'if [ "$1" = -G ]; then',
+      '  last="${@: -1}"',
+      `  if [ -f '${fdir}/g-hop-'"$last" ]; then cat '${fdir}/g-hop-'"$last"; elif [[ "$last" == *@* ]]; then cat '${path.join(fdir, 'g')}'; fi`,
+      '  exit 0',
+      'fi',
       `cat > '${stdin}'`,
       ...(o.sleep ? [`sleep ${o.sleep}`] : []),
       `cat '${path.join(fdir, 'out')}'`,
@@ -222,28 +239,51 @@ describe('testSshConnection: success', () => {
 
   it('a key accepted on first use (accept-new) is "added", in the known_hosts file push/pull use', async () => {
     const ssh = await fakeSsh({ out: WP_ROOT_OUT, err: ADDED_ERR });
+    const kh = await knownHosts(dir, 'kh', 'known_hosts'); // where ssh saved the key
     const ctx = testCtx();
-    const res = await testSshConnection(sshHost(), opts(ssh), ctx);
-    expect(res.hostKey).toEqual({ status: 'added', fingerprint: KEY_FP, knownHostsFile: '/kh/known_hosts' });
-    expect(ctx.lines.join('\n')).toMatch(/Host key SHA256:\S+: new, saved in \/kh\/known_hosts/);
+    const res = await testSshConnection(withKh(kh), opts(ssh), ctx);
+    expect(res.hostKey).toEqual({ status: 'added', fingerprint: KEY_FP, knownHostsFile: kh });
+    expect(ctx.lines.join('\n')).toContain(`: new, saved in ${kh} (first use)`);
   });
 
-  it('knownHostsFile: the first file of the host UserKnownHostsFile option (one path with spaces, quoted, ~), absent when ssh config decides', async () => {
+  it('knownHostsFile: the first file of the host UserKnownHostsFile option (one path with spaces, quoted, ~, %d, ${HOME}), absent when ssh config decides', async () => {
     const ssh = await fakeSsh({ out: WP_ROOT_OUT, err: ADDED_ERR });
-    const withKh = (kh: string): SshHost => sshHost({ ssh: { identityFile: '/keys/id_ed25519', options: { IdentityAgent: 'none', userknownhostsfile: kh } } });
-    expect((await testSshConnection(withKh('/a b/known hosts'), opts(ssh))).hostKey.knownHostsFile).toBe('/a b/known hosts');
-    expect((await testSshConnection(withKh('"/a b/kh" /c/kh2'), opts(ssh))).hostKey.knownHostsFile).toBe('/a b/kh');
-    expect((await testSshConnection(withKh('~/kh'), opts(ssh))).hostKey.knownHostsFile).toBe(path.join(home, 'kh'));
+    const saved = async (kh: string): Promise<string | undefined> => (await testSshConnection(withKh(kh), opts(ssh))).hostKey.knownHostsFile;
+    const spaced = await knownHosts(dir, 'a  b', 'known hosts');
+    expect(await saved(spaced)).toBe(spaced);
+    const first = await knownHosts(dir, 'a b', 'kh');
+    expect(await saved(`"${first}" /c/kh2`)).toBe(first);
+    await knownHosts(home, 'kh');
+    for (const kh of ['~/kh', '%d/kh', '${HOME}/kh']) expect(await saved(kh), kh).toBe(path.join(home, 'kh'));
     // A list of files (each word starts like a path): ssh saves new keys to the first one (T176).
-    expect((await testSshConnection(withKh('~/.navette/kh ~/.ssh/known_hosts'), opts(ssh))).hostKey.knownHostsFile).toBe(path.join(home, '.navette', 'kh'));
-    expect((await testSshConnection(withKh('/k/kh1 /k/kh2'), opts(ssh))).hostKey.knownHostsFile).toBe('/k/kh1');
+    await knownHosts(home, '.navette', 'kh');
+    expect(await saved('~/.navette/kh ~/.ssh/known_hosts')).toBe(path.join(home, '.navette', 'kh'));
+    await knownHosts(home, 'k', 'kh1');
+    expect(await saved('~/k/kh1 ~/k/kh2')).toBe(path.join(home, 'k', 'kh1'));
     // Spaces escaped or single-quoted by the user: the first file as ssh unquotes it.
-    expect((await testSshConnection(withKh('/a\\ b/kh /c/kh'), opts(ssh))).hostKey.knownHostsFile).toBe('/a b/kh');
-    expect((await testSshConnection(withKh("'/a b/kh' /c/kh"), opts(ssh))).hostKey.knownHostsFile).toBe('/a b/kh');
+    expect(await saved(`${first.replaceAll(' ', '\\ ')} /c/kh`)).toBe(first);
+    expect(await saved(`'${first}' /c/kh`)).toBe(first);
     expect((await testSshConnection(withKh('none'), opts(ssh))).hostKey).toEqual({ status: 'added', fingerprint: KEY_FP });
     // System identity mode without that option: the user's ssh config decides where (Navette never reads it).
     const sys = await testSshConnection(sshHost({ ssh: { identityFile: '/keys/id_ed25519', options: { IdentityAgent: 'none' } } }), opts(ssh));
     expect(sys.hostKey).toEqual({ status: 'added', fingerprint: KEY_FP });
+  });
+
+  it('knownHostsFile never names a file that does not exist, nor one Navette cannot expand as ssh does (T180)', async () => {
+    const ssh = await fakeSsh({ out: WP_ROOT_OUT, err: ADDED_ERR });
+    // Not there (ssh creates the file when it saves a key, so this is a path Navette got wrong): left out.
+    const missing = await testSshConnection(withKh(path.join(dir, 'missing', 'kh')), opts(ssh));
+    expect(missing.hostKey).toEqual({ status: 'added', fingerprint: KEY_FP });
+    // Tokens and variables other than %d / ${HOME}, ~user, a relative path: left out, the log names the option.
+    for (const kh of ['%h/kh', '${XDG_DATA_HOME}/kh', '~root/kh', 'kh', './kh']) {
+      const ctx = testCtx();
+      expect((await testSshConnection(withKh(kh), opts(ssh), ctx)).hostKey, kh).toEqual({ status: 'added', fingerprint: KEY_FP });
+      expect(ctx.lines.join('\n')).toContain(': new, saved in the first file of its UserKnownHostsFile option (first use)');
+    }
+    // Navette's own known_hosts (navette identity mode) too: only once it exists.
+    const id = await readyIdentity();
+    const wpe = await fakeSsh({ out: WP_ROOT_OUT.replaceAll('/sites/testsite', '/sites/acmeprod'), err: ADDED_ERR });
+    expect((await testSshConnection(wpeHost(), opts(wpe, { identity: id }))).hostKey).toEqual({ status: 'added', fingerprint: KEY_FP });
   });
 
   it('a jump host (ProxyJump): the fingerprint and "added" are the target key, not the jump host key', async () => {
@@ -276,7 +316,8 @@ describe('testSshConnection: success', () => {
       out: WP_ROOT_OUT,
       err: twoHops(["Warning: Permanently added '[127.0.0.1]:2222' (ED25519) to the list of known hosts.", 'Authenticated to 127.0.0.1 (via proxy) using "publickey".']),
     });
-    expect((await testSshConnection(sshHost(), opts(added))).hostKey).toEqual({ status: 'added', fingerprint: KEY_FP, knownHostsFile: '/kh/known_hosts' });
+    const kh = await knownHosts(dir, 'kh', 'known_hosts');
+    expect((await testSshConnection(withKh(kh), opts(added))).hostKey).toEqual({ status: 'added', fingerprint: KEY_FP, knownHostsFile: kh });
 
     // Only the jump host key could not be saved: the target is not reported as unknown.
     const bastionRo = await fakeSsh({
@@ -325,6 +366,57 @@ describe('testSshConnection: success', () => {
     const none = await fakeSsh({ out: WP_ROOT_OUT, err: KNOWN_ERR, g: 'proxyjump none\n' });
     await testSshConnection(sshHost(), opts(none));
     expect((await none.connects())[0]!.some((a) => a.startsWith('ProxyCommand='))).toBe(false);
+  });
+
+  it('jump hosts chained through the ssh config (the first hop has its own ProxyJump): forced fresh too, nested before it (T180)', async () => {
+    const ssh = await fakeSsh({ out: WP_ROOT_OUT, err: KNOWN_ERR, g: 'proxyjump mid\n', gHops: { mid: 'proxyjump carol@bastion:2201\n', bastion: 'proxyjump none\n' } });
+    const ctx = testCtx();
+    expect((await testSshConnection(sshHost(), opts(ssh), ctx)).wpCli.ok).toBe(true);
+    const ep = resolveSshEndpoint({ id: 'x', name: 'x', host: sshHost() });
+    // The target's probe, then the first hop's, as its ProxyCommand runs it (fresh options, its user and port).
+    expect((await ssh.calls()).filter((c) => c[0] === '-G')).toEqual([
+      ['-G', ...FRESH, ...buildSshArgs(ep, { home }), '--', 'testsite@127.0.0.1'],
+      ['-G', ...FRESH, '--', 'mid'],
+      ['-G', ...FRESH, '-l', 'carol', '-p', '2201', '--', 'bastion'],
+    ]);
+    const q = shQuote(ssh.bin);
+    const fresh = '-o ControlMaster=no -o ControlPath=none -o ControlPersist=no';
+    const bastion = `${q} ${fresh} -v -l carol -p 2201 -W '[%h]:%p' -- bastion`;
+    const mid = `${q} ${fresh} -v -o ${shQuote(`ProxyCommand=${bastion.replaceAll('%', '%%')}`)} -W '[%h]:%p' -- mid`;
+    const [argv, ...more] = await ssh.connects();
+    expect(more).toEqual([]);
+    expect(argv).toEqual(['-v', ...FRESH, '-o', `ProxyCommand=${mid}`, ...buildSshArgs(ep, { home }), '-T', '--', 'testsite@127.0.0.1', sshConnectionTestCommand(ep)]);
+    expect(ctx.lines.join('\n')).toContain('Through jump hosts carol@bastion:2201, mid (each a fresh connection)');
+
+    // Only the first hop's own config counts: a later hop is run with the hops before it (its ProxyCommand),
+    // which wins over a ProxyJump of its own, as with ssh's own -J.
+    const later = await fakeSsh({ out: WP_ROOT_OUT, err: KNOWN_ERR, g: 'proxyjump first,second\n', gHops: { second: 'proxyjump elsewhere\n' } });
+    await testSshConnection(sshHost(), opts(later));
+    expect((await later.calls()).filter((c) => c[0] === '-G').map((c) => c.at(-1))).toEqual(['testsite@127.0.0.1', 'first']);
+
+    // A first hop with its own ProxyCommand in the ssh config: not rewritten, and the log says exactly that.
+    const pc = await fakeSsh({ out: WP_ROOT_OUT, err: KNOWN_ERR, g: 'proxyjump mid\n', gHops: { mid: 'proxycommand nc -X 5 -x proxy.example.test:1080 %h %p\n' } });
+    const pcCtx = testCtx();
+    await testSshConnection(sshHost(), opts(pc), pcCtx);
+    expect((await pc.connects())[0]).toContain(`ProxyCommand=${shQuote(pc.bin)} ${fresh} -v -W '[%h]:%p' -- mid`);
+    expect(pcCtx.lines.join('\n')).toContain(
+      'Through jump host mid (a fresh connection too); mid itself connects through the ProxyCommand of your ssh config, which is not forced to a fresh connection',
+    );
+
+    // A loop in the ssh config (mid, then bastion, then mid again): followed once, then said.
+    const loop = await fakeSsh({ out: WP_ROOT_OUT, err: KNOWN_ERR, g: 'proxyjump mid\n', gHops: { mid: 'proxyjump bastion\n', bastion: 'proxyjump mid\n' } });
+    const loopCtx = testCtx();
+    await testSshConnection(sshHost(), opts(loop), loopCtx);
+    expect(loopCtx.lines.join('\n')).toContain(
+      "Through jump hosts bastion, mid (each a fresh connection); bastion itself goes through mid again (a loop in your ssh config), run by ssh's own ProxyJump (not forced to a fresh connection)",
+    );
+    // A first hop's ProxyJump Navette cannot pass as plain words: ssh's own ProxyJump for that part, said.
+    const odd = await fakeSsh({ out: WP_ROOT_OUT, err: KNOWN_ERR, g: 'proxyjump mid\n', gHops: { mid: 'proxyjump we$ird@bastion\n' } });
+    const oddCtx = testCtx();
+    await testSshConnection(sshHost(), opts(odd), oddCtx);
+    expect(oddCtx.lines.join('\n')).toContain(
+      "Through jump host mid (a fresh connection too); mid itself goes through we$ird@bastion, run by ssh's own ProxyJump (not forced to a fresh connection)",
+    );
   });
 
   it('settles on ssh own exit: a process it left holding its output open (a master to a jump host) does not turn a pass into SSH_TIMEOUT (T176)', async () => {
@@ -485,6 +577,7 @@ describe('testSshConnection: success', () => {
   it('a WP Engine host: the gateway endpoint, /sites/<install>, Navette identity first (-F)', async () => {
     const id = await readyIdentity();
     const ssh = await fakeSsh({ out: WP_ROOT_OUT.replaceAll('/sites/testsite', '/sites/acmeprod'), err: ADDED_ERR });
+    await knownHosts(home, '.ssh', 'known_hosts'); // the temp home's: where ssh saved the key
     const ctx = testCtx();
     const res = await testSshConnection(wpeHost(), opts(ssh, { identity: id }), ctx);
     expect(res.root.path).toBe('/sites/acmeprod');
@@ -773,13 +866,63 @@ describe.skipIf(!HAS_SSH)('testSshConnection with the real ssh, local sockets on
       .split('--END--\n')
       .filter(Boolean)
       .map((c) => c.trimEnd().split('\n'));
-    // The probe, the test's ssh, then each hop as its ProxyCommand started it (last hop first).
-    expect(calls.map((c) => c[0])).toEqual(['-G', '-v', '-o', '-o']);
-    const [, main, hop2, hop1] = calls as [string[], string[], string[], string[]];
+    // The probe, the first hop's probe (no ProxyJump of its own), the test's ssh, then each hop as its
+    // ProxyCommand started it (last hop first).
+    expect(calls.map((c) => c[0])).toEqual(['-G', '-G', '-v', '-o', '-o']);
+    const [, hopProbe, main, hop2, hop1] = calls as [string[], string[], string[], string[], string[]];
+    expect(hopProbe).toEqual(['-G', ...FRESH, '-l', 'j1', '-p', String(p1), '--', '127.0.0.1']);
     expect(main.slice(0, 9)).toEqual(['-v', ...FRESH, '-o', expect.stringMatching(/^ProxyCommand=/) as string]);
     for (const hop of [hop2, hop1]) expect(hop.slice(0, 7)).toEqual([...FRESH, '-v']);
     expect(hop2.slice(7)).toEqual(['-o', expect.stringMatching(/^ProxyCommand=.* -W '\[%h\]:%p' -- 127\.0\.0\.1$/) as string, '-l', 'j2', '-p', String(p2), '-W', '[127.0.0.1]:22', '--', '127.0.0.1']);
     expect(hop1.slice(7)).toEqual(['-l', 'j1', '-p', String(p1), '-W', `[127.0.0.1]:${p2}`, '--', '127.0.0.1']);
+    expect((await readdir(dir)).filter((f) => f.startsWith('cm-'))).toEqual([]);
+  });
+
+  it('a jump host whose own ssh config sets ProxyJump: the real ssh runs that chained hop with the fresh options too (closed local ports only, T180)', async () => {
+    // The target names one jump host; that host's own config entry goes through another (closed port).
+    const [p1, p2] = [await freePort(), await freePort()];
+    const cfg = path.join(dir, 'user ssh config');
+    await writeFile(
+      cfg,
+      [
+        'Host target.test',
+        '  HostName 127.0.0.1',
+        '  ProxyJump mid.test',
+        'Host mid.test',
+        '  HostName 127.0.0.1',
+        `  Port ${p2}`,
+        '  User j2',
+        `  ProxyJump j1@127.0.0.1:${p1}`,
+        'Host *',
+        '  ControlMaster auto',
+        `  ControlPath "${path.join(dir, 'cm-%C')}"`,
+        '  ControlPersist yes',
+        '  BatchMode yes',
+        '  IdentityAgent none',
+        '  UserKnownHostsFile /dev/null',
+        '',
+      ].join('\n'),
+    );
+    const log = path.join(dir, 'calls.log');
+    const bin = path.join(dir, 'ssh wrapper');
+    await writeFile(bin, `#!/bin/bash\nfor a in "$@"; do printf '%s\\n' "$a"; done >> '${log}'\nprintf -- '--END--\\n' >> '${log}'\nexec /usr/bin/ssh -F '${cfg}' "$@"\n`);
+    await chmod(bin, 0o755);
+    const host: SshHost = { type: 'ssh', host: 'target.test', user: 'u', root: '/srv/www', ssh: { options: { IdentityAgent: 'none', UserKnownHostsFile: '/dev/null' } } };
+    const ctx = testCtx();
+    await expectCode(testSshConnection(host, { sshPath: bin, home, timeoutMs: 10_000 }, ctx), 'SSH_CONNECT_FAILED');
+    const calls = (await readFile(log, 'utf8'))
+      .split('--END--\n')
+      .filter(Boolean)
+      .map((c) => c.trimEnd().split('\n'));
+    // Probes of the target, of mid.test and of the hop its config names, the test's ssh, then mid.test's
+    // ProxyCommand and, nested in it, the chained hop: both fresh (ssh's own ProxyJump would not be).
+    expect(calls.map((c) => c[0])).toEqual(['-G', '-G', '-G', '-v', '-o', '-o']);
+    const [, , , , mid, chained] = calls as [string[], string[], string[], string[], string[], string[]];
+    expect(mid.slice(0, 7)).toEqual([...FRESH, '-v']);
+    expect(mid.slice(7)).toEqual(['-o', expect.stringMatching(/^ProxyCommand=.* -- 127\.0\.0\.1$/) as string, '-W', '[127.0.0.1]:22', '--', 'mid.test']);
+    expect(chained).toEqual([...FRESH, '-v', '-l', 'j1', '-p', String(p1), '-W', `[127.0.0.1]:${p2}`, '--', '127.0.0.1']);
+    // (ssh -G writes the hop as j1@[127.0.0.1]:<port>.)
+    expect(ctx.lines.join('\n')).toMatch(new RegExp(`Through jump hosts j1@\\[?127\\.0\\.0\\.1\\]?:${p1}, mid\\.test \\(each a fresh connection\\)`));
     expect((await readdir(dir)).filter((f) => f.startsWith('cm-'))).toEqual([]);
   });
 

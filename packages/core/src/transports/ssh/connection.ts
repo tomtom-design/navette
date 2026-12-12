@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { NavetteError } from '../../errors.js';
 import type { Environment, SshConnectionOptions, SshIdentityMode } from '../../types/index.js';
+import { sshConfigWords, sshOptionValue, sshOptionValueIssue } from '../../types/ssh-option-value.js';
 import { expandHome } from '../../util/paths.js';
 
 export const WPE_GATEWAY_DOMAIN = 'ssh.wpengine.net';
@@ -56,9 +57,13 @@ export function assertSafeSshName(name: string, what: 'user' | 'host'): string {
   return name;
 }
 
-/** Resolve the ssh endpoint of an environment (wpengine or ssh hosts). */
+/**
+ * Resolve the ssh endpoint of an environment (wpengine or ssh hosts). Refuses (SSH_UNSAFE_REMOTE_ARG) what
+ * edits refuse too (hostEditIssues): a user or host ssh would read as an option, an ambiguous option value.
+ */
 export function resolveSshEndpoint(env: Environment): SshEndpoint {
   const h = env.host;
+  if (h.type === 'wpengine' || h.type === 'ssh') assertUnambiguousSshOptions(h.ssh);
   if (h.type === 'wpengine') {
     if (!h.install) {
       throw new NavetteError(
@@ -175,88 +180,71 @@ export function buildSshArgs(ep: SshEndpoint, opts: SshArgsOptions = {}): string
 }
 
 /**
- * ssh options whose value is a path (lower case). ssh parses `-o` values like config lines: words split on
- * whitespace, double and single quotes and `\` escapes honoured. Command options (ProxyCommand,
- * LocalCommand...) are not among them: ssh takes their value as it is, quotes included.
+ * `Name=value` for `ssh -o`: ssh parses the value like a config line (words split on whitespace, double and
+ * single quotes and `\` escapes honoured), so a path option's value is quoted as ssh must read it
+ * (sshOptionValue in types/ssh-option-value.ts: one path, a list of known_hosts files, or as it is).
  */
-const SSH_PATH_OPTIONS: ReadonlySet<string> = new Set([
-  'certificatefile',
-  'controlpath',
-  'globalknownhostsfile',
-  'identityagent',
-  'identityfile',
-  'pkcs11provider',
-  'revokedhostkeys',
-  'securitykeyprovider',
-  'userknownhostsfile',
-  'xauthlocation',
-]);
-
-/** Path options whose value is a list of files, one per word (`~/.navette/kh ~/.ssh/known_hosts`). */
-const SSH_PATH_LIST_OPTIONS: ReadonlySet<string> = new Set(['globalknownhostsfile', 'userknownhostsfile']);
-
-/** How a path starts as ssh expands it: absolute, `~`, a `%` token, an `${ENV}` variable, relative `.`. */
-const PATH_START_RE = /^[/~%$.]/;
-
-/**
- * The value of `-o name=value` as Navette passes it. As it is, except a path option's value with whitespace
- * and no quoting of its own (no `"`, `'` or `\`), which is double-quoted so that ssh reads ONE path
- * (`UserKnownHostsFile=/a b/kh` is not the two files `/a` and `b/kh`) — unless the option takes a list of
- * files (UserKnownHostsFile, GlobalKnownHostsFile) and every word starts like a path: that is the list
- * (`~/.navette/kh ~/.ssh/known_hosts`), passed as it is. A value that quotes or escapes its own spaces
- * (`"~/Library/Group Containers/x/agent.sock"`, `~/Library/Group\ Containers/...`) is never quoted again.
- */
-function sshOptionValue(name: string, value: string): string {
-  const option = name.toLowerCase();
-  if (!SSH_PATH_OPTIONS.has(option) || !/\s/.test(value) || value.trim() === '' || /["'\\]/.test(value)) return value;
-  const words = value.trim().split(/\s+/);
-  if (SSH_PATH_LIST_OPTIONS.has(option) && words.every((w) => PATH_START_RE.test(w))) return value;
-  return `"${value}"`;
-}
-
-/** `Name=value` for `ssh -o` (see sshOptionValue). */
 export function sshOptionArg(name: string, value: string): string {
   return `${name}=${sshOptionValue(name, value)}`;
 }
 
 /**
- * The words of a config line value as ssh splits them (OpenSSH's argv_split): whitespace separates words
- * outside quotes; `"…"` and `'…'` quote; `\` escapes a quote, a backslash or (outside quotes) a space; a
- * `#` where a word would start begins a comment. Undefined for an unterminated quote (ssh refuses the line).
+ * Throws SSH_UNSAFE_REMOTE_ARG for an ssh option value Navette cannot pass unambiguously (sshOptionValueIssue:
+ * an unquoted known_hosts list mixing a path with spaces and other files). Edits refuse it already
+ * (hostEditIssues); this covers environments saved before that and host objects never validated.
  */
-function sshConfigWords(line: string): string[] | undefined {
-  const words: string[] = [];
-  let i = 0;
-  while (i < line.length) {
-    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i++;
-    if (i >= line.length || line[i] === '#') break;
-    let word = '';
-    let quote: string | undefined;
-    for (; i < line.length; i++) {
-      const c = line[i]!;
-      const next = line[i + 1];
-      if (c === '\\' && next !== undefined && (next === '"' || next === "'" || next === '\\' || (quote === undefined && next === ' '))) {
-        word += next;
-        i++;
-      } else if (quote === undefined && (c === ' ' || c === '\t')) break;
-      else if (quote === undefined && (c === '"' || c === "'")) quote = c;
-      else if (quote !== undefined && c === quote) quote = undefined;
-      else word += c;
-    }
-    if (quote !== undefined) return undefined;
-    words.push(word);
+function assertUnambiguousSshOptions(ssh: SshConnectionOptions | undefined): void {
+  for (const [name, value] of Object.entries(ssh?.options ?? {})) {
+    const issue = sshOptionValueIssue(name, value);
+    if (issue !== undefined) throw new NavetteError('SSH_UNSAFE_REMOTE_ARG', `Unsupported ssh option: ${issue}`);
   }
-  return words;
 }
 
 /**
- * The first file of a UserKnownHostsFile value as ssh reads what sshOptionArg passes (`~` expanded with
- * `home`): the file ssh adds new keys to. Undefined for `none`, an empty value or one ssh cannot parse.
+ * A known_hosts path as ssh expands it (OpenSSH: `~` or `~/` first, then `${VAR}`, then `%` tokens), for the
+ * values Navette can state truthfully: `~`, `${HOME}`, `%d` (the home) and `%%`. Undefined for anything else
+ * (`~user`, another variable or token) and for a path that is still relative (ssh reads it from its working
+ * directory).
  */
-export function firstKnownHostsFile(value: string, home?: string): string | undefined {
-  const first = sshConfigWords(sshOptionValue('UserKnownHostsFile', value))?.[0];
-  if (first === undefined || first === '' || first.toLowerCase() === 'none') return undefined;
-  return expandHome(first, home);
+function expandKnownHostsPath(word: string, home: string): string | undefined {
+  let p = word;
+  if (p === '~' || p.startsWith('~/')) p = home + p.slice(1);
+  else if (p.startsWith('~')) return undefined;
+  let dollar = '';
+  for (let i = 0; i < p.length; i++) {
+    if (p.startsWith('${', i)) {
+      const end = p.indexOf('}', i + 2);
+      if (end === -1 || p.slice(i + 2, end) !== 'HOME') return undefined;
+      dollar += home;
+      i = end;
+    } else dollar += p[i];
+  }
+  let out = '';
+  for (let i = 0; i < dollar.length; i++) {
+    if (dollar[i] !== '%') {
+      out += dollar[i];
+      continue;
+    }
+    const token = dollar[++i];
+    if (token === '%') out += '%';
+    else if (token === 'd') out += home;
+    else return undefined;
+  }
+  return out.startsWith('/') ? out : undefined;
+}
+
+/**
+ * The first file of a UserKnownHostsFile value as ssh reads what sshOptionArg passes, expanded as ssh does
+ * (expandKnownHostsPath, `home` for `~`, `${HOME}` and `%d`): the file ssh adds new keys to. Undefined for an
+ * empty value, one ssh refuses (unbalanced quotes, `none` with other files), `none`, an ambiguous list
+ * (refused before ssh runs) and a first file Navette cannot expand truthfully.
+ */
+export function firstKnownHostsFile(value: string, home: string = homedir()): string | undefined {
+  if (sshOptionValueIssue('UserKnownHostsFile', value) !== undefined) return undefined;
+  const words = sshConfigWords(sshOptionValue('UserKnownHostsFile', value));
+  const first = words?.[0];
+  if (first === undefined || first === '' || words!.some((w) => w.toLowerCase() === 'none')) return undefined;
+  return expandKnownHostsPath(first, home);
 }
 
 /** POSIX shell quoting for one word of a LOCAL command line (never for remote commands: see remoteCommand). */

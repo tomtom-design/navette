@@ -45,6 +45,17 @@ export async function readRemovedLog(folder: string): Promise<Map<string, string
   return out;
 }
 
+/**
+ * T180: the local calendar day (`yyyy-mm-dd`, the machine's time zone) of a removal time, as messages show
+ * it ("removed by Navette on <day>"). A value that is not a time: its first ten characters.
+ */
+export function removalDay(removedAt: string): string {
+  const d = new Date(removedAt);
+  if (Number.isNaN(d.getTime())) return removedAt.slice(0, 10);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 /** Append one removal to `folder`'s record. */
 export async function appendRemovedLog(folder: string, record: RemovedBackupRecord): Promise<void> {
   await mkdir(folder, { recursive: true, mode: 0o700 });
