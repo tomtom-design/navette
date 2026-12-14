@@ -25,7 +25,7 @@ export type AdoptDbSourceInfo = AdoptPlan['dbSources'][number];
 export interface SetupOptions {
   folderName?: string;
   dbSource?: LocalDbSource;
-  /** Re-import Local's database into an already set-up site (replaces the DDEV database). */
+  /** Re-import Local's database into an already set-up site (Local's tables replace the same tables, others stay). */
   reimport?: boolean;
 }
 

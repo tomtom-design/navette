@@ -7,7 +7,8 @@
  * whose log main saved has Show Log (T70: the log viewer, by job id). A pull or push that backed something up has
  * Show Backups (T141): its backups under the row, closed by default so the row stays one line. T173: a restore of local
  * backups (`navette backups restore`, `navette db restore`) reads "Restored local backup", never "Pulled from …"; one on
- * the remote (engine T136, direction push) reads "Restored <Env> from backup", never "Pushed to …".
+ * the remote (engine T136, direction push) reads "Restored <Env> from backup", never "Pushed to …". T179: one that
+ * failed or was cancelled reads "Restore of …" (its badge says how it ended).
  */
 import { Archive, ArchiveRestore, ArrowDownToLine, ArrowUpFromLine, FileText, Rocket, ShieldOff, Workflow } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -78,18 +79,22 @@ function RecentRow({ row, siteId, noun }: { row: RecentSyncRow; siteId: string; 
 }
 
 /**
- * T173: a restore, on two lines like a deploy (the column is narrow): what happened and its outcome, then when its
- * backups were taken and what it restored. Direction `pull`: local backups put back on this Mac; the environment is the
- * pull's (`local`: a named snapshot, or undoing a restore, so none is named). Direction `push` (engine T136): a push's
- * pre-push backups put back on that environment. Never "Pulled from …" or "Pushed to …": each went back to before one.
+ * T173: a restore, on two lines like a deploy (the column is narrow): what happened and its outcome, then what it
+ * restored. Direction `pull`: local backups put back on this Mac. Direction `push` (engine T136): backups put back on
+ * that environment. Never "Pulled from …" or "Pushed to …". T179: "Restore of …" unless it succeeded (a failed or
+ * cancelled one may have put back nothing, or part). No "Taken before a pull from <Env>" / "a push": core records the
+ * pull's environment on a restore of a restore's backups too (until engine T178 item 8), and undoing a remote restore
+ * puts back backups taken before that restore, not before a push; the row can't tell them apart.
  */
 function RestoreRow({ item: h }: { item: SyncHistoryItem }) {
-  const remote = h.direction === 'push';
-  const env = h.envId && h.envId !== 'local' ? capitalize(h.envName) : undefined;
-  const label = remote ? `Restored ${env ?? capitalize(h.envName)} from backup` : 'Restored local backup';
-  const what = h.scope ? [h.scope.db && 'Database', h.scope.files && 'Files'].filter(Boolean).join(' + ') : '';
-  const taken = remote ? 'Taken before a push' : env && `Taken before a pull from ${env}`;
-  const detail = [taken, what].filter(Boolean).join(' · ');
+  const done = h.status === 'succeeded';
+  const label =
+    h.direction === 'push'
+      ? `${done ? 'Restored' : 'Restore of'} ${capitalize(h.envName)} from backup`
+      : done
+        ? 'Restored local backup'
+        : 'Restore of local backup';
+  const detail = h.scope ? [h.scope.db && 'Database', h.scope.files && 'Files'].filter(Boolean).join(' + ') : '';
   return (
     <div className="flex items-center gap-2.5 border-b border-sep px-3 py-[7px] last:border-b-0" data-recent-row="restore">
       <span className="flex size-6 shrink-0 items-center justify-center rounded-[6px] bg-fill-strong text-fg-2">
@@ -98,7 +103,7 @@ function RestoreRow({ item: h }: { item: SyncHistoryItem }) {
       <div className="min-w-0 flex-1" title={[label, detail].filter(Boolean).join(' · ')}>
         <div className="flex min-w-0 items-center gap-2">
           <span className="min-w-0 truncate">{label}</span>
-          {h.status !== 'succeeded' && <Badge tone={h.status === 'failed' ? 'red' : 'neutral'}>{capitalize(h.status)}</Badge>}
+          {!done && <Badge tone={h.status === 'failed' ? 'red' : 'neutral'}>{capitalize(h.status)}</Badge>}
         </div>
         {detail && <div className="truncate text-[11.5px] text-fg-3">{detail}</div>}
       </div>

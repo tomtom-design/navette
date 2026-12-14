@@ -290,7 +290,7 @@ export function SiteView({ site }: { site: Site }) {
                   {running && status?.dbHostPort ? <span className="text-fg-2"> · 127.0.0.1:{status.dbHostPort}</span> : null}
                 </span>
                 {adoptedFrom(site) && (
-                  <Button size="sm" variant="ghost" onClick={() => openSetup(site.id, { reimport: true })} title="Re-import the database from Local (replaces the DDEV database)">
+                  <Button size="sm" variant="ghost" onClick={() => openSetup(site.id, { reimport: true })} title="Re-import the database from Local (its tables replace the same tables; tables that aren’t in Local are kept)">
                     Re-import…
                   </Button>
                 )}

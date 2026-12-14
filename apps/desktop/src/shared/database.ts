@@ -20,7 +20,8 @@ export const DB_RESTORE_FAILED = 'DB_RESTORE_FAILED';
 export const DB_SNAPSHOT_FAILED = 'DB_SNAPSHOT_FAILED';
 /**
  * A file main refuses: a name that is not .sql / .sql.gz, or (T173) an import's file that failed the check before the
- * snapshot (gone, not a file, unreadable, not gzip): nothing was imported, the database was not touched.
+ * snapshot (gone, not a file, unreadable, not gzip), or (T179) the one after it, right before the import (removed
+ * meanwhile, a .sql.gz cut short or damaged): nothing was imported, the database was not touched.
  */
 export const DB_FILE_INVALID = 'DB_FILE_INVALID';
 
@@ -105,7 +106,7 @@ export function databaseProblem(code: string | undefined, details?: Record<strin
     case DB_FILE_INVALID:
       return {
         title: 'Import stopped: the database was not touched',
-        fix: 'Navette checks the file before it takes a snapshot and imports it, so nothing changed. Choose a .sql file, or a .sql.gz compressed with gzip, and import it again.',
+        fix: 'Navette checks the file before it imports anything, so nothing changed. Choose a .sql file, or a complete .sql.gz compressed with gzip, and import it again.',
       };
     default:
       return undefined;

@@ -3,10 +3,11 @@
  * background launch). A background launch never shows a panel: main answers from its script
  * (globalThis.__navetteFilePanels, src/main/file-panels.ts), cancelled when it is empty, and records what it was
  * asked. The files are in the scratch folder; the demo database never imports or writes them, nor runs DDEV (T173:
- * main checks an import's file before the snapshot, with either backend).
+ * main checks an import's file before the snapshot, with either backend; T179: and after it, reading a .sql.gz through).
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import type { Page } from '@playwright/test';
 import { expect, resetUi, test } from './fixtures.ts';
 import type { Navette } from './fixtures.ts';
@@ -185,6 +186,31 @@ test('database: Import Database… confirms naming the site (Cancel by default),
     await expect(activity.locator('[data-job-problem="DB_FILE_INVALID"]')).toContainText('Import stopped: the database was not touched');
     await expect(activity.getByText(/^\d+\s*Check atelier-nord-broken\.sql\.gz$/)).toBeVisible();
     await expect(activity.getByText(/^\d+\s*(Take a snapshot|Restore the snapshot)$/)).toHaveCount(0);
+    await activity.getByRole('button', { name: 'Close (⌘J)' }).click();
+    await expect(activity).toBeHidden();
+
+    // T179: a .sql.gz cut short behind a good gzip header passes that check; the second one, once the snapshot is
+    // taken, reads it through gunzip and stops before the import: the snapshot is not restored, nothing was touched.
+    const whole = gzipSync(`-- e2e stand-in\n${'INSERT INTO wp_options VALUES (1);\n'.repeat(2000)}`);
+    const cut = path.join(navette.scratch.root, 'dumps', 'atelier-nord-cut.sql.gz');
+    await writeFile(cut, whole.subarray(0, Math.floor(whole.length / 2)));
+    await scriptPanels(navette, [cut]);
+    await importButton.click();
+    await alert.getByRole('button', { name: 'Import', exact: true }).click();
+    await expect
+      .poll(async () => (await dbJobs(page)).filter((j) => j.kind === 'db.import').map((j) => j.status), { timeout: 20_000 })
+      .toEqual(['succeeded', 'failed', 'failed', 'failed']);
+    const cutJob = (await dbJobs(page)).filter((j) => j.kind === 'db.import')[3]!;
+    expect(cutJob.error).toMatchObject({
+      code: 'DB_FILE_INVALID',
+      message: `atelier-nord-cut.sql.gz is cut short or damaged (gzip: unexpected end of file), so nothing was imported: ${SITE}’s database was not touched.`,
+    });
+    await sidebar(page).getByRole('button', { name: 'Activity (⌘J)' }).click();
+    await activity.getByRole('button', { name: new RegExp(`^Import atelier-nord-cut\\.sql\\.gz into ${SITE}`) }).first().click();
+    await expect(activity.locator('[data-job-problem="DB_FILE_INVALID"]')).toContainText('Import stopped: the database was not touched');
+    await expect(activity.getByText(/^\d+\s*Take a snapshot$/)).toBeVisible();
+    await expect(activity.getByText(/^\d+\s*Check atelier-nord-cut\.sql\.gz again$/)).toBeVisible();
+    await expect(activity.getByText(/^\d+\s*(Import atelier-nord-cut\.sql\.gz|Restore the snapshot)$/)).toHaveCount(0);
   } finally {
     await demoDb(navette, undefined);
   }
@@ -196,7 +222,9 @@ test('database: a restore of local backups reads “Restored local backup” in 
   const restore = recent.locator('[data-recent-row="restore"]');
   await expect(restore).toHaveCount(1);
   await expect(restore).toContainText('Restored local backup');
-  await expect(restore).toContainText('Taken before a pull from Staging · Database + Files');
+  // T179: what it restored, never what its backups were taken before (core can't tell a restore of a restore yet).
+  await expect(restore).toContainText('Database + Files');
+  await expect(restore).not.toContainText('Taken before');
   await expect(recent).not.toContainText('Pulled from Local');
   const pulled = recent.locator('[data-recent-row="sync"]').filter({ hasText: 'Pulled from Staging' });
   await expect(pulled).toHaveCount(1);

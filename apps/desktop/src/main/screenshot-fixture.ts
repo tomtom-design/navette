@@ -251,7 +251,8 @@ export async function stageScreenshotFixture(opts: { dataDir: string; localDirSe
   // T147: the dump Import Database…'s scenes choose (the demo never reads it; main checks it is a file).
   const dump = path.join(shotHome, SHOT_DB_DUMP);
   await mkdir(path.dirname(dump), { recursive: true });
-  // T173: gzip, as its .sql.gz name says (main checks it before the snapshot); the demo never imports it.
+  // T173: gzip, as its .sql.gz name says (main checks it before the snapshot, and T179 reads it through gunzip after it);
+  // the demo never imports it.
   await writeFile(dump, gzipSync('-- Navette screenshot fixture: a stand-in for a database export (never imported).\n'));
 
   if (!opts.localDirSet) {

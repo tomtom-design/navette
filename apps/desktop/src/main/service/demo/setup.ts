@@ -90,7 +90,8 @@ export class DemoSetup implements SetupBackend {
     let approot: string;
     if (setup === 'set-up') {
       approot = adopted?.root ?? site.root;
-      warnings.push('already set up: adopting again (reimport) replaces the DDEV database with the one from Local');
+      // T179: engine T178 item 9's wording for core's warning (`ddev import-db --no-drop`: other tables stay).
+      warnings.push("already set up: adopting again (reimport) imports Local's database over the DDEV one (tables in Local replace the same tables, others stay)");
     } else {
       const destination = path.join(input.sitesRoot, folderName);
       const destinationExists = this.taken.has(folderName);

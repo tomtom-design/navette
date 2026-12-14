@@ -8,7 +8,8 @@
  *  - `import-fails`: the import stops on an SQL error once part of the file is in (the service restores the snapshot);
  *  - `restore-fails`: the import fails as above, and restoring the snapshot fails too.
  * T173: a failure before writing needs no scenario: the service checks the chosen file before the snapshot with either
- * backend (gone, not gzip: DB_FILE_INVALID, nothing touched).
+ * backend (gone, not gzip: DB_FILE_INVALID, nothing touched), and T179 again after it, reading a .sql.gz through gunzip
+ * (removed meanwhile, cut short or damaged: DB_FILE_INVALID, the snapshot kept, nothing restored).
  */
 import { NavetteError } from '@navette/core';
 import type { JobContext, Site } from '@navette/core';

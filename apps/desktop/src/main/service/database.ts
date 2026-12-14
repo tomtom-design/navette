@@ -6,10 +6,16 @@
  * (its errors keep their codes: runtimeProblem() words them). An import takes a snapshot first and restores it when
  * the import fails. T173: the import's choice id is spent before the first await; the file is checked before the start
  * and the snapshot (still there, a file, gzip when named .gz), so a bad file touches nothing; the snapshot is restored
- * only for a failure of the import step itself (core's dbImport, which may have written).
+ * only for a failure of the import step itself (core's dbImport, which may have written). T179: and again once the
+ * snapshot is taken, outside the restoring block: a .sql.gz read through gunzip (cut short, damaged), any file still
+ * there and readable; one that fails it, or a cancel there, stops with the database not touched and nothing restored.
  */
+import { createReadStream } from 'node:fs';
 import { open, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { createGunzip } from 'node:zlib';
 import { CancelledError, NavetteError, newId, siteJobKey, uncancellable } from '@navette/core';
 import type { JobContext, JobSnapshot, RuntimeSiteStatus, Site } from '@navette/core';
 import {
@@ -61,19 +67,21 @@ type Outcome = 'nothing was exported' | 'nothing was imported' | 'no snapshot wa
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/[.\s]+$/, '');
 const isCancel = (err: unknown, ctx: JobContext): boolean => ctx.signal.aborted || err instanceof CancelledError;
 
+/** A file that can't be read: gone (or a folder on its path gone), else the reason. */
+const unreadable = (err: unknown, fileName: string): string => {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === 'ENOENT' || code === 'ENOTDIR' ? `${fileName} is no longer there` : `Can’t read ${fileName}: ${messageOf(err)}`;
+};
+
 /**
  * T173: why the file main kept can't be imported now, or undefined: gone, not a file, unreadable, or named .gz without
  * gzip's first two bytes (RFC 1952). Reads at most those two bytes and writes nothing: the database is not touched.
  */
 async function dumpProblem(file: string, fileName: string): Promise<string | undefined> {
-  const unreadable = (err: unknown): string => {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === 'ENOENT' || code === 'ENOTDIR' ? `${fileName} is no longer there` : `Can’t read ${fileName}: ${messageOf(err)}`;
-  };
   try {
     if (!(await stat(file)).isFile()) return `${fileName} is not a file`;
   } catch (err) {
-    return unreadable(err);
+    return unreadable(err, fileName);
   }
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
@@ -83,9 +91,31 @@ async function dumpProblem(file: string, fileName: string): Promise<string | und
     if (isGzipDump(fileName) && (bytesRead < 2 || head[0] !== 0x1f || head[1] !== 0x8b)) return `${fileName} is not a gzip file`;
     return undefined;
   } catch (err) {
-    return unreadable(err);
+    return unreadable(err, fileName);
   } finally {
     await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * T179: the check right before the import, once the snapshot is taken: dumpProblem again (a file removed meanwhile),
+ * then a .sql.gz read to its end through gunzip into a discard sink, so one cut short or damaged behind a good header
+ * fails here, before core's import reads it. A plain .sql is not read (core imports it as it is). Writes nothing.
+ * Honours `signal`: an abort rejects (with the abort), never reported as a problem of the file.
+ */
+export async function dumpProblemBeforeImport(file: string, fileName: string, signal: AbortSignal): Promise<string | undefined> {
+  const problem = await dumpProblem(file, fileName);
+  if (problem !== undefined || !isGzipDump(fileName)) return problem;
+  const discard = new Writable({ write: (_chunk, _encoding, done) => done() });
+  try {
+    await pipeline(createReadStream(file), createGunzip(), discard, { signal });
+    return undefined;
+  } catch (err) {
+    if (signal.aborted) throw err;
+    // zlib's errors carry a Z_* code ("unexpected end of file": Z_BUF_ERROR; "invalid block type": Z_DATA_ERROR).
+    const code = (err as NodeJS.ErrnoException).code;
+    if (typeof code === 'string' && code.startsWith('Z_')) return `${fileName} is cut short or damaged (gzip: ${messageOf(err)})`;
+    return unreadable(err, fileName);
   }
 }
 
@@ -242,6 +272,16 @@ export function createDatabaseActions(deps: DatabaseActionsDeps) {
             if (isCancel(err, ctx)) throw err;
             throw new NavetteError(DB_SNAPSHOT_FAILED, `Could not take a snapshot of ${site.name}’s database, so nothing was imported: ${messageOf(err)}`, { cause: err });
           }
+          // T179: the file again, right before the import and outside the block below: a failure or a cancel here comes
+          // before anything was written, so the snapshot is kept and never restored.
+          await ctx.step(
+            `Check ${fileName} again`,
+            async () => {
+              const problem = await dumpProblemBeforeImport(file, fileName, ctx.signal);
+              if (problem) throw new NavetteError(DB_FILE_INVALID, `${problem}, so nothing was imported: ${site.name}’s database was not touched.`);
+            },
+            { id: 'recheck' },
+          );
           // Only a failure of this step restores the snapshot: core's dbImport may have written by then.
           try {
             await ctx.step(`Import ${fileName}`, () => backend.import(site, file, ctx), { id: 'import' });

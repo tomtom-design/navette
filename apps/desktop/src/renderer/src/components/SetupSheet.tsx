@@ -159,7 +159,7 @@ export function SetupSheet({ siteId, reimport: reimportProp }: { siteId: string;
             <div className="truncate text-[12.5px] text-fg-2">
               {site.name} ·{' '}
               {reimport
-                ? 'Replace the DDEV database with the one in Local'
+                ? 'Local’s tables replace the same tables in the DDEV database'
                 : setupState === 'foreign-ddev'
                   ? 'DDEV project found, not managed by Navette'
                   : 'Copy the site from Local and run it with DDEV'}
@@ -510,7 +510,8 @@ function DbSection({ plan, value, onChange }: { plan: AdoptPlan; value: LocalDbS
   );
 }
 
-function ChangesCard({ plan, reimport }: { plan: AdoptPlan; reimport: boolean }) {
+/** What Set Up writes, or (re-import) what changes: `ddev import-db --no-drop`, like Import Database… (T179). Exported for its test. */
+export function ChangesCard({ plan, reimport }: { plan: AdoptPlan; reimport: boolean }) {
   const rel = (p: string) => (p.startsWith(plan.approot + '/') ? p.slice(plan.approot.length + 1) : tildify(p));
   const from = plan.localDomain;
   const to = hostOf(plan.targetUrl);
@@ -526,7 +527,9 @@ function ChangesCard({ plan, reimport }: { plan: AdoptPlan; reimport: boolean })
         <div className="flex items-start gap-2">
           <FolderInput className="mt-px size-4 shrink-0 text-fg-2" strokeWidth={2} />
           <span className="min-w-0">
-            {reimport ? 'Only the DDEV database of the copy is replaced.' : 'Written in the copy only:'}
+            {reimport
+              ? 'Only the DDEV database of the copy changes: Local’s tables replace the same tables, and tables that aren’t in Local are kept.'
+              : 'Written in the copy only:'}
             {!reimport && (
               <span className="mt-1 block space-y-px font-mono text-[11px] text-fg-2">
                 {plan.writes.map((w) => (
@@ -766,7 +769,8 @@ function AlreadySetUp({ site, onReimport }: { site: Site; onReimport: () => void
       <div className="mt-5 rounded-[10px] border border-card-border bg-card px-4 py-3 text-left shadow-[var(--card-shadow)]">
         <div className="text-[13px] font-medium">Re-import the database from Local</div>
         <div className="mt-0.5 max-w-[420px] text-[12px] leading-snug text-fg-2">
-          Replaces the DDEV database of this copy with the one in Local. Files are not copied again.
+          Imports Local’s database into this copy again: its tables replace the same tables, and tables that aren’t in Local are kept. Files are
+          not copied again.
         </div>
         <Button className="mt-2.5" icon={Database} onClick={onReimport}>
           Re-import Database from Local…
