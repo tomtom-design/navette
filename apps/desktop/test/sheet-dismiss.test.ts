@@ -16,8 +16,11 @@ import type { Sheet } from '../src/renderer/src/lib/store.js';
  * confirmation is answered by its buttons (or Escape: Cancel), never by a stray click.
  */
 const WORK: Array<Sheet['kind']> = ['sync', 'new-site', 'delete', 'import', 'setup', 'deploy', 'env', 'settings', 'runtime', 'db-import'];
-/** Read-only: notes, a log, About, the updates report, the Log In As list (a click opens WP Admin, nothing typed). */
-const READ_ONLY: Array<Sheet['kind']> = ['release-notes', 'whats-new', 'update-notes', 'job-log', 'about', 'login-as', 'site-updates', 'updates-overview'];
+/**
+ * Read-only: notes, a log, About, the updates report, the Log In As list (a click opens WP Admin, nothing typed), a site's
+ * backups (T142: Reveal in Finder and Show Backups Folder only).
+ */
+const READ_ONLY: Array<Sheet['kind']> = ['release-notes', 'whats-new', 'update-notes', 'job-log', 'about', 'login-as', 'site-updates', 'updates-overview', 'backups'];
 
 describe('OUTSIDE_CLICK_CLOSES (each sheet’s dismissOnOutsideClick)', () => {
   it('a click outside never closes Pull/Push, New Site, Delete Site, Import, Set Up, Deploy, an environment, Settings (Templates) or Change PHP', () => {

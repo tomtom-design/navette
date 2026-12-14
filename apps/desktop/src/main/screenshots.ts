@@ -79,6 +79,8 @@ const SCENE_ENV: Partial<Record<ScreenshotScene, Record<string, string>>> = {
   'sync-name-collision-actions': { NAVETTE_DEMO_SYNC: 'name-collision' },
   'sync-keep-newest': { NAVETTE_DEMO_SYNC: 'name-collision' },
   'sync-ignore-list': { NAVETTE_DEMO_SYNC: 'name-collision' },
+  // T142: demo backups (service/demo/backups.ts, read on each list): the site's snapshots cannot be listed.
+  'site-backups-unreachable': { NAVETTE_DEMO_BACKUPS: 'snapshots-unreachable' },
   // T147: Demo database (service/demo/database.ts): the import fails, the snapshot taken first is restored.
   'db-import-restored': { NAVETTE_DEMO_DB: 'import-fails' },
   // T148: demo health (service/demo/runtime.ts, read on each check): what this Mac lacks; first run, the SSH key too.

@@ -41,6 +41,7 @@ import {
 } from '../lib/actions';
 import { hostOf, relativeTime, shortDate, tildify } from '../lib/format';
 import { activeJobForSite, isFavorite, setState, toast, useStore } from '../lib/store';
+import { BackupsCard } from './Backups';
 import { DatabaseCard } from './Database';
 import { EnvironmentCard } from './EnvironmentCard';
 import { RecentSyncs } from './RecentSyncs';
@@ -218,6 +219,8 @@ export function SiteView({ site }: { site: Site }) {
       <ThemeCard site={site} running={running} />
       {/* T147: Export Database…, Import Database…, Take Snapshot (as in the Site menu). */}
       <DatabaseCard site={site} />
+      {/* T142: the site's backups: how many, their total size, Backups… (the sheet lists them). */}
+      <BackupsCard site={site} />
 
       {/* Environments */}
       <div className="mt-8">

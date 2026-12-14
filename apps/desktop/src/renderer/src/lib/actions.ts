@@ -7,6 +7,7 @@ import { runtimeProblemHint } from '../../../shared/runtime-problem';
 import { isUpdatesReport, SITE_UPDATES_JOB_KIND } from '../../../shared/site-updates';
 import { sameValue } from '../../../shared/same-value';
 import { backupsKept, jobBackups, SHOW_BACKUPS_LABEL } from '../../../shared/sync-backups';
+import { backupsRefreshAfter } from '../../../shared/backups-list';
 import { isNothingToDo, isSyncResult, nothingToSyncText, syncDirectionOf } from '../../../shared/sync-view';
 import { whatsNewVersions } from '../../../shared/release-notes';
 import { TEMPLATE_JOB_KIND } from '../../../shared/templates';
@@ -219,6 +220,57 @@ export async function revealBackup(siteId: string, historyId: string, index: num
   }
 }
 
+/** T142: latest backups request per site: an older answer arriving late never replaces a newer one. */
+const backupsRequests = new Map<string, number>();
+
+/**
+ * T142: the site's backups (core's inventory, read in main: the snapshots listed without starting the site). Asked by
+ * the site page's card and the Backups sheet, and again after a job that makes or changes backups ends. A failed read
+ * keeps the list read before, with the reason.
+ */
+export async function loadBackups(siteId: string): Promise<void> {
+  const seq = (backupsRequests.get(siteId) ?? 0) + 1;
+  backupsRequests.set(siteId, seq);
+  setState((s) => ({ backups: { ...s.backups, [siteId]: { ...s.backups[siteId], loading: true } } }));
+  try {
+    const value = await api.backups.list(siteId);
+    if (backupsRequests.get(siteId) !== seq) return;
+    setState((s) => ({ backups: { ...s.backups, [siteId]: { loading: false, value } } }));
+  } catch (err) {
+    if (backupsRequests.get(siteId) !== seq) return;
+    setState((s) => {
+      const before = s.backups[siteId]?.value;
+      return { backups: { ...s.backups, [siteId]: { loading: false, error: errorMessage(err), ...(before ? { value: before } : {}) } } };
+    });
+  }
+}
+
+/** T142: the site's Backups sheet (it reads the list again as it opens). */
+export function openBackups(siteId: string): void {
+  setState({ sheet: { kind: 'backups', siteId }, quickOpen: false });
+}
+
+/** T142: Reveal in Finder for an item of the Backups sheet, by its id (main finds the file and checks it again). */
+export async function revealBackupItem(siteId: string, itemId: string): Promise<void> {
+  try {
+    await api.backups.reveal(siteId, itemId);
+  } catch (err) {
+    const gone = err instanceof ApiError && (err.code === 'BACKUP_MISSING' || err.code === 'BACKUP_NOT_FOUND');
+    toast({ kind: 'error', title: gone ? 'Backup not found' : 'Could not show the backup in Finder', message: errorMessage(err) });
+    if (gone) await loadBackups(siteId);
+  }
+}
+
+/** T142: Show Backups Folder: the site's folder in Navette's backups, shown in Finder (nothing is created). */
+export async function showBackupsFolder(siteId: string): Promise<void> {
+  try {
+    await api.backups.showFolder(siteId);
+  } catch (err) {
+    const none = err instanceof ApiError && err.code === 'BACKUP_FOLDER_MISSING';
+    toast({ kind: none ? 'info' : 'error', title: none ? 'No backups folder yet' : 'Could not show the backups folder', message: errorMessage(err) });
+  }
+}
+
 /** Latest request per site: an older answer arriving late never replaces a newer one. */
 const runsRequests = new Map<string, number>();
 
@@ -289,6 +341,9 @@ export function onJobFinished(jobId: string): void {
   const siteId = typeof job.meta?.siteId === 'string' ? job.meta.siteId : undefined;
   // Previews, table lists and connection tests included (background jobs).
   if (siteId && connectsToServer(job.kind)) void loadBridgeLeftovers(siteId);
+  // T142: a pull or push, a database job, a runtime change or a backups job made or changed backups: the site's list again
+  // (only once something showed it: the site page's card or the Backups sheet).
+  if (siteId && backupsRefreshAfter(job.kind) && getState().backups[siteId]) void loadBackups(siteId);
   if (isBackgroundJob(job)) return;
   const s = getState();
   // A deploy (or redeploy) started a GitHub Actions run: Recent Syncs lists it.

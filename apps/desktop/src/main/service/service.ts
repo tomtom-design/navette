@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import {
   applyLocalImportPlan,
+  BackupInventorySchema,
   CancelledError,
   confirmationPhrase,
   DEFAULT_DB,
@@ -31,6 +32,7 @@ import {
 } from '@navette/core';
 import type {
   ActiveTheme,
+  BackupInventory,
   DeployPlan,
   Environment,
   JobContext,
@@ -78,7 +80,7 @@ import type {
   SyncPlanOptions,
 } from '../../shared/types.js';
 import type { Backends, DeleteSiteBackend, SyncBackend } from './backends.js';
-import { backupItems, revealableBackup } from './backups.js';
+import { backupItems, revealableBackup, revealableItem, siteBackupsFolder } from './backups.js';
 import { createConnections } from './connections.js';
 import { checkTrashFolder } from './delete-guard.js';
 import { FileDeleteProgressStore, resumeView } from './delete-progress.js';
@@ -736,6 +738,20 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
       { id: 'site-login-as', label: 'Log In As…', enabled: status?.state === 'running', click: () => command('site.login-as', site.id) },
       { id: 'separator', type: 'separator' },
     ];
+  };
+
+  /** T142: the backups backend, or why there is none (tests). */
+  const backupsBackend = () => {
+    const backend = opts.backends.backups;
+    if (!backend) throw new NavetteError('BACKUPS_UNAVAILABLE', 'The backups list is not available in this build.');
+    return backend;
+  };
+
+  /** T142: the site's backups inventory (core's), validated with core's schema before it crosses the bridge. */
+  const siteBackups = async (site: Site): Promise<BackupInventory> => {
+    const parsed = BackupInventorySchema.safeParse(await backupsBackend().list(site));
+    if (!parsed.success) throw new NavetteError('BACKUPS_INVALID', `The backups of ${site.name} could not be read: the list is not in the expected form.`);
+    return parsed.data;
   };
 
   /** Navette's own history of a site: syncs and git deploys (core writes both; the demo keeps its deploys apart). */
@@ -2117,6 +2133,24 @@ export function createNavetteService(opts: CreateServiceOptions): NavetteService
         // The engine sees the job's signal: core's transports stop, the backend lets go of the connection.
         if (preview.jobId) hub.cancel(preview.jobId);
         return Promise.resolve(true);
+      },
+    },
+
+    // T142: a site's backups (core's inventory). Ids only from the renderer: Reveal looks the item up in a fresh
+    // inventory and goes through T141's guard; Show Backups Folder shows <dataDir>/backups/<slug>, creating nothing.
+    backups: {
+      list: async (siteId) => siteBackups(await shown(await requireSite(siteId))),
+
+      reveal: async (siteId, itemId) => {
+        const inventory = await siteBackups(await shown(await requireSite(siteId)));
+        opts.shell.revealInFinder(await revealableItem(opts.dataDir, inventory.items.find((i) => i.id === itemId)));
+      },
+
+      showFolder: async (siteId) => {
+        const site = await requireSite(siteId);
+        backupsBackend();
+        // Revealed (selected in Navette's backups folder): a background launch records it, never shows Finder.
+        opts.shell.revealInFinder(await siteBackupsFolder(opts.dataDir, site.slug));
       },
     },
 

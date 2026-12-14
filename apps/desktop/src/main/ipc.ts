@@ -26,7 +26,7 @@ import { WP_ADMIN_USER_MAX } from '../shared/wp-admin.js';
 import { channelFor, SERVICE_METHODS } from '../shared/ipc.js';
 import type { MethodArgs, ServiceMethod } from '../shared/ipc.js';
 import type { IpcResult, NavetteService } from '../shared/types.js';
-import { BACKUP_INDEX_MAX } from './service/backups.js';
+import { BACKUP_INDEX_MAX, BackupItemIdSchema } from './service/backups.js';
 import { SettingsPatchSchema } from './service/settings.js';
 import { NotificationEmailSchema, WpeKeychainInputSchema, WpeRefsInputSchema } from './service/wpe.js';
 import { RELEASE_TAG_VERSION_RE } from './service/shell.js';
@@ -340,6 +340,11 @@ export const ARG_SCHEMAS: { [M in ServiceMethod]: z.ZodType<MethodArgs<M>> } = {
   // T141: Reveal in Finder for a backup: the site id, its history entry id and the backup's index, never a path (main
   // reads the path from the history and shows only what is inside the realpath of <dataDir>/backups).
   'sync.revealBackup': z.tuple([IdSchema, IdSchema, z.number().int().nonnegative().max(BACKUP_INDEX_MAX)]),
+  // T142: a site's backups (core's inventory): the site id only; Reveal in Finder the site id and an item id from the
+  // list, never a path (main finds the item in a fresh inventory and shows only what is inside <dataDir>/backups).
+  'backups.list': id,
+  'backups.reveal': z.tuple([IdSchema, BackupItemIdSchema]),
+  'backups.showFolder': id,
   // Git deploy: ids only (main keeps the plan; repo, checkout and commands never come from the renderer).
   'deploy.detect': id,
   'deploy.plan': z.tuple([IdSchema, IdSchema]),

@@ -17,8 +17,10 @@ import { DemoWpe } from '../src/main/service/demo/wpe.js';
 import { DemoAdminLogin } from '../src/main/service/demo/admin-login.js';
 import { DemoDatabase } from '../src/main/service/demo/database.js';
 import { DemoUpdates } from '../src/main/service/demo/updates.js';
+import { DemoBackups } from '../src/main/service/demo/backups.js';
 import type {
   AdminLoginBackend,
+  BackupsBackend,
   DatabaseBackend,
   DeleteSiteBackend,
   DeployBackend,
@@ -246,6 +248,13 @@ export async function createTestService(
     chooseDatabaseFile?: (request: FilePanelRequest) => Promise<string | undefined>;
     /** T148: whether Homebrew is installed (main: a file check); default none, so health is core's answer as it is. */
     homebrew?: () => Promise<boolean>;
+    /**
+     * T142: the backups list's backend (default: the demo one over the service's sync backend, which invents backups only
+     * with demoSyncDataDir, a scratch data dir); `null`: none.
+     */
+    backups?: ((deps: { dataDir: string; sync: SyncBackend }) => BackupsBackend) | null;
+    /** Process env the demo backups read (NAVETTE_DEMO_BACKUPS); default empty. */
+    backupsEnv?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<ServiceFixture> {
   const fx = await createFixture();
@@ -261,23 +270,35 @@ export async function createTestService(
   const sftp = new DemoSftp({ speed, env: opts.sftpEnv ?? {} });
   const ftp = new DemoFtp({ speed, env: opts.ftpEnv ?? {} });
   const setup = new DemoSetup({ listSites: () => registry.listSites(), runtime, speed, initial: opts.setup ?? {}, now: () => clock.now, home: path.join(fx.base, 'home') });
+  // Wired like select.ts: a preview of a stopped site fails with SYNC_LOCAL_UNAVAILABLE.
+  const sync = (opts.sync ?? ((demo: DemoSync) => demo))(
+    new DemoSync({
+      speed,
+      now: () => clock.now,
+      env: opts.syncEnv ?? {},
+      ...(opts.demoSyncDataDir ? { dataDir: fx.dataDir, home: path.join(fx.base, 'home') } : {}),
+      localStatus: (site) => runtime.status(site),
+      sftpPreflight: (env) => sftp.preflight(env),
+      ftpPreflight: (env) => ftp.preflight(env),
+    }),
+  );
+  const backups =
+    opts.backups === null
+      ? undefined
+      : opts.backups
+        ? opts.backups({ dataDir: fx.dataDir, sync })
+        : new DemoBackups({
+            sync,
+            now: () => clock.now,
+            env: opts.backupsEnv ?? {},
+            ...(opts.demoSyncDataDir ? { dataDir: fx.dataDir, home: path.join(fx.base, 'home') } : {}),
+          });
   const service = createNavetteService({
     dataDir: fx.dataDir,
     backends: {
       kind: 'demo',
       runtime,
-      // Wired like select.ts: a preview of a stopped site fails with SYNC_LOCAL_UNAVAILABLE.
-      sync: (opts.sync ?? ((demo: DemoSync) => demo))(
-        new DemoSync({
-          speed,
-          now: () => clock.now,
-          env: opts.syncEnv ?? {},
-          ...(opts.demoSyncDataDir ? { dataDir: fx.dataDir, home: path.join(fx.base, 'home') } : {}),
-          localStatus: (site) => runtime.status(site),
-          sftpPreflight: (env) => sftp.preflight(env),
-          ftpPreflight: (env) => ftp.preflight(env),
-        }),
-      ),
+      sync,
       setup,
       runtimeEdit: new DemoRuntimeEdit({ listSites: () => registry.listSites(), runtime, setupState: (site) => setup.state(site), speed, now: () => clock.now }),
       wpe: opts.wpe ? opts.wpe(registry) : new DemoWpe({ listSites: () => registry.listSites(), speed }),
@@ -301,6 +322,7 @@ export async function createTestService(
           }),
       ...(opts.database === null ? {} : { database: opts.database ? opts.database({ runtime }) : new DemoDatabase({ runtime, speed, env: opts.databaseEnv ?? {} }) }),
       ...(opts.homebrew ? { homebrew: opts.homebrew } : {}),
+      ...(backups ? { backups } : {}),
     },
     shell,
     local: { dataDir: fx.localDir, logsDir: false },

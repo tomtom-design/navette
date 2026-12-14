@@ -32,6 +32,8 @@ export const OUTSIDE_CLICK_CLOSES: Readonly<Record<Sheet['kind'], boolean>> = {
   'updates-overview': true,
   // T147: an alert before an import into the site's database; only its buttons (or Escape: Cancel) answer it.
   'db-import': false,
+  // T142: a site's backups, read-only (Reveal in Finder, Show Backups Folder).
+  backups: true,
 };
 
 export interface SyncSheetCloseInput {

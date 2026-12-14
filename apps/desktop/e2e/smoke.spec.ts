@@ -2184,6 +2184,85 @@ test('backups: a finished push lists them in Activity and Recent Syncs, Reveal i
   await expect(toggle).toBeFocused();
 });
 
+test('backups list: the site page’s card and the Backups sheet, newest first, every kind and case in words, Reveal in Finder and Show Backups Folder by id (recorded, never done), refreshed after a pull (demo, T142)', async ({ page, navette }) => {
+  test.setTimeout(60_000);
+  await openSite(page);
+  await ensureRuntime(page, 'running');
+  type Item = { id: string; kind: string; state: string; path?: string; verified: boolean; userMade?: boolean; removedAt?: string };
+  type Inventory = { siteId: string; totalBytes: number; items: Item[]; snapshots: string };
+  const site = (await bridge<Array<{ id: string; name: string }>>(page, 'sites.list', [])).find((s) => s.name === SITE)!;
+  const reveals = () =>
+    navette.app.evaluate(() => ((globalThis as { __navetteEffects?: Array<{ via: string; path?: string }> }).__navetteEffects ?? []).filter((e) => e.via === 'reveal'));
+  const before = (await reveals()).length;
+
+  // The demo's inventory on scratch data: every kind, and every case the sheet words.
+  const inv = await bridge<Inventory>(page, 'backups.list', [site.id]);
+  expect(inv.siteId).toBe(site.id);
+  expect(new Set(inv.items.map((i) => i.kind))).toEqual(new Set(['local-db-snapshot', 'local-files', 'remote-db', 'remote-files']));
+  expect(inv.items.some((i) => i.userMade)).toBe(true);
+  expect(inv.items.some((i) => !i.verified && !i.userMade)).toBe(true);
+  expect(inv.items.some((i) => i.state === 'missing' && i.removedAt)).toBe(true);
+  expect(inv.items.some((i) => i.state === 'missing' && !i.removedAt)).toBe(true);
+
+  // Backups… on the site page's card opens the sheet (it reads the list again): the rows in the inventory's order.
+  const card = main(page).locator('[data-backups-card]');
+  await card.getByRole('button', { name: 'Backups…' }).click();
+  const sheet = page.getByRole('dialog', { name: `Backups · ${SITE}` });
+  await expect(sheet).toBeVisible();
+  const list = sheet.locator('[data-backups-list="ready"]');
+  const rows = list.locator('[data-backup-row]');
+  await expect(rows).toHaveCount(inv.items.length);
+  type Attrs = { getAttribute(name: string): string | null };
+  expect(await rows.evaluateAll((els) => els.map((e) => (e as unknown as Attrs).getAttribute('data-backup-row')))).toEqual(inv.items.map((i) => i.id));
+  await expect(card).toHaveAttribute('data-backups-card', 'ready');
+  await expect(card).toHaveAttribute('data-backups-count', String(inv.items.length));
+  for (const text of ['Yours', 'Not in this site’s sync history', 'Missing', 'Removed']) await expect(list.getByText(text, { exact: true }).first()).toBeVisible();
+  // Reveal in Finder only for a file or folder that is there; every row keeps room for more actions.
+  await expect(list.locator('[data-backup-row] [data-backup-actions]')).toHaveCount(inv.items.length);
+  await expect(list.locator('[data-backup-reveal]')).toHaveCount(inv.items.filter((i) => i.state === 'present' && i.path).length);
+
+  // Reveal names the item by its id; main finds it again and reveals the file in the scratch data dir's backups.
+  const file = inv.items.find((i) => i.kind === 'local-files' && i.state === 'present' && i.verified)!;
+  await list.locator(`[data-backup-row="${file.id}"]`).getByRole('button', { name: 'Reveal in Finder' }).click();
+  await expect.poll(async () => (await reveals()).slice(before)).toEqual([{ via: 'reveal', path: await realpath(file.path!) }]);
+  // Show Backups Folder: the site's folder in Navette's backups (scratch), recorded too.
+  await sheet.getByRole('button', { name: 'Show Backups Folder' }).click();
+  const folder = await realpath(path.join(navette.scratch.dataDir, 'backups', 'atelier-nord'));
+  await expect.poll(async () => (await reveals()).slice(before + 1)).toEqual([{ via: 'reveal', path: folder }]);
+  // Never a path from the renderer: the bridge refuses one, nothing is revealed.
+  await expect(bridge(page, 'backups.reveal', [site.id, file.path!])).rejects.toThrow();
+  await expect(bridge(page, 'backups.reveal', [site.id, '../../x'])).rejects.toThrow();
+  expect((await reveals()).slice(before)).toHaveLength(2);
+  await sheet.getByRole('button', { name: 'Done' }).click();
+  await expect(sheet).toBeHidden();
+
+  // A pull from staging (database and files) ends: the card reads the list again, its two backups at the top.
+  const envs = (await bridge<Array<{ id: string; environments: Array<{ id: string; name: string }> }>>(page, 'sites.list', [])).find((s) => s.id === site.id)!.environments;
+  const staging = envs.find((e) => e.name === 'staging')!;
+  const plan = await bridge<{ id: string }>(page, 'sync.plan', [{ siteId: site.id, envId: staging.id, direction: 'pull', files: { paths: ['wp-content'] }, db: { mode: 'full' } }]);
+  await bridge(page, 'sync.execute', [plan.id]);
+  await expect(card).toHaveAttribute('data-backups-count', String(inv.items.length + 2), { timeout: 30_000 });
+  const after = await bridge<Inventory>(page, 'backups.list', [site.id]);
+  expect(after.items.slice(0, 2).map((i) => i.kind).sort()).toEqual(['local-db-snapshot', 'local-files']);
+
+  // The site's snapshots cannot be listed (NAVETTE_DEMO_BACKUPS): the note says so, the history's snapshots read Unknown.
+  await navette.app.evaluate(() => {
+    process.env.NAVETTE_DEMO_BACKUPS = 'snapshots-unreachable';
+  });
+  try {
+    await card.getByRole('button', { name: 'Backups…' }).click();
+    await expect(sheet.locator('[data-snapshots-note]')).toContainText('the site folder was not found');
+    await expect(list.locator('[data-backup-state="unknown"]').first()).toBeVisible();
+    await expect(list.getByText('Yours', { exact: true })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(sheet).toBeHidden();
+  } finally {
+    await navette.app.evaluate(() => {
+      delete process.env.NAVETTE_DEMO_BACKUPS;
+    });
+  }
+});
+
 test('stays out of the way: no window on screen, no Dock icon, never frontmost', async ({ navette }) => {
   // Sampled every 500 ms since launch (fixtures.ts), so across every test above when the file runs whole.
   await navette.visibility.tick();

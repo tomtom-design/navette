@@ -197,6 +197,12 @@ export const SCREENSHOT_SCENES = [
   // production database (Reveal in Finder), the remote files' folder deleted since (Missing) and the WP Engine backup
   // point's id with its description.
   'recent-syncs-backups',
+  // A site's backups (T142) on the same site: the Backups sheet, newest first, every kind (snapshot, archive of local
+  // files, copies of the remote database and files) and every case (Yours, Not in this site's sync history, Missing,
+  // Removed by cleanup), sizes, Reveal in Finder and Show Backups Folder; then its snapshots not listable
+  // (NAVETTE_DEMO_BACKUPS=snapshots-unreachable): the note and the history's snapshots shown as Unknown.
+  'site-backups',
+  'site-backups-unreachable',
   // Import Database… (T147) on the showcase site: the confirmation naming the site and the file (Cancel the default);
   // then the import failing (NAVETTE_DEMO_DB=import-fails), Activity saying the snapshot taken first was restored.
   'db-import-confirm',

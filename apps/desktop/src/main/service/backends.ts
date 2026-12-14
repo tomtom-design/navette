@@ -6,6 +6,7 @@
 import type {
   AdminLoginUrl,
   AdminUser,
+  BackupInventory,
   AdoptPlan,
   AdoptResult,
   CheckTemplateResult,
@@ -442,6 +443,17 @@ export interface DatabaseBackend {
   restore(site: Site, name: string, ctx: JobContext): Promise<void>;
 }
 
+/**
+ * A site's backups (T142, core: listSiteBackups, CONTRACTS.md#backups-inventory). Real: core's inventory of
+ * `<dataDir>/backups/<slug>` matched with the sync history, the local database snapshots listed through the runtime
+ * (DDEV's snapshot folder read on the host: never starts the site). Demo: an invented inventory of every kind and state,
+ * only on a scratch data dir (T168: nothing invented or written on the real one).
+ */
+export interface BackupsBackend {
+  /** Read-only. Newest first; core's shape (main validates it with BackupInventorySchema). */
+  list(site: Site): Promise<BackupInventory>;
+}
+
 export interface Backends {
   kind: BackendKind;
   runtime: RuntimeBackend;
@@ -476,4 +488,6 @@ export interface Backends {
    * `homebrew-missing`), asked when a health fix is a `brew` command. Absent (tests): health is core's answer as is.
    */
   homebrew?: () => Promise<boolean>;
+  /** Absent (tests): the backups list and Show Backups Folder report BACKUPS_UNAVAILABLE; nothing is called. */
+  backups?: BackupsBackend;
 }

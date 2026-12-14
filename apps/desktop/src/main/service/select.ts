@@ -4,6 +4,7 @@ import type { BackendKind } from '../../shared/types.js';
 import { homebrewInstalled } from '../homebrew.js';
 import type { Backends } from './backends.js';
 import { DemoAdminLogin } from './demo/admin-login.js';
+import { DemoBackups } from './demo/backups.js';
 import { DemoDeleteSite } from './demo/delete-site.js';
 import { DemoDeploy } from './demo/deploy.js';
 import { DemoNewSite } from './demo/new-site.js';
@@ -21,6 +22,7 @@ import { DemoDatabase } from './demo/database.js';
 import { DemoWpe } from './demo/wpe.js';
 import { CoreSetupBackend } from './real/adopt.js';
 import { CoreAdminLoginBackend } from './real/admin-login.js';
+import { CoreBackupsBackend } from './real/backups.js';
 import { CoreDeleteSiteBackend } from './real/delete-site.js';
 import { CoreDeployBackend } from './real/deploy.js';
 import { CoreNewSiteBackend } from './real/new-site.js';
@@ -134,6 +136,8 @@ export function createBackends(
         database: new CoreDatabaseBackend(runtime),
         // T148: Homebrew installed? A file check for the brew binary, only when a health fix is a brew command.
         homebrew: () => Promise.resolve(homebrewInstalled()),
+        // T142: core's backups inventory; snapshots read from the project's snapshot folder on the host (never starts a site).
+        backups: new CoreBackupsBackend(deps.dataDir, runtime),
       },
     };
   }
@@ -192,6 +196,9 @@ export function createBackends(
       database: new DemoDatabase({ runtime, ...speed }),
       // T148: Homebrew there unless NAVETTE_DEMO_HEALTH says `homebrew-missing` (read on each check); no file looked at.
       homebrew: () => Promise.resolve(demoHomebrew()),
+      // T142: an invented inventory of every kind and state from the demo sync's history (NAVETTE_DEMO_BACKUPS picks a
+      // case); only on a scratch data dir: empty on the real one, nothing written there.
+      backups: new DemoBackups({ sync, dataDir: deps.dataDir }),
     },
     resetDemo: () => {
       runtime.reset();

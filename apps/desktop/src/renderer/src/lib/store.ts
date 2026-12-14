@@ -2,6 +2,7 @@ import { useRef, useSyncExternalStore } from 'react';
 import type {
   AppHealth,
   AppInfo,
+  BackupInventory,
   BridgeLeftoversView,
   JobEvent,
   JobSnapshot,
@@ -60,7 +61,9 @@ export type Sheet =
   /** All Sites › Site Updates (T78): sites with updates in their cached reports. */
   | { kind: 'updates-overview' }
   /** Import Database… (T147): the file main kept (name and size only), before the import replaces the tables it holds. */
-  | { kind: 'db-import'; siteId: string; choice: DatabaseImportChoice };
+  | { kind: 'db-import'; siteId: string; choice: DatabaseImportChoice }
+  /** A site's backups (T142): newest first, Reveal in Finder, Show Backups Folder. */
+  | { kind: 'backups'; siteId: string };
 
 /**
  * A sheet over the open one (T112), which stays mounted underneath, its unsaved edits untouched: a Test Connection's
@@ -169,6 +172,11 @@ export interface State {
    * check's result. Missing while unknown. Loaded by the site page's Updates section, its sheet and the overview.
    */
   siteUpdates: Record<string, UpdatesReport | null>;
+  /**
+   * Each site's backups (T142, core's inventory), loaded by the site page's Backups card and the Backups sheet, and again
+   * after a job that makes or changes backups ends (backupsRefreshAfter). Missing while never asked for.
+   */
+  backups: Record<string, BackupsState>;
   selectedSiteId?: string;
   search: string;
   sidebarHidden: boolean;
@@ -192,6 +200,15 @@ export interface State {
   updateOverride?: UpdateStatus;
   /** Screenshot mode only: the sidebar row drawn as hovered (a hidden window has no pointer). */
   shotHoverSiteId?: string;
+}
+
+/** T142: a site's backups as last read from main. */
+export interface BackupsState {
+  /** A read is under way (the list it had stays shown meanwhile). */
+  loading: boolean;
+  value?: BackupInventory;
+  /** The last read failed (a list read before stays). */
+  error?: string;
 }
 
 export interface DeployRunsState {
@@ -220,6 +237,7 @@ let state: State = {
   siteIcons: {},
   wpeSuggestions: {},
   siteUpdates: {},
+  backups: {},
   search: '',
   sidebarHidden: false,
   quickOpen: false,

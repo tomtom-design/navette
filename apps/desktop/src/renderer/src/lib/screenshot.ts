@@ -20,6 +20,7 @@ import { compareVersions, normalizeReleaseNotes } from '../../../shared/release-
 import {
   clearWpeSuggestions,
   importDatabase,
+  loadBackups,
   loadBridgeLeftovers,
   loadDeployRuns,
   loadHints,
@@ -1102,6 +1103,15 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     await wait(150);
     return true;
   },
+  async 'site-backups'() {
+    // T142: the same site's Backups sheet: its past syncs' backups plus the demo's leftover archive (name-only), the
+    // user's own snapshot (Yours) and a database copy cleanup removed; the push's files folder deleted since (Missing).
+    return backupsScene(['[data-backup-state="removed"]', '[data-backup-state="missing"]', '[data-backup-flag="yours"]', '[data-backup-flag="name-only"]', '[data-backup-reveal]']);
+  },
+  async 'site-backups-unreachable'() {
+    // Main sets NAVETTE_DEMO_BACKUPS=snapshots-unreachable: the note, the history's snapshots shown as Unknown.
+    return backupsScene(['[data-snapshots-note]', '[data-backup-state="unknown"]']);
+  },
   async 'first-run-checklist'() {
     return firstRunScene(
       () => prerequisiteStatus('docker') === 'problem' && prerequisiteStatus('https') === 'problem' && prerequisiteStatus('ssh') === 'optional' && prerequisiteStatus('ddev') === 'ok',
@@ -1459,6 +1469,18 @@ const scenes: Record<ScreenshotScene, () => Promise<boolean>> = {
     return waitFor(() => !!document.querySelector('[data-job-problem="DB_IMPORT_RESTORED"]'));
   },
 };
+
+/** T142: the runtime site's Backups sheet, read for this scene (main's scene env), once every selector shows in it. */
+async function backupsScene(selectors: string[]): Promise<boolean> {
+  reset();
+  const site = shotSite('runtime');
+  if (!site) return false;
+  await show(site);
+  await loadBackups(site.id);
+  await openFresh({ kind: 'backups', siteId: site.id });
+  const ready = '[role="dialog"] [data-backups-list="ready"]';
+  return waitFor(() => selectors.every((sel) => !!document.querySelector(`${ready} ${sel}`)));
+}
 
 /** T123: the demo's in-memory ignore list of a site, emptied (a scene re-run in the same pass starts clean). */
 async function clearIgnoreList(siteId: string): Promise<void> {

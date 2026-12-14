@@ -3,6 +3,7 @@
  * Type-only: nothing here may pull Node code into the renderer bundle.
  */
 import type {
+  BackupInventory,
   DbTableInfo,
   EnvironmentInput,
   EnvironmentPatch,
@@ -43,6 +44,8 @@ import type { UpdateStatus } from './updates.js';
 import type { ImportWpeChoice, ImportWpeSuggestions, WpeSiteSuggestionsView, WpeSuggestionChoice } from './wpe-suggest.js';
 
 export type {
+  BackupInventory,
+  BackupItem,
   DbTableInfo,
   Environment,
   EnvironmentInput,
@@ -763,6 +766,25 @@ export interface NavetteService {
      * backup point), BACKUP_MISSING (deleted since).
      */
     revealBackup(siteId: string, historyId: string, index: number): Promise<void>;
+  };
+  /**
+   * T142: a site's backups (core's listSiteBackups, CONTRACTS.md#backups-inventory): local database snapshots, archives of
+   * local files a pull or restore replaced, copies of the remote database and files a push replaced. Ids only from here.
+   */
+  backups: {
+    /**
+     * The site's inventory, newest first, validated in main with core's BackupInventorySchema (BACKUPS_INVALID otherwise).
+     * The snapshots are listed through the runtime, read on the host: the site is never started.
+     */
+    list(siteId: string): Promise<BackupInventory>;
+    /**
+     * Reveal in Finder for an item of the list, by its id: main finds it in a fresh inventory and shows only a file or
+     * folder inside the realpath of `<dataDir>/backups` (T141's guard). BACKUP_NOT_FOUND, BACKUP_NOT_A_FILE (a
+     * snapshot), BACKUP_MISSING (gone since), BACKUP_OUTSIDE_BACKUPS.
+     */
+    reveal(siteId: string, itemId: string): Promise<void>;
+    /** Show the site's backups folder (`<dataDir>/backups/<slug>`) in Finder; nothing is created (BACKUP_FOLDER_MISSING). */
+    showFolder(siteId: string): Promise<void>;
   };
   /** Git deploy of an environment's code (theme via the WP Engine GitHub Action). No path or command from the renderer. */
   deploy: {
