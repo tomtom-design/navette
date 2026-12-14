@@ -3,10 +3,10 @@
  * put back on the environment they came from, with the files the push added removed. Runs a real push (the
  * sync engine) against an in-memory remote, then plans and executes the restore. Scratch folders only.
  */
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   acquireSiteLock,
@@ -53,9 +53,10 @@ const PROD: Environment = { id: 'env-prod', name: 'production', host: { type: 'w
 
 /** The local site: its export is a dump of three tables (one the remote lacks), searched-and-replaced to the remote home. */
 class PushLocal extends FakeLocal {
+  exportTables = ['wp_options', 'wp_posts', 'wp_newplugin'];
   override async exportWithReplacements(pairs: { from: string; to: string }[], destFile: string): Promise<void> {
     this.calls.push(`exportWithReplacements:${pairs.length}`);
-    await writeFile(destFile, memDump('https://acme.com', ['wp_options', 'wp_posts', 'wp_newplugin'], 'Local title'));
+    await writeFile(destFile, memDump('https://acme.com', this.exportTables, 'Local title'));
   }
 }
 
@@ -82,6 +83,8 @@ beforeEach(async () => {
     environments: [PROD, STG],
   });
   local = new PushLocal(site, docroot);
+  httpCalls = [];
+  httpAnswer = () => Promise.resolve(200);
   mem = new MemRemote();
   mem.put(`${THEME}/style.css`, 'remote style');
   mem.put(`${THEME}/old.php`, 'remote old');
@@ -97,8 +100,21 @@ function syncDeps(env: Environment = STG, extra: Partial<SyncDeps> = {}): SyncDe
   return { site, env, local, dataDir, transport: mem, httpStatus: () => Promise.resolve(200), ...extra };
 }
 
+/** The verify step's HTTP check: never a real request (statuses answered here, URLs recorded). */
+let httpCalls: string[] = [];
+let httpAnswer: () => Promise<number> = () => Promise.resolve(200);
+
 function deps(extra: Partial<RemoteRestoreDeps> = {}): RemoteRestoreDeps {
-  return { dataDir, site, transport: mem, ...extra };
+  return {
+    dataDir,
+    site,
+    transport: mem,
+    httpStatus: (url: string) => {
+      httpCalls.push(url);
+      return httpAnswer();
+    },
+    ...extra,
+  };
 }
 
 /** A real push of the theme (delete on) and the database: style.css updated, old.php deleted, new.php and lib/helper.php added. */
@@ -307,10 +323,14 @@ describe('planRemoteRestore', () => {
     expect(await backupFiles()).toEqual(before);
     expect(await readdir(path.join(dataDir, 'tmp')).catch(() => [])).toEqual([]);
     // the files comparison: a push from a staging copy of the backup folder, only the backup's paths selected, deletions on
-    const spec = mem.planSpecs.at(-1)!;
+    const [spec, check] = mem.planSpecs.slice(-2);
     expect(spec).toMatchObject({ direction: 'push', delete: true });
-    expect(spec.filters.at(-1)).toEqual({ type: 'exclude', pattern: '*', source: '--files' });
-    expect(spec.filters).toContainEqual({ type: 'exclude', pattern: '/wp-config.php', source: 'default' });
+    expect(spec!.filters.at(-1)).toEqual({ type: 'exclude', pattern: '*', source: '--files' });
+    expect(spec!.filters).toContainEqual({ type: 'exclude', pattern: '/wp-config.php', source: 'default' });
+    // then the added files checked against the list (a dry-run pull of those paths into stand-ins, no delete)
+    expect(check).toMatchObject({ direction: 'pull', delete: false });
+    expect(check!.filters).toContainEqual({ type: 'include', pattern: `/${THEME}/new.php`, source: '--files' });
+    expect(path.relative(path.join(dataDir, 'tmp'), check!.localRoot)).not.toMatch(/^\.\./);
   });
 
   it('a protected environment needs the typed confirmation (its install name)', async () => {
@@ -560,5 +580,260 @@ describe('executeRemoteRestore', () => {
     expect((await job.done).status).toBe('succeeded');
     expect(order).toEqual(['sync start', 'sync end', 'restore start']);
     expect(mem.state()).toEqual(prePush);
+  });
+});
+
+describe('T136 follow-up (review)', () => {
+  const restorePlan = async (id: string, request: Partial<RemoteRestorePlan['request']> = {}): Promise<RemoteRestorePlan> =>
+    planRemoteRestore(deps(), { siteId: site.id, historyEntryId: id, ...request }, ctx());
+
+  describe('1. a push whose file transfer failed or was cancelled still records what it added', () => {
+    it('a transfer that fails after adding a file: the added list is recorded, and the remote restore removes it', async () => {
+      mem.failTransfer = new Error('link dropped');
+      mem.failTransferAfter = 1; // lib/helper.php is written, then the link drops
+      const plan = await planSync(
+        { siteId: site.id, envId: STG.id, direction: 'push', files: { paths: [THEME], delete: true }, db: { mode: 'full' } },
+        syncDeps(),
+        ctx(),
+      );
+      expect(await failure(executeSync(plan, ctx(), syncDeps()))).toMatchObject({ message: 'link dropped' });
+      expect(mem.files.has(`${THEME}/lib/helper.php`)).toBe(true);
+      const [entry] = await readSyncHistory(dataDir, site.id);
+      expect(entry).toMatchObject({ direction: 'push', status: 'failed' });
+      expect(entry!.files?.addedList).toMatch(/-staging-pre-push-added\.json\.gz$/);
+      expect((await readAddedList(entry!.files!.addedList!)).map((a) => a.path).sort()).toEqual([`${THEME}/lib/`, `${THEME}/lib/helper.php`, `${THEME}/new.php`]);
+
+      mem.failTransfer = undefined;
+      mem.failTransferAfter = undefined;
+      const rplan = await restorePlan(entry!.id);
+      expect(rplan.problems).toEqual([]);
+      expect(rplan.files).toMatchObject({ remove: [`${THEME}/lib/helper.php`], count: { remove: 1 } });
+      expect(rplan.warnings.join('\n')).not.toMatch(/recorded before Navette listed/);
+      await executeRemoteRestore(rplan, deps(), {}, ctx());
+      expect(mem.state()).toEqual(prePush);
+    });
+
+    it('a cancelled push transfer records its added list too', async () => {
+      const c = ctx();
+      mem.failTransfer = new Error('Cancelled');
+      mem.failTransferAfter = 2;
+      const realTransfer = mem.transferFiles.bind(mem);
+      mem.transferFiles = (spec, tctx, opts) => {
+        c.abort();
+        return realTransfer(spec, tctx, opts);
+      };
+      const plan = await planSync({ siteId: site.id, envId: STG.id, direction: 'push', files: { paths: [THEME], delete: true } }, syncDeps(), ctx());
+      await failure(executeSync(plan, c, syncDeps()));
+      const [entry] = await readSyncHistory(dataDir, site.id);
+      expect(entry).toMatchObject({ status: 'cancelled' });
+      expect(entry!.files?.addedList).toBeDefined();
+      mem.transferFiles = realTransfer;
+      mem.failTransfer = undefined;
+      mem.failTransferAfter = undefined;
+      const rplan = await restorePlan(entry!.id);
+      expect(rplan.files!.remove).toEqual([`${THEME}/lib/helper.php`, `${THEME}/new.php`]);
+      await executeRemoteRestore(rplan, deps(), {}, ctx());
+      expect(mem.state().files).toEqual(prePush.files);
+    });
+
+    it('a push with an endpoint but no added list: the warning does not blame an old format', async () => {
+      const entry = await push();
+      await editHistory((e) => ({ ...e, files: { paths: e.files!.paths, delete: true, counts: e.files!.counts! } }));
+      const plan = await restorePlan(entry.id);
+      const text = plan.warnings.join('\n');
+      expect(text).not.toMatch(/recorded before Navette/);
+      expect(text).toMatch(/The list of files this push added was not recorded: the files it added stay on staging/);
+    });
+  });
+
+  describe('3. files the push added are removed only while they match the recorded list', () => {
+    it('a file rewritten on the remote since the push (another size) is left in place, with a warning; the others go', async () => {
+      const entry = await push();
+      mem.files.get(`${THEME}/new.php`)!.data = 'rewritten by the client, longer';
+      const plan = await restorePlan(entry.id);
+      expect(plan.files).toMatchObject({ remove: [`${THEME}/lib/helper.php`], changed: [`${THEME}/new.php`], count: { remove: 1 } });
+      expect(plan.warnings.join('\n')).toMatch(/1 file\(s\) the push added were changed on staging since: left in place.*new\.php/);
+      expect(plan.preBackup).toMatch(/the 2 file\(s\)/); // style.css overwritten, helper.php removed
+      const result = await executeRemoteRestore(plan, deps(), {}, ctx());
+      expect(result.restored.filesRemoved).toBe(1);
+      expect(mem.files.get(`${THEME}/new.php`)?.data).toBe('rewritten by the client, longer');
+      expect(mem.files.has(`${THEME}/lib/helper.php`)).toBe(false);
+    });
+
+    it('SSH keeps mtimes: the same size with another mtime is a change; SFTP/FTP compare the size only', async () => {
+      const entry = await push();
+      const f = mem.files.get(`${THEME}/new.php`)!;
+      f.data = 'local NEW'; // same length as 'local new'
+      f.mtimeMs += 3_600_000;
+      expect((await restorePlan(entry.id)).files?.changed).toEqual([`${THEME}/new.php`]);
+      mem.kind = 'sftp';
+      const bridged = await restorePlan(entry.id);
+      expect(bridged.files?.changed).toBeUndefined();
+      expect(bridged.files?.remove).toEqual([`${THEME}/lib/helper.php`, `${THEME}/new.php`]);
+    });
+
+    it('a file that changes between the preview and the execute: SYNC_PLAN_STALE, nothing written', async () => {
+      const entry = await push();
+      const plan = await restorePlan(entry.id);
+      mem.files.get(`${THEME}/new.php`)!.data = 'rewritten after the preview';
+      const state = mem.state();
+      expect(await failure(executeRemoteRestore(plan, deps(), {}, ctx()))).toMatchObject({ code: 'SYNC_PLAN_STALE' });
+      expect(mem.state()).toEqual(state);
+    });
+
+    it('the push records each added symbolic link with its target, and a link pointed elsewhere since is left', async () => {
+      await symlink('new.php', path.join(docroot, THEME, 'alias.php'));
+      const entry = await push();
+      const list = await readAddedList(entry.files!.addedList!);
+      expect(list.find((a) => a.path === `${THEME}/alias.php`)).toMatchObject({ target: 'new.php' });
+      expect(list.find((a) => a.path === `${THEME}/new.php`)?.target).toBeUndefined();
+      expect((await restorePlan(entry.id)).files?.remove).toContain(`${THEME}/alias.php`);
+      mem.files.get(`${THEME}/alias.php`)!.data = 'old.php';
+      expect((await restorePlan(entry.id)).files?.changed).toEqual([`${THEME}/alias.php`]);
+    });
+  });
+
+  describe('4. tables created since the push are never dropped by bare prefix match', () => {
+    it('an empty table prefix: nothing is dropped, with a warning', async () => {
+      mem.prefix = '';
+      mem.tableSet = new Set(['options', 'posts']);
+      local.prefix = '';
+      local.exportTables = ['options', 'posts', 'newplugin'];
+      const entry = await push();
+      expect(mem.tables()).toContain('newplugin');
+      const plan = await restorePlan(entry.id);
+      expect(plan.problems).toEqual([]);
+      expect(plan.db?.dropTables).toBeUndefined();
+      expect(plan.warnings.join('\n')).toMatch(/no table prefix.*NOT dropped/);
+      await executeRemoteRestore(plan, deps(), {}, ctx());
+      expect(mem.imported).not.toMatch(/Navette: tables the backup does not have/);
+    });
+
+    it('a longer sibling prefix (wp_ and wp_shop_): its tables are never dropped, and the preview lists exactly what is', async () => {
+      mem.tableSet = new Set(['wp_options', 'wp_posts', 'wp_shop_options', 'wp_shop_orders']);
+      const entry = await push();
+      mem.tableSet.add('wp_shop_order_lookup'); // the other install made it since the push
+      mem.tableSet.add('wp_blog_options'); // a third install, created since the push
+      mem.tableSet.add('wp_blog_posts');
+      const plan = await restorePlan(entry.id);
+      expect(plan.db?.dropTables).toEqual(['wp_newplugin']);
+      const text = plan.warnings.join('\n');
+      expect(text).toMatch(/1 table\(s\) .*DROPPED.*: wp_newplugin$/m);
+      expect(text).toMatch(/shared with other WordPress install\(s\) \(table prefix wp_blog_, wp_shop_\): the backup puts back their 2 table\(s\) too, .*NOT dropped: wp_blog_options, wp_blog_posts, wp_shop_order_lookup/);
+      await executeRemoteRestore(plan, deps(), {}, ctx());
+      const navette = mem.imported.split('-- Navette: tables the backup does not have')[1] ?? '';
+      expect([...navette.matchAll(/DROP TABLE IF EXISTS `([^`]+)`/g)].map((m) => m[1])).toEqual(plan.db!.dropTables);
+      expect(mem.tables()).toEqual(expect.arrayContaining(['wp_shop_order_lookup', 'wp_blog_options', 'wp_blog_posts']));
+    });
+  });
+
+  it('5. undoing a selected-tables push rewinds the WHOLE database: the preview says so and the plan carries it', async () => {
+    const plan0 = await planSync({ siteId: site.id, envId: STG.id, direction: 'push', db: { mode: 'tables', include: ['wp_options'] } }, syncDeps(), ctx());
+    await executeSync(plan0, ctx(), syncDeps());
+    const [entry] = await readSyncHistory(dataDir, site.id);
+    expect(entry!.db).toEqual({ mode: 'tables', tables: 1 });
+    const plan = await restorePlan(entry!.id);
+    expect(plan.db?.selectedTablesPush).toEqual({ tables: 1 });
+    expect(plan.warnings.join('\n')).toMatch(/sent only 1 selected table\(s\).*WHOLE database.*EVERY table of staging goes back/);
+    const full = await restorePlan((await push()).id);
+    expect(full.db?.selectedTablesPush).toBeUndefined();
+  });
+
+  it('6. a dump whose home URL cannot be read is not imported without allowUnverified', async () => {
+    const entry = await push();
+    const dump = entry.backups.find((b) => b.kind === 'remote-db')!.path!;
+    const text = gunzipSync(await readFile(dump)).toString('utf8');
+    await writeFile(dump, gzipSync(text.replace(/^INSERT INTO `wp_options`.*$/m, '')));
+    const plan = await restorePlan(entry.id);
+    expect(plan.problems.join('\n')).toMatch(/Could not read the home URL in .*pre-push\.sql\.gz.*allowUnverified, --unverified/);
+    const allowed = await restorePlan(entry.id, { allowUnverified: true });
+    expect(allowed.problems).toEqual([]);
+    expect(allowed.warnings.join('\n')).toMatch(/Could not read the home URL in .*not checked.*allowed/);
+  });
+
+  describe('7. folder modes of the files sent', () => {
+    it("SSH: the folders sent carry the remote's own modes, read just before (never widened to 755)", async () => {
+      const entry = await push();
+      // the backup folder's modes are made locally: they say nothing of the remote
+      const folder = entry.backups.find((b) => b.kind === 'remote-files')!.path!;
+      await chmod(path.join(folder, THEME), 0o755);
+      mem.dirModes.set(THEME, 0o700);
+      mem.dirModes.set('wp-content/themes', 0o750);
+      mem.dirModes.set('wp-content', 0o550);
+      const plan = await restorePlan(entry.id);
+      mem.calls.length = 0;
+      await executeRemoteRestore(plan, deps(), {}, ctx());
+      expect(mem.calls.indexOf('folderModes')).toBeLessThan(mem.calls.indexOf('transferFiles:push'));
+      expect(mem.stageDirModes.get(THEME)).toBe(0o700);
+      expect(mem.stageDirModes.get('wp-content/themes')).toBe(0o750);
+      expect(mem.stageDirModes.get('wp-content')).toBe(0o750); // owner rwx kept for the scratch copy
+    });
+
+    it('SSH: a folder the remote does not have (the restore creates it) is at least rwxr-xr-x', async () => {
+      const entry = await push();
+      const folder = entry.backups.find((b) => b.kind === 'remote-files')!.path!;
+      await chmod(path.join(folder, THEME), 0o700);
+      mem.dirs.delete(THEME); // gone from the remote since (its files with it)
+      for (const p of [...mem.files.keys()]) if (p.startsWith(`${THEME}/`)) mem.files.delete(p);
+      const plan = await restorePlan(entry.id);
+      await executeRemoteRestore(plan, deps(), {}, ctx());
+      expect(mem.stageDirModes.get(THEME)).toBe(0o755);
+    });
+
+    it('SFTP/FTP (they never change an existing folder): no folder modes read, created folders rwxr-xr-x', async () => {
+      mem.kind = 'sftp';
+      const entry = await push();
+      const folder = entry.backups.find((b) => b.kind === 'remote-files')!.path!;
+      await chmod(path.join(folder, THEME), 0o700);
+      const plan = await restorePlan(entry.id);
+      await executeRemoteRestore(plan, deps(), {}, ctx());
+      expect(mem.calls).not.toContain('folderModes');
+      expect(mem.stageDirModes.get(THEME)).toBe(0o755);
+    });
+  });
+
+  describe('8. verification after the restore, as a push', () => {
+    it('re-probes the remote, compares what was written, and checks the site answers; all ok', async () => {
+      const entry = await push();
+      const plan = await restorePlan(entry.id);
+      mem.calls.length = 0;
+      httpCalls = [];
+      const result = await executeRemoteRestore(plan, deps(), {}, ctx());
+      expect(result.verification?.ok).toBe(true);
+      expect(result.verification?.checks.map((c) => c.name)).toEqual(['remote home', 'files written', 'remote site responds']);
+      const ops = mem.calls.map((c) => c.split(':').slice(0, 2).join(':'));
+      expect(ops.indexOf('flushCaches')).toBeLessThan(ops.indexOf('probe:verify'));
+      expect(ops.lastIndexOf('planFiles:push')).toBeGreaterThan(ops.indexOf('transferFiles:push'));
+      expect(httpCalls).toEqual(['https://acme.com/']);
+      expect(result.warnings.join('\n')).not.toMatch(/Verification failed/);
+    });
+
+    it('the site does not answer, or a file is not as written: warnings, the restore succeeds', async () => {
+      const entry = await push();
+      const plan = await restorePlan(entry.id);
+      httpAnswer = () => Promise.resolve(500);
+      mem.notWritten.add(`${THEME}/style.css`);
+      const result = await executeRemoteRestore(plan, deps(), {}, ctx());
+      expect(result.verification?.ok).toBe(false);
+      expect(result.warnings.join('\n')).toMatch(/Verification failed: check the site/);
+      expect(result.warnings.join('\n')).toMatch(/1 file\(s\) on staging are not as the restore wrote them.*style\.css/);
+      const [h] = await readSyncHistory(dataDir, site.id);
+      expect(h).toMatchObject({ kind: 'restore', status: 'succeeded' });
+    });
+
+    it('the home URL is not the backup one after the import: BACKUP_RESTORE_FAILED, PARTLY applied', async () => {
+      const entry = await push();
+      const plan = await restorePlan(entry.id);
+      const probe = mem.probe.bind(mem);
+      mem.probe = async (c, o) => {
+        const info = await probe(c, o);
+        return o?.step === 'verify' ? { ...info, home: 'https://elsewhere.example' } : info;
+      };
+      const err = await failure(executeRemoteRestore(plan, deps(), {}, ctx()));
+      expect(err).toMatchObject({ code: 'BACKUP_RESTORE_FAILED', details: { causeCode: 'SYNC_VERIFY_FAILED' } });
+      expect(err.message).toMatch(/home URL of staging is https:\/\/elsewhere\.example after the restore, not the backup's https:\/\/acme\.com.*PARTLY applied/);
+      const [h] = await readSyncHistory(dataDir, site.id);
+      expect(h).toMatchObject({ kind: 'restore', status: 'failed' });
+    });
   });
 });

@@ -239,6 +239,20 @@ function interrupted(err: unknown, signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true || code === 'SYNC_STEP_TIMEOUT' || code === 'CANCELLED';
 }
 
+/**
+ * T136: the error of a bridged import that stopped once its first statements were sent (a failed request,
+ * BRIDGE_BODY_TOO_LARGE, the `db-import` step timeout, a lost link, a failed bridge rotation): same code and
+ * message, plus "may be partially imported" and `details.importStarted` (as SshTransport's). Anything that is
+ * not a NavetteError becomes DB_IMPORT_FAILED.
+ */
+function importInterrupted(err: unknown, label: string): NavetteError {
+  const partial = `The database on ${label} may be partially imported`;
+  if (err instanceof NavetteError) {
+    return new NavetteError(err.code, `${err.message.replace(/\.$/, '')}. ${partial}`, { cause: err, details: { ...err.details, importStarted: true } });
+  }
+  return new NavetteError('DB_IMPORT_FAILED', `Remote database import failed: ${errMessage(err)}. ${partial}`, { cause: err, details: { importStarted: true } });
+}
+
 export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSession, O extends BridgedTransportOptions> implements Transport {
   abstract readonly kind: 'sftp' | 'ftp';
   readonly label: string;
@@ -1321,7 +1335,10 @@ export abstract class BridgedTransport<H extends BridgedHost, S extends RemoteSe
       ctx.info(`Remote database imported (${statements} statements, ${formatBytes(sent)} sent)`);
     } catch (err) {
       fresh = interrupted(err, ctx.signal);
-      throw err;
+      // T136: past the point of no return (statements were sent), whatever stopped it may have left the
+      // database half imported: said as over SSH (`details.importStarted`; the sync engine then names the
+      // database backup taken before the push and the command that puts it back).
+      throw started ? importInterrupted(err, this.label) : err;
     } finally {
       input.destroy();
       await this.removeBridge(b, ctx, { fresh });

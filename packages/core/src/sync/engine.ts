@@ -492,6 +492,10 @@ export class SyncSession {
         // returns.
         skippedChanges = mergeSkipped(leftOut, []);
         const dest = direction === 'pull' ? 'the local site' : env.name;
+        // T133 / T136: what the sync added (pull: to the local site; push: to the remote, as sent from the
+        // local site), so restoring its backups removes it again; also when the transfer failed or was
+        // cancelled midway (it may have added any of the allowed adds by then).
+        const addedFile = path.join(backupDir, `${backupBaseName(started, env.name, direction === 'pull' ? 'pre-pull' : 'pre-push')}-added.json.gz`);
         let res: FileTransferResult;
         try {
           res = await ctx.step('Transfer files', () =>
@@ -499,16 +503,14 @@ export class SyncSession {
           );
         } catch (err) {
           if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, dest, ctx));
+          addedList = await recordAdds(direction, candidates, allowed, [], addedFile, local.docroot, ctx, warnings, true);
           throw err;
         }
         warnings.push(...res.warnings);
         skippedChanges = mergeSkipped(leftOut, res.skipped ?? []);
         if (skippedChanges.length > 0) warnings.push(...skippedWarnings(skippedChanges, dest, ctx));
         resultFiles = { counts: res.counts, bytes: res.bytes };
-        // T133 / T136: what the sync added (pull: to the local site; push: to the remote, as sent from the
-        // local site), so restoring its backups removes it again.
-        const stage = direction === 'pull' ? 'pre-pull' : 'pre-push';
-        addedList = await recordAdds(direction, candidates, allowed, res, path.join(backupDir, `${backupBaseName(started, env.name, stage)}-added.json.gz`), local.docroot, ctx, warnings);
+        addedList = await recordAdds(direction, candidates, allowed, res.skipped ?? [], addedFile, local.docroot, ctx, warnings);
       }
 
       // 4. Database --------------------------------------------------------
@@ -723,26 +725,35 @@ export class SyncSession {
     return { ok: checks.every((c) => c.ok), checks };
   }
 
-  /**
-   * One HTTP check of the `verify` step: a GET that does not answer within the step's budget is a failed
-   * check whose detail is the SYNC_STEP_TIMEOUT message (like any other failed GET: never a failed sync).
-   */
-  private async httpCheck(url: string, name: string, local: boolean): Promise<VerifyCheck> {
-    const timer = new StepTimer(url);
-    timer.enter('verify', this.stepMs('verify'));
-    try {
-      const status = await timer.race((this.deps.httpStatus ?? defaultHttpStatus)(url + '/', { signal: timer.signal }));
-      return { name, ok: status >= 200 && status < 400, detail: `GET ${url}/ → HTTP ${status}` };
-    } catch (err) {
-      const msg = err instanceof Error ? (err.cause instanceof Error ? err.cause.message : err.message) : String(err);
-      // Local HTTPS uses mkcert certificates Node may not trust: not a sync failure.
-      if (local && /certificate|self[- ]signed|CERT/i.test(msg)) {
-        return { name, ok: true, detail: `GET ${url}/ skipped (TLS: ${msg})` };
-      }
-      return { name, ok: false, detail: `GET ${url}/ failed: ${msg}` };
-    } finally {
-      timer.dispose();
+  private httpCheck(url: string, name: string, local: boolean): Promise<VerifyCheck> {
+    return httpVerifyCheck(url, name, { local, timeoutMs: this.stepMs('verify'), ...(this.deps.httpStatus ? { httpStatus: this.deps.httpStatus } : {}) });
+  }
+}
+
+/**
+ * One HTTP check of a `verify` step (a sync's; T136: a remote restore's): a GET of `<url>/` that answers
+ * 2xx or 3xx. A GET that does not answer within `timeoutMs` is a failed check whose detail is the
+ * SYNC_STEP_TIMEOUT message (like any other failed GET: never a failed sync). `local`: a TLS error is not a
+ * failure (local HTTPS uses mkcert certificates Node may not trust).
+ */
+export async function httpVerifyCheck(
+  url: string,
+  name: string,
+  opts: { local?: boolean; timeoutMs: number; httpStatus?: NonNullable<SyncDeps['httpStatus']> },
+): Promise<VerifyCheck> {
+  const timer = new StepTimer(url);
+  timer.enter('verify', opts.timeoutMs);
+  try {
+    const status = await timer.race((opts.httpStatus ?? defaultHttpStatus)(url + '/', { signal: timer.signal }));
+    return { name, ok: status >= 200 && status < 400, detail: `GET ${url}/ → HTTP ${status}` };
+  } catch (err) {
+    const msg = err instanceof Error ? (err.cause instanceof Error ? err.cause.message : err.message) : String(err);
+    if (opts.local && /certificate|self[- ]signed|CERT/i.test(msg)) {
+      return { name, ok: true, detail: `GET ${url}/ skipped (TLS: ${msg})` };
     }
+    return { name, ok: false, detail: `GET ${url}/ failed: ${msg}` };
+  } finally {
+    timer.dispose();
   }
 }
 
@@ -838,7 +849,8 @@ function shortReason(err: unknown): string {
 
 /**
  * A push import that failed once the remote import had started (`details.importStarted`: SSH, whatever ended
- * its import past the point of no return: the ceiling, a dropped link, WP-CLI's error) may have left the
+ * its import past the point of no return: the ceiling, a dropped link, WP-CLI's error; T136, SFTP and FTP:
+ * whatever stopped the DB bridge import once its first statements were sent) may have left the
  * destination database partially imported: the error then names the database backup taken before the push
  * (same code, `details.backup`) and the command that puts it back (T136: `navette backups restore <slug>
  * <pushHistoryId> --remote`, `details.remoteRestore.historyEntryId` = the push's history entry). Any other
@@ -1141,18 +1153,24 @@ async function removedOnFailure<T>(dest: string, write: () => Promise<T>): Promi
  * way, with the size and mtime of the local files it sent. Returns the sidecar's path, undefined when the
  * sync added nothing. Never fails the sync: a problem is one warning (restoring its backups then leaves the
  * added files in place).
+ *
+ * T136 follow-up: a transfer that failed or was cancelled (`interrupted`) lists every allowed add, as it
+ * may have made any of them: a pull's list keeps only the files now on the local disk (lstat); a push's
+ * list is checked by the remote restore, which removes only what the remote has with the recorded size
+ * (and mtime, link target).
  */
 async function recordAdds(
   direction: 'pull' | 'push',
   candidates: readonly FileChange[],
   allowed: Record<FileChange['action'], Set<string>>,
-  res: FileTransferResult,
+  skippedChanges: readonly SkippedFileChange[],
   file: string,
   docroot: string,
   ctx: JobContext,
   warnings: string[],
+  interrupted = false,
 ): Promise<string | undefined> {
-  const skipped = new Set((res.skipped ?? []).filter((s) => s.action === 'add').map((s) => s.path));
+  const skipped = new Set(skippedChanges.filter((s) => s.action === 'add').map((s) => s.path));
   const adds = candidates
     .filter((c) => c.action === 'add' && allowed.add.has(c.path) && !skipped.has(c.path))
     .map((c) => (c.kind === 'dir' && !c.path.endsWith('/') ? `${c.path}/` : c.path));
@@ -1163,7 +1181,7 @@ async function recordAdds(
       await rm(file, { force: true });
       return undefined;
     }
-    ctx.info(`Listed the ${n} file(s) and folder(s) this ${direction} added: ${file}`);
+    ctx.info(`Listed the ${n} file(s) and folder(s) this ${direction} ${interrupted ? 'may have added before it stopped' : 'added'}: ${file}`);
     return file;
   } catch (err) {
     warnings.push(`Could not list the files this ${direction} added (${shortReason(err)}): restoring its backups will leave them in place`);

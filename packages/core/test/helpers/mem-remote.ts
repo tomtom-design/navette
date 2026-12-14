@@ -1,8 +1,9 @@
 /*
  * An in-memory remote for remote-restore tests (T136): files and folders with size and mtime, and a database
  * held as its SQL dump text. planFiles compares a local folder with it under the spec's rsync filters (the
- * real filter engine), transferFiles applies exactly `allowed`, downloadFiles keeps the remote mtimes, and
- * dbImport makes the imported dump the database (DROP statements included). Nothing touches a real host.
+ * real filter engine) with the real transports' quick check (size, whole-second mtime), transferFiles applies
+ * exactly `allowed`, downloadFiles keeps the remote mtimes, and dbImport makes the imported dump the database
+ * (DROP statements included). Nothing touches a real host.
  */
 import { lstat, mkdir, readdir, readFile, readlink, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -32,8 +33,8 @@ export function memDump(home: string, tables: readonly string[], title: string):
   const out = ['-- MySQL dump 10.13', '/*!40101 SET NAMES utf8mb4 */;', ''];
   for (const t of tables) {
     out.push(`DROP TABLE IF EXISTS \`${t}\`;`, `CREATE TABLE \`${t}\` (\n  \`id\` int\n);`);
-    if (t === 'wp_options') {
-      out.push(`INSERT INTO \`wp_options\` VALUES (1,'siteurl','${home}','yes'),(2,'home','${home}','yes'),(3,'blogname','${title}','yes');`);
+    if (t.endsWith('options')) {
+      out.push(`INSERT INTO \`${t}\` VALUES (1,'siteurl','${home}','yes'),(2,'home','${home}','yes'),(3,'blogname','${title}','yes');`);
     }
   }
   out.push('', '-- Dump completed on 2026-12-07 12:00:00', '');
@@ -44,6 +45,8 @@ interface LocalEntry {
   kind: 'file' | 'dir' | 'symlink';
   size: number;
   mtimeMs: number;
+  /** Symbolic links: compared by target only (as rsync -l and the SFTP/FTP trees do). */
+  target?: string;
 }
 
 async function listLocal(root: string): Promise<Map<string, LocalEntry>> {
@@ -52,7 +55,7 @@ async function listLocal(root: string): Promise<Map<string, LocalEntry>> {
     for (const e of await readdir(path.join(root, rel), { withFileTypes: true }).catch(() => [])) {
       const r = rel ? `${rel}/${e.name}` : e.name;
       const st = await lstat(path.join(root, r));
-      if (st.isSymbolicLink()) out.set(r, { kind: 'symlink', size: st.size, mtimeMs: Math.floor(st.mtimeMs) });
+      if (st.isSymbolicLink()) out.set(r, { kind: 'symlink', size: st.size, mtimeMs: Math.floor(st.mtimeMs), target: await readlink(path.join(root, r)) });
       else if (st.isDirectory()) {
         out.set(r, { kind: 'dir', size: 0, mtimeMs: 0 });
         await walk(r);
@@ -81,8 +84,24 @@ export class MemRemote implements Transport {
   calls: string[] = [];
   /** dbImport throws this (after taking the dump: the import "started"). */
   failImport: Error | undefined;
-  /** transferFiles throws this before writing anything. */
+  /** transferFiles throws this: before writing anything, or once `failTransferAfter` files are written. */
   failTransfer: Error | undefined;
+  failTransferAfter: number | undefined;
+  /** transferFiles counts these paths as written without writing them (a transfer that lied). */
+  notWritten = new Set<string>();
+  /** Mode of each folder of the local root (`''` = the root) when transferFiles ran. */
+  stageDirModes = new Map<string, number>();
+  /** Permission bits of the remote folders (folderModes; 0o755 when not set). */
+  dirModes = new Map<string, number>();
+
+  /** As SSH (rsync gives existing folders the local folders' modes): only when `kind` is `ssh`. */
+  get folderModes(): Transport['folderModes'] {
+    if (this.kind !== 'ssh') return undefined;
+    return (paths: readonly string[]) => {
+      this.calls.push('folderModes');
+      return Promise.resolve(new Map(paths.filter((p) => this.dirs.has(p)).map((p) => [p, this.dirModes.get(p) ?? 0o755])));
+    };
+  }
   /** Text of the last dbImport. */
   imported = '';
   /** Specs of planFiles calls, in order. */
@@ -137,8 +156,8 @@ export class MemRemote implements Transport {
     return Promise.resolve();
   }
 
-  probe(_ctx: JobContext, opts?: { refresh?: boolean }): Promise<RemoteSiteInfo> {
-    this.calls.push(opts?.refresh ? 'probe:refresh' : 'probe');
+  probe(_ctx: JobContext, opts?: { refresh?: boolean; step?: 'probe' | 'verify' }): Promise<RemoteSiteInfo> {
+    this.calls.push(opts?.step === 'verify' ? 'probe:verify' : opts?.refresh ? 'probe:refresh' : 'probe');
     const home = this.home() ?? '';
     return Promise.resolve({ home, siteUrl: home, absPath: '/nas/content/live/acmestg', root: '/sites/acmestg', tablePrefix: this.prefix, multisite: false });
   }
@@ -146,7 +165,7 @@ export class MemRemote implements Transport {
   private remoteEntries(): Map<string, LocalEntry> {
     const out = new Map<string, LocalEntry>();
     for (const d of this.dirs) out.set(d, { kind: 'dir', size: 0, mtimeMs: 0 });
-    for (const [p, f] of this.files) out.set(p, { kind: f.link ? 'symlink' : 'file', size: Buffer.byteLength(f.data), mtimeMs: f.mtimeMs });
+    for (const [p, f] of this.files) out.set(p, { kind: f.link ? 'symlink' : 'file', size: Buffer.byteLength(f.data), mtimeMs: f.mtimeMs, ...(f.link ? { target: f.data } : {}) });
     return out;
   }
 
@@ -166,8 +185,10 @@ export class MemRemote implements Transport {
         if (!d) changes.push({ path: `${p}/`, action: 'add', kind: 'dir', bytes: 0 });
         continue;
       }
+      const seconds = (ms: number): number => Math.floor(ms / 1000);
       if (!d) changes.push({ path: p, action: 'add', kind: s.kind, bytes: s.size });
-      else if (d.size !== s.size || d.mtimeMs !== s.mtimeMs) changes.push({ path: p, action: 'update', kind: s.kind, bytes: s.size });
+      else if (d.kind !== s.kind) changes.push({ path: p, action: 'delete', kind: d.kind, bytes: 0 }, { path: p, action: 'add', kind: s.kind, bytes: s.size });
+      else if (s.kind === 'symlink' ? s.target !== d.target : d.size !== s.size || seconds(d.mtimeMs) !== seconds(s.mtimeMs)) changes.push({ path: p, action: 'update', kind: s.kind, bytes: s.size });
     }
     if (spec.delete) {
       for (const p of select(dst)) {
@@ -182,7 +203,13 @@ export class MemRemote implements Transport {
   async transferFiles(spec: FileTransferSpec, _ctx?: JobContext, opts: FileTransferOptions = {}): Promise<FileTransferResult> {
     this.calls.push(`transferFiles:${spec.direction}`);
     this.transferOptions = opts;
-    if (this.failTransfer) throw this.failTransfer;
+    this.stageDirModes.clear();
+    const modes = async (rel: string): Promise<void> => {
+      this.stageDirModes.set(rel, (await lstat(path.join(spec.localRoot, rel))).mode & 0o7777);
+      for (const e of await readdir(path.join(spec.localRoot, rel), { withFileTypes: true })) if (e.isDirectory()) await modes(rel ? `${rel}/${e.name}` : e.name);
+    };
+    await modes('');
+    if (this.failTransfer && this.failTransferAfter === undefined) throw this.failTransfer;
     if (spec.direction !== 'push') throw new Error('MemRemote: pushes only');
     const allowed = opts.allowed ?? { add: new Set<string>(), update: new Set<string>(), delete: new Set<string>() };
     const counts = { add: 0, update: 0, delete: 0, dirsAdded: 0, dirsDeleted: 0 };
@@ -209,11 +236,13 @@ export class MemRemote implements Transport {
           skipped.push({ path: p, action, kind: 'file', reason: 'exists' });
           continue;
         }
+        if (this.failTransfer && counts.add + counts.update >= this.failTransferAfter!) throw this.failTransfer;
+        counts[exists ? 'update' : 'add']++;
+        bytes += st.size;
+        if (this.notWritten.has(rel)) continue;
         const data = st.isSymbolicLink() ? await readlink(full) : await readFile(full, 'utf8');
         this.put(rel, data, Math.floor(st.mtimeMs));
         if (st.isSymbolicLink()) this.files.get(rel)!.link = true;
-        counts[exists ? 'update' : 'add']++;
-        bytes += st.size;
       }
     }
     const deepestFirst = [...allowed.delete].sort((a, b) => b.split('/').length - a.split('/').length || (a < b ? 1 : -1));

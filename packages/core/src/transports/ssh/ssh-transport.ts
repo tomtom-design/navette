@@ -1077,6 +1077,23 @@ export class SshTransport implements Transport {
   }
 
   /**
+   * T136: the permission bits of these remote folders (the paths helper's `mode`, `list` step), by path;
+   * a path that is not a folder there is left out. rsync gives the folders above each file it writes the
+   * local folders' attributes: a remote restore gives its scratch copy these modes first, so an existing
+   * folder keeps its own (a 0700 folder is never widened).
+   */
+  async folderModes(paths: readonly string[], ctx: JobContext): Promise<Map<string, number>> {
+    const out = new Map<string, number>();
+    const asked = [...new Set(paths.map(stripSlash).filter(Boolean))];
+    if (asked.length === 0) return out;
+    await this.connect(ctx);
+    await this.remoteHelper('mode', asked, ctx, 'list', (p, a) => {
+      if (a.r === 'dir' && a.p !== undefined) out.set(p, a.p);
+    });
+    return out;
+  }
+
+  /**
    * Run the remote paths helper over `paths` in batches (REMOTE_PATHS_BATCH per call). `onAnswer` gets
    * each answer as soon as its line arrives, so what a helper did before it died or a later batch failed is
    * never lost; that failure is REMOTE_HELPER_FAILED listing the paths in an unknown state (runPathBatches).
@@ -1093,7 +1110,7 @@ export class SshTransport implements Transport {
     await runPathBatches<RemotePathAnswer>({
       paths,
       size: REMOTE_PATHS_BATCH,
-      what: `Could not ${op === 'stat' || op === 'mtime' ? 'check' : op} files on ${this.label}`,
+      what: `Could not ${op === 'stat' || op === 'mtime' || op === 'mode' ? 'check' : op} files on ${this.label}`,
       signal: ctx.signal,
       onAnswer,
       run: (chunk, answer) => this.remoteHelperCall(op, chunk, ctx, step, answer),

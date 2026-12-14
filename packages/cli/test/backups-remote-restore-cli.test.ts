@@ -76,6 +76,7 @@ beforeEach(async () => {
   answers = [];
   syncCliDeps.localTarget = (s) => new PushLocal(s, s.docroot);
   syncCliDeps.transport = () => mem;
+  syncCliDeps.httpStatus = () => Promise.resolve(200); // the verify steps: never a real request
   backupsCliDeps.prompt = (q) => {
     prompts.push(q);
     return Promise.resolve(answers.shift() ?? '');
@@ -85,6 +86,7 @@ beforeEach(async () => {
 afterEach(async () => {
   delete syncCliDeps.localTarget;
   delete syncCliDeps.transport;
+  delete syncCliDeps.httpStatus;
   delete backupsCliDeps.prompt;
   await rm(dir, { recursive: true, force: true });
 });
@@ -126,6 +128,17 @@ describe('navette backups restore --remote', () => {
     expect(await runCli(['backups', 'restore', 'acme', id, '--remote', '--dry-run', '--json'], json)).toBe(0);
     const plan = RemoteRestorePlanSchema.parse(JSON.parse(json.stdout()));
     expect(plan).toMatchObject({ envName: 'staging', requiresConfirmation: false, files: { count: { upload: 2, remove: 1 } } });
+  });
+
+  it('the preview lists the added files that changed on the remote since (left in place)', async () => {
+    const id = await push();
+    mem.files.get(`${THEME}/new.php`)!.data = 'rewritten on the server, longer';
+    const io = memoryIO();
+    expect(await runCli(['backups', 'restore', 'acme', id, '--remote', '--dry-run'], io), io.stderr()).toBe(0);
+    const out = io.stdout();
+    expect(out).toContain('Files the push added that changed on staging since: 1 left in place');
+    expect(out).toContain(`= ${THEME}/new.php`);
+    expect(out).not.toContain('Files the push added: 1 REMOVED');
   });
 
   it('restores after asking, prints the backups and the undo command; the remote is as before the push', async () => {

@@ -3,8 +3,14 @@
  * - (6) apply order: writes first, plain deletions last; only deletions a kind change needs run early;
  * - (7) rsync stderr: a listed source file that vanished (openrsync exit 23, GNU 23/24) vs any other error;
  * - (8) the remote helper's NDJSON answers, read line by line, and batches that keep earlier answers;
- * - (9) push name rules: a plan touching remote names the local disk would merge refuses.
+ * - (9) push name rules: a plan touching remote names the local disk would merge refuses;
+ * - T136: the helper's `mode` op (folder permission bits) for a remote restore.
  */
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { NavetteError } from '../src/index.js';
 import type { PlannedFileChanges } from '../src/index.js';
@@ -15,6 +21,8 @@ import { assertPushNameRules, planApply, RemotePathsReader, remotePathsPhp, runP
 import type { PathState, PlannedStates } from '../src/transports/ssh/planned.js';
 import { buildFilesFromArgs, rsyncStderrProblems } from '../src/transports/ssh/rsync.js';
 import type { RsyncInfo } from '../src/transports/ssh/rsync.js';
+
+const PHP = ['/opt/homebrew/bin/php', '/usr/local/bin/php', '/usr/bin/php'].find((p) => existsSync(p));
 
 const allowed = (a: { add?: string[]; update?: string[]; delete?: string[] }): PlannedFileChanges => ({
   add: new Set(a.add ?? []),
@@ -134,6 +142,46 @@ describe('(8) remote file helper: NDJSON answers, root check, batches', () => {
     const refused = new RemotePathsReader('delete', 2);
     refused.push('{"nv":"error","reason":"root","cwd":"/home/deploy","root":"/srv/www/acme"}');
     expect(refused.refusal).toEqual({ reason: 'root', cwd: '/home/deploy', root: '/srv/www/acme' });
+  });
+
+  it('T136: mode answers carry the permission bits of a folder; a folder answer without valid bits is not an answer', () => {
+    const r = new RemotePathsReader('mode', 3);
+    expect(r.push('{"nv":"r","i":0,"r":"dir","p":448}')).toEqual({ i: 0, r: 'dir', p: 0o700 });
+    expect(r.push('{"nv":"r","i":1,"r":"file"}')).toEqual({ i: 1, r: 'file' });
+    expect(r.push('{"nv":"r","i":2,"r":"dir"}')).toBeUndefined();
+    expect(r.push('{"nv":"r","i":2,"r":"dir","p":70000}')).toBeUndefined();
+    expect(r.push('{"nv":"r","i":2,"r":"dir","p":1.5}')).toBeUndefined();
+  });
+
+  it.skipIf(!PHP)("T136: the paths helper's mode op answers a folder's permission bits (lstat), the state of anything else", async () => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), 'navette-mode-')));
+    try {
+      await mkdir(path.join(root, 'theme/private'), { recursive: true });
+      await writeFile(path.join(root, 'theme/style.css'), 's');
+      await chmod(path.join(root, 'theme/private'), 0o700);
+      await chmod(path.join(root, 'theme'), 0o750);
+      const paths = ['theme', 'theme/private', 'theme/style.css', 'theme/gone', '../outside'];
+      const stdout = await new Promise<string>((resolve, reject) => {
+        const child = execFile(PHP!, [], { cwd: root }, (err, out) => (err ? reject(new Error(err.message)) : resolve(out)));
+        child.stdin!.end(remotePathsPhp('mode', root, paths));
+      });
+      const reader = new RemotePathsReader('mode', paths.length);
+      const answers = stdout.split('\n').flatMap((l) => {
+        const a = reader.push(l);
+        return a ? [a] : [];
+      });
+      expect(reader.complete).toBe(true);
+      expect(answers).toEqual([
+        { i: 0, r: 'dir', p: 0o750 },
+        { i: 1, r: 'dir', p: 0o700 },
+        { i: 2, r: 'file' },
+        { i: 3, r: 'none' },
+        { i: 4, r: 'unsafe' },
+      ]);
+    } finally {
+      await chmod(path.join(root, 'theme'), 0o755).catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('list answers carry the names of a folder (folders end with /)', () => {

@@ -377,7 +377,11 @@ describe('SYNC_STEP_TIMEOUT (T108 criterion 3)', () => {
     await writeFile(sql, DUMP);
     const t = new FtpTransport(ftpEnv(srv.port), await transportOpts(bridge, { 'db-import': STEP_MS }));
     try {
-      expectStepTimeout(await failure(t.dbImport(sql, createTestContext())), 'db-import', srv.port, 'importing the database into');
+      // Past the point of no return (the request was sent): T136 says the database may be partly imported.
+      const err = (await failure(t.dbImport(sql, createTestContext()))) as Error;
+      expect(err).toMatchObject({ code: 'SYNC_STEP_TIMEOUT', details: { step: 'db-import', seconds: STEP_MS / 1000, endpoint: label(srv.port), importStarted: true } });
+      const timeout = `Timed out after 0.3 s without progress while importing the database into ${label(srv.port)}`;
+      expect(err.message).toBe(`${timeout}. The database on ${label(srv.port)} may be partially imported`);
     } finally {
       await t.close();
     }

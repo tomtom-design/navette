@@ -126,7 +126,7 @@ export class LocalPaths {
   }
 }
 
-export type RemotePathsOp = 'stat' | 'delete' | 'list' | 'mtime';
+export type RemotePathsOp = 'stat' | 'delete' | 'list' | 'mtime' | 'mode';
 
 /**
  * PHP run on the remote with `wp eval-file - --skip-wordpress` in the site root. Before anything, it checks
@@ -136,7 +136,8 @@ export type RemotePathsOp = 'stat' | 'delete' | 'list' | 'mtime';
  * the PathState, `delete` the DeleteOutcome (a `dir/` path is removed only when empty, anything else is
  * unlinked), `list` the PathState of a folder (`''` = the root) and, for a folder, its names (`n`, folders
  * with a trailing `/`), `mtime` the PathState and, for a regular file, its modification time (`m`, whole
- * seconds, lstat). The op, the root and the paths are base64 JSON inside the payload (stdin): data only,
+ * seconds, lstat), `mode` (T136) the PathState and, for a folder, its permission bits (`p`, `& 07777`,
+ * lstat). The op, the root and the paths are base64 JSON inside the payload (stdin): data only,
  * never a shell word or PHP code.
  */
 export function remotePathsPhp(op: RemotePathsOp, root: string, paths: readonly string[]): string {
@@ -151,7 +152,7 @@ function nv_say($a) {
 while (ob_get_level() > 0 && @ob_end_flush()) {}
 echo "\\n";
 if (!is_array($nv_in) || !isset($nv_in['op'], $nv_in['root'], $nv_in['paths']) || !is_string($nv_in['root']) || !is_array($nv_in['paths'])
-    || !in_array($nv_in['op'], array('stat', 'delete', 'list', 'mtime'), true)) {
+    || !in_array($nv_in['op'], array('stat', 'delete', 'list', 'mtime', 'mode'), true)) {
   nv_say(array('nv' => 'error', 'reason' => 'input'));
   exit(3);
 }
@@ -200,10 +201,14 @@ function nv_answer($op, $p) {
     if ($par !== 'ok') return array('r' => $par);
     $k = nv_kind($bare);
   }
-  if ($op === 'stat' || $k === 'none' || ($op === 'mtime' && $k !== 'file')) return array('r' => $k);
+  if ($op === 'stat' || $k === 'none' || ($op === 'mtime' && $k !== 'file') || ($op === 'mode' && $k !== 'dir')) return array('r' => $k);
   if ($op === 'mtime') {
     $s = @lstat($bare);
     return $s === false ? array('r' => 'none') : array('r' => 'file', 'm' => (int) $s['mtime']);
+  }
+  if ($op === 'mode') {
+    $s = @lstat($bare);
+    return $s === false ? array('r' => 'none') : array('r' => 'dir', 'p' => $s['mode'] & 07777);
   }
   if ($op === 'list') {
     if ($k !== 'dir') return array('r' => $k);
@@ -235,13 +240,15 @@ const DELETE_OUTCOMES: ReadonlySet<string> = new Set(['deleted', 'none', 'unsafe
 
 /**
  * One answer of the remote paths helper: `r` the PathState / DeleteOutcome, `n` the names of a listed
- * folder, `m` the modification time of a file (`mtime`, whole seconds).
+ * folder, `m` the modification time of a file (`mtime`, whole seconds), `p` the permission bits of a
+ * folder (`mode`).
  */
 export interface RemotePathAnswer {
   i: number;
   r: string;
   n?: string[];
   m?: number;
+  p?: number;
 }
 
 /**
@@ -270,7 +277,7 @@ export class RemotePathsReader {
     } catch {
       return undefined;
     }
-    const o = v as { nv?: unknown; i?: unknown; r?: unknown; n?: unknown; m?: unknown; reason?: unknown; cwd?: unknown; root?: unknown };
+    const o = v as { nv?: unknown; i?: unknown; r?: unknown; n?: unknown; m?: unknown; p?: unknown; reason?: unknown; cwd?: unknown; root?: unknown };
     if (o.nv === 'end') this.ended = true;
     if (o.nv === 'error') {
       this.refusal = {
@@ -292,6 +299,10 @@ export class RemotePathsReader {
     if (this.op === 'mtime' && r === 'file') {
       if (typeof o.m !== 'number' || !Number.isFinite(o.m)) return undefined;
       a.m = o.m;
+    }
+    if (this.op === 'mode' && r === 'dir') {
+      if (typeof o.p !== 'number' || !Number.isInteger(o.p) || o.p < 0 || o.p > 0o7777) return undefined;
+      a.p = o.p;
     }
     this.answers[o.i] = a;
     return a;

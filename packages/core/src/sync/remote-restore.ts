@@ -7,7 +7,13 @@
  * written), then a job (executeRemoteRestore, kind `backup.remote-restore`, under the site's job key and
  * cross-process lock): re-plan and compare, typed confirmation for a protected environment, back up the
  * remote's current state, WP Engine backup point (when configured), re-check, import the dump, upload the
- * folder's files and remove the added ones, flush caches. The same safety rules as a push, all enforced here.
+ * folder's files and remove the added ones, flush caches, verify. The same safety rules as a push, all
+ * enforced here.
+ *
+ * T136 follow-up: an added file is removed only while the remote still has it as the push sent it (its
+ * recorded size; over SSH its mtime too; a link's target); tables are dropped only by a non-empty prefix,
+ * never another install's (`wp_shop_` beside `wp_`); a dump whose home URL cannot be read needs
+ * allowUnverified; SSH folders keep the remote's modes.
  *
  * Files are compared and sent as a push from a scratch copy of the backup folder (hard links, else copies
  * with their times): it also holds the folders above the added files, so every transport (rsync, SFTP/FTP
@@ -15,7 +21,7 @@
  * planned changes (`allowed`), as every push.
  */
 import { createHash } from 'node:crypto';
-import { appendFile, chmod, copyFile, link, lstat, mkdir, readdir, readlink, rm, stat, symlink, utimes } from 'node:fs/promises';
+import { appendFile, chmod, copyFile, link, lstat, lutimes, mkdir, open, readdir, readlink, rm, stat, symlink, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { NavetteError, serializeError } from '../errors.js';
@@ -29,7 +35,7 @@ import type { BridgeSiteCheck } from '../transports/shared/remote-checks.js';
 import { SYNC_STEP_TIMEOUTS_MS } from '../transports/shared/step-timeout.js';
 import type { SyncStepName } from '../transports/shared/step-timeout.js';
 import { stripTrailingSlash } from '../transports/ssh/ssh-transport.js';
-import type { FileChange, FileChangeCounts, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
+import type { FileChange, FileChangeCounts, FileChangeSet, FileTransferResult, FileTransferSpec, RemoteSiteInfo, SkippedFileChange, Transport } from '../transports/types.js';
 import { environmentNeedsInstall, isEnvironmentProtected, SecurityWarningSchema } from '../types/index.js';
 import type { Environment, Site } from '../types/index.js';
 import { isNotFound } from '../util/fs.js';
@@ -40,9 +46,11 @@ import type { DbServer } from '../util/sql-collations.js';
 import { inspectDumpFile, readDumpSite, sanitizeDumpFile } from '../util/sql-dump.js';
 import type { WpeApiClient } from '../wpengine/client.js';
 import { readAddedList, writeAddedList } from './added-files.js';
+import type { AddedFile } from './added-files.js';
 import { listSiteBackups } from './backups.js';
 import type { BackupItem } from './backups.js';
 import { endpointText, environmentEndpoint, sameEndpoint } from './endpoint.js';
+import { httpVerifyCheck } from './engine.js';
 import {
   appendSyncHistory,
   assertConfirmed,
@@ -56,9 +64,9 @@ import {
 } from './history.js';
 import { defaultExcludes, pathSelectionRules } from './ignore.js';
 import { RESTORE_LIST_MAX, SyncBackupSchema, unverifiedNote } from './restore.js';
-import { tableList } from './tables.js';
+import { diffLocalTables, tableList } from './tables.js';
 import { historyEntryKind } from './types.js';
-import type { SyncBackup, SyncHistoryEntry } from './types.js';
+import type { SyncBackup, SyncDeps, SyncHistoryEntry, VerifyCheck } from './types.js';
 import { createWpeBackupPoint, planWpeApi, purgeWpeCaches, wpeApiSteps } from './wpe.js';
 
 /** Job kind of executeRemoteRestore (enqueueRemoteRestore). */
@@ -103,8 +111,17 @@ export const RemoteRestorePlanSchema = z.object({
       modifiedAt: z.string(),
       /** The dump's home URL (checked against the remote's current home). */
       home: z.string().optional(),
-      /** Tables of the site's prefix on the remote that the dump does not have (created since, e.g. by the push): dropped. */
+      /**
+       * Tables of the site's prefix on the remote that the dump does not have (created since, e.g. by the push):
+       * dropped, exactly these. Never with an empty prefix, nor a table of another install whose longer prefix
+       * starts with the site's (`wp_shop_` beside `wp_`: it has its own `<prefix>options`).
+       */
       dropTables: z.array(z.string()).optional(),
+      /**
+       * T136 follow-up: the push sent only this many selected tables (its `db.mode` was `tables`), but its
+       * backup is the whole database: the restore puts back EVERY table (a warning says so).
+       */
+      selectedTablesPush: z.object({ tables: z.number().int().nonnegative() }).optional(),
     })
     .optional(),
   files: z
@@ -113,8 +130,14 @@ export const RemoteRestorePlanSchema = z.object({
       dir: z.string().optional(),
       /** Files written from the folder (overwritten, or put back), sorted, at most RESTORE_LIST_MAX. */
       upload: z.array(z.string()),
-      /** Files the push added, removed (sorted, at most RESTORE_LIST_MAX); the folders it added go once empty. */
+      /**
+       * Files the push added, removed (sorted, at most RESTORE_LIST_MAX); the folders it added go once empty.
+       * Only those the remote still has as the push sent them: the recorded size (and mtime over SSH, the
+       * target of a link).
+       */
       remove: z.array(z.string()),
+      /** T136 follow-up: files the push added that changed on the remote since: left in place (sorted, at most RESTORE_LIST_MAX). */
+      changed: z.array(z.string()).optional(),
       /** Exact numbers of files in `upload` and `remove`. */
       count: z.object({ upload: z.number().int().nonnegative(), remove: z.number().int().nonnegative() }),
       /** sha256 of the full lists: execute re-checks it (SYNC_PLAN_STALE). */
@@ -140,6 +163,12 @@ export const RemoteRestoreResultSchema = z.object({
   /** The remote's pre-restore backups (`<ts>-<env>-pre-restore.sql.gz`, `<ts>-<env>-pre-restore-files/`, a WP Engine backup point). */
   backups: z.array(SyncBackupSchema),
   warnings: z.array(z.string()),
+  /**
+   * T136 follow-up: the checks after writing, as a push's (`remote home` after a database restore, `files
+   * written`, `remote site responds`). A failed one is a warning ("Verification failed: check the site"); a
+   * home URL that is not the backup's fails the restore instead (BACKUP_RESTORE_FAILED, PARTLY applied).
+   */
+  verification: z.object({ ok: z.boolean(), checks: z.array(z.object({ name: z.string(), ok: z.boolean(), detail: z.string() })) }).optional(),
 });
 export type RemoteRestoreResult = z.infer<typeof RemoteRestoreResultSchema>;
 
@@ -153,8 +182,10 @@ export interface RemoteRestoreDeps {
   transportOptions?: TransportOptions;
   /** WP Engine API: a backup point before the restore, a cache purge after (as a push). */
   wpeApi?: WpeApiClient;
-  /** Timeouts of the steps run here (`wpe-backup-point`, `cache-purge`); default SYNC_STEP_TIMEOUTS_MS. */
+  /** Timeouts of the steps run here (`wpe-backup-point`, `cache-purge`, `verify`); default SYNC_STEP_TIMEOUTS_MS. */
   stepTimeoutsMs?: Partial<Record<SyncStepName, number>>;
+  /** T136 follow-up: HTTP status of a URL for the verify step, as a push's (default: fetch, redirects not followed). */
+  httpStatus?: SyncDeps['httpStatus'];
   now?: () => Date;
 }
 
@@ -195,6 +226,19 @@ function listDigest(...lists: readonly (readonly string[])[]): string {
   return createHash('sha256').update(JSON.stringify(lists)).digest('hex');
 }
 
+/**
+ * Prefixes of other WordPress installs in the same database whose prefix starts with the site's: each
+ * `<prefix><x>options` table (`x` not empty) of `tables` gives `<prefix><x>` (`wp_shop_options`: `wp_shop_`).
+ * Their tables are never dropped by the site's prefix.
+ */
+function siblingPrefixes(prefix: string, tables: Iterable<string>): string[] {
+  const out = new Set<string>();
+  for (const t of tables) {
+    if (prefix !== '' && t.startsWith(prefix) && t.endsWith('options') && t.length > prefix.length + 'options'.length) out.add(t.slice(0, -'options'.length));
+  }
+  return [...out].sort(byPath);
+}
+
 /** One transport for the whole plan or execute: the injected one, else created for the environment (and closed). */
 class Connection {
   private transport: Transport | undefined;
@@ -228,17 +272,26 @@ async function folderFiles(root: string): Promise<string[]> {
  * above it that the push did not add (it is on the remote: the comparison then looks inside it).
  *
  * Its folders carry the attributes a transport may give the remote's (rsync sends the attributes of the
- * folders above the files it writes; SFTP creates missing folders with them): the backup folder's mode and
- * time (an SSH backup has the remote's), at least rwxr-xr-x (a bridged backup's folders are private), and
- * rwxr-xr-x for the others, as a push from a usual docroot.
+ * folders above the files it writes, existing ones included; SFTP and FTP create missing folders with them):
+ * T136 follow-up: a folder the remote has (`remoteModes`, its permission bits read just before, SSH) gets
+ * that mode (owner rwx added, so the scratch copy stays readable and removable), so an existing remote
+ * folder is never widened (a 0700 folder stays 0700; the backup folder cannot tell: its folders are made
+ * locally). Any other folder, one the restore may create: the backup folder's mode (at least rwxr-xr-x)
+ * and time, else rwxr-xr-x. The folders that are only above removed files are never sent (rsync does not
+ * write those files).
  */
-async function buildStage(stage: string, folder: string | undefined, uploads: readonly string[], removes: readonly string[], addedDirs: ReadonlySet<string>): Promise<void> {
-  const dirs = new Set<string>();
+async function buildStage(
+  stage: string,
+  folder: string | undefined,
+  uploads: readonly string[],
+  removes: readonly string[],
+  addedDirs: ReadonlySet<string>,
+  remoteModes: ReadonlyMap<string, number> | undefined,
+): Promise<void> {
   for (const rel of uploads) {
     const src = path.join(folder!, rel);
     const dest = path.join(stage, rel);
     await mkdir(path.dirname(dest), { recursive: true });
-    for (const d of parentsOf(rel)) dirs.add(d);
     const st = await lstat(src);
     if (st.isSymbolicLink()) await symlink(await readlink(src), dest);
     else {
@@ -251,23 +304,88 @@ async function buildStage(stage: string, folder: string | undefined, uploads: re
       }
     }
   }
-  for (const rel of removes) {
-    let parent = path.posix.dirname(bare(rel));
-    while (parent !== '.' && addedDirs.has(parent)) parent = path.posix.dirname(parent);
-    if (parent === '.') continue;
-    await mkdir(path.join(stage, parent), { recursive: true });
-    for (const d of [...parentsOf(parent), parent]) dirs.add(d);
-  }
+  const dirs = stageDirs(uploads, removes, addedDirs);
+  for (const d of dirs) await mkdir(path.join(stage, d), { recursive: true });
   // deepest first: setting a folder's time after its children were made keeps it
   for (const d of [...dirs].sort((a, b) => b.split('/').length - a.split('/').length || byPath(a, b))) {
     const st = folder ? await lstat(path.join(folder, d)).catch(() => undefined) : undefined;
     const dest = path.join(stage, d);
-    if (st?.isDirectory()) {
-      await chmod(dest, (st.mode & 0o7777) | 0o755);
-      await utimes(dest, st.atime, st.mtime);
-    } else await chmod(dest, 0o755);
+    const remote = remoteModes?.get(d);
+    if (remote !== undefined) await chmod(dest, remote | 0o700);
+    else await chmod(dest, st?.isDirectory() ? (st.mode & 0o7777) | 0o755 : 0o755);
+    if (st?.isDirectory()) await utimes(dest, st.atime, st.mtime);
   }
   await chmod(stage, 0o755);
+}
+
+/**
+ * The folders of the scratch root (buildStage): those above each upload and, for each removed path, the
+ * nearest folder above it that the push did not add, with the folders above that one.
+ */
+function stageDirs(uploads: readonly string[], removes: readonly string[], addedDirs: ReadonlySet<string>): Set<string> {
+  const dirs = new Set<string>();
+  for (const rel of uploads) for (const d of parentsOf(rel)) dirs.add(d);
+  for (const rel of removes) {
+    let parent = path.posix.dirname(bare(rel));
+    while (parent !== '.' && addedDirs.has(parent)) parent = path.posix.dirname(parent);
+    if (parent === '.') continue;
+    for (const d of [...parentsOf(parent), parent]) dirs.add(d);
+  }
+  return dirs;
+}
+
+/**
+ * The files the push added (`paths`, found on the remote) that changed there since: those the remote no
+ * longer has as the push sent them (`recorded`, its added list). Compared by the transport itself, as a pull
+ * of those paths into `dir`, a scratch folder of stand-ins with the recorded size and mtime (sparse files,
+ * never read: every transport's quick check looks at size and whole-second mtime only), or the recorded
+ * target of a link. Any difference is a change, except a mtime-only one where uploads may not keep their
+ * times (SFTP, FTP: there the size is what is compared). Names the transport cannot compare on this Mac
+ * (SYNC_NAME_COLLISION) count as changed: left in place.
+ */
+async function changedSincePush(transport: Transport, paths: readonly string[], recorded: ReadonlyMap<string, AddedFile>, dir: string, ctx: JobContext): Promise<Set<string>> {
+  const changed = new Set<string>();
+  const checked: string[] = [];
+  for (const p of paths) {
+    const a = recorded.get(p);
+    if (!a) continue;
+    const dest = path.join(dir, p);
+    await mkdir(path.dirname(dest), { recursive: true });
+    const seconds = a.mtimeMs / 1000;
+    if (a.target !== undefined) {
+      await symlink(a.target, dest);
+      await lutimes(dest, seconds, seconds);
+    } else {
+      const fh = await open(dest, 'w', 0o600);
+      try {
+        await fh.truncate(a.size);
+      } finally {
+        await fh.close();
+      }
+      await utimes(dest, seconds, seconds);
+    }
+    checked.push(p);
+  }
+  if (checked.length === 0) return changed;
+  const spec: FileTransferSpec = { direction: 'pull', localRoot: dir, filters: [...defaultExcludes(), ...pathSelectionRules(selectionPaths(checked))], delete: false };
+  let set: FileChangeSet;
+  try {
+    set = await transport.planFiles(spec, ctx);
+  } catch (err) {
+    if (!(err instanceof NavetteError && err.code === 'SYNC_NAME_COLLISION')) throw err;
+    return new Set(checked);
+  }
+  const candidates = new Set(checked);
+  const sizeOnly = transport.kind !== 'ssh';
+  for (const c of set.changes) {
+    const p = bare(c.path);
+    // the path itself, or what is inside it when it is a folder now
+    const hit = candidates.has(p) ? p : parentsOf(p).find((d) => candidates.has(d));
+    if (hit === undefined) continue;
+    if (sizeOnly && hit === p && c.action === 'update' && c.kind === 'file' && recorded.get(p)?.target === undefined && c.bytes === recorded.get(p)?.size) continue;
+    changed.add(hit);
+  }
+  return changed;
 }
 
 /** The paths the comparison selects: each one, or (past EXACT_SELECTION_MAX) their folders, then top folders. */
@@ -438,7 +556,6 @@ async function resolve(input: RemoteRestoreRequest, deps: RemoteRestoreDeps, ctx
 
   // 4. Database
   let db: Resolved['db'];
-  let homeChecked = false;
   if (dbItem) {
     const file = dbItem.path!;
     const name = path.basename(file);
@@ -446,31 +563,65 @@ async function resolve(input: RemoteRestoreRequest, deps: RemoteRestoreDeps, ctx
     const facts = await ctx.step('Read the database backup', () => readDumpSite(file, { prefix: remote.tablePrefix }));
     if (!facts.complete || facts.tables.length === 0) problems.push(`${name} is incomplete (no table, or no "Dump completed" trailer): it is not imported`);
     const home = facts.home !== undefined ? stripTrailingSlash(facts.home.trim()) : undefined;
-    if (home === undefined) warnings.push(`Could not read the home URL in ${name}`);
-    else if (home !== remoteHome) {
+    // A dump whose home cannot be read cannot be checked against the remote: never imported unless allowed.
+    if (home === undefined) {
+      if (request.allowUnverified) warnings.push(`Could not read the home URL in ${name}: ${env.name} is not checked against it (allowed)`);
+      else problems.push(`Could not read the home URL in ${name}: ${env.name} cannot be checked against it. Allow it explicitly (allowUnverified, --unverified)`);
+    } else if (home !== remoteHome) {
       problems.push(`The backup's home URL ${home} is not the home URL of ${env.name} now (${remoteHome}): it is not put back there`);
-    } else homeChecked = true;
+    }
     if (remote.multisite) problems.push('Multisite database restore is not supported yet');
     const prefix = remote.tablePrefix;
     let drop: string[] = [];
-    if (facts.tables.includes(`${prefix}options`)) {
-      const inDump = new Set(facts.tables);
-      const tables = await ctx.step(`List the tables of ${env.name}`, () => transport.dbTables(ctx));
-      drop = tables.map((t) => t.name).filter((t) => t.startsWith(prefix) && !inDump.has(t)).sort(byPath);
+    let siblingWarning: string | undefined;
+    if (prefix === '') {
+      if (facts.tables.length > 0) {
+        warnings.push(`${env.name} has no table prefix: the tables of ${env.name} that the backup does not have are NOT dropped (nothing tells them from another install's)`);
+      }
+    } else if (facts.tables.includes(`${prefix}options`)) {
+      const tables = (await ctx.step(`List the tables of ${env.name}`, () => transport.dbTables(ctx))).map((t) => t.name);
+      // Another install whose prefix starts with the site's (`wp_shop_` beside `wp_`): never dropped.
+      const siblings = siblingPrefixes(prefix, [...facts.tables, ...tables]);
+      const theirs = (t: string): boolean => siblings.some((s) => t.startsWith(s));
+      const stale = diffLocalTables(tables, facts.tables, prefix).drop;
+      drop = stale.filter((t) => !theirs(t)).sort(byPath);
+      if (siblings.length > 0) {
+        const back = facts.tables.filter(theirs);
+        const kept = stale.filter(theirs);
+        siblingWarning =
+          `The ${env.name} database is shared with other WordPress install(s) (table prefix ${siblings.join(', ')}): ` +
+          `${back.length > 0 ? `the backup puts back their ${back.length} table(s) too, and ` : ''}their tables the backup does not have are NOT dropped${kept.length > 0 ? `: ${tableList(kept)}` : ''}`;
+      }
     } else if (facts.tables.length > 0) {
       warnings.push(`${name} has no ${prefix}options table: the tables it does not have are NOT dropped`);
     }
     const foreign = facts.tables.filter((t) => !t.startsWith(prefix));
     if (foreign.length > 0) warnings.push(`${foreign.length} table(s) of the backup do not start with ${prefix}: they are put back too: ${tableList(foreign)}`);
     warnings.push(`The ${env.name} database is REPLACED by the backup from ${when(dbItem.at)}`);
-    if (drop.length > 0) warnings.push(`${drop.length} table(s) of ${env.name} that the backup does not have are DROPPED (the pre-restore backup keeps them): ${tableList(drop)}`);
-    plan.db = { file, sizeBytes: st.size, modifiedAt: st.mtime.toISOString(), ...(home !== undefined ? { home } : {}), ...(drop.length > 0 ? { dropTables: drop } : {}) };
+    // Undoing a selected-tables push: its backup is the whole database, so every table goes back.
+    const selected = what === 'push' && entry.db?.mode === 'tables' ? { tables: entry.db.tables } : undefined;
+    if (selected) {
+      warnings.push(
+        `That push sent only ${selected.tables} selected table(s), but its backup is the WHOLE database: EVERY table of ${env.name} goes back to ${when(dbItem.at)}, ` +
+          'and what changed since in the tables the push never touched (orders, users, form entries) is lost (the pre-restore backup keeps it)',
+      );
+    }
+    if (siblingWarning) warnings.push(siblingWarning);
+    if (drop.length > 0) warnings.push(`${drop.length} table(s) of ${env.name} that the backup does not have are DROPPED (the pre-restore backup keeps them): ${drop.join(', ')}`);
+    plan.db = {
+      file,
+      sizeBytes: st.size,
+      modifiedAt: st.mtime.toISOString(),
+      ...(home !== undefined ? { home } : {}),
+      ...(drop.length > 0 ? { dropTables: drop } : {}),
+      ...(selected ? { selectedTablesPush: selected } : {}),
+    };
     db = { file, dropTables: drop, tables: facts.tables.length };
   }
 
-  // 5. A push recorded before T136 has no endpoint: the dump's home is the check
-  if (!entry.endpoint && !homeChecked && !(dbItem && plan.db?.home !== undefined)) {
-    const why = `This ${what} was recorded before Navette saved the host it went to${dbItem ? ', and its database backup names no home URL' : ''}`;
+  // 5. A push recorded before T136 has no endpoint: the dump's home is the check (step 4), files alone have none
+  if (!entry.endpoint && !dbItem) {
+    const why = `This ${what} was recorded before Navette saved the host it went to`;
     if (request.allowUnverified) warnings.push(`${why}: ${env.name} is not checked against it (allowed)`);
     else problems.push(`${why}: ${env.name} cannot be checked against it. Restore its database too, or allow it explicitly (allowUnverified, --unverified)`);
   }
@@ -489,7 +640,12 @@ async function resolve(input: RemoteRestoreRequest, deps: RemoteRestoreDeps, ctx
     const removeDirs = added.dirs;
     if (uploads.length + removeFiles.length + removeDirs.length > 0) {
       const stage = path.join(scratch, 'stage');
-      await buildStage(stage, filesItem?.path, uploads, [...removeFiles, ...removeDirs], new Set(removeDirs));
+      const removes = [...removeFiles, ...removeDirs];
+      // SSH: the folders above the files written get the remote's own modes (never widened by the restore)
+      const dirs = [...stageDirs(uploads, removes, new Set(removeDirs))];
+      const modes =
+        transport.folderModes && dirs.length > 0 ? await ctx.step(`Read the folder modes on ${env.name}`, () => transport.folderModes!(dirs, ctx)) : undefined;
+      await buildStage(stage, filesItem?.path, uploads, removes, new Set(removeDirs), modes);
       const spec: FileTransferSpec = {
         direction: 'push',
         localRoot: stage,
@@ -498,23 +654,40 @@ async function resolve(input: RemoteRestoreRequest, deps: RemoteRestoreDeps, ctx
       };
       const set = await ctx.step('Compare files (dry run)', () => transport.planFiles(spec, ctx));
       files = classify(set.changes, spec, uploadSet, new Set(removeFiles), new Set(removeDirs));
+      // Only the added files the remote still has as the push sent them are removed: the others stay.
+      let changed: string[] = [];
+      if (files.removeFiles.length > 0) {
+        const work = files;
+        const since = await ctx.step(`Check the files the ${what} added`, () => changedSincePush(transport, work.removeFiles, added.recorded, path.join(scratch, 'check'), ctx));
+        changed = work.removeFiles.filter((p) => since.has(p));
+        work.removeFiles = work.removeFiles.filter((p) => !since.has(p));
+        for (const p of changed) work.allowed.delete.delete(p);
+      }
+      const changedSet = new Set(changed);
+      if (changed.length > 0) {
+        const shown = changed.slice(0, 20).join(', ');
+        warnings.push(
+          `${changed.length} file(s) the ${what} added were changed on ${env.name} since: left in place: ${shown}${changed.length > 20 ? ` (+${changed.length - 20} more)` : ''}`,
+        );
+      }
       const up = [...files.allowed.add, ...files.allowed.update].filter((p) => !p.endsWith('/')).sort(byPath);
       const upActions = up.map((p) => `${files!.allowed.update.has(p) ? 'update' : 'add'} ${p}`);
       const goneDirs = [...files.allowed.delete].filter((p) => p.endsWith('/')).sort(byPath);
       // in a folder the push added, a file it did not add (any other delete is outside the restore: ignored)
       const inAdded = (p: string): boolean => parentsOf(bare(p)).some((d) => removeDirs.includes(d));
-      const others = set.changes.filter((c) => c.action === 'delete' && !files!.allowed.delete.has(c.path) && inAdded(c.path)).length;
+      const others = set.changes.filter((c) => c.action === 'delete' && !files!.allowed.delete.has(c.path) && !changedSet.has(bare(c.path)) && inAdded(c.path)).length;
       if (others > 0) warnings.push(`${others} file(s) in folders the ${what} added on ${env.name} were made since: left in place, with their folders`);
       if (up.length + files.removeFiles.length + goneDirs.length === 0) {
-        warnings.push(`The files of the backup are already on ${env.name} as they were: no file to restore`);
+        if (changed.length === 0) warnings.push(`The files of the backup are already on ${env.name} as they were: no file to restore`);
         files = undefined;
       } else {
         plan.files = {
           ...(filesItem ? { dir: filesItem.path! } : {}),
           upload: up.slice(0, RESTORE_LIST_MAX),
           remove: files.removeFiles.slice(0, RESTORE_LIST_MAX),
+          ...(changed.length > 0 ? { changed: changed.slice(0, RESTORE_LIST_MAX) } : {}),
           count: { upload: up.length, remove: files.removeFiles.length },
-          digest: listDigest(upActions, files.removeFiles, goneDirs),
+          digest: listDigest(upActions, files.removeFiles, goneDirs, changed),
         };
         if (up.length > 0) {
           warnings.push(`${up.length} file(s) on ${env.name} are OVERWRITTEN with (or put back from) their copy in ${path.basename(filesItem?.path ?? '')}`);
@@ -576,14 +749,29 @@ function classify(changes: readonly FileChange[], spec: FileTransferSpec, upload
   return { spec, allowed, overwrite: overwrite.sort(byPath), removeFiles: removed.sort(byPath), totalBytes };
 }
 
-/** The files and folders the entry added (its `files.addedList`), docroot-relative; a warning when not recorded. */
-async function addedPaths(entry: SyncHistoryEntry, backupDir: string, envName: string, what: string, warnings: string[]): Promise<{ files: string[]; dirs: string[] }> {
-  const none = { files: [], dirs: [] };
+/**
+ * The files and folders the entry added (its `files.addedList`), docroot-relative, with each file's recorded
+ * entry (size, mtime, link target: what the remote must still have for it to be removed); a warning when not
+ * recorded.
+ */
+async function addedPaths(
+  entry: SyncHistoryEntry,
+  backupDir: string,
+  envName: string,
+  what: string,
+  warnings: string[],
+): Promise<{ files: string[]; dirs: string[]; recorded: Map<string, AddedFile> }> {
+  const none = { files: [], dirs: [], recorded: new Map<string, AddedFile>() };
   const list = entry.files?.addedList;
   if (!list) {
     const c = entry.files?.counts;
     if (entry.files && !(c && c.add === 0 && c.dirsAdded === 0)) {
-      warnings.push(`This ${what} was recorded before Navette listed the files it adds: the files it added stay on ${envName}`);
+      // An entry with an endpoint was written by a Navette that lists added files: its list was not written.
+      warnings.push(
+        entry.endpoint
+          ? `The list of files this ${what} added was not recorded: the files it added stay on ${envName}`
+          : `This ${what} was recorded before Navette listed the files it adds: the files it added stay on ${envName}`,
+      );
     }
     return none;
   }
@@ -604,21 +792,28 @@ async function addedPaths(entry: SyncHistoryEntry, backupDir: string, envName: s
   }
   const files: string[] = [];
   const dirs: string[] = [];
+  const recorded = new Map<string, AddedFile>();
   let unsafe = 0;
   for (const a of entries) {
     if (!safeRelative(a.path)) unsafe++;
-    else (a.path.endsWith('/') ? dirs : files).push(bare(a.path));
+    else if (a.path.endsWith('/')) dirs.push(bare(a.path));
+    else {
+      files.push(a.path);
+      recorded.set(a.path, a);
+    }
   }
   if (unsafe > 0) warnings.push(`${unsafe} entry(ies) of the list of files the ${what} added are not docroot paths: ignored`);
-  return { files: files.sort(byPath), dirs: dirs.sort(byPath) };
+  return { files: files.sort(byPath), dirs: dirs.sort(byPath), recorded };
 }
 
 /**
  * Preview a remote restore (contract backups-remote-restore): connects read-only and probes the remote,
  * reads the dump's home URL and tables, compares the backup folder with the remote. `problems` block it: the
  * environment is gone or its saved host is not the one the push used, the dump's home URL is not the remote's
- * home now, a push recorded before T136 restored without its database (unless allowUnverified), a DB bridge
- * that reaches another site, nothing to restore. Refuses an unknown entry or a gone backup (BACKUP_MISSING),
+ * home now or cannot be read (unless allowUnverified), a push recorded before T136 restored without its
+ * database (unless allowUnverified), a DB bridge that reaches another site, nothing to restore. It checks the
+ * files the push added against its list (a dry-run pull of them; those changed since are left in place).
+ * Refuses an unknown entry or a gone backup (BACKUP_MISSING),
  * an entry that is not a push (SYNC_BAD_REQUEST), a backup the history does not name (BACKUP_UNVERIFIED,
  * unless allowUnverified). Writes nothing (a scratch copy of the folder, removed before it returns).
  */
@@ -743,7 +938,9 @@ async function importFile(dump: string, drop: readonly string[], dir: string, se
  * every file overwritten or removed); WP Engine backup point when the plan says so (a failure stops it, nothing
  * written); re-check the remote home, import the dump (then drop the tables it does not have); write the
  * folder's files and remove the added ones (the transport applies only the planned changes); flush caches
- * (and purge WP Engine's). Appends its own history entry (`kind: 'restore'`, `direction: 'push'`, `backups` =
+ * (and purge WP Engine's); verify (verifyRestore: a home URL that is not the backup's is SYNC_VERIFY_FAILED,
+ * so BACKUP_RESTORE_FAILED, PARTLY applied; other failed checks are warnings, `result.verification`).
+ * Appends its own history entry (`kind: 'restore'`, `direction: 'push'`, `backups` =
  * the pre-restore backups, `files.addedList` = the files it put back that were not there, so restoring that
  * entry undoes it). From the backup on, a failure is BACKUP_RESTORE_FAILED (see remoteRestoreFailed).
  */
@@ -798,6 +995,8 @@ async function apply(
   let addedList: string | undefined;
   let interrupted: RemoteStep | undefined;
   let failure: unknown;
+  let transferred: FileTransferResult | undefined;
+  let verification: RemoteRestoreResult['verification'];
   try {
     // 1. Back up the remote: its database, every file the restore overwrites or removes ------------------
     const stamp = await ctx.step(`Back up ${env.name}`, async () => {
@@ -877,6 +1076,7 @@ async function apply(
         await recordAdds([...files.allowed.add]);
         throw err;
       }
+      transferred = res;
       interrupted = undefined;
       counts = res.counts;
       bytes = res.bytes;
@@ -901,6 +1101,20 @@ async function apply(
         warnings.push(...(await purgeWpeCaches(wpe, ctx, { dataDir, now, stepTimeoutMs: stepMs('cache-purge') })));
       });
     }
+
+    // 6. Verify, as a push: a home URL that is not the backup's fails it (PARTLY applied); any other failed
+    //    check is a warning ----------------------------------------------------------------------------------
+    const checked = await ctx.step('Verify', () => verifyRestore(transport, env, fresh, restored.db, transferred, deps, ctx, stepMs('verify')));
+    verification = { ok: checked.checks.every((c) => c.ok), checks: checked.checks };
+    for (const c of checked.checks) {
+      if (c.ok) ctx.info(`ok: ${c.name}: ${c.detail}`);
+      else ctx.warn(`FAILED: ${c.name}: ${c.detail}`);
+    }
+    if (checked.mismatched.length > 0) {
+      const shown = checked.mismatched.slice(0, 20).join(', ');
+      warnings.push(`${checked.mismatched.length} file(s) on ${env.name} are not as the restore wrote them: ${shown}${checked.mismatched.length > 20 ? ` (+${checked.mismatched.length - 20} more)` : ''}`);
+    }
+    if (!verification.ok) warnings.push('Verification failed: check the site');
     ctx.info(`Restored ${describeRestored(restored) || 'nothing'} on ${env.name}`);
   } catch (err) {
     const applied = describeRestored(restored);
@@ -939,7 +1153,63 @@ async function apply(
     }
     await appendSyncHistory(dataDir, entry).catch((e: unknown) => ctx.warn(`Could not write the sync history: ${String(e)}`));
   }
-  return { historyId: run.historyId, restored, backups, warnings };
+  return { historyId: run.historyId, restored, backups, warnings, ...(verification ? { verification } : {}) };
+}
+
+/**
+ * The Verify step of a remote restore, as a push's: after a database restore the remote home, probed again,
+ * must be the backup's (the plan checked it was the remote's): else SYNC_VERIFY_FAILED, which fails the
+ * restore (PARTLY applied). The files written and removed are compared again (the same comparison as the plan:
+ * a planned write that still differs, a removed file still there, are `mismatched`), and the site must answer
+ * a GET (2xx/3xx). A check that cannot run is a failed check, never a failed restore.
+ */
+async function verifyRestore(
+  transport: Transport,
+  env: Environment,
+  fresh: Resolved,
+  restoredDb: boolean,
+  transferred: FileTransferResult | undefined,
+  deps: RemoteRestoreDeps,
+  ctx: JobContext,
+  timeoutMs: number,
+): Promise<{ checks: VerifyCheck[]; mismatched: string[] }> {
+  const checks: VerifyCheck[] = [];
+  let mismatched: string[] = [];
+  const remote = fresh.remote!;
+  if (restoredDb) {
+    const expected = stripTrailingSlash(remote.home);
+    let home: string | undefined;
+    try {
+      home = stripTrailingSlash((await transport.probe(ctx, { refresh: true, step: 'verify' })).home);
+    } catch (err) {
+      checks.push({ name: 'remote home', ok: false, detail: `could not read it: ${firstLine(err)}` });
+    }
+    if (home !== undefined && home !== expected) {
+      throw new NavetteError('SYNC_VERIFY_FAILED', `The home URL of ${env.name} is ${home} after the restore, not the backup's ${expected}: check the site`, {
+        details: { home, expected },
+      });
+    }
+    if (home !== undefined) checks.push({ name: 'remote home', ok: true, detail: `${home} (expected ${expected})` });
+  }
+  if (fresh.files && transferred) {
+    const f = fresh.files;
+    const skipped = new Set((transferred.skipped ?? []).map((s) => s.path));
+    const written = new Set([...f.allowed.add, ...f.allowed.update].filter((p) => !p.endsWith('/') && !skipped.has(p)));
+    const removed = new Set([...f.allowed.delete].filter((p) => !p.endsWith('/') && !skipped.has(p)));
+    try {
+      const again = await transport.planFiles(f.spec, ctx);
+      mismatched = [...new Set(again.changes.filter((c) => c.kind !== 'dir' && (c.action === 'delete' ? removed.has(c.path) : written.has(c.path))).map((c) => c.path))].sort(byPath);
+      checks.push(
+        mismatched.length === 0
+          ? { name: 'files written', ok: true, detail: `${written.size} written and ${removed.size} removed file(s) as planned on ${env.name}` }
+          : { name: 'files written', ok: false, detail: `${mismatched.length} file(s) not as the restore wrote them: ${mismatched.slice(0, 20).join(', ')}` },
+      );
+    } catch (err) {
+      checks.push({ name: 'files written', ok: false, detail: `could not compare them again: ${firstLine(err)}` });
+    }
+  }
+  checks.push(await httpVerifyCheck(remote.home, 'remote site responds', { timeoutMs, ...(deps.httpStatus ? { httpStatus: deps.httpStatus } : {}) }));
+  return { checks, mismatched };
 }
 
 /** What a plan restores, for job titles: "database + files", "files", "database". */

@@ -156,12 +156,14 @@ for (const c of CASES) {
     const tables = async (): Promise<string[]> => (await remoteWp('db tables --all-tables-with-prefix')).trim().split('\n').filter(Boolean).sort();
 
     /**
-     * Files (content and mode of every file under the docroot), tables, each table's checksum but the
-     * options', and the options without transients (cron is off on the test remotes; a page view may still
-     * set one).
+     * Files (content and mode of every file under the docroot), the theme's folders and their modes, tables,
+     * each table's checksum but the options', and the options without transients (cron is off on the test
+     * remotes; a page view may still set one).
      */
     const remoteState = async (): Promise<string> => {
-      const files = await remote(`cd ${c.docroot} && find . -type f ! -path './_wpeprivate/*' -printf '%p %m\\n' | sort && find . -type f ! -path './_wpeprivate/*' -print0 | sort -z | xargs -0 md5sum`);
+      const files = await remote(
+        `cd ${c.docroot} && find . -type f ! -path './_wpeprivate/*' -printf '%p %m\\n' | sort && find ./${THEME} -type d -printf '%p %m\\n' | sort && find . -type f ! -path './_wpeprivate/*' -print0 | sort -z | xargs -0 md5sum`,
+      );
       const all = await tables();
       const others = all.filter((t) => !t.endsWith('_options'));
       const sums = await remoteWp(`db query "CHECKSUM TABLE ${others.join(',')}" --skip-column-names`);
@@ -210,8 +212,17 @@ for (const c of CASES) {
       await mkdir(path.join(theme, 'pushed-dir'), { recursive: true });
       await writeFile(path.join(theme, 'pushed-dir', 'inner.txt'), 'inner\n');
       await remote(`echo 'only on the remote' > ${c.docroot}/${THEME}/remote-only.txt`);
+      // A private (0700) folder on the remote, one of its files overwritten by the push: the restores write
+      // into it and never widen it (T136 follow-up).
+      await remote(`mkdir -p ${c.docroot}/${THEME}/private && echo 'private, remote' > ${c.docroot}/${THEME}/private/secret.txt && chmod 700 ${c.docroot}/${THEME}/private`);
+      await mkdir(path.join(theme, 'private'), { recursive: true });
+      await writeFile(path.join(theme, 'private', 'secret.txt'), 'private, pushed by the e2e\n');
       await local.wp(['option', 'update', 'blogname', 'Pushed Title']);
       await local.wp(['db', 'query', 'CREATE TABLE wp_pushed_extra (id INT PRIMARY KEY); INSERT INTO wp_pushed_extra VALUES (1)']);
+      // The first page view after a reset writes the theme's mods (an option): made now, so the restore's
+      // own check of the site (a GET, T136 follow-up) leaves the options as the backup has them.
+      const home = (await remoteWp('option get home')).trim();
+      expect((await fetch(`${home}/`).then(async (r) => (await r.arrayBuffer(), r.status))) < 400).toBe(true);
       const before = await remoteState();
       const titleBefore = (await remoteWp('option get blogname')).trim();
       expect(titleBefore).not.toBe('Pushed Title');
@@ -231,6 +242,9 @@ for (const c of CASES) {
       expect(await exists(`${THEME}/remote-only.txt`)).toBe(false);
       expect((await remoteWp('option get blogname')).trim()).toBe('Pushed Title');
       expect(await tables()).toContain('wp_pushed_extra');
+      // An SSH push gives the folders above the files it writes the local folders' modes (rsync's implied
+      // folders): the remote's owner makes the private folder private again; no restore may widen it.
+      await remote(`chmod 700 ${c.docroot}/${THEME}/private`);
       const pushed = await remoteState();
       expect(pushed).not.toBe(before);
 
@@ -245,6 +259,9 @@ for (const c of CASES) {
       const result = await executeRemoteRestore(rplan, restoreDeps(), {}, ctx);
       expect(result.restored).toMatchObject({ db: true, filesRemoved: 2 });
       expect(result.backups.map((b) => b.kind)).toEqual(['remote-db', 'remote-files']);
+      expect(result.verification).toMatchObject({ ok: true });
+      expect(result.warnings.join('\n')).not.toMatch(/Verification failed/);
+      expect((await remote(`stat -c %a ${c.docroot}/${THEME}/private`)).trim()).toBe('700');
       expect(await remoteState()).toBe(before);
       expect(await exists(`${THEME}/pushed-dir`)).toBe(false);
       expect((await remoteWp('option get blogname')).trim()).toBe(titleBefore);
@@ -257,6 +274,42 @@ for (const c of CASES) {
       expect(uplan.problems).toEqual([]);
       await executeRemoteRestore(uplan, restoreDeps(), {}, ctx);
       expect(await remoteState()).toBe(pushed);
+    }, 600_000);
+
+    it('a push cancelled midway through its file transfer: its restore removes the files it had added', async () => {
+      // Many new files: the push is cancelled as soon as the first one is on the remote.
+      const bulk = path.join(c.standIn.docroot, THEME, 'bulk');
+      await mkdir(bulk, { recursive: true });
+      const COUNT = 80;
+      for (let i = 0; i < COUNT; i++) await writeFile(path.join(bulk, `file-${String(i).padStart(2, '0')}.bin`), Buffer.alloc(256 * 1024, i));
+      const before = await remoteState();
+      const ctx = createTestContext();
+      const info = ctx.info.bind(ctx);
+      ctx.info = (m: string) => {
+        info(m);
+        if (/^added .*\/bulk\/file-/.test(m)) ctx.abort();
+      };
+      const plan = await planSync({ siteId: site.id, envId: env.id, direction: 'push', files: { paths: [`${THEME}/bulk`] } }, syncDeps(), createTestContext());
+      expect(plan.blockers).toEqual([]);
+      await expect(executeSync(plan, ctx, syncDeps())).rejects.toThrow();
+      const [pushEntry] = await readSyncHistory(dataDir, site.id);
+      expect(pushEntry).toMatchObject({ direction: 'push', status: 'cancelled' });
+      expect(pushEntry!.files?.addedList).toBeDefined();
+      // listed by the transfer step that stopped (not after a finished transfer)
+      expect(ctx.lines.join('\n')).toMatch(/may have added before it stopped/);
+      const onRemote = Number((await remote(`find ${c.docroot}/${THEME}/bulk -type f -name 'file-*' 2>/dev/null | wc -l`)).trim());
+      expect(onRemote).toBeGreaterThan(0);
+
+      const rctx = createTestContext();
+      const rplan = await planRemoteRestore(restoreDeps(), { siteId: site.id, historyEntryId: pushEntry!.id }, rctx);
+      expect(rplan.problems).toEqual([]);
+      expect(rplan.files!.count.remove).toBe(onRemote);
+      expect(rplan.files!.changed).toBeUndefined();
+      const result = await executeRemoteRestore(rplan, restoreDeps(), {}, rctx);
+      expect(result.restored.filesRemoved).toBe(onRemote);
+      expect(await exists(`${THEME}/bulk`)).toBe(false);
+      expect(await remoteState()).toBe(before);
+      await rm(bulk, { recursive: true, force: true });
     }, 600_000);
   });
 }

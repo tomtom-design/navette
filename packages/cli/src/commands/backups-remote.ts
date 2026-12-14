@@ -89,6 +89,10 @@ export function formatRemoteRestorePlan(plan: RemoteRestorePlan, slug: string): 
       lines.push('', `Files the push added: ${f.count.remove} REMOVED`);
       lines.push(...listLines(f.remove, '-', f.count.remove));
     }
+    if (f.changed?.length) {
+      lines.push('', `Files the push added that changed on ${plan.envName} since: ${f.changed.length} left in place`);
+      lines.push(...listLines(f.changed, '=', f.changed.length));
+    }
   }
   lines.push('', `Before the restore: ${plan.preBackup}${plan.wpeBackupPoint ? ', then a WP Engine backup point' : ''}`);
   for (const s of plan.securityWarnings ?? []) lines.push(`  ! ${s.message}`);
@@ -142,6 +146,7 @@ export async function runRemoteRestore(slug: string, refs: string[], opts: Remot
     site,
     transportOptions: cliTransportOptions(io, syncCliDeps.transportOptions, dataDirFrom(cmd, io)),
     ...(env && syncCliDeps.transport ? { transport: syncCliDeps.transport(env) } : {}),
+    ...(syncCliDeps.httpStatus ? { httpStatus: syncCliDeps.httpStatus } : {}),
     ...(wpeApi ? { wpeApi } : {}),
   };
 

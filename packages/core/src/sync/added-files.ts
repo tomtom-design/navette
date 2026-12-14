@@ -1,10 +1,14 @@
 /*
  * The files a pull (or a restore) added to the local docroot (contract backups-restore, T133): a gzipped
- * JSON sidecar in the backups folder, `[{ path, size, mtimeMs }]`, named by the history entry's
+ * JSON sidecar in the backups folder, `[{ path, size, mtimeMs, target? }]`, named by the history entry's
  * `files.addedList`. A later restore removes each one whose size and mtime still match.
+ *
+ * T136: a push (or a remote restore) lists the files it added to the remote the same way, with the size,
+ * mtime and symbolic link target of the local files it sent. A remote restore removes each one the remote
+ * still has with that size (and mtime where the transport keeps it: SSH; and that target for a link).
  */
 import { constants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
+import { lstat, open, readlink } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip, gzip } from 'node:zlib';
@@ -21,6 +25,8 @@ export const AddedFileSchema = z.object({
   size: z.number().nonnegative(),
   /** lstat mtimeMs as written locally. */
   mtimeMs: z.number(),
+  /** T136: a symbolic link's target (absent for files, folders, and lists written before T136). */
+  target: z.string().optional(),
 });
 export type AddedFile = z.infer<typeof AddedFileSchema>;
 
@@ -38,6 +44,7 @@ export async function writeAddedList(file: string, root: string, relPaths: reado
     try {
       const st = await lstat(path.join(root, clean));
       if (st.isDirectory()) out.push({ path: `${clean}/`, size: 0, mtimeMs: st.mtimeMs });
+      else if (st.isSymbolicLink()) out.push({ path: clean, size: st.size, mtimeMs: st.mtimeMs, target: await readlink(path.join(root, clean)) });
       else out.push({ path: clean, size: st.size, mtimeMs: st.mtimeMs });
     } catch {
       // gone already: nothing to remove later

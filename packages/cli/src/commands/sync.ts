@@ -32,6 +32,8 @@ export const syncCliDeps: {
   transportOptions?: TransportOptions;
   /** Replace the transport entirely (unit tests). */
   transport?: (env: Environment) => Transport;
+  /** The verify step's HTTP check of a push and a remote restore (unit tests: never a real request). */
+  httpStatus?: (url: string, opts?: { signal?: AbortSignal }) => Promise<number>;
 } = {};
 
 interface SyncCliOptions {
@@ -138,6 +140,7 @@ async function runSyncCommand(
     registry,
     transportOptions: cliTransportOptions(io, syncCliDeps.transportOptions, dataDirFrom(cmd, io)),
     ...(syncCliDeps.transport ? { transport: syncCliDeps.transport(env) } : {}),
+    ...(syncCliDeps.httpStatus ? { httpStatus: syncCliDeps.httpStatus } : {}),
     ...(wpeApi ? { wpeApi } : {}),
   });
   try {

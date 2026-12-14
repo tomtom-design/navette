@@ -219,6 +219,13 @@ export interface Transport {
    */
   transferFiles(spec: FileTransferSpec, ctx: JobContext, opts?: FileTransferOptions): Promise<FileTransferResult>;
   /**
+   * T136: the permission bits (`& 0o7777`) of these remote folders (relative paths, no trailing `/`), by
+   * path; a path that is not a folder there is left out. Only a transport whose writes give existing folders
+   * the local folders' attributes implements it (SSH: rsync sends the folders above each file it writes), so
+   * that a caller writing from a scratch copy can give that copy the remote's own modes.
+   */
+  folderModes?(paths: readonly string[], ctx: JobContext): Promise<Map<string, number>>;
+  /**
    * Download remote files (relative paths) into `destDir`, keeping their relative layout. Missing files are
    * skipped (listed in `missing` when the transport can tell). A file that exists but cannot be downloaded
    * throws SYNC_BACKUP_FAILED (`details.path`).
