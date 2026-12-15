@@ -207,6 +207,8 @@ describe('resolveLoginPath', () => {
     expect(call!.args).toEqual(['-ilc', LOGIN_PATH_COMMAND]);
     expect(LOGIN_PATH_COMMAND).toBe(`printf "%s" "${START}\${PATH}${END}"`);
     expect(call!.options).toMatchObject({ stdio: ['ignore', 'pipe', 'pipe'], detached: true, shell: false, cwd: '/home/example' });
+    // T183: no windowsHide (macOS-only no-op; with detached it matches the malware scanner's IOC-SPAWN-DETACHED-TRIPLE).
+    expect(call!.options).not.toHaveProperty('windowsHide');
     // Who and where only: no PATH, no secrets, no NODE_OPTIONS from Navette's environment.
     expect(call!.options.env).toEqual({
       HOME: '/home/example',

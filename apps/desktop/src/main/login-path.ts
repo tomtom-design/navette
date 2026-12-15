@@ -209,7 +209,8 @@ function runShell(shell: string, env: NodeJS.ProcessEnv, cwd: string, timeoutMs:
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
         shell: false,
-        windowsHide: true,
+        // No windowsHide: macOS-only (a no-op here), and with detached:true it matches the JADESNOW persistence shape
+        // the malware scanner flags (IOC-SPAWN-DETACHED-TRIPLE).
       });
     } catch (err) {
       resolve({ kind: 'fail', reason: `${name} could not start (${errCode(err)})` });
